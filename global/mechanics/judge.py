@@ -289,7 +289,15 @@ def parse_request(use, text):
         raise BadRequest("model must be a Claude model id")
     if "repository" in req and not isinstance(req["repository"], str):
         raise BadRequest("repository must be a string")
+    _encodable(req)
     return req
+
+
+def _encodable(req):
+    try:
+        json.dumps(req, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        raise BadRequest("the request holds text that is not valid UTF-8 (an unpaired surrogate)")
 
 
 def cache_key(req):
@@ -514,13 +522,13 @@ def call_claude_cli(req, command, env):
 # ---- ledger and cache --------------------------------------------------------------------------------------
 
 @contextlib.contextmanager
-def locked(path):
+def locked(path, wait=60):
     """Hold an exclusive lock on `path` (created if missing) so parallel judges never lose a ledger entry."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as handle:
         if IS_WINDOWS:
             import msvcrt
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + wait
             while True:
                 try:
                     handle.seek(0)
@@ -528,7 +536,7 @@ def locked(path):
                     break
                 except OSError:
                     if time.monotonic() > deadline:
-                        raise JudgeFailure("the spend ledger stayed locked for 60 seconds")
+                        raise JudgeFailure("%s stayed locked for %d seconds" % (path.name, wait))
                     time.sleep(0.05)
             try:
                 yield
@@ -656,7 +664,9 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
     try:
         # One caller per question at a time: a second asker of the same question waits, then reads the cache,
         # so the question is never paid for twice.
-        with locked(Path(home) / ".conclave" / "mechanics-locks" / ("%s.lock" % key[:2])):  # 256 stripes
+        # One lock per question (an empty file beside its cache entry), held as long as one answer can take.
+        with locked(Path(home) / ".conclave" / "mechanics-locks" / ("%s.lock" % key),
+                    wait=CLI_TIMEOUT + 3 * API_TIMEOUT + 60):
             return _answer(req, key, repository, home, environ, client_factory, claude_command)
     except JudgeFailure as exc:
         return EXIT_FAILED, "", ["judge: %s" % exc]

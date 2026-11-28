@@ -260,6 +260,33 @@ class SyncTest(unittest.TestCase):
         self.assertIn("failed: new-key.txt: only a NAME=value file", output)
         self.assert_no_value_leaked(output, OTHER)
 
+    def test_hidden_credential_files_count_too(self):
+        self.sync()
+        for name in (".env", ".service.env"):
+            secretfile.write_private_file(self.folder / name, "X=%s" % OTHER + chr(10))
+        code, output = self.sync("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL: .env has no vault reference", output)
+        self.assertIn("FAIL: .service.env has no vault reference", output)
+
+    @unittest.skipIf(os.name == "nt", "Windows folders cannot hold A.env and a.env side by side")
+    def test_backup_refuses_case_twins_before_any_vault_write(self):
+        for name in ("A.env", "a.env"):
+            secretfile.write_private_file(self.folder / name, "X=%s" % OTHER + chr(10))
+        code, output = self.sync("--backup")
+        self.assertEqual(code, 1)
+        self.assertIn("differs from it only in case", output)
+        self.assertEqual(self.vault(), {REF: VALUE})
+        sync.load_template(self.template)  # still loadable
+
+    def test_a_template_comment_with_any_line_break_is_refused(self):
+        data = json.loads(self.template.read_text(encoding="utf-8"))
+        data["entries"][0]["comment"] = ["one" + chr(13) + "SECOND=sample"]
+        self.template.write_text(json.dumps(data), encoding="utf-8")
+        code, output = self.sync()
+        self.assertEqual(code, 2)
+        self.assertIn("comment", output)
+
     def test_backup_refuses_a_file_with_a_continuation_line(self):
         secretfile.write_private_file(self.folder / "multi.env", "TOKEN=first" + chr(10) + "second" + chr(10))
         code, output = self.sync("--backup")
@@ -280,7 +307,7 @@ class SyncTest(unittest.TestCase):
                                       "OP_SERVICE_ACCOUNT_TOKEN=%s" % TOKEN + chr(10))
         self.assertEqual(sync.unreferenced(self.folder, template), [])
 
-    def test_a_second_backup_waits_its_turn(self):
+    def test_a_second_backup_is_refused_while_one_runs(self):
         lock = Path(str(self.template) + ".lock")
         lock.write_text("", encoding="utf-8")
         code, output = self.sync("--backup")

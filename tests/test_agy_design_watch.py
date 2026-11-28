@@ -396,6 +396,45 @@ class DesignWatchTest(unittest.TestCase):
         self.assertEqual(self.event(name="PreInvocation"), [])
         self.assertEqual(self.launched, [])
 
+    def test_a_section_sent_as_1_point_0_is_the_integer_section(self):
+        os.environ["FAKE_JUDGE_ANSWER"] = json.dumps({"is_design": True, "todo": TODO, "section": 74.0,
+                                                      "reason": ""})
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        run, calls = self.fake_run()
+        record = self.run_jobs(run)[0]
+        self.assertEqual(record["section"], 74)
+        self.assertTrue(calls[0]["argv"][2].startswith("[review-kind: plan] %s section 74 " % TODO))
+
+    def test_a_transcript_path_with_spaces_still_yields_findings(self):
+        self.answer()
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+
+        def spaced(argv, cwd, env, stdin_text, timeout):
+            if argv[:2] == [sys.executable, self.judge]:
+                return watch.run_bounded(argv, cwd, env, stdin_text, 60)
+            log = Path(cwd) / "review dir" / "plan pass.out"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("[codex] Turn completed.\n# Codex Review\n- [high] P2: spaced finding\n"
+                           "Turn completed (rc=0)\n", encoding="utf-8")
+            return 0, "", "[codex-dispatch] transcript: review dir/plan pass.out\n"
+        self.run_jobs(spaced)
+        self.assertIn("spaced finding", watch.drain_inbox(self.base, "conv-1")[0])
+
+    def test_two_takers_of_a_stale_claim_never_both_win(self):
+        import threading
+        claim = self.base / "design-claims" / "c-z"
+        claim.parent.mkdir(parents=True)
+        claim.write_text("pending crashed", encoding="utf-8")
+        old = __import__("time").time() - 3600
+        os.utime(claim, (old, old))
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(watch._claim(claim))) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(results.count("claimed"), 1, results)
+
     def test_a_wrongly_typed_judge_answer_never_dispatches(self):
         os.environ["FAKE_JUDGE_ANSWER"] = json.dumps({"is_design": "false", "todo": TODO, "section": True,
                                                       "reason": ""})

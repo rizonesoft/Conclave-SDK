@@ -76,7 +76,8 @@ def load_template(path):
         if not isinstance(ref, str) or not ref.startswith("op://%s/" % data["vault"]) or ref.count("/") != 4:
             raise SyncError("%s: %s: reference must be op://%s/<item>/<field>" % (path, name, data["vault"]))
         comment = entry.get("comment", [])
-        if not isinstance(comment, list) or not all(isinstance(c, str) and "\n" not in c for c in comment):
+        if not isinstance(comment, list) or not all(isinstance(c, str) and not any(b in c for b in LINE_BREAKS)
+                                                    for c in comment):
             raise SyncError("%s: %s: comment must be a list of one-line strings" % (path, name))
         seen.add(name.lower())  # Windows folders ignore case
     return data
@@ -197,7 +198,8 @@ def unreferenced(folder, template):
     # Every file counts, whatever its name or case: a credential in `Extra.ENV` or `key.txt` is still unreferenced.
     # Only templates (`*.env.tpl`) and the dot-named temporary files of an atomic write are not secrets.
     return sorted(p.name for p in Path(folder).iterdir() if p.is_file() and p.name.lower() not in known
-                  and not p.name.lower().endswith(".env.tpl") and not p.name.startswith("."))
+                  and not p.name.lower().endswith(".env.tpl")
+                  and not (p.name.startswith(".") and p.name.endswith(".tmp")))  # only mkstemp's own temporaries
 
 
 def rebuild(folder, template, op, say):
@@ -274,7 +276,13 @@ def backup(folder, template, op, say, template_path):
     vault = template["vault"]
     failed = changed = 0
     todo = []
-    for name in unreferenced(folder, template):
+    names = unreferenced(folder, template)
+    lowered = [n.lower() for n in names]
+    twins = sorted(n for n in names if lowered.count(n.lower()) > 1)
+    for name in twins:  # A.env and a.env are one file on Windows: neither is stored until one is renamed
+        say("failed: %s: another file differs from it only in case; rename one" % name)
+        failed += 1
+    for name in (n for n in names if n not in twins):
         if not FILE_NAME.match(name):
             say("failed: %s: only a NAME=value file named <name>.env can be backed up" % name)
             failed += 1

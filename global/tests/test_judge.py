@@ -433,6 +433,12 @@ class JudgeTest(unittest.TestCase):
             self.assertEqual(code, 2, schema)
             self.assertIn("bad request", err[0])
 
+    def test_text_that_is_not_utf8_is_a_bad_request(self):
+        body = json.dumps({"use": "spiral-detector", "question": chr(0xD800), "evidence": [], "schema": SCHEMA})
+        code, _, err = self.call(body=body, outcomes=[])
+        self.assertEqual(code, 2)
+        self.assertIn("surrogate", err[0])
+
     def test_json_integers_and_length_limits(self):
         self.assertEqual(judge.validate(1.0, {"type": "integer"}), [])
         self.assertTrue(judge.validate(1.5, {"type": "integer"}))

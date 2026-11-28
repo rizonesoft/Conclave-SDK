@@ -429,3 +429,64 @@ Single findings:
 - adversarial 1 (linked artifact): fixed; the artifact is read only when it is a plain file (`lstat`).
 - source-defect 7 (TODO-05 exit 3): fixed in `D06 T05 §1`.
 - source-defect 8 (integer `1.0`, negative limits): fixed.
+
+## Round 7: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: claude
+- Run: 2026-11-28T19:34:32Z
+- Candidate: c5bd442d178b100405b8402989e482c7d319cc2e
+- Effort: medium
+- Lenses: adversarial, integration, source-defect, consistency, quality, optimization
+- Lines: 38
+- Digest: d46109b88f0e4ec0
+
+### Adversarial: needs-attention
+
+1. **P2. Two hooks can both take over the same stale claim.** `plugins/agy/powertools/hooks/design_watch.py:297`. **Path:** A hook dies with a pending claim. After five minutes, two events for the same conversation observe the unchanged plan. **Evidence: traced.** Both callers can read the old claim at line 289. The first unlinks it and creates a fresh claim at line 286. The second then unlinks that *fresh* claim using its earlier stale decision. Both callers can reach the worker launch at line 262. On the `codex-dispatch` route, the section lock serializes the duplicate reviews but does not suppress the second one.
+
+2. **P2. Request text can crash the judge before it returns its documented bad-request result.** `global/mechanics/judge.py:297`. **Path:** A caller serializes text containing an unpaired surrogate, which Python can produce when decoding filesystem names on POSIX. **Evidence: ran.** A read-only `python -B -` probe called `run('probe', json.dumps(request))` with `question=chr(0xd800)`, empty evidence, and a valid object schema. `parse_request` accepted it. Cache-key encoding raised `UnicodeEncodeError` before the judge could return exit 2.
+
+### Integration: needs-attention
+
+3. **P2. The hook drops a section number its own judge accepts.** `plugins/agy/powertools/hooks/design_watch.py:434`. **Path:** The backend returns `1.0` for a listed section numbered `1`. **Evidence: ran.** A `python -B -` probe passed the same response through the real `judge.parse_answer` and `design_watch.ask_judge` functions with the hook’s schema. The judge accepted `1.0`. The hook returned `(None, 'malformed judge answer')`, suppressing dispatch. This directly conflicts with the integral-number behavior introduced in round 6.
+
+4. **P2. A transcript path containing a space loses the reviewer’s findings.** `plugins/agy/powertools/hooks/design_watch.py:489`. **Path:** The shell dispatcher reports a transcript under a checkout or transcript directory whose name contains a space. **Evidence: ran** the candidate’s extraction expression on `[codex-dispatch] transcript: C:/Example Project/review.txt`. It returned `C:/Example`. **Traced:** The subsequent read failure is swallowed at line 496, and `deliver` reports the successful pass with `(no findings text)`.
+
+### Source-defect: needs-attention
+
+5. **P1. `--check` can report a clean secrets folder while a credential has no recovery copy.** `global/secrets/secrets-sync.py:200`. **Path:** The owner keeps a credential in `.env` or `.service.env`, alongside correctly synced entries. **Evidence: ran.** A `python -B -` inventory probe supplied a regular hidden credential file and a regular visible file. `unreferenced` returned only the visible file. The condition excludes *every* dot-prefixed filename, although the comment exempts atomic-write temporaries and `global/README.md` promises exit 1 for an unreferenced file. Both `check` at line 236 and `backup` at line 277 use this inventory. With only the hidden credential outstanding, neither reports it.
+
+### Consistency: needs-attention
+
+6. **P1. Backup can successfully write a template that every subsequent sync refuses.** `global/secrets/secrets-sync.py:331`. **Path:** A case-sensitive WSL secrets directory contains two new regular files, `A.env` and `a.env`. Both are legal on that filesystem. **Evidence: ran.** A `python -B -` probe exercised `backup` with those directory entries and an in-memory vault adapter. Backup returned `0` and appended both entries. Passing its resulting template to the real `load_template` produced `entry file 'a.env' is invalid, repeated or the bootstrap file`. The reader enforces case-insensitive uniqueness at line 72. The writer can perform vault writes before detecting that conflict.
+
+7. **P2. Template comments can make rebuild write a secret file its own reader rejects.** `global/secrets/secrets-sync.py:79`. **Path:** A user-edited template contains a JSON comment string with an escaped carriage return, such as `"one\rtwo"`. **Evidence: ran.** A `python -B -` probe passed that template through `load_template`, `render`, and `secretfile.parse_env`. Template validation succeeded. Reading the rendered file raised `SecretError line 2 is neither NAME=value nor a comment`. With `"one\rSECOND=sample"`, the reader instead found two variable names. The template validator checks only `\n`, while the secret reader splits on all recognized line separators.
+
+### Quality: needs-attention
+
+8. **P3. The concurrency test name promises waiting, while its assertion requires immediate rejection.** `global/tests/test_secrets_sync.py:283`. The test pre-creates a lock, expects `--backup` to return exit 2, removes the lock itself, then starts a separate invocation. It never observes either invocation waiting. The test name misstates the behavior an operator can rely on.
+
+### Optimization: needs-attention
+
+9. **P2. An unrelated slow request can make a Windows cache hit fail.** `global/mechanics/judge.py:659`. **Path:** Two concurrent callers have different cache keys with the same first byte. One is running a slow API or subscription call. The other already has a cached answer. **Evidence: ran.** For use `probe`, empty evidence, and an object schema with `additionalProperties: false`, the questions `Question 3` and `Question 24` both selected lock `0e`. **Traced:** The judge acquires that lock before reading the cache at line 674 and holds it through the backend call. Windows gives up after 60 seconds at line 530, while a supported subscription call can run for 600 seconds. The second caller can therefore spend a minute waiting and receive exit 1 for an answer already on disk.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS source-defect: findings  
+LENS consistency: findings  
+LENS quality: findings  
+LENS optimization: findings  
+HIGHEST: P1  
+OVERALL: needs-attention
+
+## Writer note: round 7 dispositions
+
+- adversarial 1 (two takers of a stale claim): fixed; claim decisions run under a per-claim lock. Test: `test_two_takers_of_a_stale_claim_never_both_win`.
+- adversarial 2 (unpaired surrogate): fixed; such a request is a bad request (exit 2).
+- integration 3 (`1.0` section): fixed; an integral float is the integer section.
+- integration 4 (transcript path with spaces): fixed; the whole line is the path.
+- source-defect 5 (hidden credential files): fixed; only `mkstemp` temporaries (`.<name>.tmp`) are skipped.
+- consistency 6 (`A.env` and `a.env`): fixed; case twins fail before any vault write.
+- consistency 7 (line breaks in template comments): fixed; any separator the reader splits on is refused.
+- quality 8 (P3, test name): renamed `test_a_second_backup_is_refused_while_one_runs`.
+- optimization 9 (shared lock stripes): fixed; one lock per question, and on Windows it waits as long as one answer can take.

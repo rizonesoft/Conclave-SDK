@@ -281,6 +281,11 @@ def _claim(path: Path) -> str:
     """Claim `path` exclusively: "claimed" (this caller launches), "launched" (a worker already started) or "busy"
     (another caller is launching). A pending claim older than five minutes belonged to a process that died before
     its launch (launching takes under a second), so it is taken over."""
+    with _locked(path.with_name(path.name + ".lock"), wait=10.0):  # one taker of a stale claim, never two
+        return _claim_locked(path)
+
+
+def _claim_locked(path: Path) -> str:
     for _ in range(2):
         try:
             fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -429,7 +434,10 @@ def ask_judge(job: dict, cands, run=run_bounded) -> tuple[dict | None, str]:
     listed = {(rel, number) for rel, number, _ in cands}
     if answer.get("todo") is None and answer.get("section") is None:
         return None, "unsectioned design"
-    if type(answer.get("todo")) is not str or type(answer.get("section")) is not int:
+    section = answer.get("section")
+    if type(section) is float and section.is_integer():
+        section = answer["section"] = int(section)  # JSON's 1.0 is the judge's integer 1
+    if type(answer.get("todo")) is not str or type(section) is not int:
         return None, "malformed judge answer"
     if (answer.get("todo"), answer.get("section")) not in listed:
         return None, "the judge named no listed section"
@@ -486,7 +494,7 @@ def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
     if job["route"] == "codex-dispatch":
         prompt = "[review-kind: plan] %s section %d %s" % (design["todo"], design["section"], prompt_body(job, path))
         rc, out, err = run(["bash", "scripts/codex-dispatch.sh", prompt], str(repo), env, "", DISPATCH_TIMEOUT)
-        match = re.search(r"\[codex-dispatch\] transcript: (\S+)", err)
+        match = re.search(r"^\[codex-dispatch\] transcript: (.+?)\s*$", err, re.M)  # a path may hold spaces
         transcript = match.group(1) if match else ""
         findings = ""
         if rc == 0 and transcript:  # this run's own transcript, never an older review
