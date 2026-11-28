@@ -34,12 +34,34 @@ FAKE_CLAUDE = textwrap.dedent("""
         log.write(json.dumps({"argv": sys.argv[1:], "env": sorted(os.environ), "prompt": prompt,
                               "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"),
                               "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"), "cwd": os.getcwd()}) + "\\n")
+    if os.environ.get("FAKE_CLAUDE_HANG"):
+        import subprocess, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        with open(os.environ["FAKE_CLAUDE_HANG"], "w") as handle:
+            handle.write(str(child.pid))
+        time.sleep(120)
     if os.environ.get("FAKE_CLAUDE_FAIL"):
         print(json.dumps({"is_error": True, "result": "Not logged in"}))
         sys.exit(1)
     print(json.dumps({"is_error": False, "structured_output": {"repeats": True, "reason": "from the CLI"},
                       "usage": {"input_tokens": 10, "output_tokens": 5}}))
 """)
+
+
+def _alive(pid):
+    if os.name == "nt":
+        import subprocess
+        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], capture_output=True, text=True)
+        return str(pid) in out.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open("/proc/%d/stat" % pid) as handle:
+            return handle.read().split(")")[-1].split()[0] != "Z"  # a zombie is dead, awaiting its reaper
+    except OSError:
+        return False
 
 
 def request(question="Does finding B repeat finding A's class?", **extra):
@@ -180,7 +202,7 @@ class JudgeTest(unittest.TestCase):
         second = self.call(factory=factory)
         self.assertEqual(first, second)
         self.assertEqual(len(self.client.calls), 1)
-        self.assertEqual(len(self.ledger()["calls"]), 1)
+        self.assertEqual([c["backend"] for c in self.ledger()["calls"]], ["api", "cache"])
         third = self.call(body=request(question="Another question?"),
                           outcomes=[response('{"repeats": false, "reason": "new"}')])
         self.assertEqual(json.loads(third[1])["repeats"], False)
@@ -240,11 +262,16 @@ class JudgeTest(unittest.TestCase):
 
     # ---- the subscription fallback ----
 
-    def assert_cli_env_clean(self, run):
+    def assert_cli_env_clean(self, run, *outputs):
         self.assertNotIn("ANTHROPIC_API_KEY", run["env"])
         self.assertNotIn("ANTHROPIC_API_KEY_MECHANICS", run["env"])
         self.assertEqual(run["oauth"], OAUTH)
         self.assertNotIn(KEY, json.dumps(run["argv"]))
+        self.assertNotIn(OAUTH, json.dumps(run["argv"]))
+        ledger_text = (self.home / ".conclave" / "mechanics-spend.json").read_text(encoding="utf-8")
+        for text in outputs + (ledger_text,):
+            self.assertNotIn(OAUTH, text)
+            self.assertNotIn(KEY, text)
         self.assertTrue(run["config_dir"])
         for flag in ("-p", "--tools", "--setting-sources", "--strict-mcp-config", "--json-schema"):
             self.assertIn(flag, run["argv"])
@@ -263,7 +290,8 @@ class JudgeTest(unittest.TestCase):
         self.assertIn("switched to the subscription fallback", err[0])
         self.assertIn("$180", err[0])
         self.assertEqual(self.keys_seen, [])
-        self.assert_cli_env_clean(self.cli_runs()[0])
+        self.assert_cli_env_clean(self.cli_runs()[0], out, "\n".join(err))
+        self.assertEqual(self.ledger()["calls"][-1]["backend"], "subscription")
         code, _, err = self.call(body=request(question="Next question?"), outcomes=[])
         self.assertEqual((code, err), (0, []))
         self.assertEqual(self.keys_seen, [])
@@ -284,6 +312,54 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(len(self.keys_seen), 1)  # the API is not tried again
                 self.assertEqual(len(self.cli_runs()), 2)
+
+    def test_a_missing_or_empty_key_file_switches_until_the_key_is_back(self):
+        for content in (None, "# placeholder\n%s=\n" % judge.KEY_VAR):
+            with self.subTest(content=content):
+                self.setUp()
+                if content is None:
+                    (self.folder / judge.KEY_FILE).unlink()
+                else:
+                    secretfile.write_private_file(self.folder / judge.KEY_FILE, content)
+                code, out, err = self.call(outcomes=[])
+                self.assertEqual(code, 3, err)
+                self.assertIn("missing or holds no", err[0])
+                self.assertEqual(self.keys_seen, [])
+                self.assert_cli_env_clean(self.cli_runs()[0], out, "\n".join(err))
+                secretfile.write_private_file(self.folder / judge.KEY_FILE, "%s=%s\n" % (judge.KEY_VAR, KEY))
+                code, _, err = self.call(body=request(question="Key restored?"),
+                                         outcomes=[response('{"repeats": false, "reason": "api"}')])
+                self.assertEqual((code, err), (0, []))
+                self.assertEqual(self.keys_seen, [KEY])
+                self.assertIsNone(self.ledger()["switch"])
+                self.assertEqual([c["backend"] for c in self.ledger()["calls"]], ["subscription", "api"])
+
+    def test_a_cache_hit_is_recorded_as_the_cache_route(self):
+        factory = self.factory([response('{"repeats": true, "reason": "same"}')])
+        self.call(factory=factory)
+        self.call(factory=factory)
+        self.assertEqual([c["backend"] for c in self.ledger()["calls"]], ["api", "cache"])
+        self.assertEqual(self.ledger()["calls"][1]["cost_usd"], 0.0)
+
+    def test_the_fallback_timeout_kills_the_whole_process_group(self):
+        pid_file = Path(self.tmp.name) / "grandchild.pid"
+        self.environ["FAKE_CLAUDE_HANG"] = str(pid_file)
+        saved = judge.CLI_TIMEOUT
+        judge.CLI_TIMEOUT = 3
+        self.addCleanup(setattr, judge, "CLI_TIMEOUT", saved)
+        import time
+        started = time.monotonic()
+        code, out, err = self.call(outcomes=[CreditError()])
+        self.assertLess(time.monotonic() - started, 30, "the call waited for a grandchild that should be dead")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("timed out", err[-1])
+        pid = int(pid_file.read_text())
+        for _ in range(50):
+            if not _alive(pid):
+                break
+            import time
+            time.sleep(0.1)
+        self.assertFalse(_alive(pid), "the fallback's grandchild outlived the timeout")
 
     def test_the_fallback_reads_the_oauth_token_file_when_the_environment_lacks_it(self):
         del self.environ["CLAUDE_CODE_OAUTH_TOKEN"]

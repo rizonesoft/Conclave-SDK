@@ -23,10 +23,11 @@ Model: claude-opus-5-5 at effort medium with adaptive thinking and the server-si
 ANTHROPIC_API_KEY_MECHANICS in ~/.conclave/secrets/anthropic-mechanics.env (owner-only), passed to the client as
 api_key and nowhere else; ANTHROPIC_API_KEY is never read or set. Answers are cached by
 sha256(use, model, question, evidence, schema) in ~/.conclave/mechanics-cache/, and every paid call is recorded in
-~/.conclave/mechanics-spend.json. At $180 of recorded spend, or on a credit-exhausted error, the judge switches to
+~/.conclave/mechanics-spend.json (each entry names its route: api, subscription or cache). At $180 of recorded
+spend, on a credit-exhausted error, or when the key file is missing or empty, the judge switches to
 `claude -p --model opus --effort medium` with no tools, no settings, no MCP servers and no CLAUDE.md, with both
 API key variables removed from its environment so it runs on the subscription. Remove the "switch" key from the
-ledger to switch back. Requires the `anthropic` Python package for the API path; nothing else outside the
+ledger to switch back (a missing-key switch ends by itself when the key is back). Requires the `anthropic` Python package for the API path; nothing else outside the
 standard library.
 """
 import argparse
@@ -325,6 +326,17 @@ def usage_cost(response, requested_model):
 
 # ---- the API path ------------------------------------------------------------------------------------------
 
+def read_api_key(folder):
+    """Return the mechanics key, or None when its file is missing or holds no value.
+
+    A folder or file looser than owner-only raises secretfile.SecretError: that is refused, not switched around.
+    """
+    folder = Path(folder)
+    if not folder.exists() or not (folder / KEY_FILE).exists():
+        return None
+    return secretfile.read_private_env(folder, KEY_FILE).get(KEY_VAR) or None
+
+
 def default_client(api_key):
     try:
         import anthropic
@@ -405,7 +417,7 @@ def _kill_tree(proc):
     else:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-    proc.wait()
+    proc.communicate()  # reaps the child and closes its pipes
 
 
 def call_claude_cli(req, command, env):
@@ -557,20 +569,39 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
     except BadRequest as exc:
         return EXIT_BAD_REQUEST, "", ["judge: bad request: %s" % exc]
     key = cache_key(req)
+    ledger = Ledger(home)
     cached = read_cache(home, key, req["schema"])
     if cached is not None:
+        try:
+            with locked(ledger.lock):
+                data = ledger.load()
+                data["calls"].append({"backend": "cache", "model": req["model"], "tokens": {}, "cost_usd": 0.0,
+                                      "at": _now(), "use": req["use"], "repository": repository_name(req, cwd),
+                                      "ok": True, "cache_key": key})
+                ledger.save(data)
+        except JudgeFailure as exc:
+            return EXIT_FAILED, "", ["judge: %s" % exc]
         return EXIT_OK, json.dumps(cached, sort_keys=True) + "\n", []
 
-    ledger = Ledger(home)
+    api_key, key_refusal = None, None
+    try:
+        api_key = read_api_key(folder)
+    except secretfile.SecretError as exc:
+        key_refusal = exc  # a looser folder or file is refused, never worked around by switching
     notes = []
     try:
         with locked(ledger.lock):
             data = ledger.load()
+            if (data["switch"] or {}).get("kind") == "no-key" and api_key:
+                data["switch"] = None  # the key is back: the API answers again
             if data["switch"] is None and data["total_usd"] >= SPEND_SWITCH_USD:
-                data["switch"] = {"at": _now(), "reported": False,
+                data["switch"] = {"at": _now(), "reported": False, "kind": "spend",
                                   "reason": "recorded spend $%.2f reached $%.0f" % (data["total_usd"],
                                                                                    SPEND_SWITCH_USD)}
-                ledger.save(data)
+            elif data["switch"] is None and api_key is None and key_refusal is None:
+                data["switch"] = {"at": _now(), "reported": False, "kind": "no-key",
+                                  "reason": "%s is missing or holds no %s" % (KEY_FILE, KEY_VAR)}
+            ledger.save(data)
             switched = data["switch"] is not None
     except JudgeFailure as exc:
         return EXIT_FAILED, "", ["judge: %s" % exc]
@@ -578,7 +609,8 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
     answer, record, failure = None, None, None
     if not switched:
         try:
-            api_key = secretfile.read_private_value(folder, KEY_FILE, KEY_VAR)
+            if key_refusal is not None:
+                raise key_refusal
             client = (client_factory or default_client)(api_key)
             answer, record = call_api(req, client)
         except secretfile.SecretError as exc:
@@ -602,7 +634,8 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
         with locked(ledger.lock):
             data = ledger.load()
             if switched and data["switch"] is None:
-                data["switch"] = {"at": _now(), "reported": False, "reason": notes[0] if notes else "switched"}
+                data["switch"] = {"at": _now(), "reported": False, "kind": "credit",
+                                  "reason": notes[0] if notes else "switched"}
             if record is not None:
                 data["calls"].append(dict(record, at=_now(), use=req["use"], repository=repository_name(req, cwd),
                                           ok=answer is not None, cache_key=key))
