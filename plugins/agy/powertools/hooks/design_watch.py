@@ -203,8 +203,9 @@ def trusted_roots() -> list[Path]:
 
 
 def is_trusted(repo: Path, roots: list[Path]) -> bool:
+    # Both sides resolved: a root given as a short (8.3) or `..` path must still match its checkouts.
     resolved = repo.resolve()
-    return any(resolved == root or root in resolved.parents for root in roots)
+    return any(resolved == root or root in resolved.parents for root in (Path(r).resolve() for r in roots))
 
 
 def route_of(repo: Path) -> str | None:

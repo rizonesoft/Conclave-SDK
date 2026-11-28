@@ -546,6 +546,10 @@ class DesignWatchTest(unittest.TestCase):
         self.assertTrue(watch.is_trusted(self.repo, watch.trusted_roots()))
         self.assertFalse(watch.is_trusted(Path(self.tmp.name).parent, watch.trusted_roots()))
 
+    def test_an_unresolved_root_still_trusts_its_checkouts(self):
+        root = Path(self.tmp.name) / "OS" / ".."
+        self.assertTrue(watch.is_trusted(self.repo, [root]))
+
     def test_two_overlapping_events_launch_a_design_once(self):
         other_state = {}
         data = {"hookEventName": "PostToolUse", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain),
