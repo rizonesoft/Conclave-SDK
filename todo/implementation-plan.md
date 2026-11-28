@@ -214,26 +214,31 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 16 | Checklist items: 95
+Sections: 21 | Checklist items: 120
 
-| Status | Reference   | Deliverable                                                  | Needs | Items |
-| ------ | ----------- | ------------------------------------------------------------ | ----- | ----- |
-| [x]    | D00 T04 §1  | Base kit guidance names Gemini 4 Neon                        | none  | 6     |
-| [x]    | D00 T04 §2  | Antigravity TODO skills without Carbon handoffs              | none  | 5     |
-| [x]    | D00 T04 §3  | Reviewer pin accepts Neon with an effort                     | none  | 5     |
-| [x]    | D00 T04 §4  | Unattended profile runs Neon with its effort                 | none  | 5     |
-| [x]    | D00 T04 §5  | SDK copies, documents and tests follow the kits              | none  | 5     |
-| [x]    | D06 T03 §1  | Overlay folder and the settings reader that falls back to it | none  | 8     |
-| [ ]    | D06 T03 §2  | Overlay clone in setup and pull after merge                  | none  | 7     |
-| [ ]    | D06 T03 §3  | One sync command for both repositories                       | none  | 7     |
-| [ ]    | D06 T03 §4  | Pre-push leak guard over commits and messages                | none  | 8     |
-| [ ]    | D06 T03 §5  | Full-history secret scan in CI                               | none  | 4     |
-| [ ]    | D06 T03 §6  | Machine-wide rules and skills moved into the overlay         | none  | 6     |
-| [ ]    | D06 T03 §7  | Connection plugins moved into the overlay                    | none  | 7     |
-| [ ]    | D06 T03 §8  | Agent rules split into public and overlay halves             | none  | 5     |
-| [ ]    | D06 T03 §9  | Owner values in the core moved into overlay settings         | none  | 6     |
-| [ ]    | D06 T03 §10 | Live documents and plans scrubbed, deny list seeded          | none  | 6     |
-| [ ]    | D06 T04 §1  | Every open finding scheduled, fixed or closed                | none  | 5     |
+| Status | Reference   | Deliverable                                                  | Needs       | Items |
+| ------ | ----------- | ------------------------------------------------------------ | ----------- | ----- |
+| [x]    | D00 T04 §1  | Base kit guidance names Gemini 4 Neon                        | none        | 6     |
+| [x]    | D00 T04 §2  | Antigravity TODO skills without Carbon handoffs              | none        | 5     |
+| [x]    | D00 T04 §3  | Reviewer pin accepts Neon with an effort                     | none        | 5     |
+| [x]    | D00 T04 §4  | Unattended profile runs Neon with its effort                 | none        | 5     |
+| [x]    | D00 T04 §5  | SDK copies, documents and tests follow the kits              | none        | 5     |
+| [x]    | D06 T03 §1  | Overlay folder and the settings reader that falls back to it | none        | 8     |
+| [ ]    | D06 T03 §2  | Overlay clone in setup and pull after merge                  | none        | 7     |
+| [ ]    | D06 T03 §3  | One sync command for both repositories                       | none        | 7     |
+| [ ]    | D06 T03 §4  | Pre-push leak guard over commits and messages                | none        | 8     |
+| [ ]    | D06 T03 §5  | Full-history secret scan in CI                               | none        | 4     |
+| [ ]    | D06 T03 §6  | Machine-wide rules and skills moved into the overlay         | none        | 6     |
+| [ ]    | D06 T03 §7  | Connection plugins moved into the overlay                    | none        | 7     |
+| [ ]    | D06 T03 §8  | Agent rules split into public and overlay halves             | none        | 5     |
+| [ ]    | D06 T03 §9  | Owner values in the core moved into overlay settings         | none        | 6     |
+| [ ]    | D06 T03 §10 | Live documents and plans scrubbed, deny list seeded          | none        | 6     |
+| [ ]    | D06 T04 §1  | Every open finding scheduled, fixed or closed                | none        | 5     |
+| [ ]    | D06 T05 §1  | Judge path setting and the shared report-only caller         | third-party | 6     |
+| [ ]    | D06 T05 §2  | Spiral detector in the reviewer kit's dispatcher             | third-party | 6     |
+| [ ]    | D06 T05 §3  | Review prompt scoping in the reviewer kit                    | third-party | 4     |
+| [ ]    | D06 T05 §4  | Duplicate-section check in the todo kit                      | third-party | 4     |
+| [ ]    | D06 T05 §5  | Loop detection in the unattended heartbeat                   | third-party | 5     |
 
 ### Phase 99: Manual, operator only
 
@@ -246,6 +251,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 140/156 verified sections, 3 ready to run now.
+Progress: 140/161 verified sections, 3 ready to run now.
 
-Checklist: 1088/1180 items completed (includes Commit items).
+Checklist: 1088/1205 items completed (includes Commit items).

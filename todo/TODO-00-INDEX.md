@@ -12,6 +12,7 @@ Governing plans: [docs/plans/2026-11-11-sdk-audit-and-roadmap.md](../docs/plans/
 | 07 | 07-launchers/TODO-02-wordpress-dashboard-login.md | One-use ticket login: plugin, opener, install, removal |
 | 06 | 06-global/TODO-03-private-overlay.md | Public core, private overlay, and the owner material moved into it |
 | 06 | 06-global/TODO-04-findings-triage.md | Every open finding scheduled, fixed or closed with its reason |
+| 06 | 06-global/TODO-05-smart-mechanics-kits.md | Smart-mechanics judge uses ported into the kits |
 
 ## Completed TODOs
 
