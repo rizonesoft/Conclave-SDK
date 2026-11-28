@@ -139,6 +139,8 @@ def check_schema(schema, where="schema"):
         required = schema.get("required", [])
         if not isinstance(required, list) or not all(isinstance(r, str) and r in props for r in required):
             raise BadRequest("%s.required must list declared properties" % where)
+    elif "required" in schema:
+        raise BadRequest("%s.required belongs only beside properties" % where)  # validate() reads it everywhere
     for limit in LOCAL_KEYWORDS & set(schema):
         value = schema[limit]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
@@ -261,7 +263,8 @@ def parse_request(use, text):
         raise BadRequest("the request must be a JSON object")
     unknown = set(req) - {"use", "question", "evidence", "schema", "model", "repository"}
     if unknown:
-        raise BadRequest("unknown request keys: %s" % ", ".join(sorted(unknown)))
+        raise BadRequest("the request holds %d unknown key(s); allowed: use, question, evidence, schema, model, "
+                         "repository" % len(unknown))  # never echo a caller's key, which may hold a value
     if req.setdefault("use", use) != use:
         raise BadRequest("the request's use is not the command's %r" % use)  # never echo the caller's value
     question = req.get("question")
@@ -757,7 +760,9 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
 
 
 def status(home=None):
-    data = Ledger(Path(home) if home is not None else Path.home()).load()
+    ledger = Ledger(Path(home) if home is not None else Path.home())
+    with locked(ledger.lock):  # load() may migrate a schema 1 ledger, which writes
+        data = ledger.load()
     return {"total_usd": data["total_usd"], "since_reset_usd": round(data["total_usd"] - data["baseline_usd"], 6),
             "switch_at_usd": SPEND_SWITCH_USD, "calls": data["calls"], "switch": data["switch"]}
 

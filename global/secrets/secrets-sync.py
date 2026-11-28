@@ -191,6 +191,11 @@ def default_op():
 
 def local_value(folder, entry):
     path = Path(folder) / entry["file"]
+    spelled = [p.name for p in Path(folder).iterdir() if p.name.lower() == entry["file"].lower()]
+    if spelled and entry["file"] not in spelled:
+        # WSL: MECH.env sits where the template says mech.env. Writing mech.env beside it would leave two copies.
+        raise secretfile.SecretError("%s exists only as %s; rename it to the template's spelling"
+                                     % (entry["file"], ", ".join(sorted(spelled))))
     if not path.exists():
         return None
     pairs = secretfile.read_private_env(folder, entry["file"])

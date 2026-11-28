@@ -548,3 +548,71 @@ OVERALL: needs-attention
 - quality 6 (priority test passed by tie-break): fixed; the test asks for section 74.
 - quality 7 (P3, crashed threads unseen): fixed; the test records thread exceptions and checks every thread finished.
 - optimization 8 (evidence labels outside the budget): fixed; a label is at most 200 characters and counts toward the 60,000.
+
+## Round 9: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: claude
+- Run: 2026-11-28T19:46:23Z
+- Candidate: 9ca6d6eebef6313098a96eafd5dacdb14c94aa5f
+- Effort: medium
+- Lenses: adversarial, integration, source-defect, consistency, quality, optimization
+- Lines: 42
+- Digest: b8519f6305eba89d
+
+## Adversarial: needs-attention
+
+1. **P1. A queued worker sends plan content to the judge after trust is withdrawn.** `plugins/agy/powertools/hooks/design_watch.py:591`. **Path:** The operator removes a trusted root or its reviewer pin after the hook queues a job but before the detached worker starts. **Evidence: traced.** `run_job` reads repository headings at line 591 and calls the judge at line 592. The request includes the plan excerpt and headings at line 385. The first worker-side trust check is at line 606, after the external call. Removing the pin before running an already queued job prevents reviewer dispatch but still discloses the plan to the judge.
+
+2. **P2. The failed-request diagnostic prints caller-controlled keys verbatim.** `global/mechanics/judge.py:264`. **Path:** A caller serializes a credential-bearing mapping incorrectly and puts a sensitive value in a JSON key. The CLI copies that value to stderr, which automation can retain. **Evidence: ran.** With `python -B`, `judge.run('probe', json.dumps({'SYNTHETIC_MARKER': 1}))` returned `judge: bad request: unknown request keys: SYNTHETIC_MARKER`. Line 801 prints that diagnostic. The round 8 change at line 266 protects only the mismatched `use` field.
+
+3. **P2. Subscription fallback puts caller-supplied schema content in process arguments.** `global/mechanics/judge.py:486`. **Path:** A caller derives an `enum`, `const` or field description from private input. When credit runs out, the fallback exposes those literals to process inspection. **Evidence: traced.** `api_schema` preserves these values at line 182. `call_claude_cli` serializes the complete schema after `--json-schema` at line 486 and passes that list to `Popen` at line 489. Moving the question and evidence to stdin leaves this second input channel exposed.
+
+## Integration: needs-attention
+
+4. **P2. A failed worker launch loses a plan submitted only through `exit_plan_mode`.** `plugins/agy/powertools/hooks/design_watch.py:263`. **Path:** Antigravity submits a plan with no matching artifact, worker creation fails, and the next event is `PreInvocation`. **Evidence: traced.** Line 261 has already saved the job. The exception handler removes its claim, but no later event scans the saved jobs. Line 150 recovers the submitted text only from the original `PostToolUse` payload. A normal next event therefore has nothing to retry.
+
+5. **P2. The hook offers template placeholders as real review targets.** `plugins/agy/powertools/hooks/design_watch.py:353`. **Path:** A writer proposes a change to section templates in this checkout. **Evidence: ran.** `watch.candidates(Path('.'), 'Design the single-responsibility section template')` returned both `CHANGEME` sections from `todo/templates/TODO-template.md`. Line 448 accepts either as a listed answer. The Conclave dispatcher subsequently rejects the same target at line 516 because it cannot form a section reference. A judge can follow the prompt exactly and still select an undeliverable review.
+
+## Source-defect: needs-attention
+
+6. **P2. Rebuild can create the case collision that `--check` rejects.** `global/secrets/secrets-sync.py:193`. **Path:** On WSL, the template names `mech.env` and the operator already has `MECH.env`. **Evidence: traced.** `local_value` checks the exact spelling. Rebuild treats the existing credential as missing, writes a second file at line 242 and returns success. `unreferenced` folds both names to lowercase at line 214, so rebuild gives no warning. An immediate `--check` fails at line 259. This contradicts the case-insensitive filename contract in `global/README.md:71` and leaves two local credentials that can diverge.
+
+7. **P2. A short plan artifact is sent to the judge in full.** `plugins/agy/powertools/hooks/design_watch.py:382`. **Path:** Antigravity writes an ordinary `implementation_plan.md` of at most 8,000 characters. **Evidence: traced.** Line 165 reads the entire file, line 382 selects the entire string, and line 385 sends it as evidence. `global/README.md:98` explicitly requires excerpts and excludes whole files. The character limit alone does not implement that contract.
+
+## Consistency: needs-attention
+
+8. **P2. Schema admission and answer validation disagree about `required`.** `global/mechanics/judge.py:131`. **Path:** A caller supplies a malformed `required` inside an `allOf` branch. This should produce the documented bad-request exit before contacting a backend. **Evidence: ran.** With `python -B`, `judge.check_schema({'type':'object','additionalProperties':False,'allOf':[{'required':1}]})` returned normally. Passing `{}` to `parse_answer` with that schema raised `TypeError: 'int' object is not iterable` at line 224. Admission checks `required` only inside the object-or-properties branch, while validation reads it for every object value.
+
+9. **P2. `--status` can change the spend ledger without taking its lock.** `global/mechanics/judge.py:760`. **Path:** The operator checks status while another judge process opens a schema-1 ledger for the first time after upgrade. **Evidence: traced.** `status()` calls `load()` directly. For schema 1, `load()` appends every historical entry at line 587 and replaces the totals at line 590. Two readers can append the same history twice. A delayed status write can also replace totals already updated by the active caller. The nominally read-only command needs the same migration lock as the recording path.
+
+## Quality: needs-attention
+
+10. **P2. The launch-recovery tests replay an event the hook does not receive twice.** `tests/test_agy_design_watch.py:371`. **Path:** A transient launch failure is followed by the next real hook event. **Evidence: traced.** The test passes the original `PostToolUse` dictionary to `observe` a second time, resupplying the lost plan. The test at line 476 does the same. Replacing the second invocation with `PreInvocation` and omitting the original tool arguments exposes finding 4. Both tests currently pass without demonstrating recovery across events.
+
+## Optimization: needs-attention
+
+11. **P3. The foreground hook reads and hashes the whole artifact even when no repository can dispatch it.** `plugins/agy/powertools/hooks/design_watch.py:230`. `observe` reads the artifact at line 230 and hashes it at line 233 before resolving the repository at line 239. A read-only `python -B` probe with a mocked 4,000,000-character artifact and `repo_root` returning `None` observed one full read, one remembered digest and zero jobs. The handover calls for leaving an unpinned repository alone. Every changed artifact incurs work proportional to its full size on that path.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS source-defect: findings  
+LENS consistency: findings  
+LENS quality: findings  
+LENS optimization: findings  
+HIGHEST: P1  
+OVERALL: needs-attention
+
+## Writer note: round 9 dispositions
+
+- adversarial 1 (queued worker judges after trust is withdrawn): fixed; the worker checks trust and the pin before it reads or sends anything, and again at dispatch. A saved job whose trust was withdrawn is dropped.
+- adversarial 2 (unknown keys echoed): fixed; only their count is named.
+- adversarial 3 (schema in the fallback's argv): not changed. A schema is a definition, never data; the README now says no `enum`, `const` or description may hold anything private, as it can travel in a command line.
+- integration 4 (plan from `exit_plan_mode` lost after a failed launch): fixed; the saved job stays and the next event of the conversation launches it. Quality 10's test now uses the next real event (`PreInvocation`).
+- integration 5 (template placeholders as targets): fixed; `todo/templates/` and `CHANGEME` headings are skipped.
+- source-defect 6 (rebuild beside a case twin): fixed; the entry fails and nothing is written.
+- source-defect 7 (a short plan sent whole): not changed. The plan is the subject of the question, not a repository file; the "excerpts, never whole files" rule protects repository content, and plans longer than 8,000 characters are cut.
+- consistency 8 (`required` in a branch): fixed; `required` beside no properties is a bad request.
+- consistency 9 (`--status` without the lock): fixed.
+- optimization 11 (P3): filed in `todo/findings.md`.
+
+Review stopped here by the owner's decision of 2026-11-28 (fix round 9, push, file the rest); the follow-up round is filed in `todo/findings.md`.

@@ -261,6 +261,7 @@ def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=No
                 _write_json(path, job)
                 (launch or spawn_worker)(path)
             except Exception as exc:  # this design waits for the next event; the event's other designs go on
+                # The saved job stays, so the next event retries it even when the plan came only in this event.
                 claim.unlink()
                 settled = False
                 sys.stderr.write("design watch: launch failed (%s)" % type(exc).__name__ + chr(10))
@@ -269,9 +270,42 @@ def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=No
             seen.append(digest)
             jobs.append(job)
         del seen[:-SEEN_LIMIT]
+    jobs.extend(_retry_saved(data, base, roots, launch, skip={d for _, _, d in fresh}))
     if settled and stamp is not None:
         state["plan_stat"] = stamp
     return jobs
+
+
+def _retry_saved(data: dict, base: Path, roots, launch, skip=frozenset()) -> list[dict]:
+    """Launch again any saved job of this conversation whose launch failed (its claim was given back)."""
+    conversation = re.sub(r"[^\w.-]", "_", str(data.get("conversationId") or "default"))
+    folder = base / "design-jobs"
+    retried = []
+    for path in sorted(folder.glob("%s-*.json" % conversation)) if folder.is_dir() else []:
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if job.get("sha256") in skip:
+            continue  # tried in this very event: the next event retries it
+        claim = base / "design-claims" / ("%s-%s" % (conversation, job.get("sha256", "")))
+        if claim.exists():
+            continue  # launched, or another event is launching it
+        repo = Path(job.get("repo", ""))
+        if not is_trusted(repo, trusted_roots() if roots is None else roots) or route_of(repo) != job.get("route"):
+            path.unlink()  # trust or the pin was withdrawn: the job is dropped, never retried
+            continue
+        if _claim(claim) != "claimed":
+            continue
+        try:
+            (launch or spawn_worker)(path)
+        except Exception as exc:  # still failing: the next event tries again
+            claim.unlink()
+            sys.stderr.write("design watch: launch failed (%s)" % type(exc).__name__ + chr(10))
+            continue
+        claim.write_text("launched %s" % _now(), encoding="utf-8")
+        retried.append(job)
+    return retried
 
 
 STALE_CLAIM_SECONDS = 300
@@ -356,7 +390,10 @@ def todo_sections(repo: Path) -> list[tuple[str, int, str]]:
         except OSError:
             continue
         rel = path.relative_to(repo).as_posix()
-        sections.extend((rel, int(m.group(1)), m.group(2)) for m in HEADING.finditer(text))
+        if rel.startswith("todo/templates/"):
+            continue  # template placeholders are not review targets
+        sections.extend((rel, int(m.group(1)), m.group(2)) for m in HEADING.finditer(text)
+                        if "CHANGEME" not in m.group(2))
     return sections
 
 
@@ -587,7 +624,15 @@ def ledger_path() -> Path:
     return Path.home() / ".conclave" / "design-dispatches.jsonl"
 
 
+def _still_allowed(job: dict, roots) -> bool:
+    repo = Path(job["repo"])
+    return is_trusted(repo, trusted_roots() if roots is None else roots) and route_of(repo) == job["route"]
+
+
 def run_job(job: dict, run=run_bounded, ledger: Path | None = None, roots=None) -> dict | None:
+    if not _still_allowed(job, roots):  # before anything is read or sent to the judge
+        print("%s design %s: no longer trusted or pinned, not judged" % (_now(), job["sha256"][:12]), flush=True)
+        return None
     cands = candidates(Path(job["repo"]), job["plan"])
     design, why = ask_judge(job, cands, run)
     print("%s design %s: %s" % (_now(), job["sha256"][:12], why.split(":")[0]), flush=True)  # no judge text

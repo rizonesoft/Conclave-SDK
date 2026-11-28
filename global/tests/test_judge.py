@@ -437,6 +437,11 @@ class JudgeTest(unittest.TestCase):
         code, _, err = self.call(body=json.dumps({"use": "REDACTION_CANARY"}), outcomes=[])
         self.assertEqual(code, 2)
         self.assertNotIn("REDACTION_CANARY", " ".join(err))
+        code, _, err = self.call(body=json.dumps({"SYNTHETIC_MARKER": 1}), outcomes=[])
+        self.assertEqual(code, 2)
+        self.assertNotIn("SYNTHETIC_MARKER", " ".join(err))
+        code, _, err = self.call(body=request(schema=dict(SCHEMA, allOf=[{"required": 1}])), outcomes=[])
+        self.assertEqual(code, 2)
         code, _, err = self.call(body=request(evidence=[{"source": "x" * 201, "text": ""}]), outcomes=[])
         self.assertEqual(code, 2)
         code, _, err = self.call(body=request(evidence=[{"source": "s" * 200, "text": "t" * 7800}] * 8),

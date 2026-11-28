@@ -465,6 +465,40 @@ class DesignWatchTest(unittest.TestCase):
         message = watch.drain_inbox(self.base, "conv-1")[0]
         self.assertNotIn("MARKER", message)
 
+    def test_a_plan_that_came_only_with_exit_plan_mode_is_retried_on_the_next_real_event(self):
+        def broken(path):
+            raise OSError("no process")
+        submit = {"hookEventName": "PostToolUse", "conversationId": "conv-1",
+                  "artifactDirectoryPath": str(self.brain),
+                  "toolCall": {"name": "exit_plan_mode", "args": {"plan": DESIGN}}}
+        state = {}
+        self.assertEqual(watch.observe(submit, state, str(self.repo), self.base, self.judge, broken,
+                                       roots=[Path(self.tmp.name)]), [])
+        nxt = {"hookEventName": "PreInvocation", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain)}
+        retried = watch.observe(nxt, state, str(self.repo), self.base, self.judge, self.launched.append,
+                                roots=[Path(self.tmp.name)])
+        self.assertEqual([j["sha256"] for j in retried], [watch.sha256(DESIGN)])
+        self.assertEqual(watch.observe(nxt, state, str(self.repo), self.base, self.judge, self.launched.append,
+                                       roots=[Path(self.tmp.name)]), [])
+
+    def test_a_queued_worker_never_judges_after_trust_is_withdrawn(self):
+        self.answer()
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        job = json.loads(Path(self.launched[0]).read_text(encoding="utf-8"))
+        run, _ = self.fake_run()
+        self.assertIsNone(watch.run_job(job, run=run, ledger=self.ledger, roots=[]))
+        self.assertFalse(self.judge_log.exists())
+
+    def test_template_placeholders_are_never_candidates(self):
+        (self.repo / "todo" / "templates").mkdir()
+        (self.repo / "todo" / "templates" / "TODO-template.md").write_text(
+            "## 1. CHANGEME Single-Responsibility Section Title\n", encoding="utf-8")
+        (self.repo / TODO).write_text((self.repo / TODO).read_text(encoding="utf-8")
+                                      + "\n## 75. CHANGEME section\n", encoding="utf-8")
+        names = [c[0] for c in watch.candidates(self.repo, "Design the section template")]
+        self.assertNotIn("todo/templates/TODO-template.md", names)
+        self.assertNotIn(75, [c[1] for c in watch.candidates(self.repo, "section 75")])
+
     def test_a_failed_launch_gives_the_claim_back(self):
         def broken(path):
             raise OSError("no process")

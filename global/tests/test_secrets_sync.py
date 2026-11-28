@@ -288,6 +288,14 @@ class SyncTest(unittest.TestCase):
         self.assertIn("MECH.env has a twin", output)
         self.assert_no_value_leaked(output, VALUE, OTHER)
 
+    @unittest.skipIf(os.name == "nt", "Windows folders cannot hold mech.env and MECH.env side by side")
+    def test_rebuild_never_writes_beside_a_case_twin(self):
+        secretfile.write_private_file(self.folder / "MECH.env", "MECH_KEY=%s" % OTHER + chr(10))
+        code, output = self.sync()
+        self.assertEqual(code, 1)
+        self.assertIn("exists only as MECH.env", output)
+        self.assertFalse((self.folder / "mech.env").exists())
+
     def test_a_template_comment_with_any_line_break_is_refused(self):
         data = json.loads(self.template.read_text(encoding="utf-8"))
         data["entries"][0]["comment"] = ["one" + chr(13) + "SECOND=sample"]
