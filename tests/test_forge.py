@@ -6770,3 +6770,32 @@ sys.exit(2)
                 self.assertEqual(ans_err_text.count("- helio answer-m_ans_err: error (exit 3)"), 1)
                 self.assertIn("- done-pending: m_ans_err (D01 T02 §1)", ans_err_text)
                 self.assertNotIn("PRIVATE-ANS-ERR", ans_err_text)
+
+
+class DocsMatchTheTreeTests(unittest.TestCase):
+    """The README, the kits index and AGENTS.md name every kit in kits/, and the README's roadmap every phase in
+    todo/plan.json. On 2026-11-28 all three had drifted: the desktop-tests kit and phases 8 to 10 were missing."""
+
+    def kits(self):
+        return sorted(p.name for p in (FORGE_ROOT / "kits").iterdir() if (p / "templates").is_dir())
+
+    def test_every_kit_is_in_the_readme_the_kits_index_and_agents_md(self):
+        readme = (FORGE_ROOT / "README.md").read_text(encoding="utf-8")
+        table = readme.split("## Overlay Kits (`kits/`)", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(sorted(re.findall(r"^\| `([a-z0-9-]+)` \|", table, re.M)), self.kits())
+        index = (FORGE_ROOT / "kits" / "README.md").read_text(encoding="utf-8").split("## Layout", 1)[1]
+        self.assertEqual(sorted(re.findall(r"^\| `([a-z0-9-]+)/` \|", index, re.M)), self.kits())
+        purpose = (FORGE_ROOT / "AGENTS.md").read_text(encoding="utf-8").split("## Purpose", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(sorted(set(re.findall(r"`kits/([a-z0-9-]+)`", purpose))), self.kits())
+
+    def test_the_readme_roadmap_lists_every_phase_of_the_plan(self):
+        phases = json.loads((FORGE_ROOT / "todo" / "plan.json").read_text(encoding="utf-8"))["phases"]
+        readme = (FORGE_ROOT / "README.md").read_text(encoding="utf-8")
+        roadmap = readme.split("## Roadmap", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(sorted(re.findall(r"^\| (\d+) \|", roadmap, re.M), key=int), sorted(phases, key=int))
+
+    def test_the_banner_and_its_source_are_committed(self):
+        readme = (FORGE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn('src="assets/brand/conclave-sdk-banner.png"', readme)
+        for name in ("conclave-sdk-banner.svg", "conclave-sdk-banner.png"):
+            self.assertTrue((FORGE_ROOT / "assets" / "brand" / name).is_file(), name)

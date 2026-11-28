@@ -4,6 +4,7 @@ The Conclave-SDK mark is the Conclave Agent OS mark in green: the same dark tile
 
 | File | Use |
 | ---- | --- |
+| `conclave-sdk-banner.svg`, `conclave-sdk-banner.png` | The 1280 by 360 README banner and its 2x render. |
 | `conclave-sdk-icon.svg` | The icon. The source for every size above 64 pixels. |
 | `conclave-sdk-icon-small.svg` | A heavier drawing for 64 pixels and below, where thin lines close up. |
 | `conclave-sdk-icon-512.png`, `conclave-sdk-icon-192.png` | Renders of the icon. |
@@ -27,4 +28,4 @@ The Conclave-SDK mark is the Conclave Agent OS mark in green: the same dark tile
 
 ## Rendering
 
-The SVG files are the source. Each was drawn once at 1024 pixels in headless Chrome, and the PNG and ICO files were made from those renders by the launchers kit's `campaign-icon.py` (`kits/launchers/templates/scripts/`; area resizing, standard library only): `campaign-icon.py frames <large.png> <small.png> conclave-sdk.ico` takes the small drawing up to 64 pixels. They are committed so that nothing in the repository needs an image library. Render them again only when an SVG changes.
+The SVG files are the source. Each was drawn once at 1024 pixels in headless Chrome, and the PNG and ICO files were made from those renders by the launchers kit's `campaign-icon.py` (`kits/launchers/templates/scripts/`; area resizing, standard library only): `campaign-icon.py frames <large.png> <small.png> conclave-sdk.ico` takes the small drawing up to 64 pixels. They are committed so that nothing in the repository needs an image library. Render them again only when an SVG changes. The banner was rendered at twice its size (2560 by 720) in headless Chrome from its SVG, which names only system fonts (Segoe UI first), so the committed PNG is what every visitor sees whatever fonts they have.

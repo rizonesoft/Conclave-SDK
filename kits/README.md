@@ -33,6 +33,7 @@ python forge.py doctor /path/to/project
 | `automations/` | Task list, runner, failure email, scheduler installers | Scheduled checks |
 | `launchers/` | Desktop link profile for agents, commands and the site | Desktop links on Windows |
 | `unattended/` | Preflight, tmux launcher, heartbeat, shortcuts | Runs nobody watches (after `todo`) |
+| `desktop-tests/` | UI Automation tests, opt-in real-input smoke runs (being built) | Windows desktop apps |
 | `lsp/` | Server table, presets, `lsp-servers.py` (client and wiring to come) | Language servers |
 | `toolchain-cpp/` | Build tool pins and `toolchain-check.py` | C or C++ project |
 | `toolchain-web/` | PHP and Node tool pins and `toolchain-check.py` | PHP or Node project |

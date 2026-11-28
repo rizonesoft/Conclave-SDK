@@ -1,21 +1,20 @@
 <p align="center">
-  <img src="assets/brand/conclave-sdk-icon.svg" width="128" height="128" alt="Conclave-SDK icon">
-</p>
-
-<h1 align="center">Conclave-SDK</h1>
-
-<p align="center">
-  <strong>Agent kits for Claude Code, Codex and Antigravity.</strong><br>
-  Skills, rules, independent review and a TODO system, copied into a project once and owned by it from then on.
+  <img src="assets/brand/conclave-sdk-banner.png" width="100%" alt="Conclave-SDK: agent kits for Claude Code, Codex and Antigravity">
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/python-3.11%2B-00beff?style=flat-square&labelColor=0b1220" alt="Python 3.11 or later">
-  <img src="https://img.shields.io/badge/dependencies-none-00beff?style=flat-square&labelColor=0b1220" alt="No dependencies">
-  <img src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-00beff?style=flat-square&labelColor=0b1220" alt="Three agents">
-  <img src="https://img.shields.io/badge/kits-6-00beff?style=flat-square&labelColor=0b1220" alt="Six kits">
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20WSL-00beff?style=flat-square&labelColor=0b1220" alt="Windows, Linux and WSL">
-  <img src="https://img.shields.io/badge/license-Apache--2.0-00beff?style=flat-square&labelColor=0b1220" alt="Apache-2.0">
+  <a href="https://github.com/rizonesoft/Conclave-SDK/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/rizonesoft/Conclave-SDK/tests.yml?branch=main&label=tests&logo=githubactions&logoColor=white&style=flat-square&labelColor=10221a" alt="Tests on main"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/rizonesoft/Conclave-SDK?color=1ee08a&style=flat-square&labelColor=10221a" alt="Licence"></a>
+  <a href="https://github.com/rizonesoft/Conclave-SDK/commits/main"><img src="https://img.shields.io/github/last-commit/rizonesoft/Conclave-SDK/main?color=1ee08a&style=flat-square&labelColor=10221a" alt="Last commit"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-1ee08a?logo=python&logoColor=white&style=flat-square&labelColor=10221a" alt="Python 3.11 or later">
+  <img src="https://img.shields.io/badge/dependencies-none-1ee08a?style=flat-square&labelColor=10221a" alt="No dependencies">
+  <img src="https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity-1ee08a?style=flat-square&labelColor=10221a" alt="Claude Code, Codex and Antigravity">
+  <img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20WSL-1ee08a?style=flat-square&labelColor=10221a" alt="Windows, Linux and WSL">
+</p>
+
+<p align="center">
+  <strong>Skills, rules, independent review and a TODO system for three coding agents,<br>
+  copied into a project once and owned by it from then on.</strong>
 </p>
 
 <p align="center">
@@ -24,10 +23,11 @@
   <a href="#commands">Commands</a> ·
   <a href="#todo-workflow-discipline">TODO workflow</a> ·
   <a href="#roadmap">Roadmap</a> ·
+  <a href="docs/README.md">Docs</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-Conclave-SDK is the central repository of overlay kits that carry agent skills, rules and subagent definitions (`base`, `todo`, `reviewer`, `automations`, `unattended`, `lsp`, `toolchain-cpp`, `toolchain-web`, `laravel`, `wordpress`), prompts, plugins, templates, and the canonical TODO graph tooling (`todo-graph.py`).
+Conclave-SDK is the central repository of overlay kits that carry agent skills, rules and subagent definitions (the table under [Overlay Kits](#overlay-kits-kits) lists them, and `python forge.py kits` prints the same list), prompts, plugins, templates, and the canonical TODO graph tooling (`todo-graph.py`).
 
 It is designed to be imported into any **new** or **existing** repository by **Google Antigravity / Gemini (`gemini` / `agy`)**, **Claude Code (`claude`)**, and **OpenAI Codex (`codex`)**:
 
@@ -71,7 +71,9 @@ Then open the project in Claude Code, Codex or Antigravity. Each agent finds its
 | `todo` | 8 TODO skills, `todo-graph.py`, starter `todo/` tree | Work planned in TODO files |
 | `reviewer` | Reviewer pin, `review-dispatch.py`, review skill | Independent review |
 | `automations` | `tasks.json`, runner, failure email, installers, skill | Scheduled checks |
+| `launchers` | Desktop link profile for agents, commands and the site | Desktop links on Windows |
 | `unattended` | Preflight, tmux launcher, heartbeat, shortcuts, `unattended-run` skill | Runs nobody watches |
+| `desktop-tests` | UI Automation tests by default, opt-in real-input smoke runs; being built | Windows desktop apps |
 | `lsp` | Server table, presets per stack, `lsp-servers.py`; client and wiring to come | Language servers |
 | `toolchain-cpp` | Pins for Ninja, a compiler cache, a linker, clangd and a compiler; a check | C or C++ |
 | `toolchain-web` | Pins for PHP, Composer, Node, a package manager and static tools; a check | PHP or Node |
@@ -92,6 +94,8 @@ Then open the project in Claude Code, Codex or Antigravity. Each agent finds its
 | `python forge.py check <project>` | List the kits and skills a project has |
 | `python forge.py kits` | List the kits this SDK ships |
 | `python forge.py self-sync` | Refresh the SDK's own installed copy of its kits |
+| `python forge.py skill-copies [--check]` | Generate the Antigravity and Codex skill copies from the Claude files |
+| `python forge.py check-all [--full]` | Run every test suite the repository holds, as CI does |
 
 `kit` and `init` take `--agent all|gemini|agy|claude|codex`, and `kit` takes `--dry-run` to preview.
 
@@ -209,7 +213,7 @@ The SDK itself is the one exception: it plans, reviews and schedules its own wor
 The `todo` kit's eight skills (`add-todo`, `create-todo`, `groom-plan`, `process-phase`, `process-plan`, `process-todo-file`, `process-todo-section`, `review-todo-section`), its starter `todo/` tree and `docs/todo-workflow.md` enforce the canonical Conclave-SDK execution contract:
 
 * **Small, single-responsibility sections:** Multi-subsystem, multi-dialog, or multi-workflow work is split into small, single-responsibility sections rather than coarse umbrella sections.
-* **Readable table descriptions (`<= 88` chars):** Every section heading (`## N. <Title>`), `Deliverable` cell in `Implementation Order`, and `Scope` cell in index tables is a clear noun phrase of at most 88 characters (enforced by `todo-graph.py validate`) so raw Markdown table rows stay under 140 characters and do not wrap in raw `.md` editors.
+* **Readable table descriptions (`<= 88` chars):** Every section heading (`## N. <Title>`), `Deliverable` cell in `Implementation Order`, and `Scope` cell in index tables is a clear noun phrase of at most 88 characters (enforced by `todo-graph.py validate`) so raw Markdown table rows stay within the `table_row` cap (120 characters unless the project sets its own) and do not wrap in raw `.md` editors.
 * **Granular five-part micro-steps:** Every section carries 1 to 30 concrete micro-step items (typically 4 to 15 micro-steps, never a 1-bullet summary stub), ending with `- [ ] Commit: <message>`. Each non-Commit item names: (1) one action, (2) a concrete path/symbol/command in backticks, (3) `Done when:` observable end state in the same bullet, (4) `Cheaper substitute:` on UI and write items, and (5) a source citation when copying behavior.
 * **100% complete development plan:** Running `process-plan` from start to finish leaves a 100% complete, shippable product with zero unowned SPEC controls, settings, refusal/error paths, undo/reverse paths, or persistence read-backs, and zero silent scope drops.
 * **Logical step commits:** Commits follow logical steps within a section; review fix-loop commits append to the candidate range without amending.
@@ -228,6 +232,10 @@ The SDK plans its own work with its own `todo` kit. The live plan is [`todo/impl
 | 5 | One command that runs every test, and generated skill copies |
 | 6 | Tooling kits: language servers and build toolchains |
 | 7 | The operating directive in the base kit |
+| 8 | Project launchers: desktop links for each project |
+| 9 | Design and safety lenses across projects |
+| 10 | Public release: the private overlay and the Gemini 4 Neon writer |
+| 99 | Manual work the owner does |
 
 ## Running the SDK's own plan unattended
 
@@ -237,11 +245,13 @@ On Windows, `pwsh scripts/start-run.ps1` starts a Claude Code session in this ch
 
 | Path | Purpose |
 | ---- | ------- |
-| `forge.py` / `forge.cmd` | CLI: `init`, `kit`, `doctor`, `kits`, `check`, `self-sync`. |
+| `forge.py` / `forge.cmd` | The CLI; the Commands table above lists every command. |
 | `kits/base/` | Every repo: entry docs, safety skills, subagents, rules, tier check. |
 | `kits/todo/` | TODO skills, `todo-graph.py`, starter `todo/` tree, workflow doc. |
 | `kits/reviewer/` | Reviewer pin (one reviewer of another model family) and dispatcher. |
 | `kits/automations/` | Scheduled tasks for Task Scheduler and systemd, with a failure email. |
+| `kits/launchers/` | Desktop links for a project's agents, commands and site (not in the SDK itself). |
+| `kits/desktop-tests/` | Windows desktop UI tests in two kinds (not in the SDK itself). |
 | `kits/unattended/` | A run kept going in tmux, with its preflight (not in the SDK itself). |
 | `kits/lsp/` | Language servers for the three agents, being built (not in the SDK itself). |
 | `kits/toolchain-cpp/` | Build tool pins and their check for C and C++ (not in the SDK itself). |
@@ -249,14 +259,16 @@ On Windows, `pwsh scripts/start-run.ps1` starts a Claude Code session in this ch
 | `kits/laravel/`, `kits/wordpress/` | Stack kits. |
 | `prompts/` | Copy-pasteable prompts to import Conclave-SDK from Gemini, Claude, or Codex. |
 | `plugins/` | Account-bound Codex and Claude plugins that belong to no kit (never installed). |
-| `global/` | The owner's machine-level Claude and Codex rules, hooks, skills (never installed). |
-| `assets/brand/` | The icon, its PNG and ICO renders, and the social preview. |
+| `global/` | Machine-level agent rules, hooks, skills, the mechanics judge (never installed). |
+| `assets/brand/` | The banner, the icon, their renders, and the social preview. |
+| `docs/` | Review prompts, the TODO workflow, specs, plans and reviews ([index](docs/README.md)). |
+| `tools/` | Repository checks that belong to no kit (`verify-design-rules.py`). |
 | `tests/fixtures/check-pin/` | Pins and dispatchers freezing the `--check-pin` contract. |
 | `todo/` | The SDK's own TODO plan. |
 | `.agents/`, `.claude/`, `.codex/` | The SDK's own `base`, `todo`, `reviewer`, `automations`. |
 | `scripts/`, `.conclave/` | The SDK's own todo, reviewer and automations scripts and pins. |
 | `tests/` | Suites for `todo_graph.py`, `forge.py`, kits, `test_check_pin_contract.py`. |
-| `.github/` | Issue and pull request templates. |
+| `.github/` | The CI workflow (`tests.yml`), issue and pull request templates. |
 
 ## Development
 
