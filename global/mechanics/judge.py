@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""The mechanics judge: one narrow question from a deterministic script, one structured JSON answer back.
+
+    python3 <SDK>/global/mechanics/judge.py <use> < request.json
+    python3 <SDK>/global/mechanics/judge.py --status
+
+The judge advises and the caller decides. It never reviews: it writes no review receipt and stands in for no
+reviewer's pass. Every failure (no key, a refusal, an invalid answer, an API error, an exhausted budget) exits
+non-zero with one stderr line, and the caller falls back to its behaviour without the judge.
+
+Request (standard input, JSON):
+    {"use": "<use>", "question": "...", "evidence": [{"source": "path:12-30", "text": "..."}], "schema": {...},
+     "model": "claude-opus-5-5" (optional), "repository": "<name>" (optional, default: the git top level's name)}
+`evidence` holds only the excerpts the caller chose, never whole files. `schema` is a JSON Schema for the answer
+(an object; every object sets "additionalProperties": false).
+
+Answer (standard output): the JSON object, validated against `schema` before it is printed.
+
+Exit codes: 0 answered; 1 failed (fall back); 2 bad request (fix the caller); 3 answered, and this call is the
+first to run on the subscription fallback (stderr says why), so the caller can tell its operator.
+
+Model: claude-opus-5-5 at effort medium with adaptive thinking and the server-side refusal fallback. The key is
+ANTHROPIC_API_KEY_MECHANICS in ~/.conclave/secrets/anthropic-mechanics.env (owner-only), passed to the client as
+api_key and nowhere else; ANTHROPIC_API_KEY is never read or set. Answers are cached by
+sha256(use, model, question, evidence, schema) in ~/.conclave/mechanics-cache/, and every paid call is recorded in
+~/.conclave/mechanics-spend.json. At $180 of recorded spend, or on a credit-exhausted error, the judge switches to
+`claude -p --model opus --effort medium` with no tools, no settings, no MCP servers and no CLAUDE.md, with both
+API key variables removed from its environment so it runs on the subscription. Remove the "switch" key from the
+ledger to switch back. Requires the `anthropic` Python package for the API path; nothing else outside the
+standard library.
+"""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "secrets"))
+import secretfile
+
+DEFAULT_MODEL = "claude-opus-5-5"
+EFFORT = "medium"
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+MAX_TOKENS = 16000
+API_TIMEOUT = 300.0
+CLI_TIMEOUT = 600
+SPEND_SWITCH_USD = 180.0
+KEY_FILE, KEY_VAR = "anthropic-mechanics.env", "ANTHROPIC_API_KEY_MECHANICS"
+OAUTH_FILE, OAUTH_VAR = "claude-oauth-token.env", "CLAUDE_CODE_OAUTH_TOKEN"
+STRIPPED_FROM_FALLBACK = ("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_MECHANICS", "ANTHROPIC_AUTH_TOKEN")
+
+MAX_QUESTION_CHARS = 4000
+MAX_EXCERPTS = 40
+MAX_EXCERPT_CHARS = 8000
+MAX_EVIDENCE_CHARS = 60000
+USE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+MODEL_NAME = re.compile(r"^claude-[a-z0-9-]{1,60}$")
+
+# USD per million tokens: input, output (thinking is billed as output), 5-minute cache write, cache read.
+PRICES = {
+    "claude-opus-5-5": (4.0, 20.0, 5.0, 0.20),
+    "claude-opus-5": (5.0, 25.0, 6.25, 0.50),
+    "claude-opus-4-8": (5.0, 25.0, 6.25, 0.50),
+    "claude-sonnet-5-5": (2.0, 10.0, 2.50, 0.10),
+    "claude-sonnet-5": (2.0, 10.0, 2.50, 0.20),
+    "claude-haiku-5-5": (0.10, 0.50, 0.125, 0.01),
+    "claude-fable-5-2": (8.0, 40.0, 10.0, 0.20),
+}
+UNKNOWN_PRICE = (10.0, 50.0, 12.5, 1.0)  # an unlisted model is priced high so the $180 switch errs early
+
+EXIT_OK, EXIT_FAILED, EXIT_BAD_REQUEST, EXIT_SWITCHED = 0, 1, 2, 3
+IS_WINDOWS = os.name == "nt"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+SYSTEM_PROMPT = (
+    "You are the judge behind a deterministic script in a software repository. The script asks one narrow "
+    "question, acts on your answer itself, and falls back to its own rule if you fail: you advise, it decides. "
+    "Answer from the evidence excerpts alone. Do not state anything the excerpts do not support; where they "
+    "cannot settle a point, say so in the fields the schema gives you. Reply with one JSON object that matches "
+    "the schema."
+)
+
+
+class BadRequest(Exception):
+    """The caller's request is malformed; the caller must change it."""
+
+
+class JudgeFailure(Exception):
+    """The judge could not answer; the caller falls back."""
+
+
+class CreditExhausted(JudgeFailure):
+    """The API account has no credit left."""
+
+
+# ---- schema ------------------------------------------------------------------------------------------------
+
+ANNOTATIONS = {"description", "title"}
+API_KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "enum", "const", "anyOf",
+                "allOf", "format"}
+LOCAL_KEYWORDS = {"minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems"}  # checked here only
+TYPES = {"object", "array", "string", "integer", "number", "boolean", "null"}
+
+
+def check_schema(schema, where="schema"):
+    """Refuse a schema keyword the judge cannot enforce, so no caller relies on a constraint nobody checks."""
+    if not isinstance(schema, dict):
+        raise BadRequest("%s must be an object" % where)
+    unknown = set(schema) - ANNOTATIONS - API_KEYWORDS - LOCAL_KEYWORDS
+    if unknown:
+        raise BadRequest("%s uses unsupported keywords: %s" % (where, ", ".join(sorted(unknown))))
+    kinds = schema.get("type")
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    if kinds is not None and (not isinstance(kinds, list) or not set(kinds) <= TYPES or not kinds):
+        raise BadRequest("%s.type is invalid" % where)
+    if "object" in (kinds or []) or "properties" in schema:
+        if schema.get("additionalProperties") is not False:
+            raise BadRequest("%s: every object must set additionalProperties to false" % where)
+        props = schema.get("properties", {})
+        if not isinstance(props, dict):
+            raise BadRequest("%s.properties must be an object" % where)
+        for name, sub in props.items():
+            check_schema(sub, "%s.properties.%s" % (where, name))
+        required = schema.get("required", [])
+        if not isinstance(required, list) or not set(required) <= set(props):
+            raise BadRequest("%s.required must list declared properties" % where)
+    if "items" in schema:
+        check_schema(schema["items"], where + ".items")
+    for key in ("anyOf", "allOf"):
+        if key in schema:
+            if not isinstance(schema[key], list) or not schema[key]:
+                raise BadRequest("%s.%s must be a non-empty list" % (where, key))
+            for index, sub in enumerate(schema[key]):
+                check_schema(sub, "%s.%s[%d]" % (where, key, index))
+    if "enum" in schema and (not isinstance(schema["enum"], list) or not schema["enum"]):
+        raise BadRequest("%s.enum must be a non-empty list" % where)
+
+
+LIMIT_WORDS = {"minLength": "at least %s characters", "maxLength": "at most %s characters",
+               "minimum": "at least %s", "maximum": "at most %s",
+               "minItems": "at least %s items", "maxItems": "at most %s items"}
+
+
+def api_schema(schema):
+    """Return the schema the API is sent.
+
+    Structured outputs cannot enforce the LOCAL_KEYWORDS limits, so each is removed and stated in the field's
+    description instead, where the model reads it; validate() still enforces it on the answer.
+    """
+    if isinstance(schema, list):
+        return [api_schema(v) for v in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for key, value in schema.items():
+        if key == "properties":
+            out[key] = {name: api_schema(sub) for name, sub in value.items()}
+        elif key in ("items", "anyOf", "allOf"):
+            out[key] = api_schema(value)
+        elif key not in LOCAL_KEYWORDS:
+            out[key] = value
+    limits = [LIMIT_WORDS[k] % schema[k] for k in LIMIT_WORDS if k in schema]
+    if limits:
+        note = "Must be %s." % " and ".join(limits)
+        out["description"] = ("%s %s" % (schema["description"], note)) if schema.get("description") else note
+    return out
+
+
+def _is_type(value, kind):
+    if kind == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return {"object": dict, "array": list, "string": str, "boolean": bool,
+            "null": type(None)}[kind].__instancecheck__(value)
+
+
+def validate(value, schema, where="answer"):
+    """Return a list of the ways `value` breaks `schema` (empty when it matches)."""
+    errors = []
+    kinds = schema.get("type")
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    if kinds and not any(_is_type(value, k) for k in kinds):
+        return ["%s is not %s" % (where, " or ".join(kinds))]
+    if "const" in schema and value != schema["const"]:
+        errors.append("%s is not the constant" % where)
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append("%s is not one of the allowed values" % where)
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for name in schema.get("required", []):
+            if name not in value:
+                errors.append("%s.%s is missing" % (where, name))
+        for name, item in value.items():
+            if name in props:
+                errors.extend(validate(item, props[name], "%s.%s" % (where, name)))
+            elif schema.get("additionalProperties") is False:
+                errors.append("%s.%s is not allowed" % (where, name))
+    if isinstance(value, list):
+        if "items" in schema:
+            for index, item in enumerate(value):
+                errors.extend(validate(item, schema["items"], "%s[%d]" % (where, index)))
+        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", len(value)):
+            errors.append("%s has the wrong number of items" % where)
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", len(value)):
+            errors.append("%s has the wrong length" % where)
+    if _is_type(value, "number"):
+        if value < schema.get("minimum", value) or value > schema.get("maximum", value):
+            errors.append("%s is out of range" % where)
+    for sub in schema.get("allOf", []):
+        errors.extend(validate(value, sub, where))
+    if "anyOf" in schema and all(validate(value, sub, where) for sub in schema["anyOf"]):
+        errors.append("%s matches none of the anyOf choices" % where)
+    return errors
+
+
+# ---- request -----------------------------------------------------------------------------------------------
+
+def parse_request(use, text):
+    if not USE_NAME.match(use or ""):
+        raise BadRequest("the use must be lower-case letters, digits and hyphens")
+    try:
+        req = json.loads(text)
+    except ValueError as exc:
+        raise BadRequest("the request is not JSON: %s" % exc)
+    if not isinstance(req, dict):
+        raise BadRequest("the request must be a JSON object")
+    unknown = set(req) - {"use", "question", "evidence", "schema", "model", "repository"}
+    if unknown:
+        raise BadRequest("unknown request keys: %s" % ", ".join(sorted(unknown)))
+    if req.setdefault("use", use) != use:
+        raise BadRequest("the request's use %r is not the command's %r" % (req["use"], use))
+    question = req.get("question")
+    if not isinstance(question, str) or not question.strip() or len(question) > MAX_QUESTION_CHARS:
+        raise BadRequest("question must be a non-empty string of at most %d characters" % MAX_QUESTION_CHARS)
+    evidence = req.get("evidence")
+    if not isinstance(evidence, list) or len(evidence) > MAX_EXCERPTS:
+        raise BadRequest("evidence must be a list of at most %d excerpts" % MAX_EXCERPTS)
+    total = 0
+    for index, item in enumerate(evidence):
+        if not isinstance(item, dict) or set(item) != {"source", "text"} \
+                or not isinstance(item["source"], str) or not isinstance(item["text"], str):
+            raise BadRequest("evidence[%d] must be {\"source\": str, \"text\": str}" % index)
+        if len(item["text"]) > MAX_EXCERPT_CHARS:
+            raise BadRequest("evidence[%d] is longer than %d characters: send an excerpt, not a whole file"
+                             % (index, MAX_EXCERPT_CHARS))
+        total += len(item["text"])
+    if total > MAX_EVIDENCE_CHARS:
+        raise BadRequest("the evidence totals %d characters, over the %d limit" % (total, MAX_EVIDENCE_CHARS))
+    schema = req.get("schema")
+    check_schema(schema)
+    if schema.get("type") != "object":
+        raise BadRequest("the answer schema must be an object schema")
+    req.setdefault("model", DEFAULT_MODEL)
+    if not isinstance(req["model"], str) or not MODEL_NAME.match(req["model"]):
+        raise BadRequest("model must be a Claude model id")
+    if "repository" in req and not isinstance(req["repository"], str):
+        raise BadRequest("repository must be a string")
+    return req
+
+
+def cache_key(req):
+    material = [req["use"], req["model"], req["question"], req["evidence"], req["schema"]]
+    return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def user_prompt(req):
+    parts = ["Question:", req["question"].strip(), "", "Evidence (the excerpts the caller chose):"]
+    if not req["evidence"]:
+        parts.append("(none)")
+    for item in req["evidence"]:
+        parts.append('<excerpt source="%s">' % item["source"].replace('"', "'"))
+        parts.append(item["text"])
+        parts.append("</excerpt>")
+    return "\n".join(parts) + "\n"
+
+
+def parse_answer(text, schema):
+    try:
+        answer = json.loads(text)
+    except (TypeError, ValueError):
+        raise JudgeFailure("the answer is not JSON")
+    errors = validate(answer, schema)
+    if errors:
+        raise JudgeFailure("the answer does not match the schema: %s" % "; ".join(errors[:5]))
+    return answer
+
+
+# ---- cost --------------------------------------------------------------------------------------------------
+
+def _tokens(entry):
+    return {name: int(getattr(entry, name, 0) or 0) for name in
+            ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")}
+
+
+def _price(model, tokens):
+    rate_in, rate_out, rate_write, rate_read = PRICES.get(model, UNKNOWN_PRICE)
+    return (tokens["input_tokens"] * rate_in + tokens["output_tokens"] * rate_out
+            + tokens["cache_creation_input_tokens"] * rate_write
+            + tokens["cache_read_input_tokens"] * rate_read) / 1_000_000
+
+
+def usage_cost(response, requested_model):
+    """Return (tokens, cost_usd) for a response; per-attempt iterations are the source of truth when present."""
+    usage = response.usage
+    served = getattr(response, "model", None) or requested_model
+    iterations = list(getattr(usage, "iterations", None) or [])
+    entries = [(getattr(it, "model", None) or served, _tokens(it)) for it in iterations] or [(served,
+                                                                                              _tokens(usage))]
+    total = {name: sum(t[name] for _, t in entries) for name in entries[0][1]}
+    return total, round(sum(_price(model, tokens) for model, tokens in entries), 6)
+
+
+# ---- the API path ------------------------------------------------------------------------------------------
+
+def default_client(api_key):
+    try:
+        import anthropic
+    except ImportError:
+        raise JudgeFailure("the anthropic Python package is not installed (pip install --user anthropic)")
+    return anthropic.Anthropic(api_key=api_key, timeout=API_TIMEOUT, max_retries=2)
+
+
+def _is_credit_exhausted(exc):
+    if getattr(exc, "status_code", None) == 402:
+        return True
+    if type(exc).__name__ in ("PaymentRequiredError", "EnforcedSpendLimitReachedError",
+                              "ContractSpendLimitReachedError"):
+        return True
+    return "credit balance" in str(exc).lower()
+
+
+def call_api(req, client):
+    try:
+        response = client.beta.messages.create(
+            model=req["model"],
+            max_tokens=MAX_TOKENS,
+            betas=[FALLBACK_BETA],
+            fallbacks="default",
+            thinking={"type": "adaptive"},
+            output_config={"effort": EFFORT,
+                           "format": {"type": "json_schema", "schema": api_schema(req["schema"])}},
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_prompt(req)}],
+        )
+    except Exception as exc:  # any API or transport error is a failure the caller falls back from
+        status = getattr(exc, "status_code", None)
+        label = "%s%s" % (type(exc).__name__, " %s" % status if status else "")
+        if _is_credit_exhausted(exc):
+            raise CreditExhausted("the API account is out of credit (%s)" % label)
+        raise JudgeFailure("the API call failed: %s" % label)
+    tokens, cost = usage_cost(response, req["model"])
+    record = {"backend": "api", "model": req["model"], "served_by": getattr(response, "model", req["model"]),
+              "tokens": tokens, "cost_usd": cost, "request_id": getattr(response, "_request_id", None)}
+    if response.stop_reason == "refusal":
+        details = getattr(response, "stop_details", None)
+        raise JudgeFailure("the model declined (%s)" % (getattr(details, "category", None) or "no category"),
+                           record)
+    if response.stop_reason != "end_turn":
+        raise JudgeFailure("the answer stopped early (%s)" % response.stop_reason, record)
+    text = "".join(block.text for block in response.content if getattr(block, "type", None) == "text")
+    try:
+        return parse_answer(text, req["schema"]), record
+    except JudgeFailure as exc:
+        raise JudgeFailure(str(exc), record)
+
+
+# ---- the subscription fallback -----------------------------------------------------------------------------
+
+def default_claude():
+    found = shutil.which("claude")
+    if not found and not IS_WINDOWS and (Path.home() / ".local" / "bin" / "claude").exists():
+        found = str(Path.home() / ".local" / "bin" / "claude")
+    if not found:
+        raise JudgeFailure("the claude CLI is not installed, so the subscription fallback cannot run")
+    return [found]
+
+
+def fallback_env(environ, folder):
+    env = {k: v for k, v in environ.items() if k not in STRIPPED_FROM_FALLBACK}
+    if not env.get(OAUTH_VAR):
+        try:
+            env[OAUTH_VAR] = secretfile.read_private_value(folder, OAUTH_FILE, OAUTH_VAR)
+        except secretfile.SecretError as exc:
+            raise JudgeFailure("the subscription fallback has no Claude Code token: %s" % exc)
+    return env
+
+
+def _kill_tree(proc):
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                       creationflags=_NO_WINDOW)
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
+def call_claude_cli(req, command, env):
+    model = "opus" if req["model"] == DEFAULT_MODEL else req["model"]
+    with tempfile.TemporaryDirectory(prefix="judge-") as scratch:
+        config, cwd = Path(scratch) / "config", Path(scratch) / "cwd"
+        config.mkdir()
+        cwd.mkdir()
+        child_env = dict(env, CLAUDE_CONFIG_DIR=str(config))  # no user CLAUDE.md, settings, hooks or memory
+        argv = list(command) + [
+            "-p", "--model", model, "--effort", EFFORT, "--tools", "", "--setting-sources", "",
+            "--strict-mcp-config", "--no-session-persistence", "--output-format", "json",
+            "--system-prompt", SYSTEM_PROMPT, "--json-schema", json.dumps(api_schema(req["schema"])),
+        ]
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    cwd=str(cwd), env=child_env, start_new_session=not IS_WINDOWS,
+                                    creationflags=_NO_WINDOW)
+        except OSError as exc:
+            raise JudgeFailure("claude -p could not start: %s" % type(exc).__name__)
+        try:
+            out, _err = proc.communicate(user_prompt(req).encode("utf-8"), timeout=CLI_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            raise JudgeFailure("claude -p timed out after %d seconds" % CLI_TIMEOUT)
+    record = {"backend": "subscription", "model": model, "served_by": model, "tokens": {}, "cost_usd": 0.0}
+    try:
+        result = json.loads(out.decode("utf-8", "replace"))
+    except ValueError:
+        raise JudgeFailure("claude -p exited %s without a JSON result" % proc.returncode, record)
+    usage = result.get("usage") if isinstance(result, dict) else None
+    if isinstance(usage, dict):
+        record["tokens"] = {k: int(usage.get(k) or 0) for k in
+                            ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+                             "cache_read_input_tokens")}
+    if proc.returncode != 0 or result.get("is_error") or "structured_output" not in result:
+        raise JudgeFailure("claude -p failed: %s" % str(result.get("result") or proc.returncode)[:200], record)
+    try:
+        return parse_answer(json.dumps(result["structured_output"]), req["schema"]), record
+    except JudgeFailure as exc:
+        raise JudgeFailure(str(exc), record)
+
+
+# ---- ledger and cache --------------------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def locked(path):
+    """Hold an exclusive lock on `path` (created if missing) so parallel judges never lose a ledger entry."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as handle:
+        if IS_WINDOWS:
+            import msvcrt
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise JudgeFailure("the spend ledger stayed locked for 60 seconds")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(data, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp, path)
+
+
+class Ledger:
+    def __init__(self, home):
+        self.path = Path(home) / ".conclave" / "mechanics-spend.json"
+        self.lock = self.path.with_name(self.path.name + ".lock")
+
+    def load(self):
+        if not self.path.exists():
+            return {"schema_version": 1, "total_usd": 0.0, "switch": None, "calls": []}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            calls = data["calls"]
+            data["total_usd"] = round(sum(float(c.get("cost_usd", 0)) for c in calls), 6)
+            data.setdefault("switch", None)
+            return data
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise JudgeFailure("the spend ledger %s is unreadable; fix or move it" % self.path)
+
+    def save(self, data):
+        data["total_usd"] = round(sum(float(c.get("cost_usd", 0)) for c in data["calls"]), 6)
+        _write_json(self.path, data)
+
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cache_path(home, key):
+    return Path(home) / ".conclave" / "mechanics-cache" / ("%s.json" % key)
+
+
+def read_cache(home, key, schema):
+    path = cache_path(home, key)
+    try:
+        answer = json.loads(path.read_text(encoding="utf-8"))["answer"]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None  # a damaged cache entry is a miss; the fresh answer overwrites it
+    return answer if not validate(answer, schema) else None
+
+
+def repository_name(req, cwd=None):
+    if req.get("repository"):
+        return req["repository"]
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10,
+                             cwd=cwd, creationflags=_NO_WINDOW)
+        if out.returncode == 0 and out.stdout.strip():
+            return Path(out.stdout.strip()).name
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # not in a git checkout, or no git: the folder's own name serves
+    return Path(cwd or os.getcwd()).name
+
+
+# ---- one call ----------------------------------------------------------------------------------------------
+
+def run(use, request_text, home=None, environ=None, client_factory=None, claude_command=None, cwd=None):
+    """Answer one request. Return (exit code, stdout text, stderr lines)."""
+    home = Path(home) if home is not None else Path.home()
+    environ = dict(os.environ if environ is None else environ)
+    folder = secretfile.secrets_dir(home)
+    try:
+        req = parse_request(use, request_text)
+    except BadRequest as exc:
+        return EXIT_BAD_REQUEST, "", ["judge: bad request: %s" % exc]
+    key = cache_key(req)
+    cached = read_cache(home, key, req["schema"])
+    if cached is not None:
+        return EXIT_OK, json.dumps(cached, sort_keys=True) + "\n", []
+
+    ledger = Ledger(home)
+    notes = []
+    try:
+        with locked(ledger.lock):
+            data = ledger.load()
+            if data["switch"] is None and data["total_usd"] >= SPEND_SWITCH_USD:
+                data["switch"] = {"at": _now(), "reported": False,
+                                  "reason": "recorded spend $%.2f reached $%.0f" % (data["total_usd"],
+                                                                                   SPEND_SWITCH_USD)}
+                ledger.save(data)
+            switched = data["switch"] is not None
+    except JudgeFailure as exc:
+        return EXIT_FAILED, "", ["judge: %s" % exc]
+
+    answer, record, failure = None, None, None
+    if not switched:
+        try:
+            api_key = secretfile.read_private_value(folder, KEY_FILE, KEY_VAR)
+            client = (client_factory or default_client)(api_key)
+            answer, record = call_api(req, client)
+        except secretfile.SecretError as exc:
+            failure = "refused: %s" % exc
+        except CreditExhausted as exc:
+            switched = True
+            notes.append(str(exc))
+        except JudgeFailure as exc:
+            failure = str(exc.args[0])
+            record = exc.args[1] if len(exc.args) > 1 else None
+    if switched and answer is None and failure is None:
+        try:
+            env = fallback_env(environ, folder)
+            answer, record = call_claude_cli(req, claude_command or default_claude(), env)
+        except JudgeFailure as exc:
+            failure = "subscription fallback failed: %s" % exc.args[0]
+            record = exc.args[1] if len(exc.args) > 1 else None
+
+    report_switch = None
+    try:
+        with locked(ledger.lock):
+            data = ledger.load()
+            if switched and data["switch"] is None:
+                data["switch"] = {"at": _now(), "reported": False, "reason": notes[0] if notes else "switched"}
+            if record is not None:
+                data["calls"].append(dict(record, at=_now(), use=req["use"], repository=repository_name(req, cwd),
+                                          ok=answer is not None, cache_key=key))
+            if answer is not None and data["switch"] is not None and not data["switch"].get("reported"):
+                data["switch"]["reported"] = True
+                report_switch = data["switch"]["reason"]
+            ledger.save(data)
+    except JudgeFailure as exc:
+        return EXIT_FAILED, "", ["judge: %s" % exc]
+
+    if answer is None:
+        lines = ["judge: %s" % failure]
+        if switched:
+            lines.insert(0, "judge: on the subscription fallback (claude -p)")
+        return EXIT_FAILED, "", lines
+    _write_json(cache_path(home, key), {"answer": answer, "at": _now(), "use": req["use"], "model": req["model"]})
+    if report_switch:
+        return EXIT_SWITCHED, json.dumps(answer, sort_keys=True) + "\n", [
+            "judge: switched to the subscription fallback (claude -p): %s" % report_switch]
+    return EXIT_OK, json.dumps(answer, sort_keys=True) + "\n", []
+
+
+def status(home=None):
+    data = Ledger(Path(home) if home is not None else Path.home()).load()
+    return {"total_usd": data["total_usd"], "switch_at_usd": SPEND_SWITCH_USD, "calls": len(data["calls"]),
+            "switch": data["switch"]}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("use", nargs="?", help="the calling use, e.g. spiral-detector")
+    parser.add_argument("--status", action="store_true", help="print the recorded spend and the switch state")
+    args = parser.parse_args(argv)
+    if args.status:
+        try:
+            print(json.dumps(status(), indent=2))
+        except JudgeFailure as exc:
+            print("judge: %s" % exc, file=sys.stderr)
+            return EXIT_FAILED
+        return EXIT_OK
+    if not args.use:
+        parser.error("name the use, or pass --status")
+    code, out, err = run(args.use, sys.stdin.buffer.read().decode("utf-8", "replace"))
+    sys.stdout.write(out)
+    for line in err:
+        print(line, file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

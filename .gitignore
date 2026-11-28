@@ -11,3 +11,8 @@ Thumbs.db
 .private/
 
 .aider*
+
+# Secrets: never commit an env file; templates (*.env.tpl) are fine.
+.env
+*.env
+!*.env.tpl

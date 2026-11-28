@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Keep the owner's secrets folder, ~/.conclave/secrets/, in step with the 1Password Conclave vault.
+
+The vault is the source of truth. Each file in the folder holds one `NAME=value` secret (mode 600 in a 700 folder;
+on Windows a user-only ACL), and `secrets.tpl.json` beside this script names each file's variable and its `op://`
+reference, never a value. Standard library only.
+
+    python3 <SDK>/global/secrets/secrets-sync.py            rebuild each template file from the vault (op inject)
+    python3 <SDK>/global/secrets/secrets-sync.py --check    exit 1 when a file has no vault reference, is missing,
+                                                            or differs from the vault
+    python3 <SDK>/global/secrets/secrets-sync.py --backup   store each file the vault lacks as a Conclave item
+                                                            (op item create, value on standard input) and add it
+                                                            to the template
+
+It stores credentials the owner already has and never creates or rotates one. `op` runs as the Conclave service
+account: its token is read from the bootstrap file in the folder (op-service-account-token.env) and placed in the
+`op` child's environment only. No value is ever put in argv, printed or logged; reports name files and references.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import secretfile
+
+TEMPLATE = HERE / "secrets.tpl.json"
+FILE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.env$")
+VARIABLE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+SAFE_TITLE = re.compile(r"^[A-Za-z0-9 ._-]+$")
+FORBIDDEN_VARIABLES = {"ANTHROPIC_API_KEY"}  # Claude Code reads it first: a copy would bill subscription work
+OP_TIMEOUT = 120
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class SyncError(Exception):
+    """A refusal or failure. The message never holds a secret value."""
+
+
+# ---- template ----------------------------------------------------------------------------------------------
+
+def load_template(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SyncError("cannot read the template %s: %s" % (path, exc))
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise SyncError("%s: schema_version must be 1" % path)
+    if not isinstance(data.get("vault"), str) or not data["vault"]:
+        raise SyncError("%s: vault must name the 1Password vault" % path)
+    boot = data.get("bootstrap")
+    if not isinstance(boot, dict) or not FILE_NAME.match(str(boot.get("file", ""))) \
+            or not VARIABLE.match(str(boot.get("variable", ""))):
+        raise SyncError("%s: bootstrap must name the service-account token file and variable" % path)
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise SyncError("%s: entries must be a list" % path)
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {"file", "variable", "reference", "comment"}:
+            raise SyncError("%s: an entry holds an unknown key or is not an object" % path)
+        name, variable, ref = entry.get("file", ""), entry.get("variable", ""), entry.get("reference", "")
+        if not FILE_NAME.match(str(name)) or name == boot["file"] or name in seen:
+            raise SyncError("%s: entry file %r is invalid, repeated or the bootstrap file" % (path, name))
+        if not VARIABLE.match(str(variable)) or variable in FORBIDDEN_VARIABLES:
+            raise SyncError("%s: %s: variable %r is not allowed" % (path, name, variable))
+        if not isinstance(ref, str) or not ref.startswith("op://%s/" % data["vault"]) or ref.count("/") != 4:
+            raise SyncError("%s: %s: reference must be op://%s/<item>/<field>" % (path, name, data["vault"]))
+        comment = entry.get("comment", [])
+        if not isinstance(comment, list) or not all(isinstance(c, str) and "\n" not in c for c in comment):
+            raise SyncError("%s: %s: comment must be a list of one-line strings" % (path, name))
+        seen.add(name)
+    return data
+
+
+def write_template(path, data):
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    tmp = Path(path).with_name(Path(path).name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+# ---- op ----------------------------------------------------------------------------------------------------
+
+class Op:
+    """Runs `op` with the service-account token in the child's environment only; output is never printed."""
+
+    def __init__(self, command, folder, bootstrap):
+        self.command = list(command)
+        token = secretfile.read_private_value(folder, bootstrap["file"], bootstrap["variable"])
+        self.env = dict(os.environ)
+        self.env[bootstrap["variable"]] = token
+
+    def run(self, args, stdin=""):
+        try:
+            out = subprocess.run(self.command + list(args), input=stdin, capture_output=True, text=True,
+                                 env=self.env, timeout=OP_TIMEOUT, creationflags=_NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SyncError("op %s could not run: %s" % (args[0], type(exc).__name__))
+        return out
+
+    def read(self, reference, variable):
+        """Return the vault value at `reference` through `op inject`, or None when the vault lacks it."""
+        out = self.run(["inject"], stdin="%s={{ %s }}\n" % (variable, reference))
+        if out.returncode != 0:
+            return None
+        value = secretfile.parse_env(out.stdout).get(variable)
+        return value or None
+
+    def item_exists(self, vault, title):
+        return self.run(["item", "get", title, "--vault", vault, "--format", "json"]).returncode == 0
+
+    def create(self, vault, title, value):
+        item = {"title": title, "category": "API_CREDENTIAL",
+                "fields": [{"id": "credential", "label": "credential", "type": "CONCEALED", "value": value}]}
+        out = self.run(["item", "create", "--vault", vault, "--format", "json", "-"], stdin=json.dumps(item))
+        if out.returncode != 0:
+            raise SyncError("op item create failed for %r: %s" % (title, _first_line(out.stderr)))
+
+
+def _first_line(text):
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    return lines[0][:200] if lines else "no message"
+
+
+def default_op():
+    found = shutil.which("op")
+    if not found:
+        raise SyncError("op (1Password CLI) is not on PATH")
+    return [found]
+
+
+# ---- the three modes ---------------------------------------------------------------------------------------
+
+def local_value(folder, entry):
+    path = Path(folder) / entry["file"]
+    if not path.exists():
+        return None
+    return secretfile.read_private_env(folder, entry["file"]).get(entry["variable"]) or None
+
+
+def render(entry, value):
+    lines = ["# %s" % c for c in entry.get("comment", [])]
+    lines.append("%s=%s" % (entry["variable"], value))
+    return "\n".join(lines) + "\n"
+
+
+def unreferenced(folder, template):
+    known = {e["file"] for e in template["entries"]} | {template["bootstrap"]["file"]}
+    return sorted(p.name for p in Path(folder).iterdir() if p.is_file() and p.name not in known
+                  and FILE_NAME.match(p.name) and not p.name.endswith(".env.tpl"))
+
+
+def rebuild(folder, template, op, say):
+    secretfile.make_private_dir(folder)
+    failed = 0
+    for entry in template["entries"]:
+        value = op.read(entry["reference"], entry["variable"])
+        if value is None:
+            say("failed: %s: the vault has no value at %s" % (entry["file"], entry["reference"]))
+            failed += 1
+            continue
+        try:
+            current = local_value(folder, entry)
+        except secretfile.SecretError as exc:
+            say("failed: %s: %s" % (entry["file"], exc))
+            failed += 1
+            continue
+        if current == value:
+            say("unchanged: %s" % entry["file"])
+            continue
+        secretfile.write_private_file(Path(folder) / entry["file"], render(entry, value))
+        say("written: %s" % entry["file"])
+    for name in unreferenced(folder, template):
+        say("not in the template: %s (run --backup)" % name)
+    return 1 if failed else 0
+
+
+def check(folder, template, op, say):
+    secretfile.check_private_dir(folder)
+    failed = 0
+    for name in unreferenced(folder, template):
+        say("FAIL: %s has no vault reference (run --backup)" % name)
+        failed += 1
+    for entry in template["entries"]:
+        try:
+            current = local_value(folder, entry)
+        except secretfile.SecretError as exc:
+            say("FAIL: %s: %s" % (entry["file"], exc))
+            failed += 1
+            continue
+        vault = op.read(entry["reference"], entry["variable"])
+        if current is None:
+            say("FAIL: %s is missing locally (run secrets-sync.py)" % entry["file"])
+        elif vault is None:
+            say("FAIL: %s: the vault has no value at %s (run --backup)" % (entry["file"], entry["reference"]))
+        elif vault != current:
+            say("FAIL: %s differs from the vault" % entry["file"])
+        else:
+            say("ok: %s" % entry["file"])
+            continue
+        failed += 1
+    return 1 if failed else 0
+
+
+def _title_for(name):
+    title = "Conclave secret %s" % name[:-len(".env")]
+    if not SAFE_TITLE.match(title):
+        raise SyncError("%s: the file name cannot make a safe 1Password item title" % name)
+    return title
+
+
+def backup(folder, template, op, say, template_path):
+    secretfile.check_private_dir(folder)
+    vault = template["vault"]
+    failed = changed = 0
+    todo = []
+    for name in unreferenced(folder, template):
+        pairs = secretfile.read_private_env(folder, name)
+        if len(pairs) != 1:
+            say("failed: %s holds %d variables; one file holds one secret" % (name, len(pairs)))
+            failed += 1
+            continue
+        variable, value = next(iter(pairs.items()))
+        if variable in FORBIDDEN_VARIABLES or not VARIABLE.match(variable) or not value:
+            say("failed: %s: variable %s cannot be backed up" % (name, variable))
+            failed += 1
+            continue
+        title = _title_for(name)
+        todo.append(({"file": name, "variable": variable,
+                      "reference": "op://%s/%s/credential" % (vault, title)}, title, value, True))
+    for entry in template["entries"]:
+        if op.read(entry["reference"], entry["variable"]) is not None:
+            continue
+        value = local_value(folder, entry)
+        title = entry["reference"].split("/")[3]
+        if value is None or not entry["reference"].endswith("/credential") or not SAFE_TITLE.match(title):
+            say("failed: %s: the vault lacks it and it cannot be stored from here" % entry["file"])
+            failed += 1
+            continue
+        todo.append((entry, title, value, False))
+    for entry, title, value, new in todo:
+        try:
+            if op.item_exists(vault, title):
+                if op.read(entry["reference"], entry["variable"]) != value:
+                    raise SyncError("the vault already has an item %r with a different value" % title)
+                say("linked: %s -> %s" % (entry["file"], entry["reference"]))
+            else:
+                op.create(vault, title, value)
+                if op.read(entry["reference"], entry["variable"]) != value:
+                    raise SyncError("the stored item %r does not read back equal" % title)
+                say("backed up: %s -> %s" % (entry["file"], entry["reference"]))
+        except SyncError as exc:
+            say("failed: %s: %s" % (entry["file"], exc))
+            failed += 1
+            continue
+        if new:
+            template["entries"].append(entry)
+            changed += 1
+    if changed:
+        write_template(template_path, template)
+        say("template updated: %s (commit it)" % template_path)
+    return 1 if failed else 0
+
+
+def main(argv=None, op_command=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="verify the folder against the vault; exit 1 on drift")
+    mode.add_argument("--backup", action="store_true", help="store files the vault lacks as Conclave items")
+    parser.add_argument("--dir", help="the secrets folder (default ~/.conclave/secrets)")
+    parser.add_argument("--template", default=str(TEMPLATE), help="the template (default beside this script)")
+    parser.add_argument("--op", help="path of the op executable (default: op on PATH)")
+    args = parser.parse_args(argv)
+    folder = Path(args.dir) if args.dir else secretfile.secrets_dir()
+
+    def say(line):
+        print(line, flush=True)
+
+    try:
+        template = load_template(args.template)
+        command = op_command or ([args.op] if args.op else default_op())
+        op = Op(command, folder, template["bootstrap"])
+        if args.check:
+            return check(folder, template, op, say)
+        if args.backup:
+            return backup(folder, template, op, say, args.template)
+        return rebuild(folder, template, op, say)
+    except (SyncError, secretfile.SecretError) as exc:
+        print("refused: %s" % exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

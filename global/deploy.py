@@ -20,6 +20,11 @@ Targets (home is the running user's home directory, or --home):
   agy/rules/agy.md                -> <home>/.gemini/GEMINI.md
   ../plugins/agy/<name>/          -> <home>/.gemini/config/plugins/<name>/ (mirrored; hooks.json and DEPLOYED_FROM rendered)
 
+Not deployed, called by path from this checkout like the hooks (see README.md):
+  mechanics/judge.py              -> python3 <SDK>/global/mechanics/judge.py <use> < request.json
+  secrets/secrets-sync.py         -> python3 <SDK>/global/secrets/secrets-sync.py [--check | --backup]
+                                     (rebuilds <home>/.conclave/secrets/ from the 1Password Conclave vault)
+
 A file whose content is identical is left alone. A differing file is copied to
 <home>/.conclave/global-backups/<UTC timestamp>/<path relative to home> before it is replaced.
 """

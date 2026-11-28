@@ -17,6 +17,8 @@ The owner's machine-level configuration for Claude Code, Codex, and Antigravity:
 | `../plugins/agy/<name>/` | Antigravity global plugins deployed to `.gemini/config/plugins/` |
 | `deploy.py`, `tests/` | The one deploy script and its tests |
 | `codex/scripts/` | `check-approval-policy.mjs` |
+| `mechanics/judge.py` | The mechanics judge: one narrow question from a script, one JSON answer back |
+| `secrets/` | `secrets-sync.py`, `secretfile.py` and `secrets.tpl.json` for `~/.conclave/secrets/` |
 | [`../docs/bosun.md`](../docs/bosun.md) | The Bosun queue behind section 11's "Heavy jobs queue" bullet |
 
 The three agents are maintained independently. Nothing here is shared across `claude/`, `codex/`, `agy/`, and `plugins/agy/`.
@@ -54,6 +56,62 @@ Codex runs a hook only once its current hash is approved (`hooks.state` in the h
 Hook tests live beside the hooks: `python -m unittest discover -s global/claude/hooks -p "test_*.py"` and the same in `global/codex/hooks`.
 
 The copies in `R:\Bin` (themselves from the retired `R:\Claude` and `R:\Codex` repositories) were deleted on 2026-11-16, after a file-by-file comparison showed their content is here or is derived, local or backup material (`docs/reviews/06-global/D06-T01-bin-comparison.md`). Rules, skills and hooks deploy from here, and the plugins are registered from `plugins/` on Windows and in WSL (`plugins/README.md`, "Registered from this checkout").
+
+## Secrets folder
+
+Every secret the owner's tooling uses lives in `~/.conclave/secrets/` (`%USERPROFILE%\.conclave\secrets\` on Windows), one file per secret holding `NAME=value`. The folder is mode 700 and each file 600; on Windows the folder's ACL grants only the current user, with inheritance removed. Readers refuse a looser folder or file. 1Password's Conclave vault is the source of truth, and `secrets/secrets.tpl.json` names each file, its variable and its `op://` reference (no values).
+
+```text
+python3 <SDK>/global/secrets/secrets-sync.py [--check | --backup] [--dir DIR] [--template FILE] [--op PATH]
+```
+
+- With no flag it rebuilds each template file from the vault with `op inject` (the request on standard input, the value read from standard output), writing only a file whose value differs, atomically and owner-only.
+- `--check` exits 1 when a file in the folder has no template entry, a template file is missing, or a value differs from the vault.
+- `--backup` stores each file the vault lacks as an `API_CREDENTIAL` item in the Conclave vault with `op item create`, the item JSON (with the value) on standard input, reads it back to confirm, and adds the entry to the template for you to commit. It never overwrites a vault item that holds a different value.
+- It stores credentials the owner already has and never creates or rotates one. `op` runs as the Conclave service account: the token is read from `op-service-account-token.env` in the folder (the bootstrap file, never rebuilt) and placed in the `op` child's environment only. No value is put in argv, printed or logged.
+- A template variable named `ANTHROPIC_API_KEY` is refused: Claude Code reads that name first, so a copy would move subscription sessions onto API credits.
+
+## Mechanics judge
+
+`mechanics/judge.py` answers one narrow question for a deterministic script in any repository. It is called by path, the way the global hooks are, and is not copied anywhere by `deploy.py`.
+
+```text
+python3 <SDK>/global/mechanics/judge.py <use> < request.json
+python3 <SDK>/global/mechanics/judge.py --status
+```
+
+The judge advises and the caller decides. It never reviews: no judge call writes a review receipt, touches a review manifest, counts toward a pass cap or stands in for a reviewer's pass, and it never ranks a reviewer's findings by merit. A caller computes everything a script can and asks only for the part a script cannot do.
+
+Request, on standard input:
+
+```json
+{"use": "spiral-detector", "question": "Which earlier finding class does each new finding repeat?",
+ "evidence": [{"source": "review.md:40-52", "text": "the excerpt the caller chose"}],
+ "schema": {"type": "object", "additionalProperties": false, "required": ["classes"],
+            "properties": {"classes": {"type": "array", "items": {"type": "string"}}}},
+ "model": "claude-opus-5-5", "repository": "impossible-os"}
+```
+
+- `use` names the caller (lower-case letters, digits and hyphens) and must match the command's `<use>`.
+- `evidence` holds only excerpts: at most 40, each at most 8,000 characters, 60,000 in all. A longer one is a bad request: send the lines that matter, never a whole file or a whole `CLAUDE.md`.
+- `schema` is a JSON Schema object for the answer. Supported keywords: `type`, `properties`, `required`, `additionalProperties` (every object sets it to `false`), `items`, `enum`, `const`, `anyOf`, `allOf`, `format`, `description`, `title`, and the limits `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`. Structured outputs cannot enforce the limits, so the judge states them in the field's description for the model and checks them itself. Any other keyword is a bad request.
+- `model` is optional (default `claude-opus-5-5`); `repository` is optional (default: the name of the git top level of the working folder).
+
+Answer: the JSON object on standard output, validated against `schema` before it is printed. An answer that does not match is a failure, never returned.
+
+| Exit | Meaning | The caller |
+| ---- | ------- | ---------- |
+| 0 | Answered | Acts on the answer |
+| 1 | Failed: no key, a looser secrets file, a refusal, an invalid answer, an API or CLI error | Falls back |
+| 2 | Bad request | Fixes the request; meanwhile falls back |
+| 3 | Answered, and this is the first answer on the subscription fallback (stderr says why) | Acts, tells its operator |
+
+- **Model:** `claude-opus-5-5` through the official `anthropic` Python SDK (`pip install --user anthropic`), effort `medium`, adaptive thinking, structured outputs, and the server-side refusal fallback (`server-side-fallback-2026-07-01`, `fallbacks: "default"`). `stop_reason` is checked before the answer is read.
+- **Key:** `ANTHROPIC_API_KEY_MECHANICS` in `~/.conclave/secrets/anthropic-mechanics.env`, passed to the client as `api_key` and nowhere else. `ANTHROPIC_API_KEY` is never read, set or exported.
+- **Cache:** answers are kept in `~/.conclave/mechanics-cache/<sha256>.json`, keyed by `sha256(use, model, question, evidence, schema)`, so the same question is never paid for twice.
+- **Spend ledger:** `~/.conclave/mechanics-spend.json` records each paid call (use, repository, model, tokens, cost from `response.usage`, per fallback attempt where the API reports them; Opus 5.5 at $4 per million input tokens and $20 per million output tokens, thinking billed as output). Failed paid calls are recorded too. `--status` prints the total and the switch state.
+- **Credit fallback:** at $180 of recorded spend, or on a credit-exhausted error, the judge switches to `claude -p --model opus --effort medium` with no tools, no setting sources, no MCP servers, a fresh `CLAUDE_CONFIG_DIR` and an empty working folder (so no `CLAUDE.md`, hooks or memory), the same request on standard input, and `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEY_MECHANICS` and `ANTHROPIC_AUTH_TOKEN` removed from its environment, so it runs on the subscription. `claude --bare` is not used because it accepts only API keys. The fallback authenticates with `CLAUDE_CODE_OAUTH_TOKEN` from the environment or from `~/.conclave/secrets/claude-oauth-token.env`. The switch is kept in the ledger's `switch` key and reported once, with exit 3; delete that key to switch back after topping up. If the fallback fails too, the call exits 1.
+- Tests: `python -m unittest discover -s global/tests -v` (fake API client, fake `claude`, fake `op`).
 
 ## Account identifiers
 
