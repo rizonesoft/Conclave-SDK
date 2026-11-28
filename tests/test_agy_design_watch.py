@@ -72,12 +72,14 @@ class DesignWatchTest(unittest.TestCase):
         self.ledger = root / "design-dispatches.jsonl"
         self.launched = []
         self.state = {}
+        self.dispatch_rc = 0
 
     def event(self, tool="edit_file", args=None, name="PostToolUse", **extra):
         data = {"hookEventName": name, "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain),
                 "toolCall": {"name": tool, "args": args or {}}}
         data.update(extra)
-        return watch.observe(data, self.state, str(self.repo), self.base, self.judge, launch=self.launched.append)
+        return watch.observe(data, self.state, str(self.repo), self.base, self.judge, launch=self.launched.append,
+                             roots=[Path(self.tmp.name)])
 
     def answer(self, is_design=True, todo=TODO, section=74):
         os.environ["FAKE_JUDGE_ANSWER"] = json.dumps({"is_design": is_design, "todo": todo, "section": section,
@@ -94,6 +96,17 @@ class DesignWatchTest(unittest.TestCase):
             calls.append({"argv": argv, "env_sha": env.get("CONCLAVE_DESIGN_SHA256"), "cwd": cwd})
             if argv[:2] == ["git", "rev-parse"]:
                 return 0, "a" * 40 + "\n", ""
+            if "scripts/review-prompt.py" in argv:
+                if "--governing" in argv:
+                    Path(argv[argv.index("--out") + 1]).write_text("# plan prompt\n", encoding="utf-8")
+                    return 0, "", ""
+                return 2, "", "review-prompt.py: give --governing"
+            if "scripts/review-dispatch.py" in argv:
+                record = Path(cwd, argv[argv.index("--record") + 1])
+                record.parent.mkdir(parents=True, exist_ok=True)
+                with open(record, "a", encoding="utf-8") as handle:
+                    handle.write("\n## Plan review: astra\n\n- [high] P2: new finding\n")
+                return self.dispatch_rc, "", ""
             log = Path(cwd) / ".claude" / "overnight" / "reviews" / "x-plan-direct.out"
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text(transcript_text, encoding="utf-8")
@@ -145,7 +158,8 @@ class DesignWatchTest(unittest.TestCase):
                 "toolCall": {"name": "exit_plan_mode", "args": {"plan": DESIGN}}}
         outside = Path(self.tmp.name) / "plain"
         outside.mkdir()
-        self.assertEqual(watch.observe(data, {}, str(outside), self.base, self.judge, self.launched.append), [])
+        self.assertEqual(watch.observe(data, {}, str(outside), self.base, self.judge, self.launched.append,
+                                       roots=[Path(self.tmp.name)]), [])
 
     # ---- the judge part and the action ----
 
@@ -160,7 +174,12 @@ class DesignWatchTest(unittest.TestCase):
         self.assertEqual(argv[:2], ["bash", "scripts/codex-dispatch.sh"])
         self.assertTrue(argv[2].startswith("[review-kind: plan] %s section 74 " % TODO))
         self.assertIn("Design sha256: %s" % sha, argv[2])
-        self.assertIn(DESIGN, argv[2])
+        self.assertNotIn(DESIGN, argv[2])  # the design travels in a file, never in argv
+        design_path = self.base / "designs" / ("%s.md" % sha)
+        self.assertIn(design_path.as_posix(), argv[2])
+        self.assertEqual(design_path.read_text(encoding="utf-8"), DESIGN)
+        if os.name != "nt":
+            self.assertEqual(design_path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(calls[0]["env_sha"], sha)
         self.assertEqual(record["design_sha256"], sha)
         ledger = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
@@ -224,6 +243,53 @@ class DesignWatchTest(unittest.TestCase):
         self.assertEqual(dispatch_call[dispatch_call.index("--kind") + 1], "plan")
         self.assertEqual(dispatch_call[dispatch_call.index("--record") + 1], "docs/reviews/06-global/D06-T03-s1.md")
         self.assertEqual(record["transcript"], "docs/reviews/06-global/D06-T03-s1.md")
+        self.assertEqual(prompt_call[prompt_call.index("--governing") + 1],
+                         (self.base / "designs" / ("%s.md" % watch.sha256(DESIGN))).as_posix())
+        self.assertIn("new finding", watch.drain_inbox(self.base, "conv-1")[0])
+
+    def test_a_failed_conclave_dispatch_never_delivers_an_earlier_review(self):
+        (self.repo / "scripts" / "codex-dispatch.sh").unlink()
+        for name in ("review-dispatch.py", "review-prompt.py"):
+            (self.repo / "scripts" / name).write_text("", encoding="utf-8")
+        todo = "todo/06-global/TODO-03-sync.md"
+        (self.repo / "todo" / "06-global").mkdir()
+        (self.repo / todo).write_text("## 1. Mechanics judge\n", encoding="utf-8")
+        old = self.repo / "docs" / "reviews" / "06-global" / "D06-T03-s1.md"
+        old.parent.mkdir(parents=True)
+        old.write_text("## Plan review: astra\n\n- [high] P1: an old finding\n", encoding="utf-8")
+        self.answer(todo=todo, section=1)
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        self.dispatch_rc = 2
+        run, _ = self.fake_run()
+        self.run_jobs(run)
+        message = watch.drain_inbox(self.base, "conv-1")[0]
+        self.assertIn("did not complete (exit 2)", message)
+        self.assertNotIn("old finding", message)
+        self.assertNotIn("new finding", message)
+
+    def test_a_checkout_outside_the_trusted_roots_is_left_alone(self):
+        data = {"hookEventName": "PostToolUse", "conversationId": "c", "artifactDirectoryPath": str(self.brain),
+                "toolCall": {"name": "exit_plan_mode", "args": {"plan": DESIGN}}}
+        elsewhere = Path(self.tmp.name) / "trusted-only-here"
+        elsewhere.mkdir()
+        self.assertEqual(watch.observe(data, {}, str(self.repo), self.base, self.judge, self.launched.append,
+                                       roots=[elsewhere]), [])
+        self.assertEqual(watch.observe(data, {}, str(self.repo), self.base, self.judge, self.launched.append,
+                                       roots=[]), [])
+        self.assertEqual(self.launched, [])
+
+    def test_one_event_carrying_the_same_plan_twice_starts_one_job(self):
+        (self.brain / "implementation_plan.md").write_text(DESIGN, encoding="utf-8")
+        self.assertEqual(len(self.event(tool="exit_plan_mode", args={"plan": DESIGN})), 1)
+        self.assertEqual(len(self.launched), 1)
+
+    def test_a_design_with_no_section_tells_the_writer(self):
+        self.answer(todo=None, section=None)
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        run, calls = self.fake_run()
+        self.assertEqual(self.run_jobs(run), [None])
+        self.assertEqual(calls, [])
+        self.assertIn("names no roadmap section", watch.drain_inbox(self.base, "conv-1")[0])
 
     def test_candidates_put_a_section_the_plan_names_first(self):
         cands = watch.candidates(self.repo, "Work for section 73 only")
@@ -243,6 +309,14 @@ class DesignWatchTest(unittest.TestCase):
         self.assertTrue(any("findings" in t for t in texts))
         self.assertTrue(hook._judge_path().endswith(os.path.join("global", "mechanics", "judge.py")))
         self.assertTrue(os.path.isfile(hook._judge_path()))
+        state = hook.load_state("conv-8")
+        state["design_seen"] = ["x%d" % i for i in range(watch.SEEN_LIMIT)]
+        hook.save_state("conv-8", state)
+        state = hook.load_state("conv-8")
+        hook._watch_design({"hookEventName": "PostToolUse", "conversationId": "conv-8", "cwd": self.tmp.name,
+                            "toolCall": {"name": "exit_plan_mode", "args": {"plan": "A full list, then this."}}},
+                           "conv-8", state)
+        self.assertIn(watch.sha256("A full list, then this."), hook.load_state("conv-8")["design_seen"])
 
     def test_hooks_json_sends_plan_tools_to_the_hook(self):
         data = json.loads((HOOKS.parent / "hooks.json").read_text(encoding="utf-8"))

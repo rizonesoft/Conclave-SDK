@@ -35,6 +35,7 @@ VARIABLE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 SAFE_TITLE = re.compile(r"^[A-Za-z0-9 ._-]+$")
 FORBIDDEN_VARIABLES = {"ANTHROPIC_API_KEY"}  # Claude Code reads it first: a copy would bill subscription work
 OP_TIMEOUT = 120
+NOT_FOUND = re.compile(r"isn't an item|not found|no item|doesn't exist|could not find|does not have a field", re.I)
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -55,7 +56,7 @@ def load_template(path):
         raise SyncError("%s: vault must name the 1Password vault" % path)
     boot = data.get("bootstrap")
     if not isinstance(boot, dict) or not FILE_NAME.match(str(boot.get("file", ""))) \
-            or not VARIABLE.match(str(boot.get("variable", ""))):
+            or not VARIABLE.match(str(boot.get("variable", ""))) or boot.get("variable") in FORBIDDEN_VARIABLES:
         raise SyncError("%s: bootstrap must name the service-account token file and variable" % path)
     entries = data.get("entries")
     if not isinstance(entries, list):
@@ -108,28 +109,33 @@ class Op:
         """Return the vault value at `reference` through `op inject`, or None when the vault lacks it."""
         out = self.run(["inject"], stdin="%s={{ %s }}\n" % (variable, reference))
         if out.returncode != 0:
-            return None
+            if NOT_FOUND.search(out.stderr or ""):
+                return None
+            # Network, permission or service errors are never taken as proof of absence.
+            raise SyncError("op inject failed for %s (exit %s)" % (reference, out.returncode))
         value = secretfile.parse_env(out.stdout).get(variable)
         return value or None
 
     def item_exists(self, vault, title):
-        return self.run(["item", "get", title, "--vault", vault, "--format", "json"]).returncode == 0
+        out = self.run(["item", "get", title, "--vault", vault, "--format", "json"])
+        if out.returncode == 0:
+            return True
+        if NOT_FOUND.search(out.stderr or ""):
+            return False
+        raise SyncError("op item get failed for %r (exit %s)" % (title, out.returncode))
 
     def create(self, vault, title, value):
         item = {"title": title, "category": "API_CREDENTIAL",
                 "fields": [{"id": "credential", "label": "credential", "type": "CONCEALED", "value": value}]}
         out = self.run(["item", "create", "--vault", vault, "--format", "json", "-"], stdin=json.dumps(item))
         if out.returncode != 0:
-            raise SyncError("op item create failed for %r: %s" % (title, _first_line(out.stderr)))
-
-
-def _first_line(text):
-    lines = [line for line in (text or "").splitlines() if line.strip()]
-    return lines[0][:200] if lines else "no message"
+            # op's own message is never printed: it could echo what it was given.
+            raise SyncError("op item create failed for %r (exit %s)" % (title, out.returncode))
 
 
 def default_op():
-    found = shutil.which("op")
+    """The Conclave wrapper `conclave-op` when it is on PATH, else `op`."""
+    found = shutil.which("conclave-op") or shutil.which("op")
     if not found:
         raise SyncError("op (1Password CLI) is not on PATH")
     return [found]
@@ -141,7 +147,12 @@ def local_value(folder, entry):
     path = Path(folder) / entry["file"]
     if not path.exists():
         return None
-    return secretfile.read_private_env(folder, entry["file"]).get(entry["variable"]) or None
+    pairs = secretfile.read_private_env(folder, entry["file"])
+    others = sorted(set(pairs) - {entry["variable"]})
+    if others:
+        raise secretfile.SecretError("%s holds %s besides %s; one file holds one secret"
+                                     % (entry["file"], ", ".join(others), entry["variable"]))
+    return pairs.get(entry["variable"]) or None
 
 
 def render(entry, value):
@@ -160,7 +171,12 @@ def rebuild(folder, template, op, say):
     secretfile.make_private_dir(folder)
     failed = 0
     for entry in template["entries"]:
-        value = op.read(entry["reference"], entry["variable"])
+        try:
+            value = op.read(entry["reference"], entry["variable"])
+        except SyncError as exc:
+            say("failed: %s: %s" % (entry["file"], exc))
+            failed += 1
+            continue
         if value is None:
             say("failed: %s: the vault has no value at %s" % (entry["file"], entry["reference"]))
             failed += 1
@@ -194,7 +210,12 @@ def check(folder, template, op, say):
             say("FAIL: %s: %s" % (entry["file"], exc))
             failed += 1
             continue
-        vault = op.read(entry["reference"], entry["variable"])
+        try:
+            vault = op.read(entry["reference"], entry["variable"])
+        except SyncError as exc:
+            say("FAIL: %s: %s" % (entry["file"], exc))
+            failed += 1
+            continue
         if current is None:
             say("FAIL: %s is missing locally (run secrets-sync.py)" % entry["file"])
         elif vault is None:
@@ -235,9 +256,14 @@ def backup(folder, template, op, say, template_path):
         todo.append(({"file": name, "variable": variable,
                       "reference": "op://%s/%s/credential" % (vault, title)}, title, value, True))
     for entry in template["entries"]:
-        if op.read(entry["reference"], entry["variable"]) is not None:
+        try:
+            if op.read(entry["reference"], entry["variable"]) is not None:
+                continue
+            value = local_value(folder, entry)
+        except (SyncError, secretfile.SecretError) as exc:
+            say("failed: %s: %s" % (entry["file"], exc))
+            failed += 1
             continue
-        value = local_value(folder, entry)
         title = entry["reference"].split("/")[3]
         if value is None or not entry["reference"].endswith("/credential") or not SAFE_TITLE.match(title):
             say("failed: %s: the vault lacks it and it cannot be stored from here" % entry["file"])

@@ -40,8 +40,11 @@ FAKE_CLAUDE = textwrap.dedent("""
         with open(os.environ["FAKE_CLAUDE_HANG"], "w") as handle:
             handle.write(str(child.pid))
         time.sleep(120)
+    if os.environ.get("FAKE_CLAUDE_SHAPE"):
+        print(os.environ["FAKE_CLAUDE_SHAPE"])
+        sys.exit(0)
     if os.environ.get("FAKE_CLAUDE_FAIL"):
-        print(json.dumps({"is_error": True, "result": "Not logged in"}))
+        print(json.dumps({"is_error": True, "result": "Not logged in; your request was: " + prompt}))
         sys.exit(1)
     print(json.dumps({"is_error": False, "structured_output": {"repeats": True, "reason": "from the CLI"},
                       "usage": {"input_tokens": 10, "output_tokens": 5}}))
@@ -131,7 +134,13 @@ class JudgeTest(unittest.TestCase):
                          cwd=self.tmp.name)
 
     def ledger(self):
-        return json.loads((self.home / ".conclave" / "mechanics-spend.json").read_text(encoding="utf-8"))
+        state = json.loads((self.home / ".conclave" / "mechanics-spend.json").read_text(encoding="utf-8"))
+        return dict(state, calls=judge.Ledger(self.home).entries())
+
+    def ledger_text(self):
+        folder = self.home / ".conclave"
+        return "".join(p.read_text(encoding="utf-8") for p in (folder / "mechanics-spend.json",
+                                                               folder / "mechanics-calls.jsonl") if p.exists())
 
     def cli_runs(self):
         if not self.log.exists():
@@ -159,8 +168,7 @@ class JudgeTest(unittest.TestCase):
         self.assertAlmostEqual(calls[0]["cost_usd"], 1000 * 4 / 1e6 + 500 * 20 / 1e6)
         self.assertEqual((calls[0]["use"], calls[0]["tokens"]["output_tokens"]), ("spiral-detector", 500))
         self.assertTrue(calls[0]["repository"])
-        ledger_text = (self.home / ".conclave" / "mechanics-spend.json").read_text(encoding="utf-8")
-        self.assertNotIn(KEY, ledger_text)
+        self.assertNotIn(KEY, self.ledger_text())
         self.assertEqual(self.cli_runs(), [])
 
     def test_fallback_iterations_are_costed_per_attempt(self):
@@ -193,7 +201,7 @@ class JudgeTest(unittest.TestCase):
         code, _, err = self.call(outcomes=[RuntimeError("connection reset")])
         self.assertEqual(code, 1)
         self.assertIn("RuntimeError", err[0])
-        self.assertIsNone(json.loads((self.home / ".conclave" / "mechanics-spend.json").read_text())["switch"])
+        self.assertIsNone(self.ledger()["switch"])
         self.assertEqual(self.cli_runs(), [])
 
     def test_the_same_question_is_never_paid_for_twice(self):
@@ -268,8 +276,7 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(run["oauth"], OAUTH)
         self.assertNotIn(KEY, json.dumps(run["argv"]))
         self.assertNotIn(OAUTH, json.dumps(run["argv"]))
-        ledger_text = (self.home / ".conclave" / "mechanics-spend.json").read_text(encoding="utf-8")
-        for text in outputs + (ledger_text,):
+        for text in outputs + (self.ledger_text(),):
             self.assertNotIn(OAUTH, text)
             self.assertNotIn(KEY, text)
         self.assertTrue(run["config_dir"])
@@ -360,6 +367,88 @@ class JudgeTest(unittest.TestCase):
             import time
             time.sleep(0.1)
         self.assertFalse(_alive(pid), "the fallback's grandchild outlived the timeout")
+
+    def test_reset_switch_returns_to_the_api_after_a_spend_switch(self):
+        path = self.home / ".conclave" / "mechanics-spend.json"
+        path.write_text(json.dumps({"schema_version": 1, "switch": None, "calls": [{"cost_usd": 180.0}]}),
+                        encoding="utf-8")
+        self.assertEqual(self.call(outcomes=[])[0], 3)
+        state = judge.reset_switch(self.home)
+        self.assertEqual((state["switch"], state["since_reset_usd"]), (None, 0.0))
+        code, _, err = self.call(body=request(question="After the top-up?"),
+                                 outcomes=[response('{"repeats": false, "reason": "api"}')])
+        self.assertEqual((code, err, self.keys_seen), (0, [], [KEY]))
+        self.assertEqual(self.ledger()["calls"][0]["cost_usd"], 180.0)  # schema 1 history kept in the log
+
+    def test_a_looser_key_file_is_refused_even_on_the_subscription(self):
+        path = self.home / ".conclave" / "mechanics-spend.json"
+        path.write_text(json.dumps({"schema_version": 1, "switch": None, "calls": [{"cost_usd": 180.0}]}),
+                        encoding="utf-8")
+        self._loosen(self.folder / judge.KEY_FILE)
+        code, _, err = self.call(outcomes=[])
+        self.assertEqual(code, 1)
+        self.assertIn("refused", err[0])
+        self.assertEqual(self.cli_runs(), [])
+
+    def test_a_looser_folder_with_no_key_file_is_refused_not_switched(self):
+        (self.folder / judge.KEY_FILE).unlink()
+        self._loosen(self.folder)
+        code, _, err = self.call(outcomes=[])
+        self.assertEqual(code, 1)
+        self.assertIn("refused", err[0])
+        self.assertEqual(self.cli_runs(), [])
+
+    def test_json_equality_and_refused_format(self):
+        self.assertTrue(judge.validate(True, {"enum": [1]}))
+        self.assertTrue(judge.validate(0, {"const": False}))
+        self.assertEqual(judge.validate(1, {"enum": [1]}), [])
+        code, _, err = self.call(body=request(schema=dict(SCHEMA, properties=dict(
+            SCHEMA["properties"], reason={"type": "string", "format": "date"}))), outcomes=[])
+        self.assertEqual(code, 2)
+        self.assertIn("format", err[0])
+
+    def test_two_callers_of_the_same_question_pay_once(self):
+        import threading
+        import time
+        gate = threading.Event()
+
+        class Slow(FakeClient):
+            def _create(inner, **kwargs):
+                gate.set()
+                time.sleep(0.5)
+                return FakeClient._create(inner, **kwargs)
+
+        client = Slow([response('{"repeats": true, "reason": "once"}')])
+        results = []
+
+        def ask():
+            results.append(judge.run("spiral-detector", request(), home=self.home, environ=self.environ,
+                                     client_factory=lambda key: client, claude_command=self.claude,
+                                     cwd=self.tmp.name))
+        threads = [threading.Thread(target=ask) for _ in range(2)]
+        threads[0].start()
+        gate.wait(10)
+        threads[1].start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual([r[0] for r in results], [0, 0])
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(sorted(c["backend"] for c in self.ledger()["calls"]), ["api", "cache"])
+
+    def test_a_malformed_or_failed_fallback_result_is_a_failure_without_its_text(self):
+        for shape in ("null", "[1, 2]"):
+            with self.subTest(shape=shape):
+                self.setUp()
+                self.environ["FAKE_CLAUDE_SHAPE"] = shape
+                code, out, err = self.call(outcomes=[CreditError()])
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("not an object", err[-1])
+        self.setUp()
+        self.environ["FAKE_CLAUDE_FAIL"] = "1"
+        code, _, err = self.call(outcomes=[CreditError()])
+        self.assertEqual(code, 1)
+        self.assertNotIn("rollback kills a pane", " ".join(err))
+        self.assertNotIn("Not logged in", " ".join(err))
 
     def test_the_fallback_reads_the_oauth_token_file_when_the_environment_lacks_it(self):
         del self.environ["CLAUDE_CODE_OAUTH_TOKEN"]

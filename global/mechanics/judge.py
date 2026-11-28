@@ -23,11 +23,13 @@ Model: claude-opus-5-5 at effort medium with adaptive thinking and the server-si
 ANTHROPIC_API_KEY_MECHANICS in ~/.conclave/secrets/anthropic-mechanics.env (owner-only), passed to the client as
 api_key and nowhere else; ANTHROPIC_API_KEY is never read or set. Answers are cached by
 sha256(use, model, question, evidence, schema) in ~/.conclave/mechanics-cache/, and every paid call is recorded in
-~/.conclave/mechanics-spend.json (each entry names its route: api, subscription or cache). At $180 of recorded
+~/.conclave/mechanics-spend.json with one line per call in mechanics-calls.jsonl (each names its route:
+api, subscription or cache). At $180 of recorded
 spend, on a credit-exhausted error, or when the key file is missing or empty, the judge switches to
 `claude -p --model opus --effort medium` with no tools, no settings, no MCP servers and no CLAUDE.md, with both
-API key variables removed from its environment so it runs on the subscription. Remove the "switch" key from the
-ledger to switch back (a missing-key switch ends by itself when the key is back). Requires the `anthropic` Python package for the API path; nothing else outside the
+API key variables removed from its environment so it runs on the subscription. Run `judge.py --reset-switch`
+after topping up (a missing-key switch ends by itself when the key is back). Requires the `anthropic` Python
+package for the API path; nothing else outside the
 standard library.
 """
 import argparse
@@ -108,7 +110,7 @@ class CreditExhausted(JudgeFailure):
 
 ANNOTATIONS = {"description", "title"}
 API_KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "enum", "const", "anyOf",
-                "allOf", "format"}
+                "allOf"}  # `format` is refused: validate() could not enforce it on a cached or fallback answer
 LOCAL_KEYWORDS = {"minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems"}  # checked here only
 TYPES = {"object", "array", "string", "integer", "number", "boolean", "null"}
 
@@ -186,6 +188,17 @@ def _is_type(value, kind):
             "null": type(None)}[kind].__instancecheck__(value)
 
 
+def _same(a, b):
+    """JSON equality: unlike Python's, true is not 1 and false is not 0."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def validate(value, schema, where="answer"):
     """Return a list of the ways `value` breaks `schema` (empty when it matches)."""
     errors = []
@@ -193,9 +206,9 @@ def validate(value, schema, where="answer"):
     kinds = [kinds] if isinstance(kinds, str) else kinds
     if kinds and not any(_is_type(value, k) for k in kinds):
         return ["%s is not %s" % (where, " or ".join(kinds))]
-    if "const" in schema and value != schema["const"]:
+    if "const" in schema and not _same(value, schema["const"]):
         errors.append("%s is not the constant" % where)
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(_same(value, option) for option in schema["enum"]):
         errors.append("%s is not one of the allowed values" % where)
     if isinstance(value, dict):
         props = schema.get("properties", {})
@@ -332,7 +345,10 @@ def read_api_key(folder):
     A folder or file looser than owner-only raises secretfile.SecretError: that is refused, not switched around.
     """
     folder = Path(folder)
-    if not folder.exists() or not (folder / KEY_FILE).exists():
+    if not folder.exists():
+        return None
+    secretfile.check_private_dir(folder)
+    if not (folder / KEY_FILE).exists():
         return None
     return secretfile.read_private_env(folder, KEY_FILE).get(KEY_VAR) or None
 
@@ -443,18 +459,27 @@ def call_claude_cli(req, command, env):
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
             raise JudgeFailure("claude -p timed out after %d seconds" % CLI_TIMEOUT)
+        except BaseException:
+            _kill_tree(proc)  # interrupted or terminated: the child's separate session must not outlive the judge
+            raise
     record = {"backend": "subscription", "model": model, "served_by": model, "tokens": {}, "cost_usd": 0.0}
     try:
         result = json.loads(out.decode("utf-8", "replace"))
     except ValueError:
         raise JudgeFailure("claude -p exited %s without a JSON result" % proc.returncode, record)
-    usage = result.get("usage") if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        raise JudgeFailure("claude -p exited %s with a JSON %s, not an object" % (proc.returncode,
+                                                                                  type(result).__name__), record)
+    usage = result.get("usage")
     if isinstance(usage, dict):
         record["tokens"] = {k: int(usage.get(k) or 0) for k in
                             ("input_tokens", "output_tokens", "cache_creation_input_tokens",
                              "cache_read_input_tokens")}
     if proc.returncode != 0 or result.get("is_error") or "structured_output" not in result:
-        raise JudgeFailure("claude -p failed: %s" % str(result.get("result") or proc.returncode)[:200], record)
+        # Only fixed fields: the free-form `result` text can quote the request.
+        raise JudgeFailure("claude -p failed (exit %s, subtype %s, API status %s)"
+                           % (proc.returncode, str(result.get("subtype"))[:40],
+                              str(result.get("api_error_status"))[:10]), record)
     try:
         return parse_answer(json.dumps(result["structured_output"]), req["schema"]), record
     except JudgeFailure as exc:
@@ -504,25 +529,59 @@ def _write_json(path, data):
 
 
 class Ledger:
+    """The spend ledger: totals and the switch in mechanics-spend.json, one line per call in mechanics-calls.jsonl.
+
+    A call costs one appended line and one small state write, however long the history grows.
+    """
+
     def __init__(self, home):
         self.path = Path(home) / ".conclave" / "mechanics-spend.json"
+        self.calls = self.path.with_name("mechanics-calls.jsonl")
         self.lock = self.path.with_name(self.path.name + ".lock")
 
     def load(self):
         if not self.path.exists():
-            return {"schema_version": 1, "total_usd": 0.0, "switch": None, "calls": []}
+            return {"schema_version": 2, "total_usd": 0.0, "baseline_usd": 0.0, "calls": 0, "switch": None}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            calls = data["calls"]
-            data["total_usd"] = round(sum(float(c.get("cost_usd", 0)) for c in calls), 6)
+            if isinstance(data.get("calls"), list):  # schema 1 kept every call inline: move them to the log
+                old = data["calls"]
+                for entry in old:
+                    self._append(entry)
+                data = {"schema_version": 2, "total_usd": round(sum(float(c.get("cost_usd", 0)) for c in old), 6),
+                        "baseline_usd": 0.0, "calls": len(old), "switch": data.get("switch")}
+                self.save(data)
+            data["total_usd"] = float(data["total_usd"])
+            data["baseline_usd"] = float(data.get("baseline_usd", 0.0))
+            data["calls"] = int(data.get("calls", 0))
             data.setdefault("switch", None)
+            if data["switch"] is not None and not isinstance(data["switch"], dict):
+                raise TypeError("switch")
             return data
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise JudgeFailure("the spend ledger %s is unreadable; fix or move it" % self.path)
 
+    def _append(self, entry):
+        self.calls.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.calls, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def record(self, data, entry):
+        """Count one call in `data` and log it. The caller saves `data` first, so a crash can only overcount."""
+        data["total_usd"] = round(data["total_usd"] + float(entry.get("cost_usd", 0)), 6)
+        data["calls"] += 1
+        self.save(data)
+        self._append(entry)
+
     def save(self, data):
-        data["total_usd"] = round(sum(float(c.get("cost_usd", 0)) for c in data["calls"]), 6)
         _write_json(self.path, data)
+
+    def entries(self):
+        if not self.calls.exists():
+            return []
+        return [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def _now():
@@ -563,58 +622,58 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
     """Answer one request. Return (exit code, stdout text, stderr lines)."""
     home = Path(home) if home is not None else Path.home()
     environ = dict(os.environ if environ is None else environ)
-    folder = secretfile.secrets_dir(home)
     try:
         req = parse_request(use, request_text)
     except BadRequest as exc:
         return EXIT_BAD_REQUEST, "", ["judge: bad request: %s" % exc]
     key = cache_key(req)
+    repository = repository_name(req, cwd)
+    try:
+        # One caller per question at a time: a second asker of the same question waits, then reads the cache,
+        # so the question is never paid for twice.
+        with locked(Path(home) / ".conclave" / "mechanics-locks" / ("%s.lock" % key[:2])):  # 256 stripes
+            return _answer(req, key, repository, home, environ, client_factory, claude_command)
+    except JudgeFailure as exc:
+        return EXIT_FAILED, "", ["judge: %s" % exc]
+
+
+def _answer(req, key, repository, home, environ, client_factory, claude_command):
+    folder = secretfile.secrets_dir(home)
     ledger = Ledger(home)
+    entry = {"use": req["use"], "repository": repository, "cache_key": key}
     cached = read_cache(home, key, req["schema"])
     if cached is not None:
-        try:
-            with locked(ledger.lock):
-                data = ledger.load()
-                data["calls"].append({"backend": "cache", "model": req["model"], "tokens": {}, "cost_usd": 0.0,
-                                      "at": _now(), "use": req["use"], "repository": repository_name(req, cwd),
-                                      "ok": True, "cache_key": key})
-                ledger.save(data)
-        except JudgeFailure as exc:
-            return EXIT_FAILED, "", ["judge: %s" % exc]
-        return EXIT_OK, json.dumps(cached, sort_keys=True) + "\n", []
+        with locked(ledger.lock):
+            data = ledger.load()
+            ledger.record(data, dict(entry, backend="cache", model=req["model"], tokens={}, cost_usd=0.0,
+                                     at=_now(), ok=True))
+        return EXIT_OK, json.dumps(cached, sort_keys=True) + chr(10), []
 
-    api_key, key_refusal = None, None
     try:
         api_key = read_api_key(folder)
     except secretfile.SecretError as exc:
-        key_refusal = exc  # a looser folder or file is refused, never worked around by switching
+        # A looser folder or key file is refused on every route, never worked around by switching.
+        return EXIT_FAILED, "", ["judge: refused: %s" % exc]
     notes = []
-    try:
-        with locked(ledger.lock):
-            data = ledger.load()
-            if (data["switch"] or {}).get("kind") == "no-key" and api_key:
-                data["switch"] = None  # the key is back: the API answers again
-            if data["switch"] is None and data["total_usd"] >= SPEND_SWITCH_USD:
-                data["switch"] = {"at": _now(), "reported": False, "kind": "spend",
-                                  "reason": "recorded spend $%.2f reached $%.0f" % (data["total_usd"],
-                                                                                   SPEND_SWITCH_USD)}
-            elif data["switch"] is None and api_key is None and key_refusal is None:
-                data["switch"] = {"at": _now(), "reported": False, "kind": "no-key",
-                                  "reason": "%s is missing or holds no %s" % (KEY_FILE, KEY_VAR)}
-            ledger.save(data)
-            switched = data["switch"] is not None
-    except JudgeFailure as exc:
-        return EXIT_FAILED, "", ["judge: %s" % exc]
+    with locked(ledger.lock):
+        data = ledger.load()
+        if (data["switch"] or {}).get("kind") == "no-key" and api_key:
+            data["switch"] = None  # the key is back: the API answers again
+        spent = data["total_usd"] - data["baseline_usd"]
+        if data["switch"] is None and spent >= SPEND_SWITCH_USD:
+            data["switch"] = {"at": _now(), "reported": False, "kind": "spend",
+                              "reason": "recorded spend $%.2f reached $%.0f" % (spent, SPEND_SWITCH_USD)}
+        elif data["switch"] is None and api_key is None:
+            data["switch"] = {"at": _now(), "reported": False, "kind": "no-key",
+                              "reason": "%s is missing or holds no %s" % (KEY_FILE, KEY_VAR)}
+        ledger.save(data)
+        switched = data["switch"] is not None
 
     answer, record, failure = None, None, None
     if not switched:
         try:
-            if key_refusal is not None:
-                raise key_refusal
             client = (client_factory or default_client)(api_key)
             answer, record = call_api(req, client)
-        except secretfile.SecretError as exc:
-            failure = "refused: %s" % exc
         except CreditExhausted as exc:
             switched = True
             notes.append(str(exc))
@@ -630,21 +689,18 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
             record = exc.args[1] if len(exc.args) > 1 else None
 
     report_switch = None
-    try:
-        with locked(ledger.lock):
-            data = ledger.load()
-            if switched and data["switch"] is None:
-                data["switch"] = {"at": _now(), "reported": False, "kind": "credit",
-                                  "reason": notes[0] if notes else "switched"}
-            if record is not None:
-                data["calls"].append(dict(record, at=_now(), use=req["use"], repository=repository_name(req, cwd),
-                                          ok=answer is not None, cache_key=key))
-            if answer is not None and data["switch"] is not None and not data["switch"].get("reported"):
-                data["switch"]["reported"] = True
-                report_switch = data["switch"]["reason"]
+    with locked(ledger.lock):
+        data = ledger.load()
+        if switched and data["switch"] is None:
+            data["switch"] = {"at": _now(), "reported": False, "kind": "credit",
+                              "reason": notes[0] if notes else "switched"}
+        if answer is not None and data["switch"] is not None and not data["switch"].get("reported"):
+            data["switch"]["reported"] = True
+            report_switch = data["switch"]["reason"]
+        if record is not None:
+            ledger.record(data, dict(record, **entry, at=_now(), ok=answer is not None))
+        else:
             ledger.save(data)
-    except JudgeFailure as exc:
-        return EXIT_FAILED, "", ["judge: %s" % exc]
 
     if answer is None:
         lines = ["judge: %s" % failure]
@@ -653,25 +709,44 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
         return EXIT_FAILED, "", lines
     _write_json(cache_path(home, key), {"answer": answer, "at": _now(), "use": req["use"], "model": req["model"]})
     if report_switch:
-        return EXIT_SWITCHED, json.dumps(answer, sort_keys=True) + "\n", [
+        return EXIT_SWITCHED, json.dumps(answer, sort_keys=True) + chr(10), [
             "judge: switched to the subscription fallback (claude -p): %s" % report_switch]
-    return EXIT_OK, json.dumps(answer, sort_keys=True) + "\n", []
+    return EXIT_OK, json.dumps(answer, sort_keys=True) + chr(10), []
 
 
 def status(home=None):
     data = Ledger(Path(home) if home is not None else Path.home()).load()
-    return {"total_usd": data["total_usd"], "switch_at_usd": SPEND_SWITCH_USD, "calls": len(data["calls"]),
-            "switch": data["switch"]}
+    return {"total_usd": data["total_usd"], "since_reset_usd": round(data["total_usd"] - data["baseline_usd"], 6),
+            "switch_at_usd": SPEND_SWITCH_USD, "calls": data["calls"], "switch": data["switch"]}
+
+
+def reset_switch(home=None):
+    """Return to the API after a top-up: clear the switch and count spend from now."""
+    ledger = Ledger(Path(home) if home is not None else Path.home())
+    with locked(ledger.lock):
+        data = ledger.load()
+        data["switch"] = None
+        data["baseline_usd"] = data["total_usd"]
+        ledger.save(data)
+    return status(home)
+
+
+def _terminated(signum, _frame):
+    raise SystemExit(128 + signum)  # unwinds through call_claude_cli, which kills its child's group
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("use", nargs="?", help="the calling use, e.g. spiral-detector")
     parser.add_argument("--status", action="store_true", help="print the recorded spend and the switch state")
+    parser.add_argument("--reset-switch", action="store_true",
+                        help="after topping up: clear the switch and count spend toward $180 from now")
     args = parser.parse_args(argv)
-    if args.status:
+    if not IS_WINDOWS:
+        signal.signal(signal.SIGTERM, _terminated)
+    if args.status or args.reset_switch:
         try:
-            print(json.dumps(status(), indent=2))
+            print(json.dumps(reset_switch() if args.reset_switch else status(), indent=2))
         except JudgeFailure as exc:
             print("judge: %s" % exc, file=sys.stderr)
             return EXIT_FAILED

@@ -32,21 +32,29 @@ FAKE_OP = textwrap.dedent("""
     args = sys.argv[1:]
     with open(log_path, "a", encoding="utf-8") as log:
         log.write(json.dumps({"argv": args, "token": os.environ.get("OP_SERVICE_ACCOUNT_TOKEN")}) + "\\n")
+    if os.environ.get("FAKE_OP_BROKEN"):
+        sys.stderr.write("[ERROR] network is unreachable" + chr(10))
+        sys.exit(1)
     if args[:1] == ["inject"]:
         text = sys.stdin.read()
         refs = re.findall(r"\\{\\{ (op://[^}]+?) \\}\\}", text)
         missing = [r for r in refs if r not in state]
         if missing:
-            sys.stderr.write("[ERROR] could not resolve item\\n")
+            sys.stderr.write("[ERROR] could not resolve item UUID: could not find item x in vault v" + chr(10))
             sys.exit(1)
         sys.stdout.write(re.sub(r"\\{\\{ (op://[^}]+?) \\}\\}", lambda m: state[m.group(1)], text))
     elif args[:2] == ["item", "get"]:
         vault = args[args.index("--vault") + 1]
-        sys.exit(0 if any(r.startswith("op://%s/%s/" % (vault, args[2])) for r in state) else 1)
+        if not any(r.startswith("op://%s/%s/" % (vault, args[2])) for r in state):
+            sys.stderr.write('"x" isn' + "'" + 't an item in the "Conclave" vault.' + chr(10))
+            sys.exit(1)
     elif args[:2] == ["item", "create"]:
         vault = args[args.index("--vault") + 1]
         item = json.loads(sys.stdin.read())
         value = [f["value"] for f in item["fields"] if f["id"] == "credential"][0]
+        if os.environ.get("FAKE_OP_CREATE_FAIL"):
+            sys.stderr.write("[ERROR] invalid item: " + json.dumps(item) + chr(10))
+            sys.exit(1)
         state["op://%s/%s/credential" % (vault, item["title"])] = value
         json.dump(state, open(state_path, "w", encoding="utf-8"))
         print(json.dumps({"id": "fakeid", "title": item["title"]}))
@@ -177,6 +185,47 @@ class SyncTest(unittest.TestCase):
         self.assertIn("different value", output)
         self.assertEqual(self.vault()[ref], VALUE)
         self.assert_no_value_leaked(output, OTHER)
+
+    def test_a_transient_op_error_is_never_taken_as_absence(self):
+        self.sync()
+        secretfile.write_private_file(self.folder / "notify.env", "NOTIFY_URL=%s" % OTHER + chr(10))
+        os.environ["FAKE_OP_BROKEN"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_OP_BROKEN", None)
+        code, output = self.sync("--backup")
+        self.assertEqual(code, 1)
+        self.assertNotIn("backed up", output)
+        self.assertEqual(self.vault(), {REF: VALUE})
+        code, output = self.sync("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("op inject failed", output)
+        self.assert_no_value_leaked(output, VALUE, OTHER)
+
+    def test_a_failed_create_prints_no_op_message(self):
+        secretfile.write_private_file(self.folder / "notify.env", "NOTIFY_URL=%s" % OTHER + chr(10))
+        os.environ["FAKE_OP_CREATE_FAIL"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_OP_CREATE_FAIL", None)
+        code, output = self.sync("--backup")
+        self.assertEqual(code, 1)
+        self.assertIn("op item create failed", output)
+        self.assert_no_value_leaked(output, OTHER)
+
+    def test_a_template_file_holding_a_second_secret_fails_check_and_rebuild(self):
+        self.sync()
+        secretfile.write_private_file(self.folder / "mech.env",
+                                      "MECH_KEY=%s" % VALUE + chr(10) + "EXTRA=%s" % OTHER + chr(10))
+        for flags in (("--check",), ()):
+            code, output = self.sync(*flags)
+            self.assertEqual(code, 1, flags)
+            self.assertIn("one file holds one secret", output)
+            self.assert_no_value_leaked(output, VALUE, OTHER)
+
+    def test_the_bootstrap_may_not_be_anthropic_api_key(self):
+        data = json.loads(self.template.read_text(encoding="utf-8"))
+        data["bootstrap"]["variable"] = "ANTHROPIC_API_KEY"
+        self.template.write_text(json.dumps(data), encoding="utf-8")
+        code, output = self.sync()
+        self.assertEqual(code, 2)
+        self.assertIn("bootstrap", output)
 
     def test_a_looser_folder_is_refused(self):
         if os.name == "nt":

@@ -1204,12 +1204,12 @@ def _judge_path() -> str:
 
 def _watch_design(data: dict, session: str, state: dict) -> None:
     """Send a new Antigravity design to the repository's pinned reviewer (design_watch.py). Never blocks."""
-    before = len(state.get("design_seen") or [])
+    before = list(state.get("design_seen") or [])
     try:
         design_watch.observe(data, state, _resolve_cwd(data), _hook_base(), _judge_path())
     except Exception as exc:  # a failed design check means no dispatch, never a failed hook
         sys.stderr.write("design watch skipped: %s" % type(exc).__name__ + chr(10))
-    if len(state.get("design_seen") or []) != before:
+    if list(state.get("design_seen") or []) != before:
         save_state(session, state)
 
 

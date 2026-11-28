@@ -131,6 +131,24 @@ def repo_root(cwd: str) -> Path | None:
     return Path(top) if out.returncode == 0 and top else None
 
 
+def trusted_roots() -> list[Path]:
+    """Folders whose checkouts the hook may run dispatchers in: `roots` in ~/.conclave/design-watch.json.
+
+    A reviewer pin says who reviews, not that a checkout's scripts are safe to run unasked, so a clone outside
+    these folders is left alone. No file means no folder is trusted.
+    """
+    try:
+        data = json.loads((Path.home() / ".conclave" / "design-watch.json").read_text(encoding="utf-8"))
+        return [Path(os.path.expanduser(str(root))).resolve() for root in data.get("roots") or []]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []  # no file or an unreadable one: nothing is trusted
+
+
+def is_trusted(repo: Path, roots: list[Path]) -> bool:
+    resolved = repo.resolve()
+    return any(resolved == root or root in resolved.parents for root in roots)
+
+
 def route_of(repo: Path) -> str | None:
     """The repository's own plan-pass route, or None: no reviewer pin, or no dispatcher, means nothing is sent."""
     if not (repo / ".conclave" / "reviewers.toml").is_file():
@@ -142,21 +160,26 @@ def route_of(repo: Path) -> str | None:
     return None
 
 
-def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=None) -> list[dict]:
+def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=None, roots=None) -> list[dict]:
     """Remember each design hash the session shows; start a worker for each new one in a pinned repository.
 
     Returns the jobs started. Never raises into the hook: a failure here only means no dispatch.
     """
     seen = state.setdefault("design_seen", [])
-    fresh = [(source, text, sha256(text)) for source, text in plan_sources(data)]
-    fresh = [item for item in fresh if item[2] not in seen]
+    fresh = []
+    for source, text in plan_sources(data):
+        digest = sha256(text)
+        if digest not in seen and digest not in {d for _, _, d in fresh}:  # the same plan twice in one event
+            fresh.append((source, text, digest))
     if not fresh:
         return []
     for _, _, digest in fresh:
         seen.append(digest)
     del seen[:-SEEN_LIMIT]
     repo = repo_root(cwd)
-    route = route_of(repo) if repo else None
+    if repo is None or not is_trusted(repo, trusted_roots() if roots is None else roots):
+        return []
+    route = route_of(repo)
     if route is None:
         return []
     jobs = []
@@ -249,11 +272,19 @@ def judge_request(repo: Path, plan: str, cands: list[tuple[str, int, str]]) -> d
 def _kill_tree(proc) -> None:
     if IS_WINDOWS:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=_NO_WINDOW)
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass  # the group already ended
+        proc.communicate()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)  # the judge's handler then ends its own fallback child's group
+        proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass  # it ignored SIGTERM: the group is killed below
+    except ProcessLookupError:
+        return  # the group already ended
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # the group already ended
     proc.communicate()
 
 
@@ -284,6 +315,8 @@ def ask_judge(job: dict, cands, run=run_bounded) -> tuple[dict | None, str]:
     if not answer.get("is_design"):
         return None, "not a design: %s" % answer.get("reason", "")
     listed = {(rel, number) for rel, number, _ in cands}
+    if answer.get("todo") is None and answer.get("section") is None:
+        return None, "unsectioned design: %s" % answer.get("reason", "")
     if (answer.get("todo"), answer.get("section")) not in listed:
         return None, "the judge named no listed section (%r section %r)" % (answer.get("todo"), answer.get("section"))
     return {"todo": answer["todo"], "section": answer["section"], "reason": answer.get("reason", "")}, "design"
@@ -304,10 +337,25 @@ def receipts_dir(repo: Path) -> str:
         return "docs/reviews"  # no plan.json, or one without a layout: the kit's default
 
 
-def prompt_body(job: dict, design: dict) -> str:
+MAX_DESIGN_CHARS = 60000
+
+
+def design_file(job: dict) -> Path:
+    """Write the design to an owner-only file the reviewer reads, so its text never travels in argv."""
+    path = Path(job["base"]) / "designs" / ("%s.md" % job["sha256"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = str(path) + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(job["plan"][:MAX_DESIGN_CHARS])
+    os.replace(tmp, path)
+    return path
+
+
+def prompt_body(job: dict, path: Path) -> str:
     return ("Plan review of the design Antigravity wrote for this section, caught by the Conclave design hook "
-            "(the judge detected it; you review it). Design sha256: %s\n\nThe design as the writer submitted it:\n\n%s\n"
-            % (job["sha256"], job["plan"]))
+            "(the judge detected it; you review it). Read the design, exactly as the writer submitted it, from "
+            "%s (outside the repository). Design sha256: %s\n" % (path.as_posix(), job["sha256"]))
 
 
 def findings_from_transcript(text: str) -> str:
@@ -324,16 +372,20 @@ def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
     record = {"at": _now(), "conversation": job["conversation"], "repo": str(repo), "route": job["route"],
               "todo": design["todo"], "section": design["section"], "design_sha256": job["sha256"],
               "source": job["source"]}
+    path = design_file(job)
     if job["route"] == "codex-dispatch":
-        prompt = "[review-kind: plan] %s section %d %s" % (design["todo"], design["section"], prompt_body(job, design))
+        prompt = "[review-kind: plan] %s section %d %s" % (design["todo"], design["section"], prompt_body(job, path))
         rc, out, err = run(["bash", "scripts/codex-dispatch.sh", prompt], str(repo), env, "", DISPATCH_TIMEOUT)
         match = re.search(r"\[codex-dispatch\] transcript: (\S+)", err)
         transcript = match.group(1) if match else ""
-        try:
-            findings = findings_from_transcript(Path(repo, transcript).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            findings = ""
-        record.update(rc=rc, transcript=transcript, findings=findings or (err.strip()[-FINDINGS_CHARS:]))
+        findings = ""
+        if rc == 0 and transcript:  # this run's own transcript, never an older review
+            try:
+                findings = findings_from_transcript(Path(repo, transcript).read_text(encoding="utf-8",
+                                                                                    errors="replace"))
+            except OSError:
+                findings = ""
+        record.update(rc=rc, transcript=transcript, findings=findings or _tail(err))
         return record
     ref = conclave_ref(design["todo"], design["section"])
     head = run(["git", "rev-parse", "HEAD"], str(repo), env, "", GIT_TIMEOUT)[1].strip()
@@ -348,30 +400,52 @@ def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
     with tempfile.TemporaryDirectory(prefix="design-plan-") as scratch:
         prompt_file = Path(scratch) / "plan-prompt.md"
         rc, _, err = run([sys.executable, "scripts/review-prompt.py", "--kind", "plan", "--candidate", head, "--ref",
-                          ref, "--out", str(prompt_file)], str(repo), env, "", 120)
-        if rc != 0:
-            record.update(rc=rc, findings="review-prompt.py refused: %s" % err.strip()[-500:])
+                          ref, "--governing", path.as_posix(), "--out", str(prompt_file)], str(repo), env, "", 120)
+        if rc != 0 or not prompt_file.is_file():
+            record.update(rc=rc or 2, findings="review-prompt.py could not build the plan prompt: %s" % _tail(err))
             return record
         with open(prompt_file, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write("\n\n## The Antigravity design under review\n\n" + prompt_body(job, design))
+            handle.write("\n\n## The Antigravity design under review\n\n" + prompt_body(job, path))
+        record_path = Path(repo, findings_file)
+        before = record_path.stat().st_size if record_path.exists() else 0
         rc, out, err = run([sys.executable, "scripts/review-dispatch.py", "--kind", "plan", "--candidate", head,
                             "--writer", "agy", "--prompt", str(prompt_file), "--record", findings_file],
                            str(repo), env, "", DISPATCH_TIMEOUT)
+    findings = ""
     try:
-        text = Path(repo, findings_file).read_text(encoding="utf-8", errors="replace")
-        findings = text[text.rfind("\n## "):].strip()[-FINDINGS_CHARS:]
+        if rc == 0 and record_path.stat().st_size > before:  # only what this pass appended
+            with open(record_path, encoding="utf-8", errors="replace") as handle:
+                handle.seek(before)
+                findings = handle.read().strip()[-FINDINGS_CHARS:]
     except OSError:
         findings = ""
-    record.update(rc=rc, transcript=findings_file, findings=findings or (out + err).strip()[-FINDINGS_CHARS:])
+    record.update(rc=rc, transcript=findings_file, findings=findings or _tail(out + err))
     return record
 
 
+def _tail(text: str) -> str:
+    return (text or "").strip()[-FINDINGS_CHARS:]
+
+
+def _source(job: dict) -> str:
+    return "exit_plan_mode plan" if job["source"] == PLAN_TOOL else job["source"]
+
+
 def deliver(job: dict, record: dict) -> None:
-    message = ("Conclave design hook: your design (%s, sha256 %s) went to this repository's pinned reviewer as a "
-               "plan pass for %s section %d (exit %s, transcript %s). Act on these findings before building:\n\n%s"
-               % ("exit_plan_mode plan" if job["source"] == PLAN_TOOL else job["source"], job["sha256"][:12],
-                  record["todo"], record["section"], record["rc"], record.get("transcript") or "none",
-                  record.get("findings") or "(no findings text was returned)"))
+    if record["rc"] == 0:
+        message = ("Conclave design hook: your design (%s, sha256 %s) went to this repository's pinned reviewer as "
+                   "a plan pass for %s section %d (transcript %s). Act on these findings before building:\n\n%s"
+                   % (_source(job), job["sha256"][:12], record["todo"], record["section"],
+                      record.get("transcript") or "none", record.get("findings") or "(no findings text)"))
+    else:
+        message = ("Conclave design hook: your design (%s, sha256 %s) is a design for %s section %d, but its plan "
+                   "pass did not complete (exit %s). Dispatch the plan pass yourself before building. The "
+                   "dispatcher said:\n\n%s" % (_source(job), job["sha256"][:12], record["todo"], record["section"],
+                                                 record["rc"], record.get("findings") or "(nothing)"))
+    notify(job, message)
+
+
+def notify(job: dict, message: str) -> None:
     _append_line(inbox_path(Path(job["base"]), job["conversation"]), {"at": _now(), "message": message})
 
 
@@ -384,6 +458,10 @@ def run_job(job: dict, run=run_bounded, ledger: Path | None = None) -> dict | No
     design, why = ask_judge(job, cands, run)
     print("%s design %s: %s" % (_now(), job["sha256"][:12], why), flush=True)
     if design is None:
+        if why.startswith("unsectioned design"):
+            notify(job, "Conclave design hook: your design (%s, sha256 %s) names no roadmap section in this "
+                        "repository, so no plan pass ran. File it as a section, or name the section in the plan, "
+                        "and submit the plan again." % (_source(job), job["sha256"][:12]))
         return None
     record = dispatch(job, design, run)
     _append_line(ledger or ledger_path(), {k: v for k, v in record.items() if k != "findings"})
@@ -421,7 +499,7 @@ def replay(transcript: Path, repo: Path, judge: str, since: str = "", until: str
                 target = str(args.get("TargetFile") or "")
                 if call.get("name") == "write_to_file" and target.endswith("/" + PLAN_FILE):
                     Path(base, PLAN_FILE).write_text(str(args.get("CodeContent") or ""), encoding="utf-8")
-                for job in observe(data, state, str(repo), Path(base), judge, launch=jobs.append):
+                for job in observe(data, state, str(repo), Path(base), judge, launch=jobs.append, roots=[repo]):
                     judged += 1
                     design, why = ask_judge(job, candidates(repo, job["plan"]), run)
                     first = job["plan"].strip().splitlines()[0][:90]
