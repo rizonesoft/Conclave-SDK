@@ -17,12 +17,14 @@ account: its token is read from the bootstrap file in the folder (op-service-acc
 `op` child's environment only. No value is ever put in argv, printed or logged; reports name files and references.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -80,10 +82,26 @@ def load_template(path):
 
 
 def write_template(path, data):
-    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    tmp = Path(path).with_name(Path(path).name + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def backup_lock(template_path):
+    """One --backup at a time per template, so no run overwrites another's new entries."""
+    lock = Path(str(template_path) + ".lock")
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise SyncError("another --backup holds %s; wait for it, or remove the file if no backup is running" % lock)
+    os.close(fd)
+    try:
+        yield
+    finally:
+        lock.unlink()
 
 
 # ---- op ----------------------------------------------------------------------------------------------------
@@ -113,7 +131,8 @@ class Op:
                 return None
             # Network, permission or service errors are never taken as proof of absence.
             raise SyncError("op inject failed for %s (exit %s)" % (reference, out.returncode))
-        if out.stdout.rstrip("\r\n").count("\n"):
+        text = out.stdout[:-1] if out.stdout.endswith("\n") else out.stdout  # only the template's own newline
+        if "\n" in text or "\r" in text:
             # A one-line NAME=value file cannot hold it: refuse before anything is written or compared.
             raise SyncError("the vault value at %s spans lines and cannot be stored in a one-line file" % reference)
         value = secretfile.parse_env(out.stdout).get(variable)
@@ -138,7 +157,9 @@ class Op:
 
 def default_op():
     """The Conclave wrapper `conclave-op` when it is on PATH, else `op`."""
-    found = shutil.which("conclave-op") or shutil.which("op")
+    wrapper = Path.home() / ".local" / "bin" / "conclave-op"
+    found = shutil.which("conclave-op") or (str(wrapper) if os.name != "nt" and wrapper.is_file() else None) \
+        or shutil.which("op")
     if not found:
         raise SyncError("op (1Password CLI) is not on PATH")
     return [found]
@@ -165,8 +186,8 @@ def render(entry, value):
 
 
 def unreferenced(folder, template):
-    known = {e["file"] for e in template["entries"]} | {template["bootstrap"]["file"]}
-    return sorted(p.name for p in Path(folder).iterdir() if p.is_file() and p.name not in known
+    known = {e["file"].lower() for e in template["entries"]} | {template["bootstrap"]["file"].lower()}
+    return sorted(p.name for p in Path(folder).iterdir() if p.is_file() and p.name.lower() not in known
                   and FILE_NAME.match(p.name) and not p.name.endswith(".env.tpl"))
 
 
@@ -318,7 +339,9 @@ def main(argv=None, op_command=None):
         if args.check:
             return check(folder, template, op, say)
         if args.backup:
-            return backup(folder, template, op, say, args.template)
+            with backup_lock(args.template):
+                template = load_template(args.template)  # reread under the lock
+                return backup(folder, template, op, say, args.template)
         return rebuild(folder, template, op, say)
     except (SyncError, secretfile.SecretError) as exc:
         print("refused: %s" % exc, file=sys.stderr)

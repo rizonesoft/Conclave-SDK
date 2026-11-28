@@ -442,8 +442,10 @@ class JudgeTest(unittest.TestCase):
     def test_a_key_file_holding_a_second_secret_is_refused(self):
         secretfile.write_private_file(self.folder / judge.KEY_FILE,
                                       "%s=%s" % (judge.KEY_VAR, KEY) + chr(10) + "OTHER=x" + chr(10))
-        with self.assertRaises(secretfile.SecretError):
-            secretfile.read_private_value(self.folder, judge.KEY_FILE, judge.KEY_VAR)
+        code, out, err = self.call(outcomes=[])
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("one file holds one secret", err[0])
+        self.assertEqual((self.keys_seen, self.cli_runs()), ([], []))
 
     def test_two_callers_of_the_same_question_pay_once(self):
         import threading

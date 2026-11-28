@@ -284,6 +284,34 @@ class DesignWatchTest(unittest.TestCase):
         self.assertFalse([c for c in calls if "scripts/review-dispatch.py" in c["argv"]])
         self.assertIn("already has its plan review", watch.drain_inbox(self.base, "conv-1")[0])
 
+    def test_a_plan_review_that_returned_none_is_retried(self):
+        (self.repo / "scripts" / "codex-dispatch.sh").unlink()
+        for name in ("review-dispatch.py", "review-prompt.py"):
+            (self.repo / "scripts" / name).write_text("", encoding="utf-8")
+        todo = "todo/06-global/TODO-03-sync.md"
+        (self.repo / "todo" / "06-global").mkdir()
+        (self.repo / todo).write_text("## 1. Mechanics judge\n", encoding="utf-8")
+        none = self.repo / "docs" / "reviews" / "06-global" / "D06-T03-s1.md"
+        none.parent.mkdir(parents=True)
+        none.write_text("## Plan review: none\n\n- Skipped: timed out\n", encoding="utf-8")
+        self.answer(todo=todo, section=1)
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        run, calls = self.fake_run()
+        self.run_jobs(run)
+        self.assertTrue([c for c in calls if "scripts/review-dispatch.py" in c["argv"]])
+
+    def test_a_failed_launch_of_an_artifact_design_is_retried(self):
+        (self.brain / "implementation_plan.md").write_text(DESIGN, encoding="utf-8")
+
+        def broken(path):
+            raise OSError("no process")
+        data = {"hookEventName": "PreInvocation", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain)}
+        state = {}
+        with self.assertRaises(OSError):
+            watch.observe(data, state, str(self.repo), self.base, self.judge, broken, roots=[Path(self.tmp.name)])
+        self.assertEqual(len(watch.observe(data, state, str(self.repo), self.base, self.judge,
+                                           self.launched.append, roots=[Path(self.tmp.name)])), 1)
+
     def test_a_failed_launch_gives_the_claim_back(self):
         def broken(path):
             raise OSError("no process")

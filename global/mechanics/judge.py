@@ -366,7 +366,12 @@ def read_api_key(folder):
     secretfile.check_private_dir(folder)
     if not (folder / KEY_FILE).exists():
         return None
-    return secretfile.read_private_env(folder, KEY_FILE).get(KEY_VAR) or None
+    pairs = secretfile.read_private_env(folder, KEY_FILE)
+    others = sorted(set(pairs) - {KEY_VAR})
+    if others:
+        raise secretfile.SecretError("%s holds %s besides %s; one file holds one secret"
+                                     % (folder / KEY_FILE, ", ".join(others), KEY_VAR))
+    return pairs.get(KEY_VAR) or None
 
 
 def default_client(api_key):
@@ -673,6 +678,7 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
     notes = []
     with locked(ledger.lock):
         data = ledger.load()
+        before = json.dumps(data["switch"], sort_keys=True)
         if (data["switch"] or {}).get("kind") == "no-key" and api_key:
             data["switch"] = None  # the key is back: the API answers again
         spent = data["total_usd"] - data["baseline_usd"]
@@ -682,7 +688,8 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
         elif data["switch"] is None and api_key is None:
             data["switch"] = {"at": _now(), "reported": False, "kind": "no-key",
                               "reason": "%s is missing or holds no %s" % (KEY_FILE, KEY_VAR)}
-        ledger.save(data)
+        if json.dumps(data["switch"], sort_keys=True) != before:
+            ledger.save(data)  # only a changed switch is written before the call
         switched = data["switch"] is not None
 
     answer, record, failure = None, None, None

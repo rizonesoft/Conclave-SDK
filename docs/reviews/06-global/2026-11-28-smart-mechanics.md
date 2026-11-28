@@ -223,3 +223,72 @@ OVERALL: needs-attention
 - consistency 2 (malformed `required` and limits): fixed; both are bad requests.
 - quality 1 (Conclave revision untested): fixed with the test above.
 - optimization 1 (metadata-only change rereads every time): fixed; the hook saves when `plan_stat` changes too.
+
+## Round 4: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: claude
+- Run: 2026-11-28T19:12:29Z
+- Candidate: 9a6979f0ed01a4958c3444126963da2c3ed567e1
+- Effort: medium
+- Lenses: adversarial, integration, source-defect, consistency, quality, optimization
+- Lines: 47
+- Digest: ce4d376b529f21c3
+
+## Adversarial
+
+**Verdict: needs-attention**
+
+1. **P1. Backup can copy the bootstrap token into a new vault item.** `global/secrets/secrets-sync.py:168` excludes known filenames using case-sensitive equality, although template validation compares them without case. **Path:** On Windows, the bootstrap file has different capitalization on disk. Windows opens it successfully to authenticate `op`, but `--backup` then classifies that same file as an unreferenced secret. **Evidence:** Ran a read-only `python -B` probe of `unreferenced()` with the directory entry `OP-SERVICE-ACCOUNT-TOKEN.env` and the template name `op-service-account-token.env`. It returned the bootstrap filename. Lines 247, 283 and 292 then read its value, create a vault item and add an entry that line 69 rejects on the next invocation.
+2. **P2. Concurrent backups can lose template entries or leave a partial template.** `global/secrets/secrets-sync.py:84` gives every writer the same `.tmp` path. **Path:** Two `--backup` processes overlap, each after loading its own snapshot of the template. **Evidence:** Traced lines 83–86 and 291–295. Both processes can update the vault before either saves the template. One can overwrite the other's entries. On POSIX, if both open the temporary file before the first rename, the second can still write to the inode now installed as the live template. Its subsequent `os.replace` then fails.
+
+## Integration
+
+**Verdict: needs-attention**
+
+1. **P1. A failed plan review is reported as completed.** `plugins/agy/powertools/hooks/design_watch.py:462` treats any `## Plan review` heading as proof that the section received a review. **Path:** A reviewer times out or returns no review, the dispatcher records `## Plan review: none`, and the writer submits a revised design. **Evidence:** Traced `scripts/review-dispatch.py:30–36` and `:679`, which explicitly support retrying a no-review pass. The hook matches that heading, sets `rc=0` and `skipped=True`, and tells the writer at `design_watch.py:466` to proceed to the post-build round. The required pre-build review never happened.
+2. **P2. An artifact-only design does not retry after worker launch fails.** `plugins/agy/powertools/hooks/design_watch.py:165` records the artifact's size and modification time before launching the worker. **Path:** Antigravity writes `implementation_plan.md`, worker creation fails transiently, and the next `PreInvocation` observes the same file. **Evidence:** Traced lines 157–159, 165 and 253–259. Launch failure removes the claim and seen hash but retains `plan_stat`. `powertools_hook.py:1210–1216` persists the changed state, so the next event skips the artifact before it can reclaim the design. The retry test at `tests/test_agy_design_watch.py:290` resubmits the plan in tool arguments, bypassing the failing artifact path.
+3. **P1. Rebuild silently changes a credential ending in a newline, and `--check` accepts it.** `global/secrets/secrets-sync.py:116` strips *all* trailing line endings when checking for a multiline vault value. **Path:** A vault field contains a credential copied with a trailing newline. `op inject` emits the value followed by the template's own newline. **Evidence:** Ran a read-only `python -B` probe of `Op.read()` with simulated stdout `KEY=marker\n\n`. It returned `marker`. Rebuild writes that shortened value at line 196, and check compares against the same shortened result at lines 217–229.
+
+## Source-defect
+
+**Verdict: needs-attention**
+
+1. **P2. WSL silently falls back to bare `op`.** `global/secrets/secrets-sync.py:141` selects `op` whenever `conclave-op` is absent from `PATH`. **Path:** A WSL automation starts with a reduced `PATH` that contains the vendor CLI but omits the owner's wrapper directory. **Evidence:** Traced lines 139–144 and 315–322. The default route then performs reads and backup writes through bare `op`. The supplied WSL governing rule requires `/home/derickpayne/.local/bin/conclave-op` for every lookup and change. The new global README documents the conflicting behavior.
+
+## Consistency
+
+**Verdict: needs-attention**
+
+1. **P1. The judge still accepts a mechanics key file containing a second secret.** `global/mechanics/judge.py:369` selects `KEY_VAR` directly from `read_private_env()`, bypassing the single-variable check at `global/secrets/secretfile.py:162`. **Path:** An operator places the mechanics key and another credential in the same private `.env` file, then runs the judge. **Evidence:** Ran a read-only `python -B` probe of `read_api_key()` with the parsed assignments for the mechanics key and `SECOND`. It returned the mechanics key. Secret sync rejects the same layout at `global/secrets/secrets-sync.py:154`. This contradicts the one-secret rule and the round-three disposition that every reader uses `read_private_value()`.
+
+## Quality
+
+**Verdict: needs-attention**
+
+1. **P2. The regression test for the judge's key-file refusal never calls the judge's reader.** `global/tests/test_judge.py:446` calls `secretfile.read_private_value()` directly. **Path:** The production reader bypasses that helper, as it does at this tip, while the test continues to pass. **Evidence:** Traced the test at lines 442–446 and the production call at `global/mechanics/judge.py:661` to `read_api_key()` at line 369. The read-only probe above confirmed the divergence. Exercising the judge entry point and checking that neither backend was called would catch this regression.
+
+## Optimization
+
+**Verdict: needs-attention**
+
+1. **P3. An ordinary API cache miss rewrites the spend ledger twice.** `global/mechanics/judge.py:685` unconditionally saves the ledger before calling the API, even when the key, switch and spend state are unchanged. After the response, lines 716–717 and 589–592 save it again. A successful uncached call below the switch threshold therefore performs two atomic state-file replacements against the README's stated one small state write per call. The first save is needed only when the switch state changes.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS source-defect: findings  
+LENS consistency: findings  
+LENS quality: findings  
+LENS optimization: findings  
+HIGHEST: P1  
+OVERALL: needs-attention
+
+## Writer note: round 4 dispositions
+
+- adversarial 1 (bootstrap under another case backed up): fixed; `unreferenced` compares names without case.
+- adversarial 2 (concurrent backups): fixed; `--backup` takes an exclusive lock beside the template and rereads it under the lock, and the template is written through `mkstemp`.
+- integration 1 (`## Plan review: none` read as done): fixed; only a returned plan review skips the pass.
+- integration 2 (artifact retry after a failed launch): fixed; a failed launch also forgets the artifact's stamp.
+- integration 3 (credential ending in a newline): fixed; only the template's own newline is removed, and any other line break is refused.
+- source-defect 1 (`conclave-op` off PATH): fixed; on POSIX the default also finds `~/.local/bin/conclave-op` before bare `op`.
+- consistency 1 (judge key file with a second secret): fixed in `read_api_key`. Test now drives the judge entry point (quality 1).
+- optimization 1 (P3, two state writes): fixed; the state is written before the call only when the switch changes.

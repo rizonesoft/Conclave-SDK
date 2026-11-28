@@ -256,6 +256,8 @@ def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=No
         except BaseException:
             claim.unlink()  # a launch that failed gives the claim back, so the design can start again
             seen.remove(digest)
+            if source != PLAN_TOOL:
+                state.pop("plan_stat", None)  # read the artifact again on the next event
             raise
         jobs.append(job)
     return jobs
@@ -459,8 +461,8 @@ def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
     findings_file = "%s/%s/D%s-T%s-s%s.md" % (receipts_dir(repo), domain, match.group(1), match.group(2),
                                               match.group(3))
     existing = Path(repo, findings_file)
-    if existing.is_file() and re.search(r"^## Plan review", existing.read_text(encoding="utf-8", errors="replace"),
-                                        re.M):
+    recorded = existing.read_text(encoding="utf-8", errors="replace") if existing.is_file() else ""
+    if re.search(r"^## Plan review: (?!none$)", recorded, re.M):  # a returned review; `none` may be retried
         # The Conclave schedule takes one plan pass per section, so a revised design is not sent again.
         record.update(rc=0, skipped=True, transcript=findings_file,
                       findings="%s already has its plan review in %s; this repository's schedule takes one plan "

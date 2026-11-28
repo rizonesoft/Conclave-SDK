@@ -226,6 +226,29 @@ class SyncTest(unittest.TestCase):
         self.assertIn("spans lines", output)
         self.assertFalse((self.folder / "mech.env").exists())
 
+    def test_a_vault_value_ending_in_a_newline_is_refused(self):
+        self.set_vault({REF: VALUE + chr(10)})
+        code, output = self.sync()
+        self.assertEqual(code, 1)
+        self.assertIn("spans lines", output)
+
+    def test_the_bootstrap_under_another_case_is_never_backed_up(self):
+        template = sync.load_template(self.template)
+        (self.folder / "op-service-account-token.env").unlink()
+        secretfile.write_private_file(self.folder / "OP-SERVICE-ACCOUNT-TOKEN.env",
+                                      "OP_SERVICE_ACCOUNT_TOKEN=%s" % TOKEN + chr(10))
+        self.assertEqual(sync.unreferenced(self.folder, template), [])
+
+    def test_a_second_backup_waits_its_turn(self):
+        lock = Path(str(self.template) + ".lock")
+        lock.write_text("", encoding="utf-8")
+        code, output = self.sync("--backup")
+        self.assertEqual(code, 2)
+        self.assertIn("another --backup", output)
+        lock.unlink()
+        self.assertEqual(self.sync("--backup")[0], 0)
+        self.assertFalse(lock.exists())
+
     def test_a_case_only_twin_of_the_bootstrap_is_refused(self):
         data = json.loads(self.template.read_text(encoding="utf-8"))
         data["entries"][0]["file"] = "OP-Service-Account-Token.env"
