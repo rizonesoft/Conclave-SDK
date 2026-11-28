@@ -142,6 +142,8 @@ def check_schema(schema, where="schema"):
         value = schema[limit]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
             raise BadRequest("%s.%s must be a number" % (where, limit))
+        if limit in ("minLength", "maxLength", "minItems", "maxItems") and (not isinstance(value, int) or value < 0):
+            raise BadRequest("%s.%s must be a whole number of at least 0" % (where, limit))
     if "items" in schema:
         check_schema(schema["items"], where + ".items")
     for key in ("anyOf", "allOf"):
@@ -185,8 +187,9 @@ def api_schema(schema):
 
 
 def _is_type(value, kind):
-    if kind == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "integer":  # JSON has one number type: 1.0 is an integer
+        return (isinstance(value, int) and not isinstance(value, bool)) or (isinstance(value, float)
+                                                                            and value.is_integer())
     if kind == "number":
         return isinstance(value, (int, float)) and not isinstance(value, bool)
     return {"object": dict, "array": list, "string": str, "boolean": bool,

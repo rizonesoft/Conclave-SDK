@@ -250,13 +250,13 @@ class DesignWatchTest(unittest.TestCase):
         claim.write_text("pending then", encoding="utf-8")
         old = __import__("time").time() - 3600
         os.utime(claim, (old, old))
-        self.assertTrue(watch._claim(claim))
+        self.assertEqual(watch._claim(claim), "claimed")
         claim.write_text("launched now", encoding="utf-8")
         os.utime(claim, (old, old))
-        self.assertFalse(watch._claim(claim))
+        self.assertEqual(watch._claim(claim), "launched")
         fresh = self.base / "design-claims" / "c-y"
         fresh.write_text("pending now", encoding="utf-8")
-        self.assertFalse(watch._claim(fresh))
+        self.assertEqual(watch._claim(fresh), "busy")
 
     def test_a_long_plan_is_sent_as_an_excerpt(self):
         self.answer(is_design=False, todo=None, section=None)
@@ -305,7 +305,7 @@ class DesignWatchTest(unittest.TestCase):
         run, _ = self.fake_run()
         self.run_jobs(run)
         message = watch.drain_inbox(self.base, "conv-1")[0]
-        self.assertIn("did not complete (exit 2)", message)
+        self.assertIn("did not complete (exit 2;", message)
         self.assertNotIn("old finding", message)
         self.assertNotIn("new finding", message)
 
@@ -349,10 +349,73 @@ class DesignWatchTest(unittest.TestCase):
             raise OSError("no process")
         data = {"hookEventName": "PreInvocation", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain)}
         state = {}
-        with self.assertRaises(OSError):
-            watch.observe(data, state, str(self.repo), self.base, self.judge, broken, roots=[Path(self.tmp.name)])
+        self.assertEqual(watch.observe(data, state, str(self.repo), self.base, self.judge, broken,
+                                       roots=[Path(self.tmp.name)]), [])
         self.assertEqual(len(watch.observe(data, state, str(self.repo), self.base, self.judge,
                                            self.launched.append, roots=[Path(self.tmp.name)])), 1)
+
+    def test_a_failed_first_launch_never_loses_the_second_design(self):
+        (self.brain / "implementation_plan.md").write_text(DESIGN + " revision two", encoding="utf-8")
+        calls = []
+
+        def first_fails(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError("no process")
+            self.launched.append(path)
+        data = {"hookEventName": "PostToolUse", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain),
+                "toolCall": {"name": "exit_plan_mode", "args": {"plan": DESIGN}}}
+        state = {}
+        self.assertEqual(len(watch.observe(data, state, str(self.repo), self.base, self.judge, first_fails,
+                                           roots=[Path(self.tmp.name)])), 1)
+        retry = watch.observe(data, state, str(self.repo), self.base, self.judge, self.launched.append,
+                              roots=[Path(self.tmp.name)])
+        self.assertEqual([j["sha256"] for j in retry], [watch.sha256(DESIGN)])
+
+    def test_a_busy_claim_is_retried_through_observe_once_it_goes_stale(self):
+        data = {"hookEventName": "PostToolUse", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain),
+                "toolCall": {"name": "exit_plan_mode", "args": {"plan": DESIGN}}}
+        claim = self.base / "design-claims" / ("conv-1-%s" % watch.sha256(DESIGN))
+        claim.parent.mkdir(parents=True)
+        claim.write_text("pending crashed", encoding="utf-8")
+        state = {}
+        self.assertEqual(watch.observe(data, state, str(self.repo), self.base, self.judge, self.launched.append,
+                                       roots=[Path(self.tmp.name)]), [])
+        self.assertNotIn(watch.sha256(DESIGN), state["design_seen"])
+        old = __import__("time").time() - 3600
+        os.utime(claim, (old, old))
+        self.assertEqual(len(watch.observe(data, state, str(self.repo), self.base, self.judge,
+                                           self.launched.append, roots=[Path(self.tmp.name)])), 1)
+
+    # WORKAROUND: os.symlink needs SeCreateSymbolicLinkPrivilege, which Windows CI hosts lack; WSL and Linux CI run it.
+    @unittest.skipIf(os.name == "nt", "creating a link needs a privilege Windows test hosts lack")
+    def test_a_linked_plan_artifact_is_never_read(self):
+        secret = Path(self.tmp.name) / "private.txt"
+        secret.write_text("MARKER-PRIVATE", encoding="utf-8")
+        os.symlink(secret, self.brain / "implementation_plan.md")
+        self.assertEqual(self.event(name="PreInvocation"), [])
+        self.assertEqual(self.launched, [])
+
+    def test_a_wrongly_typed_judge_answer_never_dispatches(self):
+        os.environ["FAKE_JUDGE_ANSWER"] = json.dumps({"is_design": "false", "todo": TODO, "section": True,
+                                                      "reason": ""})
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        run, calls = self.fake_run()
+        self.assertEqual(self.run_jobs(run), [None])
+        self.assertEqual(calls, [])
+
+    def test_a_failed_dispatch_puts_no_dispatcher_text_in_the_inbox(self):
+        self.answer()
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        run, _ = self.fake_run()
+
+        def failing(argv, cwd, env, stdin_text, timeout):
+            if argv[:2] == ["bash", "scripts/codex-dispatch.sh"]:
+                return 2, "MARKER-OUT", "MARKER-ERR"
+            return run(argv, cwd, env, stdin_text, timeout)
+        self.run_jobs(failing)
+        message = watch.drain_inbox(self.base, "conv-1")[0]
+        self.assertNotIn("MARKER", message)
 
     def test_a_failed_launch_gives_the_claim_back(self):
         def broken(path):
@@ -360,8 +423,8 @@ class DesignWatchTest(unittest.TestCase):
         data = {"hookEventName": "PostToolUse", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain),
                 "toolCall": {"name": "exit_plan_mode", "args": {"plan": DESIGN}}}
         state = {}
-        with self.assertRaises(OSError):
-            watch.observe(data, state, str(self.repo), self.base, self.judge, broken, roots=[Path(self.tmp.name)])
+        self.assertEqual(watch.observe(data, state, str(self.repo), self.base, self.judge, broken,
+                                       roots=[Path(self.tmp.name)]), [])
         self.assertEqual(len(watch.observe(data, state, str(self.repo), self.base, self.judge,
                                            self.launched.append, roots=[Path(self.tmp.name)])), 1)
 

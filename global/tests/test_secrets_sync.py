@@ -248,6 +248,25 @@ class SyncTest(unittest.TestCase):
         with self.assertRaises(sync.SyncError):
             sync.default_op()
 
+    def test_check_lists_every_unreferenced_file_whatever_its_name(self):
+        self.sync()
+        for name in ("Extra.ENV", "new-key.txt"):
+            secretfile.write_private_file(self.folder / name, "X=%s" % OTHER + chr(10))
+        code, output = self.sync("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL: Extra.ENV has no vault reference", output)
+        self.assertIn("FAIL: new-key.txt has no vault reference", output)
+        code, output = self.sync("--backup")
+        self.assertIn("failed: new-key.txt: only a NAME=value file", output)
+        self.assert_no_value_leaked(output, OTHER)
+
+    def test_backup_refuses_a_file_with_a_continuation_line(self):
+        secretfile.write_private_file(self.folder / "multi.env", "TOKEN=first" + chr(10) + "second" + chr(10))
+        code, output = self.sync("--backup")
+        self.assertEqual(code, 1)
+        self.assertIn("failed: multi.env: line 2", output)
+        self.assertNotIn("op://Conclave/Conclave secret multi/credential", json.dumps(self.vault()))
+
     def test_a_vault_value_ending_in_a_newline_is_refused(self):
         self.set_vault({REF: VALUE + chr(10)})
         code, output = self.sync()
@@ -328,8 +347,11 @@ class AclTest(unittest.TestCase):
         with self.assertRaises(secretfile.SecretError):
             secretfile.parse_env("KEY=old" + chr(10) + "KEY=current" + chr(10))
 
-    def test_parse_env_skips_comments_and_blank_lines(self):
-        self.assertEqual(secretfile.parse_env("# a=b\n\nNAME=value\n  OTHER = x\n"), {"NAME": "value"})
+    def test_parse_env_skips_comments_and_blank_lines_and_refuses_any_other_line(self):
+        self.assertEqual(secretfile.parse_env("# a=b\n\nNAME=value\n"), {"NAME": "value"})
+        for stray in ("NAME=first\nsecond\n", "NAME=v\n  OTHER = x\n"):
+            with self.assertRaises(secretfile.SecretError):
+                secretfile.parse_env(stray)
 
 
 if __name__ == "__main__":

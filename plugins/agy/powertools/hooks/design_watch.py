@@ -33,6 +33,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -138,10 +139,11 @@ def brain_dir(data: dict) -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "brain" / str(data.get("conversationId") or "default")
 
 
-def plan_sources(data: dict, state: dict | None = None) -> list[tuple[str, str]]:
-    """Return (source, text) for each design the payload carries: a submitted plan and the plan artifact.
+def plan_sources(data: dict, last_stamp=None) -> tuple[list[tuple[str, str]], list | None]:
+    """Return ([(source, text)], stamp) for the designs the payload carries: a submitted plan and the artifact.
 
-    The artifact is read only when its size or modification time moved since the last event.
+    The artifact is read only when its stamp (size, modification time) differs from `last_stamp`, and never
+    through a link: a link could point the judge at any file. The caller saves the stamp once it is done with it.
     """
     found = []
     call = data.get("toolCall") or {}
@@ -151,21 +153,21 @@ def plan_sources(data: dict, state: dict | None = None) -> list[tuple[str, str]]
             found.append((PLAN_TOOL, plan))
     path = brain_dir(data) / PLAN_FILE
     try:
-        info = path.stat()
+        info = path.lstat()
     except OSError:
-        return found
+        return found, None
+    if not stat.S_ISREG(info.st_mode):
+        return found, None  # a link or anything but a plain file is not the session's plan
     stamp = [str(path), info.st_size, info.st_mtime_ns]
-    if state is not None and state.get("plan_stat") == stamp:
-        return found  # unchanged since the last event: nothing to read or hash
+    if stamp == last_stamp:
+        return found, stamp
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return found
-    if state is not None:
-        state["plan_stat"] = stamp
+        return found, None
     if text.strip():
         found.append((str(path), text))
-    return found
+    return found, stamp
 
 
 def repo_root(cwd: str) -> Path | None:
@@ -217,73 +219,87 @@ def route_of(repo: Path) -> str | None:
 
 
 def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=None, roots=None) -> list[dict]:
-    """Remember each design hash the session shows; start a worker for each new one in a pinned repository.
+    """Start a worker for each new design in a trusted, pinned repository; return the jobs started.
 
-    Returns the jobs started. Never raises into the hook: a failure here only means no dispatch.
+    The claim file per conversation and design is the one record of what was started. A design goes into the
+    session's `design_seen` cache only once its worker has launched (or another process's has), and the artifact
+    stamp only once every design of the event is settled, so a failure or a race always leaves the design to the
+    next event.
     """
     seen = state.setdefault("design_seen", [])
+    found, stamp = plan_sources(data, state.get("plan_stat"))
     fresh = []
-    for source, text in plan_sources(data, state):
+    for source, text in found:
         digest = sha256(text)
         if digest not in seen and digest not in {d for _, _, d in fresh}:  # the same plan twice in one event
             fresh.append((source, text, digest))
-    if not fresh:
-        return []
-    for _, _, digest in fresh:
-        seen.append(digest)
-    del seen[:-SEEN_LIMIT]
-    repo = repo_root(cwd)
-    if repo is None or not is_trusted(repo, trusted_roots() if roots is None else roots):
-        return []
-    route = route_of(repo)
-    if route is None:
-        return []
+    settled = True
     jobs = []
-    for source, text, digest in fresh:
+    if fresh:
+        repo = repo_root(cwd)
+        trusted = repo is not None and is_trusted(repo, trusted_roots() if roots is None else roots)
+        route = route_of(repo) if trusted else None
         conversation = re.sub(r"[^\w.-]", "_", str(data.get("conversationId") or "default"))
-        claim = base / "design-claims" / ("%s-%s" % (conversation, digest))
-        claim.parent.mkdir(parents=True, exist_ok=True)
-        if not _claim(claim):  # two overlapping hook events never both launch the same design
-            continue
-        job = {"conversation": str(data.get("conversationId") or "default"), "repo": str(repo), "route": route,
-               "source": source, "sha256": digest, "plan": text, "judge": judge, "base": str(base), "at": _now()}
-        path = base / "design-jobs" / ("%s-%s.json" % (conversation, digest[:16]))
-        try:
-            _write_json(path, job)
-            (launch or spawn_worker)(path)
+        for source, text, digest in fresh:
+            if route is None:
+                seen.append(digest)  # nothing to send here, now or later
+                continue
+            claim = base / "design-claims" / ("%s-%s" % (conversation, digest))
+            claim.parent.mkdir(parents=True, exist_ok=True)
+            outcome = _claim(claim)
+            if outcome == "launched":
+                seen.append(digest)
+                continue
+            if outcome == "busy":
+                settled = False  # another event is launching it; if that one died, a later event takes over
+                continue
+            job = {"conversation": str(data.get("conversationId") or "default"), "repo": str(repo),
+                   "route": route, "source": source, "sha256": digest, "plan": text, "judge": judge,
+                   "base": str(base), "at": _now()}
+            path = base / "design-jobs" / ("%s-%s.json" % (conversation, digest[:16]))
+            try:
+                _write_json(path, job)
+                (launch or spawn_worker)(path)
+            except Exception as exc:  # this design waits for the next event; the event's other designs go on
+                claim.unlink()
+                settled = False
+                sys.stderr.write("design watch: launch failed (%s)" % type(exc).__name__ + chr(10))
+                continue
             claim.write_text("launched %s" % _now(), encoding="utf-8")
-        except BaseException:
-            claim.unlink()  # a launch that failed gives the claim back, so the design can start again
-            seen.remove(digest)
-            state.pop("plan_stat", None)  # read the artifact again on the next event, whichever source won
-            raise
-        jobs.append(job)
+            seen.append(digest)
+            jobs.append(job)
+        del seen[:-SEEN_LIMIT]
+    if settled and stamp is not None:
+        state["plan_stat"] = stamp
     return jobs
 
 
 STALE_CLAIM_SECONDS = 300
 
 
-def _claim(path: Path) -> bool:
-    """Create `path` exclusively as a pending claim. A pending claim older than five minutes belonged to a process
-    that died before its launch (launching takes under a second), so it is taken over once."""
+def _claim(path: Path) -> str:
+    """Claim `path` exclusively: "claimed" (this caller launches), "launched" (a worker already started) or "busy"
+    (another caller is launching). A pending claim older than five minutes belonged to a process that died before
+    its launch (launching takes under a second), so it is taken over."""
     for _ in range(2):
         try:
             fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             try:
-                pending = path.read_text(encoding="utf-8").startswith("pending")
+                text = path.read_text(encoding="utf-8")
                 stale = time.time() - path.stat().st_mtime > STALE_CLAIM_SECONDS
             except OSError:
-                return False
-            if not (pending and stale):
-                return False
+                return "busy"
+            if text.startswith("launched"):
+                return "launched"
+            if not stale:
+                return "busy"
             path.unlink()
             continue
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write("pending %s" % _now())
-        return True
-    return False
+        return "claimed"
+    return "busy"
 
 
 def spawn_worker(job_path: Path) -> None:
@@ -406,11 +422,15 @@ def ask_judge(job: dict, cands, run=run_bounded) -> tuple[dict | None, str]:
         answer = json.loads(out)
     except ValueError:
         return None, "judge answer is not JSON"
-    if not answer.get("is_design"):
+    if type(answer) is not dict or type(answer.get("is_design")) is not bool:
+        return None, "malformed judge answer"
+    if not answer["is_design"]:
         return None, "not a design"
     listed = {(rel, number) for rel, number, _ in cands}
     if answer.get("todo") is None and answer.get("section") is None:
         return None, "unsectioned design"
+    if type(answer.get("todo")) is not str or type(answer.get("section")) is not int:
+        return None, "malformed judge answer"
     if (answer.get("todo"), answer.get("section")) not in listed:
         return None, "the judge named no listed section"
     return {"todo": answer["todo"], "section": answer["section"], "reason": answer.get("reason", "")}, "design"
@@ -475,7 +495,7 @@ def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
                                                                                     errors="replace"))
             except OSError:
                 findings = ""
-        record.update(rc=rc, transcript=transcript, findings=findings or _tail(err))
+        record.update(rc=rc, transcript=transcript, findings=findings)
         return record
     ref = conclave_ref(design["todo"], design["section"])
     head = run(["git", "rev-parse", "HEAD"], str(repo), env, "", GIT_TIMEOUT)[1].strip()
@@ -501,7 +521,7 @@ def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
         rc, _, err = run([sys.executable, "scripts/review-prompt.py", "--kind", "plan", "--candidate", head, "--ref",
                           ref, "--governing", path.as_posix(), "--out", str(prompt_file)], str(repo), env, "", 120)
         if rc != 0 or not prompt_file.is_file():
-            record.update(rc=rc or 2, findings="review-prompt.py could not build the plan prompt: %s" % _tail(err))
+            record.update(rc=rc or 2, findings="review-prompt.py could not build the plan prompt (exit %s)" % rc)
             return record
         with open(prompt_file, "a", encoding="utf-8", newline="\n") as handle:
             handle.write("\n\n## The Antigravity design under review\n\n" + prompt_body(job, path))
@@ -518,12 +538,8 @@ def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
                 findings = handle.read().strip()[-FINDINGS_CHARS:]
     except OSError:
         findings = ""
-    record.update(rc=rc, transcript=findings_file, findings=findings or _tail(out + err))
+    record.update(rc=rc, transcript=findings_file, findings=findings)
     return record
-
-
-def _tail(text: str) -> str:
-    return (text or "").strip()[-FINDINGS_CHARS:]
 
 
 def _source(job: dict) -> str:
@@ -541,9 +557,11 @@ def deliver(job: dict, record: dict) -> None:
                       record.get("transcript") or "none", record.get("findings") or "(no findings text)"))
     else:
         message = ("Conclave design hook: your design (%s, sha256 %s) is a design for %s section %d, but its plan "
-                   "pass did not complete (exit %s). Dispatch the plan pass yourself before building. The "
-                   "dispatcher said:\n\n%s" % (_source(job), job["sha256"][:12], record["todo"], record["section"],
-                                                 record["rc"], record.get("findings") or "(nothing)"))
+                   "pass did not complete (exit %s; transcript %s). Dispatch the plan pass yourself before "
+                   "building.%s" % (_source(job), job["sha256"][:12], record["todo"], record["section"], record["rc"],
+                                    record.get("transcript") or "none",
+                                    (" " + record["findings"]) if record.get("findings", "").startswith("review-")
+                                    else ""))
     notify(job, message)
 
 

@@ -194,8 +194,10 @@ def render(entry, value):
 
 def unreferenced(folder, template):
     known = {e["file"].lower() for e in template["entries"]} | {template["bootstrap"]["file"].lower()}
+    # Every file counts, whatever its name or case: a credential in `Extra.ENV` or `key.txt` is still unreferenced.
+    # Only templates (`*.env.tpl`) and the dot-named temporary files of an atomic write are not secrets.
     return sorted(p.name for p in Path(folder).iterdir() if p.is_file() and p.name.lower() not in known
-                  and FILE_NAME.match(p.name) and not p.name.endswith(".env.tpl"))
+                  and not p.name.lower().endswith(".env.tpl") and not p.name.startswith("."))
 
 
 def rebuild(folder, template, op, say):
@@ -273,7 +275,16 @@ def backup(folder, template, op, say, template_path):
     failed = changed = 0
     todo = []
     for name in unreferenced(folder, template):
-        pairs = secretfile.read_private_env(folder, name)
+        if not FILE_NAME.match(name):
+            say("failed: %s: only a NAME=value file named <name>.env can be backed up" % name)
+            failed += 1
+            continue
+        try:
+            pairs = secretfile.read_private_env(folder, name)
+        except secretfile.SecretError as exc:
+            say("failed: %s: %s" % (name, exc))
+            failed += 1
+            continue
         if len(pairs) != 1:
             say("failed: %s holds %d variables; one file holds one secret" % (name, len(pairs)))
             failed += 1

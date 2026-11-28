@@ -352,3 +352,80 @@ OVERALL: needs-attention
 - source-defect 6 (exit 3 dropped by the hook): fixed; the design worker puts a notice for the operator in the session inbox.
 - consistency 7 (bare `op` on WSL): fixed; on WSL and Linux the sync requires `conclave-op` unless `--op` names another.
 - optimization 9 (P3, repeated permission checks): fixed; the key path checks the folder and the file once each.
+
+## Round 6: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: claude
+- Run: 2026-11-28T19:26:18Z
+- Candidate: 006aa6205fd274036022fafb18037bb0c076cda2
+- Effort: medium
+- Lenses: adversarial, integration, source-defect, consistency, quality, optimization
+- Lines: 52
+- Digest: 311b2d98eac2c1ab
+
+## Adversarial
+
+**Verdict `needs-attention`**
+
+1. **P1. A plan artifact link can send an unrelated private file to the judge.** `plugins/agy/powertools/hooks/design_watch.py:154` follows links when inspecting `implementation_plan.md`, and line 161 reads the target as plan text. **Path:** An agent or tool leaves a linked artifact in a session working in a trusted, pinned checkout. The checkout trust check covers the repository, while the artifact lives elsewhere. **Evidence: traced.** With a link to a harmless marker file, the next `PreInvocation` reads the marker, line 252 persists it in the job, and lines 355-359 put it in the judge request. No plan submission is required.
+
+2. **P2. A dispatcher error can put a secret into the conversation.** `plugins/agy/powertools/hooks/design_watch.py:521` copies the tail of raw dispatcher stdout and stderr into `findings`. Lines 543-551 then queue that text for the session. The shell-dispatch route does the same at line 478. **Path:** A supported dispatcher or its child exits unsuccessfully and includes sensitive request or configuration text in its diagnostic. **Evidence: traced.** Return a nonzero exit with a harmless marker on stderr from either dispatcher. The next `PreInvocation` delivers the marker to chat. The judge’s fixed-message handling does not cover this path.
+
+## Integration
+
+**Verdict `needs-attention`**
+
+3. **P1. Backup reports success after discarding part of a local credential.** `global/secrets/secretfile.py:143` silently skips a non-comment line that does not match `NAME=value`. `global/secrets/secrets-sync.py:281` then backs up the shortened value and verifies it against the same shortened string. **Path:** An operator pastes a multiline credential into a new secret file and runs `--backup` before relying on the vault for recovery. **Evidence: ran.** A read-only `python -B -` probe called `backup()` with an in-memory fake vault and a dummy file containing `TOKEN=first\nsecond\n`. It printed `backed up: dummy.env`, returned `0`, and stored only `first`.
+
+4. **P2. A failed first launch loses the second design in the same event.** `plugins/agy/powertools/hooks/design_watch.py:232` marks every fresh digest seen before launching any worker. On failure, line 257 removes only the current digest and line 259 exits the loop. **Path:** `exit_plan_mode` supplies a plan, the on-disk artifact contains a different revision, and the first worker fails to start. **Evidence: ran.** A `python -B -` probe called `observe()` with those two sources, made the first launch raise `OSError`, then repeated the event with a working launcher. The result was `jobs on retry ['first']`. The artifact revision never launched.
+
+5. **P2. An early retry defeats stale-claim recovery.** `plugins/agy/powertools/hooks/design_watch.py:246` leaves the digest in `design_seen` when `_claim()` declines a still-fresh pending claim. **Path:** A hook process dies after creating its claim but before starting the worker. Another session event arrives within the five-minute grace period. **Evidence: traced.** The second event adds the digest at line 233, skips the launch at line 247, and persists that state through `powertools_hook.py:1212`. After five minutes, the seen check at `design_watch.py:228` prevents `_claim()` from ever reconsidering the unchanged plan.
+
+6. **P2. A malformed judge reply can authorize a review.** `plugins/agy/powertools/hooks/design_watch.py:409` tests truthiness, and line 414 tests tuple membership using Python equality. **Path:** A configured judge executable returns exit 0 with valid JSON of the wrong shape. The hook explicitly supports an alternative executable through `CONCLAVE_JUDGE`. **Evidence: ran.** A `python -B -` probe passed `ask_judge()` a reply with `"is_design":"false"` and `"section":true` for a listed section numbered `1`. It returned `({'todo': 'todo/example.md', 'section': True, 'reason': ''}, 'design')`, allowing dispatch where the handover requires fallback.
+
+## Source-defect
+
+**Verdict `needs-attention`**
+
+7. **P2. The kit plan gives incompatible instructions for exit 3.** `todo/06-global/TODO-05-smart-mechanics-kits.md:52` requires `ask()` to discard every nonzero exit. Line 56 requires it to return the answer on exit 3. **Path:** A kit implementer follows the first `Done when:` and drops the first successful subscription answer. **Evidence: traced.** `global/mechanics/judge.py:736` returns `EXIT_SWITCHED` with the validated answer, and the design hook at `plugins/agy/powertools/hooks/design_watch.py:399` both processes the notice and accepts that answer. No implementation can satisfy both checklist statements.
+
+8. **P2. The schema validator rejects valid integer answers and accepts invalid length constraints.** `global/mechanics/judge.py:189` checks the Python representation of an integer, so a JSON number with zero fractional part can fail. Line 143 also accepts negative or fractional length and item-count limits. **Path:** A caller supplies a JSON Schema, or a backend emits `1.0` for an integer field. **Evidence: ran.** With `python -B -`, `validate(1.0, {'type':'integer'})` returned `['answer is not integer']`, while `check_schema({'type':'string','minLength':-1})` returned normally. The former discards a valid answer and the latter lets a malformed request reach a backend.
+
+## Consistency
+
+**Verdict `needs-attention`**
+
+9. **P2. `--check` can certify a secrets folder that contains credentials with no vault reference.** `global/secrets/secrets-sync.py:197` filters the directory inventory by a case-sensitive `.env` filename pattern before checking for missing references. **Path:** An operator places `Extra.ENV` or `new-key.txt` in the secrets folder. Both are ordinary filenames on the supported systems. **Evidence: ran.** A `python -B -` probe supplied those directory entries to `unreferenced()` and received `[]`. Lines 234-236 therefore record no failure for either file, contrary to the `--check` contract in `global/README.md:69`. Backup uses the same filtered inventory.
+
+## Quality
+
+**Verdict `needs-attention`**
+
+10. **P2. The stale-claim regression test passes while session recovery is broken.** `tests/test_agy_design_watch.py:247` calls `_claim()` directly on manually aged files. **Path:** The crash and early retry in finding 5 pass through `observe()` and persist session state, which the test bypasses. **Evidence: traced.** The assertions at lines 253-259 all pass even when `design_seen` permanently suppresses a retry. The regression needs to exercise an event before expiry and another after expiry with the same session state.
+
+## Optimization
+
+**Verdict `approve`**
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS source-defect: findings  
+LENS consistency: findings  
+LENS quality: findings  
+LENS optimization: clean  
+HIGHEST: P1  
+OVERALL: needs-attention
+
+## Writer note: round 6 dispositions and redesign
+
+Four classes returned for the third time or more, so their mechanisms were replaced instead of patched again (global rules section 7):
+
+- Design-watch bookkeeping (round 2 to 6: duplicate launches, lost retries, stale claims). Replaced: the claim file per conversation and design is the one record (`claimed`, `launched`, `busy`); a design enters the session's `design_seen` cache only once its worker launched, and the artifact stamp is saved only when every design of the event is settled. A failed or raced launch leaves the design to the next event, and the event's other designs go on. Covers adversarial 4 and 5 and quality 10 (`test_a_failed_first_launch_never_loses_the_second_design`, `test_a_busy_claim_is_retried_through_observe_once_it_goes_stale`).
+- Lenient secret parsing (round 2 to 6). Replaced: `parse_env` refuses any line that is neither `NAME=value` nor a comment, and every file in the folder counts toward `--check`, whatever its name or case. Covers integration 3 and consistency 9.
+- Child text in logs or chat (round 1, 3, 5, 6). Replaced: no child stdout or stderr is copied anywhere; findings come only from a completed pass's transcript or record, and a failure names its exit and transcript path. Covers adversarial 2.
+- Judge answer shape (round 2, 3, 6). Replaced: the design answer is type-checked as JSON (`is_design` a boolean, `todo` a string, `section` an integer, never a boolean). Covers integration 6.
+
+Single findings:
+- adversarial 1 (linked artifact): fixed; the artifact is read only when it is a plain file (`lstat`).
+- source-defect 7 (TODO-05 exit 3): fixed in `D06 T05 §1`.
+- source-defect 8 (integer `1.0`, negative limits): fixed.

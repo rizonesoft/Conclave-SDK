@@ -137,10 +137,12 @@ def parse_env(text):
     twice is refused, so an old value can never hide under a new one.
     """
     values = {}
-    for line in text.splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         match = ENV_LINE.match(line)
+        if not match:  # a continuation or stray line would silently shorten a value: refuse the file
+            raise SecretError("line %d is neither NAME=value nor a comment" % number)
         if match:
             if match.group(1) in values:
                 raise SecretError("%s is assigned more than once; one file holds one secret" % match.group(1))

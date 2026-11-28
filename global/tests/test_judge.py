@@ -433,6 +433,14 @@ class JudgeTest(unittest.TestCase):
             self.assertEqual(code, 2, schema)
             self.assertIn("bad request", err[0])
 
+    def test_json_integers_and_length_limits(self):
+        self.assertEqual(judge.validate(1.0, {"type": "integer"}), [])
+        self.assertTrue(judge.validate(1.5, {"type": "integer"}))
+        for bad in ({"type": "string", "minLength": -1}, {"type": "string", "maxLength": 1.5},
+                    {"type": "array", "maxItems": -2}):
+            with self.assertRaises(judge.BadRequest):
+                judge.check_schema(bad)
+
     def test_an_overflowing_number_fails_the_answer(self):
         number = {"type": "object", "additionalProperties": False, "required": ["n"],
                   "properties": {"n": {"type": "number"}}}

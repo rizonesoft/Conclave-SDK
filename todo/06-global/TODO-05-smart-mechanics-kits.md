@@ -49,7 +49,7 @@ Every use needs the same three things: where the judge is, whether this use may 
 
 **Build order:**
 
-1. Add the setting and the caller in `kits/base/templates/scripts/mechanics.py`. Done when: `ask()` returns None for an empty path, a missing judge, a non-zero exit or an answer that fails the schema.
+1. Add the setting and the caller in `kits/base/templates/scripts/mechanics.py`. Done when: `ask()` returns None for an empty path, a missing judge, an exit other than 0 or 3, or an answer that fails the schema, and returns the answer on exit 0 and 3.
 2. Add the acting record `.conclave/mechanics.json` and its reader. Done when: a use not recorded as passed is report-only and logs its would-be action.
 
 - [ ] Add `[mechanics] judge = ""` with its meaning and default to `kits/base/templates/.conclave/local.example.toml`. Done when: the example documents the key and an empty value means every use is off. Cheaper substitute: a hard-coded SDK path in a kit script.
