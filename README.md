@@ -3,13 +3,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rizonesoft/Conclave-SDK/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/rizonesoft/Conclave-SDK/tests.yml?branch=main&label=tests&logo=githubactions&logoColor=white&style=for-the-badge&labelColor=33433b" alt="Tests on main"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/rizonesoft/Conclave-SDK?color=127a52&style=for-the-badge&labelColor=33433b" alt="Licence"></a>
-  <a href="https://github.com/rizonesoft/Conclave-SDK/commits/main"><img src="https://img.shields.io/github/last-commit/rizonesoft/Conclave-SDK/main?label=last%20commit&color=127a52&style=for-the-badge&labelColor=33433b" alt="Last commit"></a>
-  <img src="https://img.shields.io/badge/python-3.11%2B-127a52?logo=python&logoColor=white&style=for-the-badge&labelColor=33433b" alt="Python 3.11 or later">
-  <img src="https://img.shields.io/badge/dependencies-none-127a52?style=for-the-badge&labelColor=33433b" alt="No dependencies">
-  <img src="https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity-127a52?style=for-the-badge&labelColor=33433b" alt="Claude Code, Codex and Antigravity">
-  <img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20WSL-127a52?style=for-the-badge&labelColor=33433b" alt="Windows, Linux and WSL">
+  <a href="https://github.com/rizonesoft/Conclave-SDK/actions/workflows/tests.yml"><img src="https://github.com/rizonesoft/Conclave-SDK/actions/workflows/tests.yml/badge.svg?branch=main" alt="tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/rizonesoft/Conclave-SDK" alt="License"></a>
+  <a href="https://github.com/rizonesoft/Conclave-SDK/commits/main"><img src="https://img.shields.io/github/last-commit/rizonesoft/Conclave-SDK/main" alt="Last commit"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-blue?logo=python&logoColor=white" alt="Python 3.11 or later">
+  <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="No dependencies">
+  <img src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-orange" alt="Claude Code, Codex and Antigravity">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20WSL-lightgrey" alt="Windows, Linux and WSL">
 </p>
 
 <p align="center">
