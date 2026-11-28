@@ -66,6 +66,7 @@ MAX_QUESTION_CHARS = 4000
 MAX_EXCERPTS = 40
 MAX_EXCERPT_CHARS = 8000
 MAX_EVIDENCE_CHARS = 60000
+MAX_SOURCE_CHARS = 200
 USE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 MODEL_NAME = re.compile(r"^claude-[a-z0-9-]{1,60}$")
 
@@ -262,7 +263,7 @@ def parse_request(use, text):
     if unknown:
         raise BadRequest("unknown request keys: %s" % ", ".join(sorted(unknown)))
     if req.setdefault("use", use) != use:
-        raise BadRequest("the request's use %r is not the command's %r" % (req["use"], use))
+        raise BadRequest("the request's use is not the command's %r" % use)  # never echo the caller's value
     question = req.get("question")
     if not isinstance(question, str) or not question.strip() or len(question) > MAX_QUESTION_CHARS:
         raise BadRequest("question must be a non-empty string of at most %d characters" % MAX_QUESTION_CHARS)
@@ -277,7 +278,10 @@ def parse_request(use, text):
         if len(item["text"]) > MAX_EXCERPT_CHARS:
             raise BadRequest("evidence[%d] is longer than %d characters: send an excerpt, not a whole file"
                              % (index, MAX_EXCERPT_CHARS))
-        total += len(item["text"])
+        if len(item["source"]) > MAX_SOURCE_CHARS:
+            raise BadRequest("evidence[%d].source is longer than %d characters: it labels the excerpt"
+                             % (index, MAX_SOURCE_CHARS))
+        total += len(item["text"]) + len(item["source"])  # both reach the prompt, so both count
     if total > MAX_EVIDENCE_CHARS:
         raise BadRequest("the evidence totals %d characters, over the %d limit" % (total, MAX_EVIDENCE_CHARS))
     schema = req.get("schema")

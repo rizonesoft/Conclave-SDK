@@ -490,3 +490,61 @@ OVERALL: needs-attention
 - consistency 7 (line breaks in template comments): fixed; any separator the reader splits on is refused.
 - quality 8 (P3, test name): renamed `test_a_second_backup_is_refused_while_one_runs`.
 - optimization 9 (shared lock stripes): fixed; one lock per question, and on Windows it waits as long as one answer can take.
+
+## Round 8: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: claude
+- Run: 2026-11-28T19:40:33Z
+- Candidate: 1a481db30347fb2b5e8bba2d8e356d2554f81d24
+- Effort: medium
+- Lenses: adversarial, integration, source-defect, consistency, quality, optimization
+- Lines: 36
+- Digest: ae162130a403e9aa
+
+## Adversarial: needs-attention
+
+1. **P2. A queued design review can run after the operator withdraws trust.** `plugins/agy/powertools/hooks/design_watch.py:597`. **Path:** While a detached worker waits for the judge or another review, the operator removes the checkout from `design-watch.json` or removes its reviewer pin. **Evidence: traced.** Lines 239 to 257 check trust and the pin when creating the job. Lines 594 to 597 later acquire the section lock and dispatch using the saved route. On the shell route, line 496 starts the repository script without rechecking either condition. Removing the pin during that interval still allows the script to run.
+
+2. **P2. A malformed request can copy a credential into stderr.** `global/mechanics/judge.py:266`. **Path:** A caller puts sensitive text in the request’s `use` field by mistake. The mismatch diagnostic interpolates the entire supplied value. **Evidence: ran.** A read-only `python -B` probe called `judge.run('probe', json.dumps({'use': 'REDACTION_CANARY'}))`. It returned exit 2 with `REDACTION_CANARY` verbatim in the diagnostic that line 797 prints to stderr. The field name and expected use are sufficient to diagnose the error.
+
+## Integration: needs-attention
+
+3. **P2. The hook drops an explicitly named roadmap section before the judge sees it.** `plugins/agy/powertools/hooks/design_watch.py:366`. **Path:** A writer identifies the work by its canonical reference, such as `D07 T02 §1`. The selector extracts only `1`, gives every section 1 priority, and cuts the list to 20. **Evidence: ran.** On the candidate checkout, `watch.candidates(Path('.'), 'Implement D07 T02 §1')` omitted `todo/07-launchers/TODO-02-wordpress-dashboard-login.md` section 1. The checkout has 22 section-1 headings. Line 442 then rejects an answer naming the omitted target, so even a correct judge cannot route this plan.
+
+## Source-defect: needs-attention
+
+4. **P1. `--check` can certify a secrets folder while a distinct credential has no vault copy.** `global/secrets/secrets-sync.py:200`. **Path:** On a case-sensitive WSL filesystem, `a.env` is already synced and the owner adds `A.env` with a different credential. **Evidence: ran.** A `python -B` probe passed those two directory entries to the candidate’s `unreferenced()` with only `a.env` in the template. It returned `[]`. **Evidence: traced.** Line 238 consequently reports no unreferenced file, and line 243 checks only the exact template path. If `a.env` matches the vault, `--check` exits 0. Backup also omits `A.env` because its case-collision check at line 281 runs after that file has been filtered out. This defeats the recovery guarantee in `global/README.md:69`.
+
+## Consistency: needs-attention
+
+5. **P2. A crashed backup blocks every later backup until someone deletes its lock file.** `global/secrets/secrets-sync.py:99`. **Path:** The host restarts or the process is terminated during `--backup`. **Evidence: traced.** Acquisition uses exclusive file creation, immediately closes the descriptor at line 102, and removes the file only in `finally` at line 106. A subsequent run treats the surviving file as a live owner and exits 2 even after a reboot. The judge’s lock at `global/mechanics/judge.py:528` ties ownership to an open handle, which the OS releases on process exit.
+
+## Quality: needs-attention
+
+6. **P2. The candidate-priority regression passes if named-section priority is removed.** `tests/test_agy_design_watch.py:556`. **Path:** A change removes the named-section sort key from candidate selection. **Evidence: traced.** The fixture declares sections 73 and 74 in the same file. The test asks for section 73, gives neither heading a matching topic word, and asserts that 73 comes first. The ordinary numeric tie-break at `plugins/agy/powertools/hooks/design_watch.py:371` already puts 73 first. Asking for section 74 in that fixture would distinguish the intended behavior.
+
+7. **P3. The concurrency test can pass when three of its four callers crash.** `tests/test_agy_design_watch.py:436`. Reproduce by making losing `_claim()` calls raise instead of returning `"busy"`. The thread exceptions do not propagate through `join()`, and one `"claimed"` result satisfies the sole assertion. The test also never checks whether a thread remained alive after its timed join.
+
+## Optimization: needs-attention
+
+8. **P2. An evidence label can bypass the judge’s input budget and increase paid prompt size.** `global/mechanics/judge.py:277`. **Path:** A caller supplies document content in `evidence[].source`, which the CLI accepts as a string. **Evidence: ran.** A `python -B` probe called `parse_request()` with one empty excerpt and a 100,000-character source. The request was accepted despite the documented 60,000-character total evidence budget. Line 280 charges only `text` against the limit, while line 314 includes the entire source in the backend prompt. This affects both API and subscription calls.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS source-defect: findings  
+LENS consistency: findings  
+LENS quality: findings  
+LENS optimization: findings  
+HIGHEST: P1  
+OVERALL: needs-attention
+
+## Writer note: round 8 dispositions
+
+- adversarial 1 (trust withdrawn while a worker waits): fixed; trust and the pin are checked again under the section lock, at the moment of dispatch.
+- adversarial 2 (`use` echoed): fixed; the mismatch names only the command's use.
+- integration 3 (canonical reference cut from the candidates): fixed; `D07 T02 §1` and `todo/<path>.md section N` rank their exact section first.
+- source-defect 4 (case twin of a synced file): fixed; `--check` and `--backup` fail on any two files whose names differ only in case.
+- consistency 5 (crashed backup blocks the next): fixed; the backup lock is held by an open handle, which the system releases.
+- quality 6 (priority test passed by tie-break): fixed; the test asks for section 74.
+- quality 7 (P3, crashed threads unseen): fixed; the test records thread exceptions and checks every thread finished.
+- optimization 8 (evidence labels outside the budget): fixed; a label is at most 200 characters and counts toward the 60,000.

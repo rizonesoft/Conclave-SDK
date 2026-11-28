@@ -279,6 +279,15 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.vault(), {REF: VALUE})
         sync.load_template(self.template)  # still loadable
 
+    @unittest.skipIf(os.name == "nt", "Windows folders cannot hold a.env and A.env side by side")
+    def test_check_fails_on_a_case_twin_of_a_synced_file(self):
+        self.sync()
+        secretfile.write_private_file(self.folder / "MECH.env", "MECH_KEY=%s" % OTHER + chr(10))
+        code, output = self.sync("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("MECH.env has a twin", output)
+        self.assert_no_value_leaked(output, VALUE, OTHER)
+
     def test_a_template_comment_with_any_line_break_is_refused(self):
         data = json.loads(self.template.read_text(encoding="utf-8"))
         data["entries"][0]["comment"] = ["one" + chr(13) + "SECOND=sample"]
@@ -308,14 +317,15 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(sync.unreferenced(self.folder, template), [])
 
     def test_a_second_backup_is_refused_while_one_runs(self):
-        lock = Path(str(self.template) + ".lock")
-        lock.write_text("", encoding="utf-8")
-        code, output = self.sync("--backup")
+        with sync.backup_lock(self.template):
+            code, output = self.sync("--backup")
         self.assertEqual(code, 2)
         self.assertIn("another --backup", output)
-        lock.unlink()
         self.assertEqual(self.sync("--backup")[0], 0)
-        self.assertFalse(lock.exists())
+
+    def test_a_lock_file_left_by_a_crashed_backup_blocks_nothing(self):
+        Path(str(self.template) + ".lock").write_text("", encoding="utf-8")
+        self.assertEqual(self.sync("--backup")[0], 0)
 
     def test_a_case_only_twin_of_the_bootstrap_is_refused(self):
         data = json.loads(self.template.read_text(encoding="utf-8"))

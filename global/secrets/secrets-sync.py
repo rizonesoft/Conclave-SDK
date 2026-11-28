@@ -94,16 +94,30 @@ def write_template(path, data):
 @contextlib.contextmanager
 def backup_lock(template_path):
     """One --backup at a time per template, so no run overwrites another's new entries."""
+    # A lock held by an open handle, not by the file's existence: the system releases it when its process ends,
+    # so a crashed backup never blocks the next one.
     lock = Path(str(template_path) + ".lock")
-    try:
-        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise SyncError("another --backup holds %s; wait for it, or remove the file if no backup is running" % lock)
-    os.close(fd)
-    try:
-        yield
-    finally:
-        lock.unlink()
+    with open(lock, "a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SyncError("another --backup is running on %s; wait for it to finish" % template_path)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 # ---- op ----------------------------------------------------------------------------------------------------
@@ -232,9 +246,19 @@ def rebuild(folder, template, op, say):
     return 1 if failed else 0
 
 
+def case_twins(folder):
+    """Files whose names differ only in case: one file on Windows, two credentials on WSL. Each is reported."""
+    names = [p.name for p in Path(folder).iterdir() if p.is_file()]
+    lowered = [n.lower() for n in names]
+    return sorted(n for n in names if lowered.count(n.lower()) > 1)
+
+
 def check(folder, template, op, say):
     secretfile.check_private_dir(folder)
     failed = 0
+    for name in case_twins(folder):
+        say("FAIL: %s has a twin that differs only in case; rename one and back it up" % name)
+        failed += 1
     for name in unreferenced(folder, template):
         say("FAIL: %s has no vault reference (run --backup)" % name)
         failed += 1
@@ -277,12 +301,11 @@ def backup(folder, template, op, say, template_path):
     failed = changed = 0
     todo = []
     names = unreferenced(folder, template)
-    lowered = [n.lower() for n in names]
-    twins = sorted(n for n in names if lowered.count(n.lower()) > 1)
+    twins = case_twins(folder)
     for name in twins:  # A.env and a.env are one file on Windows: neither is stored until one is renamed
         say("failed: %s: another file differs from it only in case; rename one" % name)
         failed += 1
-    for name in (n for n in names if n not in twins):
+    for name in (n for n in names if n.lower() not in {t.lower() for t in twins}):
         if not FILE_NAME.match(name):
             say("failed: %s: only a NAME=value file named <name>.env can be backed up" % name)
             failed += 1

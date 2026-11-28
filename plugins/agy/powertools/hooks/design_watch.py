@@ -361,14 +361,20 @@ def todo_sections(repo: Path) -> list[tuple[str, int, str]]:
 
 
 def candidates(repo: Path, plan: str) -> list[tuple[str, int, str]]:
-    """The sections most like the plan, by shared words, with any section the plan names by number first."""
+    """The sections most like the plan, by shared words. A section the plan names exactly (`D07 T02 §1`, or a
+    TODO path followed by `section N`) comes first, then any section whose number the plan names."""
     words = set(WORD.findall(plan.lower()))
+    exact = {(int(d), int(t), int(n)) for d, t, n in re.findall(r"\bD(\d+)\s+T(\d+)\s*§\s*(\d+)", plan)}
+    by_path = {(p, int(n)) for p, n in re.findall(r"(todo/\S+?\.md)\s+(?:section|§)\s*(\d+)", plan, re.I)}
     named = {int(n) for n in re.findall(r"(?:section|§)\s*(\d+)", plan, re.I)}
     scored = []
     for rel, number, title in todo_sections(repo):
+        ids = re.match(r"^todo/(\d+)-[^/]+/TODO-(\d+)", rel)
+        rank = 0 if ((ids and (int(ids.group(1)), int(ids.group(2)), number) in exact)
+                     or (rel, number) in by_path) else 1 if number in named else 2
         score = len(words & set(WORD.findall(("%s %s" % (rel, title)).lower())))
-        scored.append((number in named, score, rel, number, title))
-    scored.sort(key=lambda s: (not s[0], -s[1], s[2], s[3]))
+        scored.append((rank, -score, rel, number, title))
+    scored.sort()
     return [(rel, number, title) for _, _, rel, number, title in scored[:MAX_CANDIDATES]]
 
 
@@ -581,7 +587,7 @@ def ledger_path() -> Path:
     return Path.home() / ".conclave" / "design-dispatches.jsonl"
 
 
-def run_job(job: dict, run=run_bounded, ledger: Path | None = None) -> dict | None:
+def run_job(job: dict, run=run_bounded, ledger: Path | None = None, roots=None) -> dict | None:
     cands = candidates(Path(job["repo"]), job["plan"])
     design, why = ask_judge(job, cands, run)
     print("%s design %s: %s" % (_now(), job["sha256"][:12], why.split(":")[0]), flush=True)  # no judge text
@@ -594,6 +600,13 @@ def run_job(job: dict, run=run_bounded, ledger: Path | None = None) -> dict | No
     lock = Path(job["base"]) / "design-locks" / (sha256("%s|%s|%s" % (job["repo"], design["todo"],
                                                                      design["section"]))[:24] + ".lock")
     with _locked(lock, wait=DISPATCH_TIMEOUT + 60):  # one pass per section at a time, so findings never mix
+        repo = Path(job["repo"])
+        # Trust and the pin are checked again at the moment of dispatch: the operator may have withdrawn either
+        # while this worker waited for the judge or for another pass.
+        if not is_trusted(repo, trusted_roots() if roots is None else roots) or route_of(repo) != job["route"]:
+            print("%s design %s: no longer trusted or pinned, not dispatched" % (_now(), job["sha256"][:12]),
+                  flush=True)
+            return None
         record = dispatch(job, design, run)
     _append_line(ledger or ledger_path(), {k: v for k, v in record.items() if k != "findings"})
     deliver(job, record)

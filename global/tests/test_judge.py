@@ -433,6 +433,17 @@ class JudgeTest(unittest.TestCase):
             self.assertEqual(code, 2, schema)
             self.assertIn("bad request", err[0])
 
+    def test_bad_requests_never_echo_the_callers_values_and_labels_count(self):
+        code, _, err = self.call(body=json.dumps({"use": "REDACTION_CANARY"}), outcomes=[])
+        self.assertEqual(code, 2)
+        self.assertNotIn("REDACTION_CANARY", " ".join(err))
+        code, _, err = self.call(body=request(evidence=[{"source": "x" * 201, "text": ""}]), outcomes=[])
+        self.assertEqual(code, 2)
+        code, _, err = self.call(body=request(evidence=[{"source": "s" * 200, "text": "t" * 7800}] * 8),
+                                 outcomes=[])
+        self.assertEqual(code, 2)
+        self.assertIn("over the", err[0])
+
     def test_text_that_is_not_utf8_is_a_bad_request(self):
         body = json.dumps({"use": "spiral-detector", "question": chr(0xD800), "evidence": [], "schema": SCHEMA})
         code, _, err = self.call(body=body, outcomes=[])

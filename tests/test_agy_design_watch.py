@@ -117,7 +117,7 @@ class DesignWatchTest(unittest.TestCase):
         records = []
         for path in self.launched:
             job = json.loads(Path(path).read_text(encoding="utf-8"))
-            records.append(watch.run_job(job, run=run, ledger=self.ledger))
+            records.append(watch.run_job(job, run=run, ledger=self.ledger, roots=[Path(self.tmp.name)]))
         return records
 
     # ---- the script part ----
@@ -428,11 +428,20 @@ class DesignWatchTest(unittest.TestCase):
         old = __import__("time").time() - 3600
         os.utime(claim, (old, old))
         results = []
-        threads = [threading.Thread(target=lambda: results.append(watch._claim(claim))) for _ in range(4)]
+
+        def take():
+            try:
+                results.append(watch._claim(claim))
+            except Exception as exc:  # a crashed taker must fail the test, not vanish in its thread
+                results.append(exc)
+        threads = [threading.Thread(target=take) for _ in range(4)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(30)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r in ("claimed", "busy", "launched") for r in results), results)
         self.assertEqual(results.count("claimed"), 1, results)
 
     def test_a_wrongly_typed_judge_answer_never_dispatches(self):
@@ -554,8 +563,31 @@ class DesignWatchTest(unittest.TestCase):
         self.assertIn("names no roadmap section", watch.drain_inbox(self.base, "conv-1")[0])
 
     def test_candidates_put_a_section_the_plan_names_first(self):
-        cands = watch.candidates(self.repo, "Work for section 73 only")
-        self.assertEqual(cands[0][:2], (TODO, 73))
+        cands = watch.candidates(self.repo, "Work for section 74 only")
+        self.assertEqual(cands[0][:2], (TODO, 74))
+
+    def test_a_canonical_reference_survives_many_sections_with_its_number(self):
+        for n in range(30):
+            folder = self.repo / "todo" / ("%02d-area%d" % (n + 10, n))
+            folder.mkdir()
+            (folder / "TODO-01-x.md").write_text("## 1. Unrelated %d\n" % n, encoding="utf-8")
+        target = "todo/07-launchers/TODO-02-login.md"
+        (self.repo / "todo" / "07-launchers").mkdir()
+        (self.repo / target).write_text("## 1. Dashboard login\n", encoding="utf-8")
+        cands = watch.candidates(self.repo, "Implement D07 T02 §1")
+        self.assertEqual(cands[0][:2], (target, 1))
+
+    def test_a_worker_never_dispatches_after_trust_or_the_pin_is_withdrawn(self):
+        self.answer()
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        (self.repo / ".conclave" / "reviewers.toml").unlink()
+        run, calls = self.fake_run()
+        job = json.loads(Path(self.launched[0]).read_text(encoding="utf-8"))
+        self.assertIsNone(watch.run_job(job, run=run, ledger=self.ledger, roots=[Path(self.tmp.name)]))
+        self.assertEqual(calls, [])
+        (self.repo / ".conclave" / "reviewers.toml").write_text("schema_version = 1\n", encoding="utf-8")
+        self.assertIsNone(watch.run_job(job, run=run, ledger=self.ledger, roots=[]))
+        self.assertEqual(calls, [])
 
     # ---- the hook wiring ----
 
