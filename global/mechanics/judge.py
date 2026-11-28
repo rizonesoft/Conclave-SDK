@@ -124,7 +124,8 @@ def check_schema(schema, where="schema"):
         raise BadRequest("%s uses unsupported keywords: %s" % (where, ", ".join(sorted(unknown))))
     kinds = schema.get("type")
     kinds = [kinds] if isinstance(kinds, str) else kinds
-    if kinds is not None and (not isinstance(kinds, list) or not set(kinds) <= TYPES or not kinds):
+    if kinds is not None and (not isinstance(kinds, list) or not kinds
+                              or not all(isinstance(k, str) and k in TYPES for k in kinds)):
         raise BadRequest("%s.type is invalid" % where)
     if "object" in (kinds or []) or "properties" in schema:
         if schema.get("additionalProperties") is not False:
@@ -219,7 +220,7 @@ def validate(value, schema, where="answer"):
             if name in props:
                 errors.extend(validate(item, props[name], "%s.%s" % (where, name)))
             elif schema.get("additionalProperties") is False:
-                errors.append("%s.%s is not allowed" % (where, name))
+                errors.append("%s has a property the schema does not allow" % where)  # never echo the name
     if isinstance(value, list):
         if "items" in schema:
             for index, item in enumerate(value):
@@ -301,9 +302,13 @@ def user_prompt(req):
     return "\n".join(parts) + "\n"
 
 
+def _no_constant(name):
+    raise ValueError("%s is not JSON" % name)
+
+
 def parse_answer(text, schema):
     try:
-        answer = json.loads(text)
+        answer = json.loads(text, parse_constant=_no_constant)  # NaN and Infinity are not JSON
     except (TypeError, ValueError):
         raise JudgeFailure("the answer is not JSON")
     errors = validate(answer, schema)
@@ -641,6 +646,11 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
     folder = secretfile.secrets_dir(home)
     ledger = Ledger(home)
     entry = {"use": req["use"], "repository": repository, "cache_key": key}
+    try:
+        api_key = read_api_key(folder)
+    except secretfile.SecretError as exc:
+        # A looser folder or key file is refused on every route, the cache included, never worked around.
+        return EXIT_FAILED, "", ["judge: refused: %s" % exc]
     cached = read_cache(home, key, req["schema"])
     if cached is not None:
         with locked(ledger.lock):
@@ -649,11 +659,6 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
                                      at=_now(), ok=True))
         return EXIT_OK, json.dumps(cached, sort_keys=True) + chr(10), []
 
-    try:
-        api_key = read_api_key(folder)
-    except secretfile.SecretError as exc:
-        # A looser folder or key file is refused on every route, never worked around by switching.
-        return EXIT_FAILED, "", ["judge: refused: %s" % exc]
     notes = []
     with locked(ledger.lock):
         data = ledger.load()

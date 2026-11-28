@@ -278,6 +278,65 @@ class DesignWatchTest(unittest.TestCase):
                                        roots=[]), [])
         self.assertEqual(self.launched, [])
 
+    def test_the_trust_file_parser_trusts_only_a_list_of_absolute_folders(self):
+        home = Path(self.tmp.name) / "home"
+        (home / ".conclave").mkdir(parents=True)
+        saved = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
+        os.environ["HOME"] = os.environ["USERPROFILE"] = str(home)
+
+        def restore():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore)
+        trust = home / ".conclave" / "design-watch.json"
+        for bad in ('{"roots": "%s"}' % self.repo.as_posix(), '{"roots": ["relative/dir"]}', '{"roots": ["/"]}',
+                    '{"roots": [3]}', "[]", "not json"):
+            with self.subTest(bad=bad):
+                trust.write_text(bad, encoding="utf-8")
+                self.assertEqual(watch.trusted_roots(), [])
+        trust.write_text(json.dumps({"roots": [self.tmp.name]}), encoding="utf-8")
+        self.assertTrue(watch.is_trusted(self.repo, watch.trusted_roots()))
+        self.assertFalse(watch.is_trusted(Path(self.tmp.name).parent, watch.trusted_roots()))
+
+    def test_two_overlapping_events_launch_a_design_once(self):
+        other_state = {}
+        data = {"hookEventName": "PostToolUse", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain),
+                "toolCall": {"name": "exit_plan_mode", "args": {"plan": DESIGN}}}
+        first = watch.observe(data, {}, str(self.repo), self.base, self.judge, self.launched.append,
+                              roots=[Path(self.tmp.name)])
+        second = watch.observe(data, other_state, str(self.repo), self.base, self.judge, self.launched.append,
+                               roots=[Path(self.tmp.name)])
+        self.assertEqual((len(first), len(second), len(self.launched)), (1, 0, 1))
+
+    def test_a_long_design_reaches_the_reviewer_whole(self):
+        long_plan = DESIGN + "x" * 70000 + " final verification step"
+        self.answer()
+        self.event(tool="exit_plan_mode", args={"plan": long_plan})
+        run, _ = self.fake_run()
+        self.run_jobs(run)
+        written = (self.base / "designs" / ("%s.md" % watch.sha256(long_plan))).read_text(encoding="utf-8")
+        self.assertEqual(watch.sha256(written), watch.sha256(long_plan))
+
+    def test_an_unchanged_plan_file_is_not_reread(self):
+        plan = self.brain / "implementation_plan.md"
+        plan.write_text(DESIGN, encoding="utf-8")
+        self.assertEqual(len(self.event(name="Stop")), 1)
+        reads = []
+        real = Path.read_text
+
+        def counting(path_self, *args, **kwargs):
+            if path_self == plan:
+                reads.append(1)
+            return real(path_self, *args, **kwargs)
+        Path.read_text = counting
+        self.addCleanup(setattr, Path, "read_text", real)
+        for _ in range(5):
+            self.event(name="PreInvocation")
+        self.assertEqual(reads, [])
+
     def test_one_event_carrying_the_same_plan_twice_starts_one_job(self):
         (self.brain / "implementation_plan.md").write_text(DESIGN, encoding="utf-8")
         self.assertEqual(len(self.event(tool="exit_plan_mode", args={"plan": DESIGN})), 1)

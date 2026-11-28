@@ -262,6 +262,12 @@ class AclTest(unittest.TestCase):
                    "\nSuccessfully processed 1 files; Failed processing 0 files\n")
         self.assertEqual(secretfile.acl_grantees(listing, path), ["DESKTOP-1\\me", "NT AUTHORITY\\SYSTEM"])
 
+    def test_parse_env_keeps_values_exact_and_refuses_a_second_assignment(self):
+        self.assertEqual(secretfile.parse_env("KEY= first  " + chr(10)), {"KEY": " first  "})
+        self.assertNotEqual(secretfile.parse_env("KEY= first "), secretfile.parse_env("KEY=first"))
+        with self.assertRaises(secretfile.SecretError):
+            secretfile.parse_env("KEY=old" + chr(10) + "KEY=current" + chr(10))
+
     def test_parse_env_skips_comments_and_blank_lines(self):
         self.assertEqual(secretfile.parse_env("# a=b\n\nNAME=value\n  OTHER = x\n"), {"NAME": "value"})
 

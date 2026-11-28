@@ -407,6 +407,29 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("format", err[0])
 
+    def test_a_cache_hit_is_refused_when_the_secrets_turned_loose(self):
+        factory = self.factory([response('{"repeats": true, "reason": "cached"}')])
+        self.assertEqual(self.call(factory=factory)[0], 0)
+        self._loosen(self.folder)
+        code, out, err = self.call(factory=factory)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("refused", err[0])
+
+    def test_answers_that_are_not_strict_json_or_echo_keys_fail_quietly(self):
+        number = {"type": "object", "additionalProperties": False, "required": ["n"],
+                  "properties": {"n": {"type": "number", "maximum": 1}}}
+        with self.assertRaises(judge.JudgeFailure):
+            judge.parse_answer('{"n": NaN}', number)
+        with self.assertRaises(judge.JudgeFailure) as caught:
+            judge.parse_answer('{"n": 0, "MARKER-SECRET-123": 1}', number)
+        self.assertNotIn("MARKER-SECRET-123", str(caught.exception))
+
+    def test_a_malformed_type_list_is_a_bad_request(self):
+        code, _, err = self.call(body=request(schema=dict(SCHEMA, properties=dict(
+            SCHEMA["properties"], reason={"type": [{}]}))), outcomes=[])
+        self.assertEqual(code, 2)
+        self.assertIn("bad request", err[0])
+
     def test_two_callers_of_the_same_question_pay_once(self):
         import threading
         import time

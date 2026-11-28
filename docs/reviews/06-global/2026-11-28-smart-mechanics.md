@@ -91,3 +91,69 @@ OVERALL: needs-attention
 - quality 2 (non-object fallback JSON): fixed; it fails as documented.
 - quality 3 (seen list full): fixed; the hook saves when the list's content changes.
 - optimization 1 (ledger rewrite): fixed; calls go to an append-only `mechanics-calls.jsonl`, the state file stays small, and the repository name is read before any lock.
+
+## Round 2: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: claude
+- Run: 2026-11-28T18:55:55Z
+- Candidate: a3c3a6e8498c799e81646a5cb9d112046d4e4ecc
+- Effort: medium
+- Lenses: adversarial, integration, source-defect, consistency, quality, optimization
+- Lines: 39
+- Digest: b622c079c6c3da45
+
+## Adversarial: needs-attention
+
+1. **P1. A malformed trust list authorizes unrelated checkouts.** `plugins/agy/powertools/hooks/design_watch.py:142` iterates `roots` without checking that it is a list. **Path:** An operator enters one absolute path as a JSON string. The `/` character becomes a trusted filesystem root, allowing the hook to launch a checkout’s dispatcher outside the intended directory. **Evidence:** Ran a read-only probe against the candidate with `{"roots":"D:/projects"}`. `is_trusted(Path("D:/elsewhere"), trusted_roots())` returned `True`.
+2. **P1. A cache hit bypasses the required permission refusal.** `global/mechanics/judge.py:644` returns a cached answer before reaching the secrets check at line 653. **Path:** After a successful judgment, a restore or permissions change makes the secrets folder or key readable by others. Repeating the original request still authorizes the caller to act. **Evidence:** Ran `_answer` with a valid cached answer and an instrumented `read_api_key`. The result was `cached exit: 0 permission checks: 0`. The handover requires the judge to refuse a looser folder or file.
+3. **P2. Concurrent hook events can dispatch the same plan twice.** `plugins/agy/powertools/hooks/powertools_hook.py:1219` loads session state before the worker launch, and line 1213 saves the new hash afterward. **Path:** Two overlapping tool completions in one conversation observe the same plan artifact. **Evidence:** Traced both processes loading the old `design_seen`, passing the hash check at `design_watch.py:171`, and launching workers before either state update is visible. Atomic replacement of the state file does not make the check and launch exclusive. Both workers can request a paid review.
+4. **P2. Validation errors can copy model output into a log.** `global/mechanics/judge.py:222` includes an unexpected property name verbatim in the error. **Path:** A malformed backend answer uses text copied from the supplied evidence as a property name. If that text contains a credential, the failure diagnostic exposes it. **Evidence:** Traced the property name through `judge.py:311` to stderr, then through `plugins/agy/powertools/hooks/design_watch.py:310` and its `run_job` diagnostic at line 458 to the worker log. A synthetic marker used as an unexpected key reproduces the disclosure without using a credential.
+
+## Integration: needs-attention
+
+1. **P1. The reviewer receives a different design from the one identified by the review hash.** `plugins/agy/powertools/hooks/design_watch.py:350` silently writes only the first 60,000 characters. **Path:** A writer submits a longer plan with a requirement or verification step near its end. **Evidence:** Traced the full-text digest at line 171 to the dispatch record at line 373, while the governing file supplied at line 403 contains only the prefix. A 60,001-character plan reproduces the mismatch. The reviewer cannot inspect the final character, and the file cannot verify against the advertised digest.
+2. **P2. One conversation can receive another conversation’s findings.** `plugins/agy/powertools/hooks/design_watch.py:410` records the shared section file’s size before dispatch, then reads everything appended since that offset at line 417. **Path:** Two sessions review different revisions of the same TODO section concurrently. **Evidence:** Traced both workers recording offset N. If the second review appends before the first worker reads, that worker reads both reviews and delivers the last 6,000 characters to its own inbox. The offset identifies a time interval, not the worker’s review.
+3. **P2. Inbox delivery can lose a completed review.** `plugins/agy/powertools/hooks/design_watch.py:223` reads a renamed inbox while workers append without a shared lock at line 83. **Path:** On POSIX, a worker opens the inbox just before `PreInvocation` renames it, then writes after the hook has read it. **Evidence:** Traced the writer’s open descriptor continuing to refer to the renamed file. The hook unlinks that file after reading, so the late message appears in neither the delivered batch nor the next inbox. A read error after a successful rename also reaches the same unlink.
+
+## Source-defect: needs-attention
+
+1. **P1. The judge accepts malformed JSON as a valid answer.** `global/mechanics/judge.py:306` accepts Python’s nonstandard `NaN` literal, and the numeric range check at line 233 accepts it. **Path:** A malformed backend answer supplies `NaN` in a numeric decision field. The caller receives a successful answer where the handover requires fallback. **Evidence:** Ran `parse_answer` with `{"n":NaN}` against a numeric property with `maximum: 1`. It returned `{'n': nan}`. The success path serializes it back to `NaN`, which strict JSON consumers reject.
+2. **P2. Malformed caller schemas escape the documented bad-request handling.** `global/mechanics/judge.py:127` converts the supplied type list to a set before validating its members. **Path:** A caller constructs a schema with an object in the type list. **Evidence:** Ran `check_schema({"type":[{}]})` and observed `TypeError`. `run` catches only `BadRequest` at line 627, so this input produces a traceback instead of the documented exit 2 diagnostic.
+
+## Consistency: needs-attention
+
+1. **P1. Secret synchronization can change a credential and still report equality.** `global/secrets/secretfile.py:139` strips the assignment, and line 141 strips the value again. **Path:** A vault credential has significant leading or trailing whitespace. Rebuild writes a different credential, and `--check` subsequently reports it matches the vault. **Evidence:** Ran `parse_env` on `KEY= first  ` and `KEY=first`. The returned mappings compared equal. `global/secrets/secrets-sync.py:116` applies the same normalization to `op inject` output before rebuilding or comparing.
+2. **P2. Duplicate assignments evade the one-secret-per-file check.** `global/secrets/secretfile.py:141` overwrites an earlier assignment with the same name. **Path:** An operator appends a replacement credential to an existing file, leaving the old credential above it. **Evidence:** Traced `KEY=old` followed by `KEY=current` through `parse_env` to the single mapping consumed by `global/secrets/secrets-sync.py:151`. With `current` in the vault, `--check` succeeds and rebuild leaves both credential values on disk, contrary to `global/README.md`’s second-assignment refusal.
+
+## Quality: needs-attention
+
+1. **P2. The trust-boundary regression bypasses the production parser.** `tests/test_agy_design_watch.py:270` passes preconstructed `Path` lists directly to `observe`. **Path:** The deployed hook reads the operator’s `design-watch.json`, which is where the P1 trust expansion occurs. **Evidence:** Traced the test’s `roots=[elsewhere]` and `roots=[]` calls past `trusted_roots()`. Both assertions still pass with the parser that accepted the unrelated checkout in the read-only probe.
+
+## Optimization: needs-attention
+
+1. **P3. Every observed event rereads and hashes the entire unchanged plan on the synchronous hook path.** `plugins/agy/powertools/hooks/design_watch.py:116` reads the artifact before line 171 can reject an already-seen hash. **Evidence:** Ran 100 `PreInvocation` observations with one previously seen 60,000-character artifact and an instrumented reader. The result was 100 full reads and 6,000,000 characters rehashed, with zero jobs started. This measures redundant work. The governing documents specify no wall-clock target.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS source-defect: findings  
+LENS consistency: findings  
+LENS quality: findings  
+LENS optimization: findings  
+HIGHEST: P1  
+OVERALL: needs-attention
+
+## Writer note: round 2 dispositions
+
+- adversarial 1 (malformed trust list): fixed; only a JSON list of absolute folder names is trusted, never a string, a relative path or a filesystem root. Test: `test_the_trust_file_parser_trusts_only_a_list_of_absolute_folders` (drives the real parser).
+- adversarial 2 (cache hit skips the permission refusal): fixed; the secrets check runs before the cache.
+- adversarial 3 (overlapping events): fixed; each design is claimed with an exclusive create under the hook data folder before a worker starts.
+- adversarial 4 (property name echoed): fixed; the error names no answer key.
+- integration 1 (truncated design): fixed; the design file holds the whole plan the digest names.
+- integration 2 (shared findings file): fixed; dispatches for one section run one at a time under a lock, so the appended bytes are this pass's.
+- integration 3 (inbox race): fixed; workers append and the hook drains under one lock, and a failed read leaves the inbox in place.
+- source-defect 1 (`NaN`): fixed; non-JSON constants fail the answer.
+- source-defect 2 (malformed type list): fixed; it is a bad request (exit 2).
+- consistency 1 (stripped values): fixed; values are kept byte for byte.
+- consistency 2 (duplicate assignment): fixed; a name assigned twice is refused.
+- quality 1 (parser bypassed in the trust test): fixed with the parser test above.
+- optimization 1 (P3, rehashing an unchanged plan): fixed; the artifact is read only when its size or modification time moved.

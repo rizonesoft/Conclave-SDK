@@ -27,6 +27,7 @@ writer. Standard library only; Windows and WSL.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -35,6 +36,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -80,10 +82,43 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+@contextlib.contextmanager
+def _locked(path: Path, wait: float = 60.0):
+    """An exclusive lock on `path` (created if missing); raises TimeoutError after `wait` seconds."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as handle:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(str(path))
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            if IS_WINDOWS:
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _append_line(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(record, sort_keys=True) + "\n")
+    with _locked(path.with_name(path.name + ".lock")):
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -103,8 +138,11 @@ def brain_dir(data: dict) -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "brain" / str(data.get("conversationId") or "default")
 
 
-def plan_sources(data: dict) -> list[tuple[str, str]]:
-    """Return (source, text) for each design the payload carries: a submitted plan and the plan artifact."""
+def plan_sources(data: dict, state: dict | None = None) -> list[tuple[str, str]]:
+    """Return (source, text) for each design the payload carries: a submitted plan and the plan artifact.
+
+    The artifact is read only when its size or modification time moved since the last event.
+    """
     found = []
     call = data.get("toolCall") or {}
     if data.get("hookEventName") == "PostToolUse" and call.get("name") == PLAN_TOOL and not data.get("error"):
@@ -113,9 +151,18 @@ def plan_sources(data: dict) -> list[tuple[str, str]]:
             found.append((PLAN_TOOL, plan))
     path = brain_dir(data) / PLAN_FILE
     try:
+        info = path.stat()
+    except OSError:
+        return found
+    stamp = [str(path), info.st_size, info.st_mtime_ns]
+    if state is not None and state.get("plan_stat") == stamp:
+        return found  # unchanged since the last event: nothing to read or hash
+    try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        text = ""
+        return found
+    if state is not None:
+        state["plan_stat"] = stamp
     if text.strip():
         found.append((str(path), text))
     return found
@@ -139,9 +186,15 @@ def trusted_roots() -> list[Path]:
     """
     try:
         data = json.loads((Path.home() / ".conclave" / "design-watch.json").read_text(encoding="utf-8"))
-        return [Path(os.path.expanduser(str(root))).resolve() for root in data.get("roots") or []]
-    except (OSError, ValueError, AttributeError, TypeError):
+    except (OSError, ValueError):
         return []  # no file or an unreadable one: nothing is trusted
+    roots = data.get("roots") if isinstance(data, dict) else None
+    if not isinstance(roots, list) or not all(isinstance(r, str) and r.strip() for r in roots):
+        return []  # anything but a list of folder names trusts nothing, never a filesystem root
+    paths = [Path(os.path.expanduser(r)) for r in roots]
+    if not all(p.is_absolute() and p.parent != p for p in paths):
+        return []  # a relative folder or a bare drive or filesystem root trusts nothing
+    return [p.resolve() for p in paths]
 
 
 def is_trusted(repo: Path, roots: list[Path]) -> bool:
@@ -167,7 +220,7 @@ def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=No
     """
     seen = state.setdefault("design_seen", [])
     fresh = []
-    for source, text in plan_sources(data):
+    for source, text in plan_sources(data, state):
         digest = sha256(text)
         if digest not in seen and digest not in {d for _, _, d in fresh}:  # the same plan twice in one event
             fresh.append((source, text, digest))
@@ -184,6 +237,13 @@ def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=No
         return []
     jobs = []
     for source, text, digest in fresh:
+        conversation = re.sub(r"[^\w.-]", "_", str(data.get("conversationId") or "default"))
+        claim = base / "design-claims" / ("%s-%s" % (conversation, digest))
+        claim.parent.mkdir(parents=True, exist_ok=True)
+        try:  # an exclusive claim: two overlapping hook events never both launch the same design
+            os.close(os.open(str(claim), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            continue
         job = {"conversation": str(data.get("conversationId") or "default"), "repo": str(repo), "route": route,
                "source": source, "sha256": digest, "plan": text, "judge": judge, "base": str(base), "at": _now()}
         path = base / "design-jobs" / ("%s-%s.json" % (re.sub(r"[^\w.-]", "_", job["conversation"]), digest[:16]))
@@ -217,15 +277,12 @@ def drain_inbox(base: Path, conversation: str) -> list[str]:
     path = inbox_path(base, conversation)
     if not path.exists():
         return []
-    taken = path.with_name(path.name + ".%d.taken" % os.getpid())
     try:
-        os.replace(path, taken)
-        lines = taken.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []  # another hook took it first: its PreInvocation delivers the messages
-    finally:
-        if taken.exists():
-            taken.unlink()
+        with _locked(path.with_name(path.name + ".lock"), wait=5.0):  # the workers append under the same lock
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            path.unlink()
+    except (OSError, TimeoutError):
+        return []  # left in place: the next PreInvocation delivers it
     messages = []
     for line in lines:
         try:
@@ -337,9 +394,6 @@ def receipts_dir(repo: Path) -> str:
         return "docs/reviews"  # no plan.json, or one without a layout: the kit's default
 
 
-MAX_DESIGN_CHARS = 60000
-
-
 def design_file(job: dict) -> Path:
     """Write the design to an owner-only file the reviewer reads, so its text never travels in argv."""
     path = Path(job["base"]) / "designs" / ("%s.md" % job["sha256"])
@@ -347,7 +401,7 @@ def design_file(job: dict) -> Path:
     tmp = str(path) + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(job["plan"][:MAX_DESIGN_CHARS])
+        handle.write(job["plan"])  # whole: the reviewer reads exactly what the digest names
     os.replace(tmp, path)
     return path
 
@@ -463,7 +517,10 @@ def run_job(job: dict, run=run_bounded, ledger: Path | None = None) -> dict | No
                         "repository, so no plan pass ran. File it as a section, or name the section in the plan, "
                         "and submit the plan again." % (_source(job), job["sha256"][:12]))
         return None
-    record = dispatch(job, design, run)
+    lock = Path(job["base"]) / "design-locks" / (sha256("%s|%s|%s" % (job["repo"], design["todo"],
+                                                                     design["section"]))[:24] + ".lock")
+    with _locked(lock, wait=DISPATCH_TIMEOUT + 60):  # one pass per section at a time, so findings never mix
+        record = dispatch(job, design, run)
     _append_line(ledger or ledger_path(), {k: v for k, v in record.items() if k != "findings"})
     deliver(job, record)
     print("%s dispatched %s section %s: exit %s" % (_now(), record["todo"], record["section"], record["rc"]),

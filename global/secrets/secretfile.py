@@ -131,14 +131,20 @@ def make_private_dir(path):
 # ---- reading and writing -----------------------------------------------------------------------------------
 
 def parse_env(text):
-    """Return {NAME: value} for the `NAME=value` lines of a secret file; comments and blank lines are skipped."""
+    """Return {NAME: value} for the `NAME=value` lines of a secret file; comments and blank lines are skipped.
+
+    The value is kept byte for byte (no stripping: whitespace can be part of a credential), and a name assigned
+    twice is refused, so an old value can never hide under a new one.
+    """
     values = {}
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        match = ENV_LINE.match(line.strip())
+        match = ENV_LINE.match(line)
         if match:
-            values[match.group(1)] = match.group(2).strip()
+            if match.group(1) in values:
+                raise SecretError("%s is assigned more than once; one file holds one secret" % match.group(1))
+            values[match.group(1)] = match.group(2)
     return values
 
 
