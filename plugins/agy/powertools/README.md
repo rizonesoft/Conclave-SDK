@@ -8,6 +8,7 @@ Antigravity engineering rigor bundle packaged for standalone global deployment v
 | --------- | ------------- | ------- |
 | Rules | `rules/AGENTS.md` | Owning-layer fixes, trunk hygiene, and safety |
 | Hooks | `hooks.json` | Catastrophic guard, layer/launcher, NLP checks |
+| Design watch | `hooks/design_watch.py` | Sends a new Antigravity design to the pinned reviewer |
 | `receiving-code-review` | `skills/receiving-code-review` | Evidence-based review intake and pushback |
 | `systematic-debugging` | `skills/systematic-debugging` | Four-phase root-cause analysis at owning layer |
 | `verification-before-completion` | `skills/verification-before-completion` | Fresh proving commands and diff checks |
@@ -15,6 +16,20 @@ Antigravity engineering rigor bundle packaged for standalone global deployment v
 | `parallel-precheck` | `skills/parallel-precheck` | Parallel `run_workflow` pre-check and dispatch |
 | `code-simplifier` | `skills/code-simplifier` | Post-change clarity pass keeping behavior |
 | `improving-agent-configs` | `skills/improving-agent-configs` | Audits rules, skills, and plugin bundles |
+
+## Design watch
+
+Antigravity can write a design and go straight to code, so the hook catches the design instead of relying on the writer. On `PostToolUse`, `PreInvocation` and `Stop` it hashes the plan the session submitted with `exit_plan_mode` and the session's plan artifact (`implementation_plan.md` in the conversation's artifact folder, written with `write_to_file`). A hash the session has already seen does nothing, so edits that leave the plan unchanged never dispatch.
+
+A new hash in a repository that has `.conclave/reviewers.toml` and a dispatch route starts a detached worker. The worker asks the Conclave judge (`global/mechanics/judge.py`, use `design-detect`) whether the plan is a design for one of the repository's roadmap sections, and which one. The judge only detects; it never reviews. A failed, refused or unusable answer means no dispatch, never a block. A repository with no reviewer pin is left alone, and the judge is never asked.
+
+A design goes to the repository's own pinned reviewer as a `plan` pass. Repositories with `scripts/codex-dispatch.sh` (Impossible OS) get `[review-kind: plan] <todo> section <N> ...`, and Conclave-installed repositories get `scripts/review-prompt.py --kind plan` and then `scripts/review-dispatch.py --kind plan --writer agy`. The plan's sha256 travels with the dispatch: `CONCLAVE_DESIGN_SHA256` in the dispatcher's environment, a `Design sha256:` line in the prompt, and a line in `~/.conclave/design-dispatches.jsonl`. The findings reach the session through the hook inbox (`<PLUGIN_DATA>/inbox/<conversation>.jsonl`), which the next `PreInvocation` delivers as a system message.
+
+Replay a conversation without dispatching anything:
+
+```text
+python3 plugins/agy/powertools/hooks/design_watch.py --replay <brain>/<conversation>/.system_generated/logs/transcript.jsonl --repo <repo> [--since ISO] [--until ISO]
+```
 
 ## Installation
 

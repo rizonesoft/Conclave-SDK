@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Design detection for Antigravity sessions: catch a design and send it to the repository's pinned reviewer.
+
+Antigravity can write a design and go straight to code. This hook catches the design instead of relying on the
+writer. Standard library only; Windows and WSL.
+
+- Script part (powertools_hook.py calls observe() on PostToolUse, PreInvocation and Stop): the design is the plan
+  Antigravity submits with `exit_plan_mode` (its `plan` argument) or the session's plan artifact,
+  `<brain>/<conversation>/implementation_plan.md` (written with `write_to_file`). Each one's content hash is
+  remembered per conversation; a hash the session has already seen does nothing, so an edit that leaves the plan
+  unchanged never dispatches. A new hash in a repository with `.conclave/reviewers.toml` and a dispatch route
+  starts a detached worker; anywhere else it is only remembered.
+- Judge part (the worker): the Conclave judge (global/mechanics/judge.py, use `design-detect`) is asked whether the
+  plan is a design for a roadmap section or change in this repository, and which listed section. It only detects;
+  it never reviews. A failed, refused or unusable answer means no dispatch, never a block.
+- Action: a design goes to the repository's own pinned reviewer as a `plan` pass through the repository's route:
+    scripts/codex-dispatch.sh '[review-kind: plan] <todo> section <N> ...'          (Impossible OS)
+    scripts/review-prompt.py + scripts/review-dispatch.py --kind plan --writer agy  (Conclave-installed repos)
+  The plan's sha256 goes with the dispatch (CONCLAVE_DESIGN_SHA256 in the dispatcher's environment and a
+  `Design sha256:` line in the prompt) and into ~/.conclave/design-dispatches.jsonl. The findings reach the
+  Antigravity session through its hook inbox, delivered by powertools_hook.py at the next PreInvocation.
+
+    python3 design_watch.py --job <job.json>                        the worker (started by observe)
+    python3 design_watch.py --replay <transcript.jsonl> --repo DIR  replay a conversation's plans; dispatches
+                            [--since ISO] [--until ISO] [--judge PATH] nothing, prints what would be dispatched
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PLAN_FILE = "implementation_plan.md"
+PLAN_TOOL = "exit_plan_mode"
+USE = "design-detect"
+SEEN_LIMIT = 200
+MAX_PLAN_CHARS = 8000
+MAX_CANDIDATES = 20
+JUDGE_TIMEOUT = 900
+DISPATCH_TIMEOUT = 3600
+GIT_TIMEOUT = 10
+FINDINGS_CHARS = 6000
+IS_WINDOWS = os.name == "nt"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+HEADING = re.compile(r"^## (\d+)\. (.+?)\s*$", re.M)
+WORD = re.compile(r"[a-z0-9_]{4,}")
+
+QUESTION = (
+    "Is the plan below a design: a proposal, written before the code exists, for how to build one roadmap section "
+    "or change in this repository, or a revised approach that replaces an earlier design? A plan whose steps only "
+    "fix review findings in code already written, a progress note, or a verification or commit checklist is not a "
+    "design. If it is a design, which listed candidate section does it build? Give the todo path and section number "
+    "exactly as a candidate line lists them, or null for both when no candidate fits."
+)
+SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["is_design", "todo", "section", "reason"],
+    "properties": {
+        "is_design": {"type": "boolean"},
+        "todo": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "section": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        "reason": {"type": "string", "maxLength": 300},
+    },
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _append_line(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(data, handle, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+# ---- the script part: what the hook sees -------------------------------------------------------------------
+
+def brain_dir(data: dict) -> Path:
+    artifacts = str(data.get("artifactDirectoryPath") or "")
+    if artifacts:
+        return Path(artifacts)
+    return Path.home() / ".gemini" / "antigravity-cli" / "brain" / str(data.get("conversationId") or "default")
+
+
+def plan_sources(data: dict) -> list[tuple[str, str]]:
+    """Return (source, text) for each design the payload carries: a submitted plan and the plan artifact."""
+    found = []
+    call = data.get("toolCall") or {}
+    if data.get("hookEventName") == "PostToolUse" and call.get("name") == PLAN_TOOL and not data.get("error"):
+        plan = (call.get("args") or {}).get("plan")
+        if isinstance(plan, str) and plan.strip():
+            found.append((PLAN_TOOL, plan))
+    path = brain_dir(data) / PLAN_FILE
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if text.strip():
+        found.append((str(path), text))
+    return found
+
+
+def repo_root(cwd: str) -> Path | None:
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=cwd or None,
+                             timeout=GIT_TIMEOUT, creationflags=_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    top = out.stdout.strip()
+    return Path(top) if out.returncode == 0 and top else None
+
+
+def route_of(repo: Path) -> str | None:
+    """The repository's own plan-pass route, or None: no reviewer pin, or no dispatcher, means nothing is sent."""
+    if not (repo / ".conclave" / "reviewers.toml").is_file():
+        return None
+    if (repo / "scripts" / "codex-dispatch.sh").is_file():
+        return "codex-dispatch"
+    if (repo / "scripts" / "review-dispatch.py").is_file() and (repo / "scripts" / "review-prompt.py").is_file():
+        return "review-dispatch"
+    return None
+
+
+def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=None) -> list[dict]:
+    """Remember each design hash the session shows; start a worker for each new one in a pinned repository.
+
+    Returns the jobs started. Never raises into the hook: a failure here only means no dispatch.
+    """
+    seen = state.setdefault("design_seen", [])
+    fresh = [(source, text, sha256(text)) for source, text in plan_sources(data)]
+    fresh = [item for item in fresh if item[2] not in seen]
+    if not fresh:
+        return []
+    for _, _, digest in fresh:
+        seen.append(digest)
+    del seen[:-SEEN_LIMIT]
+    repo = repo_root(cwd)
+    route = route_of(repo) if repo else None
+    if route is None:
+        return []
+    jobs = []
+    for source, text, digest in fresh:
+        job = {"conversation": str(data.get("conversationId") or "default"), "repo": str(repo), "route": route,
+               "source": source, "sha256": digest, "plan": text, "judge": judge, "base": str(base), "at": _now()}
+        path = base / "design-jobs" / ("%s-%s.json" % (re.sub(r"[^\w.-]", "_", job["conversation"]), digest[:16]))
+        _write_json(path, job)
+        (launch or spawn_worker)(path)
+        jobs.append(job)
+    return jobs
+
+
+def spawn_worker(job_path: Path) -> None:
+    """Start the worker detached, so the hook returns at once; its output goes to a log beside the job."""
+    log = open(str(job_path) + ".log", "ab")
+    try:
+        kwargs = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": log, "close_fds": True}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = (_NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0)
+                                       | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--job", str(job_path)], **kwargs)
+    finally:
+        log.close()
+
+
+def inbox_path(base: Path, conversation: str) -> Path:
+    return base / "inbox" / ("%s.jsonl" % re.sub(r"[^\w.-]", "_", conversation or "default"))
+
+
+def drain_inbox(base: Path, conversation: str) -> list[str]:
+    """Take every message waiting for this conversation (rename first, so a worker never loses a line)."""
+    path = inbox_path(base, conversation)
+    if not path.exists():
+        return []
+    taken = path.with_name(path.name + ".%d.taken" % os.getpid())
+    try:
+        os.replace(path, taken)
+        lines = taken.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []  # another hook took it first: its PreInvocation delivers the messages
+    finally:
+        if taken.exists():
+            taken.unlink()
+    messages = []
+    for line in lines:
+        try:
+            messages.append(str(json.loads(line)["message"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return messages
+
+
+# ---- the judge part ----------------------------------------------------------------------------------------
+
+def todo_sections(repo: Path) -> list[tuple[str, int, str]]:
+    sections = []
+    for path in sorted((repo / "todo").rglob("*.md")) if (repo / "todo").is_dir() else []:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = path.relative_to(repo).as_posix()
+        sections.extend((rel, int(m.group(1)), m.group(2)) for m in HEADING.finditer(text))
+    return sections
+
+
+def candidates(repo: Path, plan: str) -> list[tuple[str, int, str]]:
+    """The sections most like the plan, by shared words, with any section the plan names by number first."""
+    words = set(WORD.findall(plan.lower()))
+    named = {int(n) for n in re.findall(r"(?:section|§)\s*(\d+)", plan, re.I)}
+    scored = []
+    for rel, number, title in todo_sections(repo):
+        score = len(words & set(WORD.findall(("%s %s" % (rel, title)).lower())))
+        scored.append((number in named, score, rel, number, title))
+    scored.sort(key=lambda s: (not s[0], -s[1], s[2], s[3]))
+    return [(rel, number, title) for _, _, rel, number, title in scored[:MAX_CANDIDATES]]
+
+
+def judge_request(repo: Path, plan: str, cands: list[tuple[str, int, str]]) -> dict:
+    excerpt = plan if len(plan) <= MAX_PLAN_CHARS else plan[:MAX_PLAN_CHARS - 40] + "\n[... plan continues ...]"
+    listing = "\n".join("%s section %d: %s" % c for c in cands) or "(no roadmap sections found)"
+    return {"use": USE, "repository": repo.name, "question": QUESTION, "schema": SCHEMA,
+            "evidence": [{"source": "the plan Antigravity submitted", "text": excerpt},
+                         {"source": "candidate roadmap sections", "text": listing}]}
+
+
+def _kill_tree(proc) -> None:
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=_NO_WINDOW)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # the group already ended
+    proc.communicate()
+
+
+def run_bounded(argv, cwd, env, stdin_text, timeout):
+    """Run a child in its own group and kill the whole group on timeout. Return (rc, stdout, stderr)."""
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=not IS_WINDOWS, creationflags=_NO_WINDOW)
+    try:
+        out, err = proc.communicate((stdin_text or "").encode("utf-8"), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        return 124, "", "timed out after %d seconds" % timeout
+    return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def ask_judge(job: dict, cands, run=run_bounded) -> tuple[dict | None, str]:
+    """Return (answer, why) where answer is {todo, section} for a design, or None for no dispatch."""
+    repo = Path(job["repo"])
+    request = judge_request(repo, job["plan"], cands)
+    rc, out, err = run([sys.executable, job["judge"], USE], str(repo), dict(os.environ), json.dumps(request),
+                       JUDGE_TIMEOUT)
+    if rc not in (0, 3):
+        return None, "judge failed (exit %s): %s" % (rc, (err.strip().splitlines() or ["no message"])[-1][:200])
+    try:
+        answer = json.loads(out)
+    except ValueError:
+        return None, "judge answer is not JSON"
+    if not answer.get("is_design"):
+        return None, "not a design: %s" % answer.get("reason", "")
+    listed = {(rel, number) for rel, number, _ in cands}
+    if (answer.get("todo"), answer.get("section")) not in listed:
+        return None, "the judge named no listed section (%r section %r)" % (answer.get("todo"), answer.get("section"))
+    return {"todo": answer["todo"], "section": answer["section"], "reason": answer.get("reason", "")}, "design"
+
+
+# ---- the action --------------------------------------------------------------------------------------------
+
+def conclave_ref(todo: str, section: int) -> str | None:
+    match = re.match(r"^todo/(\d+)-[^/]+/TODO-(\d+)[^/]*\.md$", todo)
+    return "D%s T%s §%d" % (match.group(1), match.group(2), section) if match else None
+
+
+def receipts_dir(repo: Path) -> str:
+    try:
+        layout = json.loads((repo / "todo" / "plan.json").read_text(encoding="utf-8")).get("layout") or {}
+        return str(layout.get("receipts") or "docs/reviews")
+    except (OSError, ValueError, AttributeError):
+        return "docs/reviews"  # no plan.json, or one without a layout: the kit's default
+
+
+def prompt_body(job: dict, design: dict) -> str:
+    return ("Plan review of the design Antigravity wrote for this section, caught by the Conclave design hook "
+            "(the judge detected it; you review it). Design sha256: %s\n\nThe design as the writer submitted it:\n\n%s\n"
+            % (job["sha256"], job["plan"]))
+
+
+def findings_from_transcript(text: str) -> str:
+    start = text.find("\n# ")
+    end = text.rfind("Turn completed (rc=")
+    body = text[start + 1 if start >= 0 else 0:end if end > start else len(text)].strip()
+    return body[-FINDINGS_CHARS:]
+
+
+def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
+    """Send the design to the repository's pinned reviewer as a plan pass. Return the dispatch record."""
+    repo = Path(job["repo"])
+    env = dict(os.environ, CONCLAVE_DESIGN_SHA256=job["sha256"])
+    record = {"at": _now(), "conversation": job["conversation"], "repo": str(repo), "route": job["route"],
+              "todo": design["todo"], "section": design["section"], "design_sha256": job["sha256"],
+              "source": job["source"]}
+    if job["route"] == "codex-dispatch":
+        prompt = "[review-kind: plan] %s section %d %s" % (design["todo"], design["section"], prompt_body(job, design))
+        rc, out, err = run(["bash", "scripts/codex-dispatch.sh", prompt], str(repo), env, "", DISPATCH_TIMEOUT)
+        match = re.search(r"\[codex-dispatch\] transcript: (\S+)", err)
+        transcript = match.group(1) if match else ""
+        try:
+            findings = findings_from_transcript(Path(repo, transcript).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            findings = ""
+        record.update(rc=rc, transcript=transcript, findings=findings or (err.strip()[-FINDINGS_CHARS:]))
+        return record
+    ref = conclave_ref(design["todo"], design["section"])
+    head = run(["git", "rev-parse", "HEAD"], str(repo), env, "", GIT_TIMEOUT)[1].strip()
+    if not ref or not re.match(r"^[0-9a-f]{40}$", head):
+        record.update(rc=2, findings="no section reference or commit for %s section %d" % (design["todo"],
+                                                                                          design["section"]))
+        return record
+    match = re.match(r"^D(\d+) T(\d+) §(\d+)$", ref)
+    domain = design["todo"].split("/")[1]
+    findings_file = "%s/%s/D%s-T%s-s%s.md" % (receipts_dir(repo), domain, match.group(1), match.group(2),
+                                              match.group(3))
+    with tempfile.TemporaryDirectory(prefix="design-plan-") as scratch:
+        prompt_file = Path(scratch) / "plan-prompt.md"
+        rc, _, err = run([sys.executable, "scripts/review-prompt.py", "--kind", "plan", "--candidate", head, "--ref",
+                          ref, "--out", str(prompt_file)], str(repo), env, "", 120)
+        if rc != 0:
+            record.update(rc=rc, findings="review-prompt.py refused: %s" % err.strip()[-500:])
+            return record
+        with open(prompt_file, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n\n## The Antigravity design under review\n\n" + prompt_body(job, design))
+        rc, out, err = run([sys.executable, "scripts/review-dispatch.py", "--kind", "plan", "--candidate", head,
+                            "--writer", "agy", "--prompt", str(prompt_file), "--record", findings_file],
+                           str(repo), env, "", DISPATCH_TIMEOUT)
+    try:
+        text = Path(repo, findings_file).read_text(encoding="utf-8", errors="replace")
+        findings = text[text.rfind("\n## "):].strip()[-FINDINGS_CHARS:]
+    except OSError:
+        findings = ""
+    record.update(rc=rc, transcript=findings_file, findings=findings or (out + err).strip()[-FINDINGS_CHARS:])
+    return record
+
+
+def deliver(job: dict, record: dict) -> None:
+    message = ("Conclave design hook: your design (%s, sha256 %s) went to this repository's pinned reviewer as a "
+               "plan pass for %s section %d (exit %s, transcript %s). Act on these findings before building:\n\n%s"
+               % ("exit_plan_mode plan" if job["source"] == PLAN_TOOL else job["source"], job["sha256"][:12],
+                  record["todo"], record["section"], record["rc"], record.get("transcript") or "none",
+                  record.get("findings") or "(no findings text was returned)"))
+    _append_line(inbox_path(Path(job["base"]), job["conversation"]), {"at": _now(), "message": message})
+
+
+def ledger_path() -> Path:
+    return Path.home() / ".conclave" / "design-dispatches.jsonl"
+
+
+def run_job(job: dict, run=run_bounded, ledger: Path | None = None) -> dict | None:
+    cands = candidates(Path(job["repo"]), job["plan"])
+    design, why = ask_judge(job, cands, run)
+    print("%s design %s: %s" % (_now(), job["sha256"][:12], why), flush=True)
+    if design is None:
+        return None
+    record = dispatch(job, design, run)
+    _append_line(ledger or ledger_path(), {k: v for k, v in record.items() if k != "findings"})
+    deliver(job, record)
+    print("%s dispatched %s section %s: exit %s" % (_now(), record["todo"], record["section"], record["rc"]),
+          flush=True)
+    return record
+
+
+# ---- replay ------------------------------------------------------------------------------------------------
+
+def replay(transcript: Path, repo: Path, judge: str, since: str = "", until: str = "", run=run_bounded) -> list:
+    """Feed a conversation's tool calls through observe() in order and judge each new design; dispatch nothing.
+
+    Every tool call is an event, so edits to other files show that an unchanged plan starts no job.
+    """
+    state: dict = {}
+    events = judged = 0
+    would = []
+    with tempfile.TemporaryDirectory(prefix="design-replay-") as base:
+        jobs: list[Path] = []
+        for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            at = str(entry.get("created_at") or "")
+            if (since and at < since) or (until and at > until):
+                continue
+            for call in entry.get("tool_calls") or []:
+                events += 1
+                data = {"hookEventName": "PostToolUse", "conversationId": "replay",
+                        "artifactDirectoryPath": base, "toolCall": {"name": call.get("name"), "args": call.get("args")}}
+                args = call.get("args") or {}
+                target = str(args.get("TargetFile") or "")
+                if call.get("name") == "write_to_file" and target.endswith("/" + PLAN_FILE):
+                    Path(base, PLAN_FILE).write_text(str(args.get("CodeContent") or ""), encoding="utf-8")
+                for job in observe(data, state, str(repo), Path(base), judge, launch=jobs.append):
+                    judged += 1
+                    design, why = ask_judge(job, candidates(repo, job["plan"]), run)
+                    first = job["plan"].strip().splitlines()[0][:90]
+                    print("%s step %s: %s | %s" % (at[:19], entry.get("step_index"), why[:120], first), flush=True)
+                    if design:
+                        would.append({"at": at, "step": entry.get("step_index"), "sha256": job["sha256"],
+                                      "todo": design["todo"], "section": design["section"]})
+    print("events %d, new designs judged %d, would dispatch %d" % (events, judged, len(would)), flush=True)
+    for item in would:
+        print("  would dispatch: step %(step)s %(at)s %(todo)s section %(section)s sha256 %(sha256)s" % item)
+    return would
+
+
+def default_judge() -> str:
+    return str(HERE.parents[3] / "global" / "mechanics" / "judge.py")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--job")
+    parser.add_argument("--replay")
+    parser.add_argument("--repo")
+    parser.add_argument("--since", default="")
+    parser.add_argument("--until", default="")
+    parser.add_argument("--judge", default=default_judge())
+    args = parser.parse_args(argv)
+    if args.job:
+        path = Path(args.job)
+        job = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            run_job(job)
+        finally:
+            path.unlink(missing_ok=True)
+        return 0
+    if args.replay and args.repo:
+        replay(Path(args.replay), Path(args.repo), args.judge, args.since, args.until)
+        return 0
+    parser.error("pass --job, or --replay with --repo")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

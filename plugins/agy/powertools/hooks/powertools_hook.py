@@ -44,6 +44,7 @@ def _sibling(name: str):
 
 launcher_tests = _sibling("launcher_tests")
 article_check = _sibling("article_check")
+design_watch = _sibling("design_watch")
 
 PROSE = (".md", ".mdx", ".markdown", ".txt", ".rst", ".adoc", ".csv", ".log")
 WORKAROUND = "WORKAROUND:"
@@ -120,6 +121,7 @@ def _default_state() -> dict:
         "flags": [],
         "pending": {},
         "queued_notices": [],
+        "design_seen": [],
     }
 
 
@@ -1105,6 +1107,7 @@ def _handle_pre_invocation(data: dict, session: str, state: dict) -> dict:
     if notices:
         state["queued_notices"] = []
         dirty = True
+    notices.extend(design_watch.drain_inbox(_hook_base(), session))
     if dirty:
         save_state(session, state)
     if notices:
@@ -1183,6 +1186,33 @@ def _handle_stop(data: dict, session: str, state: dict) -> dict:
     return {"decision": "continue", "reason": reason}
 
 
+def _hook_base():
+    from pathlib import Path
+    return Path(os.path.dirname(_state_dir()))
+
+
+def _judge_path() -> str:
+    """The Conclave judge in the checkout this bundle was deployed from (or the source checkout)."""
+    override = os.environ.get("CONCLAVE_JUDGE")
+    if override:
+        return override
+    source = os.environ.get("CONCLAVE_AGY_SOURCE") or DEPLOYED_FROM
+    # DEPLOYED_FROM is <SDK>/plugins/agy; the source hook sits at <SDK>/plugins/agy/powertools/hooks.
+    sdk = os.path.dirname(os.path.dirname(source)) if source else os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(HERE))))
+    return os.path.join(sdk, "global", "mechanics", "judge.py")
+
+
+def _watch_design(data: dict, session: str, state: dict) -> None:
+    """Send a new Antigravity design to the repository's pinned reviewer (design_watch.py). Never blocks."""
+    before = len(state.get("design_seen") or [])
+    try:
+        design_watch.observe(data, state, _resolve_cwd(data), _hook_base(), _judge_path())
+    except Exception as exc:  # a failed design check means no dispatch, never a failed hook
+        sys.stderr.write("design watch skipped: %s" % type(exc).__name__ + chr(10))
+    if len(state.get("design_seen") or []) != before:
+        save_state(session, state)
+
+
 def dispatch(data: dict) -> dict:
     event = data.get("hookEventName", "")
     session = str(data.get("conversationId") or "default")
@@ -1192,6 +1222,8 @@ def dispatch(data: dict) -> dict:
     sync_turn(state, raw_input)
     if state != before and event != "Stop":
         save_state(session, state)
+    if event in ("PostToolUse", "PreInvocation", "Stop"):
+        _watch_design(data, session, state)
     if event == "PreToolUse":
         return _handle_pre_tool_use(data, session, state)
     if event == "PostToolUse":

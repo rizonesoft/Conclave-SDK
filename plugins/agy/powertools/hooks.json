@@ -21,7 +21,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "write_file|edit_file",
+        "matcher": "write_file|edit_file|write_to_file|exit_plan_mode",
         "hooks": [
           {
             "type": "command",
