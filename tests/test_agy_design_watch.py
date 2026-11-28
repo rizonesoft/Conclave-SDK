@@ -216,6 +216,48 @@ class DesignWatchTest(unittest.TestCase):
                 self.assertFalse(self.ledger.exists())
                 self.assertEqual(watch.drain_inbox(self.base, "conv-1"), [])
 
+    def test_nothing_the_judge_wrote_reaches_the_worker_log(self):
+        import contextlib
+        import io
+        for answer in (dict(todo="SYNTHETIC_MARKER", section=1), dict(is_design=False, todo=None, section=None)):
+            with self.subTest(answer=answer):
+                self.setUp()
+                os.environ["FAKE_JUDGE_ANSWER"] = json.dumps({"is_design": answer.get("is_design", True),
+                                                              "todo": answer["todo"], "section": answer["section"],
+                                                              "reason": "SYNTHETIC_REASON"})
+                self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+                run, _ = self.fake_run()
+                log = io.StringIO()
+                with contextlib.redirect_stdout(log):
+                    self.run_jobs(run)
+                self.assertNotIn("SYNTHETIC_MARKER", log.getvalue())
+                self.assertNotIn("SYNTHETIC_REASON", log.getvalue())
+
+    def test_the_judges_switch_notice_reaches_the_session(self):
+        self.answer()
+        os.environ["FAKE_JUDGE_EXIT"] = "3"
+        self.addCleanup(os.environ.pop, "FAKE_JUDGE_EXIT", None)
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        run, calls = self.fake_run()
+        self.run_jobs(run)
+        messages = watch.drain_inbox(self.base, "conv-1")
+        self.assertTrue(any("subscription fallback" in m for m in messages))
+        self.assertTrue(calls)
+
+    def test_a_stale_pending_claim_is_taken_over_and_a_launched_one_is_not(self):
+        claim = self.base / "design-claims" / "c-x"
+        claim.parent.mkdir(parents=True)
+        claim.write_text("pending then", encoding="utf-8")
+        old = __import__("time").time() - 3600
+        os.utime(claim, (old, old))
+        self.assertTrue(watch._claim(claim))
+        claim.write_text("launched now", encoding="utf-8")
+        os.utime(claim, (old, old))
+        self.assertFalse(watch._claim(claim))
+        fresh = self.base / "design-claims" / "c-y"
+        fresh.write_text("pending now", encoding="utf-8")
+        self.assertFalse(watch._claim(fresh))
+
     def test_a_long_plan_is_sent_as_an_excerpt(self):
         self.answer(is_design=False, todo=None, section=None)
         self.event(tool="exit_plan_mode", args={"plan": DESIGN + "x" * 20000})

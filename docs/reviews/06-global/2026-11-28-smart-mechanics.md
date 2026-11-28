@@ -292,3 +292,63 @@ OVERALL: needs-attention
 - source-defect 1 (`conclave-op` off PATH): fixed; on POSIX the default also finds `~/.local/bin/conclave-op` before bare `op`.
 - consistency 1 (judge key file with a second secret): fixed in `read_api_key`. Test now drives the judge entry point (quality 1).
 - optimization 1 (P3, two state writes): fixed; the state is written before the call only when the switch changes.
+
+## Round 5: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: claude
+- Run: 2026-11-28T19:18:28Z
+- Candidate: a50bb488eea7a6bda6efffbd8c204b6f8262b3ac
+- Effort: medium
+- Lenses: adversarial, integration, source-defect, consistency, quality, optimization
+- Lines: 38
+- Digest: 9fd4aae39ed5a390
+
+## Adversarial
+
+1. **P1. An unlisted TODO value reaches the worker log.** `plugins/agy/powertools/hooks/design_watch.py:388` includes the model-supplied `todo` in the diagnostic. Line 534 prints everything before the first colon. This diagnostic has no colon, so it prints the entire value. **Path:** The judge returns a schema-valid answer that copies plan text into `todo` instead of selecting a listed path. Any credential in that text reaches the log. **Evidence:** Ran `python -B` against `run_job()` with a synthetic unlisted TODO. The worker printed `the judge named no listed section ('SYNTHETIC_MARKER' section 1)`. Replay uses the same formatting at line 583.
+
+2. **P2. A crash can permanently suppress a design that never reached a worker.** `plugins/agy/powertools/hooks/design_watch.py:247` creates a persistent claim before writing the job or starting the worker. **Path:** Antigravity or the host stops between claim creation and worker launch. **Evidence:** Traced lines 247–257. On restart, the next event for that conversation and digest takes the `FileExistsError` branch and skips dispatch. Only the original process’s exception handler removes a failed claim.
+
+## Integration
+
+3. **P1. Vault sync can shorten a credential and then report it matches.** `global/secrets/secrets-sync.py:120` uses universal-newline decoding before line 134 removes the template newline. On POSIX, a value ending in carriage return followed by the template’s line feed becomes one newline. Separately, `secretfile.parse_env()` splits on more separators than `Op.read()` rejects. **Path:** An owner imports a credential containing a trailing carriage return or an embedded line separator. **Evidence:** Ran `python -B` against `Op.read()` with a text-mode pipe simulation. `KEY=marker\r\n` returned `marker`, and `KEY=first\x0bsecond\n` returned `first`. Rebuild writes that result at line 217. `--check` uses the same shortened result at line 238 and accepts it.
+
+4. **P2. A failed launch still loses a plan delivered through both normal sources.** `plugins/agy/powertools/hooks/design_watch.py:226` retains the submitted plan as the source when the artifact has identical text. **Path:** Antigravity writes `implementation_plan.md` and submits the same text through `exit_plan_mode`, then worker launch fails. **Evidence:** Traced lines 141–165, 226–229 and 257–260. Reading the artifact sets `plan_stat`, but rollback clears it only when the retained source is the artifact. On the next `PreInvocation`, the submitted argument is gone and the unchanged artifact is skipped.
+
+5. **P2. An API answer can consume the subscription’s one-time notification.** `global/mechanics/judge.py:720` marks the switch reported whenever an answer exists and the shared ledger contains a switch. **Path:** Two different questions are in flight. One takes the credit fallback while an already-started API call finishes. **Evidence:** Traced lines 693–709 and 715–736. If the fallback fails and records the switch first, the successful API call returns exit 3 and claims it used the subscription. The next actual subscription success returns exit 0.
+
+## Source-defect
+
+6. **P2. The design hook discards the required fallback notification.** `global/README.md:109` assigns the caller responsibility for telling the operator on exit 3. **Path:** The design hook receives the first successful subscription answer after a credit, spend or missing-key switch. **Evidence:** Traced `plugins/agy/powertools/hooks/design_watch.py:376`. It handles exits 0 and 3 identically and drops successful stderr. At `global/mechanics/judge.py:721` the judge has already marked the notice reported, so later calls cannot deliver it.
+
+## Consistency
+
+7. **P2. WSL can invoke bare `op` when the required wrapper is missing.** `global/secrets/secrets-sync.py:162` falls through to `shutil.which("op")`. **Path:** A WSL installation has the 1Password CLI installed while `conclave-op` is missing. **Evidence:** Traced lines 158–165 and 336–345. The default invocation passes the bare executable to `Op` and proceeds with vault operations. The supplied WSL rule requires every lookup and change to use the Conclave wrapper.
+
+## Quality
+
+8. **P2. The unlisted-TODO regression test passes while rejected model text reaches the log.** `tests/test_agy_design_watch.py:200` already supplies an unlisted TODO. **Path:** The rejection path leaks that string while correctly declining dispatch. **Evidence:** Traced assertions at lines 214–217. They check calls, ledger and inbox, but never capture worker output. The read-only probe in finding 1 demonstrated the missed behavior.
+
+## Optimization
+
+9. **P3. Every Windows cache hit repeats two external permission-check commands.** `global/mechanics/judge.py:366` checks the secrets directory, and `global/secrets/secretfile.py:153` checks it again while reading the key. A read-only `python -B` call-count probe observed checks for `folder, folder, key-file`. Each directory check launches both `icacls` and `whoami`. This costs six process launches for two paths before the cache lookup at `judge.py:670`. No latency target was supplied.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS source-defect: findings  
+LENS consistency: findings  
+LENS quality: findings  
+LENS optimization: findings  
+HIGHEST: P1  
+OVERALL: needs-attention
+
+## Writer note: round 5 dispositions
+
+- adversarial 1 (unlisted TODO in the worker log): fixed; every worker and replay diagnostic is a fixed phrase. Test: `test_nothing_the_judge_wrote_reaches_the_worker_log` captures the worker output (quality 8).
+- adversarial 2 (crash between claim and launch): fixed; a claim is `pending` until its worker launches, and a pending claim older than five minutes is taken over once.
+- integration 3 (carriage return and other separators): fixed; `op` output is read as bytes, only its own final newline is removed, and any line separator `str.splitlines` knows is refused.
+- integration 4 (rollback with both sources): fixed; a failed launch always forgets the artifact stamp.
+- integration 5 (API answer takes the switch notice): fixed; only an answer from the subscription marks the switch reported.
+- source-defect 6 (exit 3 dropped by the hook): fixed; the design worker puts a notice for the operator in the session inbox.
+- consistency 7 (bare `op` on WSL): fixed; on WSL and Linux the sync requires `conclave-op` unless `--op` names another.
+- optimization 9 (P3, repeated permission checks): fixed; the key path checks the folder and the file once each.

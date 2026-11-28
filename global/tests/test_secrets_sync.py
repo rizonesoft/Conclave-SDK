@@ -36,13 +36,14 @@ FAKE_OP = textwrap.dedent("""
         sys.stderr.write("[ERROR] network is unreachable" + chr(10))
         sys.exit(1)
     if args[:1] == ["inject"]:
-        text = sys.stdin.read()
+        text = sys.stdin.buffer.read().decode("utf-8")
         refs = re.findall(r"\\{\\{ (op://[^}]+?) \\}\\}", text)
         missing = [r for r in refs if r not in state]
         if missing:
             sys.stderr.write("[ERROR] could not resolve item UUID: could not find item x in vault v" + chr(10))
             sys.exit(1)
-        sys.stdout.write(re.sub(r"\\{\\{ (op://[^}]+?) \\}\\}", lambda m: state[m.group(1)], text))
+        # Raw bytes, as op writes them: no newline translation on Windows, any character encodable.
+        sys.stdout.buffer.write(re.sub(r"\\{\\{ (op://[^}]+?) \\}\\}", lambda m: state[m.group(1)], text).encode())
     elif args[:2] == ["item", "get"]:
         vault = args[args.index("--vault") + 1]
         if not any(r.startswith("op://%s/%s/" % (vault, args[2])) for r in state):
@@ -225,6 +226,27 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("spans lines", output)
         self.assertFalse((self.folder / "mech.env").exists())
+
+    def test_a_carriage_return_or_other_line_break_in_a_value_is_refused(self):
+        for value in (VALUE + chr(13), "first" + chr(11) + "second", "first" + chr(0x2028) + "second"):
+            with self.subTest(value=repr(value[-8:])):
+                self.setUp()
+                self.set_vault({REF: value})
+                code, output = self.sync()
+                self.assertEqual(code, 1)
+                self.assertIn("spans lines", output)
+                self.assertFalse((self.folder / "mech.env").exists())
+
+    @unittest.skipIf(os.name == "nt", "the wrapper rule is WSL and Linux only")
+    def test_posix_refuses_bare_op_without_the_wrapper(self):
+        saved = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        empty = Path(self.tmp.name) / "emptyhome"
+        empty.mkdir()
+        os.environ["HOME"] = str(empty)
+        os.environ["PATH"] = str(empty)
+        with self.assertRaises(sync.SyncError):
+            sync.default_op()
 
     def test_a_vault_value_ending_in_a_newline_is_refused(self):
         self.set_vault({REF: VALUE + chr(10)})

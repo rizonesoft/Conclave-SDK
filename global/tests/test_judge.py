@@ -447,6 +447,24 @@ class JudgeTest(unittest.TestCase):
         self.assertIn("one file holds one secret", err[0])
         self.assertEqual((self.keys_seen, self.cli_runs()), ([], []))
 
+    def test_an_api_answer_never_takes_the_subscription_notice(self):
+        home = self.home
+
+        def concurrent_switch(**kwargs):
+            ledger = judge.Ledger(home)  # another question switches while this API call runs
+            with judge.locked(ledger.lock):
+                data = ledger.load()
+                data["switch"] = {"at": "now", "reported": False, "kind": "credit", "reason": "credit"}
+                ledger.save(data)
+            return response('{"repeats": true, "reason": "api"}')
+        client = FakeClient([])
+        client.beta.messages.create = concurrent_switch
+        code, _, err = self.call(factory=lambda key: client)
+        self.assertEqual((code, err), (0, []))
+        self.assertFalse(self.ledger()["switch"]["reported"])
+        code, _, err = self.call(body=request(question="Now on the fallback?"), outcomes=[])
+        self.assertEqual(code, 3, err)
+
     def test_two_callers_of_the_same_question_pay_once(self):
         import threading
         import time

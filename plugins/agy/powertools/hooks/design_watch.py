@@ -243,9 +243,7 @@ def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=No
         conversation = re.sub(r"[^\w.-]", "_", str(data.get("conversationId") or "default"))
         claim = base / "design-claims" / ("%s-%s" % (conversation, digest))
         claim.parent.mkdir(parents=True, exist_ok=True)
-        try:  # an exclusive claim: two overlapping hook events never both launch the same design
-            os.close(os.open(str(claim), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        except FileExistsError:
+        if not _claim(claim):  # two overlapping hook events never both launch the same design
             continue
         job = {"conversation": str(data.get("conversationId") or "default"), "repo": str(repo), "route": route,
                "source": source, "sha256": digest, "plan": text, "judge": judge, "base": str(base), "at": _now()}
@@ -253,14 +251,39 @@ def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=No
         try:
             _write_json(path, job)
             (launch or spawn_worker)(path)
+            claim.write_text("launched %s" % _now(), encoding="utf-8")
         except BaseException:
             claim.unlink()  # a launch that failed gives the claim back, so the design can start again
             seen.remove(digest)
-            if source != PLAN_TOOL:
-                state.pop("plan_stat", None)  # read the artifact again on the next event
+            state.pop("plan_stat", None)  # read the artifact again on the next event, whichever source won
             raise
         jobs.append(job)
     return jobs
+
+
+STALE_CLAIM_SECONDS = 300
+
+
+def _claim(path: Path) -> bool:
+    """Create `path` exclusively as a pending claim. A pending claim older than five minutes belonged to a process
+    that died before its launch (launching takes under a second), so it is taken over once."""
+    for _ in range(2):
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                pending = path.read_text(encoding="utf-8").startswith("pending")
+                stale = time.time() - path.stat().st_mtime > STALE_CLAIM_SECONDS
+            except OSError:
+                return False
+            if not (pending and stale):
+                return False
+            path.unlink()
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("pending %s" % _now())
+        return True
+    return False
 
 
 def spawn_worker(job_path: Path) -> None:
@@ -373,19 +396,23 @@ def ask_judge(job: dict, cands, run=run_bounded) -> tuple[dict | None, str]:
     request = judge_request(repo, job["plan"], cands)
     rc, out, err = run([sys.executable, job["judge"], USE], str(repo), dict(os.environ), json.dumps(request),
                        JUDGE_TIMEOUT)
+    if rc == 3:
+        # The judge's first answer on the subscription fallback: the caller tells its operator, here the session.
+        notify(job, "Conclave judge notice: the mechanics judge switched to the subscription fallback (claude -p). "
+                    "Tell the operator; `judge.py --status` shows why.")
     if rc not in (0, 3):
-        return None, "judge failed (exit %s): %s" % (rc, (err.strip().splitlines() or ["no message"])[-1][:200])
+        return None, "judge failed (exit %s)" % rc
     try:
         answer = json.loads(out)
     except ValueError:
         return None, "judge answer is not JSON"
     if not answer.get("is_design"):
-        return None, "not a design: %s" % answer.get("reason", "")
+        return None, "not a design"
     listed = {(rel, number) for rel, number, _ in cands}
     if answer.get("todo") is None and answer.get("section") is None:
-        return None, "unsectioned design: %s" % answer.get("reason", "")
+        return None, "unsectioned design"
     if (answer.get("todo"), answer.get("section")) not in listed:
-        return None, "the judge named no listed section (%r section %r)" % (answer.get("todo"), answer.get("section"))
+        return None, "the judge named no listed section"
     return {"todo": answer["todo"], "section": answer["section"], "reason": answer.get("reason", "")}, "design"
 
 

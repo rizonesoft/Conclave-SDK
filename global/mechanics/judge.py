@@ -366,7 +366,8 @@ def read_api_key(folder):
     secretfile.check_private_dir(folder)
     if not (folder / KEY_FILE).exists():
         return None
-    pairs = secretfile.read_private_env(folder, KEY_FILE)
+    secretfile.check_private_file(folder / KEY_FILE)  # the folder is already checked: one check per path
+    pairs = secretfile.parse_env((folder / KEY_FILE).read_text(encoding="utf-8"))
     others = sorted(set(pairs) - {KEY_VAR})
     if others:
         raise secretfile.SecretError("%s holds %s besides %s; one file holds one secret"
@@ -717,7 +718,8 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
         if switched and data["switch"] is None:
             data["switch"] = {"at": _now(), "reported": False, "kind": "credit",
                               "reason": notes[0] if notes else "switched"}
-        if answer is not None and data["switch"] is not None and not data["switch"].get("reported"):
+        if (answer is not None and (record or {}).get("backend") == "subscription"
+                and data["switch"] is not None and not data["switch"].get("reported")):  # only a fallback answer
             data["switch"]["reported"] = True
             report_switch = data["switch"]["reason"]
         if record is not None:

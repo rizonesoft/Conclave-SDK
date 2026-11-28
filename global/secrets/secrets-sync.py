@@ -37,6 +37,7 @@ VARIABLE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 SAFE_TITLE = re.compile(r"^[A-Za-z0-9 ._-]+$")
 FORBIDDEN_VARIABLES = {"ANTHROPIC_API_KEY"}  # Claude Code reads it first: a copy would bill subscription work
 OP_TIMEOUT = 120
+LINE_BREAKS = ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 NOT_FOUND = re.compile(r"isn't an item|not found|no item|doesn't exist|could not find|does not have a field", re.I)
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -117,11 +118,13 @@ class Op:
 
     def run(self, args, stdin=""):
         try:
-            out = subprocess.run(self.command + list(args), input=stdin, capture_output=True, text=True,
+            # Bytes, not text mode: universal newlines would turn a value's carriage return into a line break.
+            out = subprocess.run(self.command + list(args), input=stdin.encode("utf-8"), capture_output=True,
                                  env=self.env, timeout=OP_TIMEOUT, creationflags=_NO_WINDOW)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SyncError("op %s could not run: %s" % (args[0], type(exc).__name__))
-        return out
+        return subprocess.CompletedProcess(out.args, out.returncode, out.stdout.decode("utf-8", "replace"),
+                                           out.stderr.decode("utf-8", "replace"))
 
     def read(self, reference, variable):
         """Return the vault value at `reference` through `op inject`, or None when the vault lacks it."""
@@ -132,7 +135,7 @@ class Op:
             # Network, permission or service errors are never taken as proof of absence.
             raise SyncError("op inject failed for %s (exit %s)" % (reference, out.returncode))
         text = out.stdout[:-1] if out.stdout.endswith("\n") else out.stdout  # only the template's own newline
-        if "\n" in text or "\r" in text:
+        if len(text.splitlines()) > 1 or text.endswith(LINE_BREAKS) or any(c in text for c in LINE_BREAKS):
             # A one-line NAME=value file cannot hold it: refuse before anything is written or compared.
             raise SyncError("the vault value at %s spans lines and cannot be stored in a one-line file" % reference)
         value = secretfile.parse_env(out.stdout).get(variable)
@@ -156,10 +159,14 @@ class Op:
 
 
 def default_op():
-    """The Conclave wrapper `conclave-op` when it is on PATH, else `op`."""
-    wrapper = Path.home() / ".local" / "bin" / "conclave-op"
-    found = shutil.which("conclave-op") or (str(wrapper) if os.name != "nt" and wrapper.is_file() else None) \
-        or shutil.which("op")
+    """`op` on Windows; on WSL and Linux the Conclave wrapper `conclave-op` (PATH or ~/.local/bin), required."""
+    if os.name == "nt":
+        found = shutil.which("op")
+    else:  # on WSL and Linux every lookup and change goes through the Conclave wrapper, never bare op
+        wrapper = Path.home() / ".local" / "bin" / "conclave-op"
+        found = shutil.which("conclave-op") or (str(wrapper) if wrapper.is_file() else None)
+        if not found:
+            raise SyncError("conclave-op is not installed (~/.local/bin/conclave-op); pass --op to name another")
     if not found:
         raise SyncError("op (1Password CLI) is not on PATH")
     return [found]
