@@ -192,9 +192,12 @@ def trusted_roots() -> list[Path]:
     if not isinstance(roots, list) or not all(isinstance(r, str) and r.strip() for r in roots):
         return []  # anything but a list of folder names trusts nothing, never a filesystem root
     paths = [Path(os.path.expanduser(r)) for r in roots]
-    if not all(p.is_absolute() and p.parent != p for p in paths):
-        return []  # a relative folder or a bare drive or filesystem root trusts nothing
-    return [p.resolve() for p in paths]
+    if not all(p.is_absolute() for p in paths):
+        return []  # a relative folder trusts nothing
+    resolved = [p.resolve() for p in paths]  # `..` and links resolved first, then judged
+    if any(p.parent == p for p in resolved):
+        return []  # a folder that resolves to a drive or filesystem root trusts nothing
+    return resolved
 
 
 def is_trusted(repo: Path, roots: list[Path]) -> bool:
@@ -246,9 +249,14 @@ def observe(data: dict, state: dict, cwd: str, base: Path, judge: str, launch=No
             continue
         job = {"conversation": str(data.get("conversationId") or "default"), "repo": str(repo), "route": route,
                "source": source, "sha256": digest, "plan": text, "judge": judge, "base": str(base), "at": _now()}
-        path = base / "design-jobs" / ("%s-%s.json" % (re.sub(r"[^\w.-]", "_", job["conversation"]), digest[:16]))
-        _write_json(path, job)
-        (launch or spawn_worker)(path)
+        path = base / "design-jobs" / ("%s-%s.json" % (conversation, digest[:16]))
+        try:
+            _write_json(path, job)
+            (launch or spawn_worker)(path)
+        except BaseException:
+            claim.unlink()  # a launch that failed gives the claim back, so the design can start again
+            seen.remove(digest)
+            raise
         jobs.append(job)
     return jobs
 
@@ -398,8 +406,7 @@ def design_file(job: dict) -> Path:
     """Write the design to an owner-only file the reviewer reads, so its text never travels in argv."""
     path = Path(job["base"]) / "designs" / ("%s.md" % job["sha256"])
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = str(path) + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))  # owner-only
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(job["plan"])  # whole: the reviewer reads exactly what the digest names
     os.replace(tmp, path)
@@ -451,6 +458,15 @@ def dispatch(job: dict, design: dict, run=run_bounded) -> dict:
     domain = design["todo"].split("/")[1]
     findings_file = "%s/%s/D%s-T%s-s%s.md" % (receipts_dir(repo), domain, match.group(1), match.group(2),
                                               match.group(3))
+    existing = Path(repo, findings_file)
+    if existing.is_file() and re.search(r"^## Plan review", existing.read_text(encoding="utf-8", errors="replace"),
+                                        re.M):
+        # The Conclave schedule takes one plan pass per section, so a revised design is not sent again.
+        record.update(rc=0, skipped=True, transcript=findings_file,
+                      findings="%s already has its plan review in %s; this repository's schedule takes one plan "
+                               "pass per section, so the revised design goes to the next pass its schedule allows "
+                               "(the round, after the build)." % (ref, findings_file))
+        return record
     with tempfile.TemporaryDirectory(prefix="design-plan-") as scratch:
         prompt_file = Path(scratch) / "plan-prompt.md"
         rc, _, err = run([sys.executable, "scripts/review-prompt.py", "--kind", "plan", "--candidate", head, "--ref",
@@ -486,7 +502,10 @@ def _source(job: dict) -> str:
 
 
 def deliver(job: dict, record: dict) -> None:
-    if record["rc"] == 0:
+    if record.get("skipped"):
+        message = ("Conclave design hook: your revised design (%s, sha256 %s) for %s section %d was not sent: %s"
+                   % (_source(job), job["sha256"][:12], record["todo"], record["section"], record["findings"]))
+    elif record["rc"] == 0:
         message = ("Conclave design hook: your design (%s, sha256 %s) went to this repository's pinned reviewer as "
                    "a plan pass for %s section %d (transcript %s). Act on these findings before building:\n\n%s"
                    % (_source(job), job["sha256"][:12], record["todo"], record["section"],
@@ -510,7 +529,7 @@ def ledger_path() -> Path:
 def run_job(job: dict, run=run_bounded, ledger: Path | None = None) -> dict | None:
     cands = candidates(Path(job["repo"]), job["plan"])
     design, why = ask_judge(job, cands, run)
-    print("%s design %s: %s" % (_now(), job["sha256"][:12], why), flush=True)
+    print("%s design %s: %s" % (_now(), job["sha256"][:12], why.split(":")[0]), flush=True)  # no judge text
     if design is None:
         if why.startswith("unsectioned design"):
             notify(job, "Conclave design hook: your design (%s, sha256 %s) names no roadmap section in this "
@@ -559,8 +578,7 @@ def replay(transcript: Path, repo: Path, judge: str, since: str = "", until: str
                 for job in observe(data, state, str(repo), Path(base), judge, launch=jobs.append, roots=[repo]):
                     judged += 1
                     design, why = ask_judge(job, candidates(repo, job["plan"]), run)
-                    first = job["plan"].strip().splitlines()[0][:90]
-                    print("%s step %s: %s | %s" % (at[:19], entry.get("step_index"), why[:120], first), flush=True)
+                    print("%s step %s: %s" % (at[:19], entry.get("step_index"), why.split(":")[0]), flush=True)
                     if design:
                         would.append({"at": at, "step": entry.get("step_index"), "sha256": job["sha256"],
                                       "todo": design["todo"], "section": design["section"]})

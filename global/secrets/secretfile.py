@@ -158,7 +158,12 @@ def read_private_env(folder, name):
 
 def read_private_value(folder, name, variable):
     """Return one variable's value from a private secret file, or raise SecretError naming what is missing."""
-    value = read_private_env(folder, name).get(variable)
+    pairs = read_private_env(folder, name)
+    others = sorted(set(pairs) - {variable})
+    if others:
+        raise SecretError("%s holds %s besides %s; one file holds one secret"
+                          % (Path(folder) / name, ", ".join(others), variable))
+    value = pairs.get(variable)
     if not value:
         raise SecretError("%s has no value for %s" % (Path(folder) / name, variable))
     return value

@@ -425,10 +425,25 @@ class JudgeTest(unittest.TestCase):
         self.assertNotIn("MARKER-SECRET-123", str(caught.exception))
 
     def test_a_malformed_type_list_is_a_bad_request(self):
-        code, _, err = self.call(body=request(schema=dict(SCHEMA, properties=dict(
-            SCHEMA["properties"], reason={"type": [{}]}))), outcomes=[])
-        self.assertEqual(code, 2)
-        self.assertIn("bad request", err[0])
+        for schema in (dict(SCHEMA, properties=dict(SCHEMA["properties"], reason={"type": [{}]})),
+                       dict(SCHEMA, required=[[]]),
+                       dict(SCHEMA, properties=dict(SCHEMA["properties"], reason={"type": "string",
+                                                                                 "maxLength": "200"}))):
+            code, _, err = self.call(body=request(schema=schema), outcomes=[])
+            self.assertEqual(code, 2, schema)
+            self.assertIn("bad request", err[0])
+
+    def test_an_overflowing_number_fails_the_answer(self):
+        number = {"type": "object", "additionalProperties": False, "required": ["n"],
+                  "properties": {"n": {"type": "number"}}}
+        with self.assertRaises(judge.JudgeFailure):
+            judge.parse_answer('{"n": 1e400}', number)
+
+    def test_a_key_file_holding_a_second_secret_is_refused(self):
+        secretfile.write_private_file(self.folder / judge.KEY_FILE,
+                                      "%s=%s" % (judge.KEY_VAR, KEY) + chr(10) + "OTHER=x" + chr(10))
+        with self.assertRaises(secretfile.SecretError):
+            secretfile.read_private_value(self.folder, judge.KEY_FILE, judge.KEY_VAR)
 
     def test_two_callers_of_the_same_question_pay_once(self):
         import threading

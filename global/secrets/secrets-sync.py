@@ -66,7 +66,7 @@ def load_template(path):
         if not isinstance(entry, dict) or set(entry) - {"file", "variable", "reference", "comment"}:
             raise SyncError("%s: an entry holds an unknown key or is not an object" % path)
         name, variable, ref = entry.get("file", ""), entry.get("variable", ""), entry.get("reference", "")
-        if not FILE_NAME.match(str(name)) or name == boot["file"] or name in seen:
+        if not FILE_NAME.match(str(name)) or name.lower() == boot["file"].lower() or name.lower() in seen:
             raise SyncError("%s: entry file %r is invalid, repeated or the bootstrap file" % (path, name))
         if not VARIABLE.match(str(variable)) or variable in FORBIDDEN_VARIABLES:
             raise SyncError("%s: %s: variable %r is not allowed" % (path, name, variable))
@@ -75,7 +75,7 @@ def load_template(path):
         comment = entry.get("comment", [])
         if not isinstance(comment, list) or not all(isinstance(c, str) and "\n" not in c for c in comment):
             raise SyncError("%s: %s: comment must be a list of one-line strings" % (path, name))
-        seen.add(name)
+        seen.add(name.lower())  # Windows folders ignore case
     return data
 
 
@@ -113,6 +113,9 @@ class Op:
                 return None
             # Network, permission or service errors are never taken as proof of absence.
             raise SyncError("op inject failed for %s (exit %s)" % (reference, out.returncode))
+        if out.stdout.rstrip("\r\n").count("\n"):
+            # A one-line NAME=value file cannot hold it: refuse before anything is written or compared.
+            raise SyncError("the vault value at %s spans lines and cannot be stored in a one-line file" % reference)
         value = secretfile.parse_env(out.stdout).get(variable)
         return value or None
 

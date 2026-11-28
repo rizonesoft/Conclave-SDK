@@ -136,8 +136,12 @@ def check_schema(schema, where="schema"):
         for name, sub in props.items():
             check_schema(sub, "%s.properties.%s" % (where, name))
         required = schema.get("required", [])
-        if not isinstance(required, list) or not set(required) <= set(props):
+        if not isinstance(required, list) or not all(isinstance(r, str) and r in props for r in required):
             raise BadRequest("%s.required must list declared properties" % where)
+    for limit in LOCAL_KEYWORDS & set(schema):
+        value = schema[limit]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+            raise BadRequest("%s.%s must be a number" % (where, limit))
     if "items" in schema:
         check_schema(schema["items"], where + ".items")
     for key in ("anyOf", "allOf"):
@@ -306,9 +310,16 @@ def _no_constant(name):
     raise ValueError("%s is not JSON" % name)
 
 
+def _finite(text):
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError("%s overflows a JSON number" % text[:20])
+    return value
+
+
 def parse_answer(text, schema):
     try:
-        answer = json.loads(text, parse_constant=_no_constant)  # NaN and Infinity are not JSON
+        answer = json.loads(text, parse_constant=_no_constant, parse_float=_finite)  # NaN, Infinity, 1e400
     except (TypeError, ValueError):
         raise JudgeFailure("the answer is not JSON")
     errors = validate(answer, schema)

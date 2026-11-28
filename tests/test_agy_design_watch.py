@@ -256,7 +256,7 @@ class DesignWatchTest(unittest.TestCase):
         (self.repo / todo).write_text("## 1. Mechanics judge\n", encoding="utf-8")
         old = self.repo / "docs" / "reviews" / "06-global" / "D06-T03-s1.md"
         old.parent.mkdir(parents=True)
-        old.write_text("## Plan review: astra\n\n- [high] P1: an old finding\n", encoding="utf-8")
+        old.write_text("## Round 1: astra\n\n- [high] P1: an old finding\n", encoding="utf-8")
         self.answer(todo=todo, section=1)
         self.event(tool="exit_plan_mode", args={"plan": DESIGN})
         self.dispatch_rc = 2
@@ -266,6 +266,34 @@ class DesignWatchTest(unittest.TestCase):
         self.assertIn("did not complete (exit 2)", message)
         self.assertNotIn("old finding", message)
         self.assertNotIn("new finding", message)
+
+    def test_a_revised_design_after_a_conclave_plan_review_is_not_sent_again(self):
+        (self.repo / "scripts" / "codex-dispatch.sh").unlink()
+        for name in ("review-dispatch.py", "review-prompt.py"):
+            (self.repo / "scripts" / name).write_text("", encoding="utf-8")
+        todo = "todo/06-global/TODO-03-sync.md"
+        (self.repo / "todo" / "06-global").mkdir()
+        (self.repo / todo).write_text("## 1. Mechanics judge\n", encoding="utf-8")
+        done = self.repo / "docs" / "reviews" / "06-global" / "D06-T03-s1.md"
+        done.parent.mkdir(parents=True)
+        done.write_text("## Plan review: astra\n\n- none\n", encoding="utf-8")
+        self.answer(todo=todo, section=1)
+        self.event(tool="exit_plan_mode", args={"plan": DESIGN})
+        run, calls = self.fake_run()
+        self.run_jobs(run)
+        self.assertFalse([c for c in calls if "scripts/review-dispatch.py" in c["argv"]])
+        self.assertIn("already has its plan review", watch.drain_inbox(self.base, "conv-1")[0])
+
+    def test_a_failed_launch_gives_the_claim_back(self):
+        def broken(path):
+            raise OSError("no process")
+        data = {"hookEventName": "PostToolUse", "conversationId": "conv-1", "artifactDirectoryPath": str(self.brain),
+                "toolCall": {"name": "exit_plan_mode", "args": {"plan": DESIGN}}}
+        state = {}
+        with self.assertRaises(OSError):
+            watch.observe(data, state, str(self.repo), self.base, self.judge, broken, roots=[Path(self.tmp.name)])
+        self.assertEqual(len(watch.observe(data, state, str(self.repo), self.base, self.judge,
+                                           self.launched.append, roots=[Path(self.tmp.name)])), 1)
 
     def test_a_checkout_outside_the_trusted_roots_is_left_alone(self):
         data = {"hookEventName": "PostToolUse", "conversationId": "c", "artifactDirectoryPath": str(self.brain),
@@ -292,7 +320,9 @@ class DesignWatchTest(unittest.TestCase):
                     os.environ[k] = v
         self.addCleanup(restore)
         trust = home / ".conclave" / "design-watch.json"
+        drive_via_dotdot = (Path(self.tmp.name).anchor + "x" + "/..").replace(chr(92), "/")
         for bad in ('{"roots": "%s"}' % self.repo.as_posix(), '{"roots": ["relative/dir"]}', '{"roots": ["/"]}',
+                    json.dumps({"roots": [drive_via_dotdot]}),
                     '{"roots": [3]}', "[]", "not json"):
             with self.subTest(bad=bad):
                 trust.write_text(bad, encoding="utf-8")
@@ -336,6 +366,7 @@ class DesignWatchTest(unittest.TestCase):
         for _ in range(5):
             self.event(name="PreInvocation")
         self.assertEqual(reads, [])
+        self.assertIn("plan_stat", self.state)
 
     def test_one_event_carrying_the_same_plan_twice_starts_one_job(self):
         (self.brain / "implementation_plan.md").write_text(DESIGN, encoding="utf-8")

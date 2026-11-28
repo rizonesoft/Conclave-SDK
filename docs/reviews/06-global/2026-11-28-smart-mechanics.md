@@ -157,3 +157,69 @@ OVERALL: needs-attention
 - consistency 2 (duplicate assignment): fixed; a name assigned twice is refused.
 - quality 1 (parser bypassed in the trust test): fixed with the parser test above.
 - optimization 1 (P3, rehashing an unchanged plan): fixed; the artifact is read only when its size or modification time moved.
+
+## Round 3: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: claude
+- Run: 2026-11-28T19:02:34Z
+- Candidate: c261695a1664c121ee8d00d9718313e788d70032
+- Effort: medium
+- Lenses: adversarial, integration, source-defect, consistency, quality, optimization
+- Lines: 39
+- Digest: 9f3eac2c929b38be
+
+## Adversarial
+
+1. **P1. A configured trust folder can resolve to an entire drive.** `plugins/agy/powertools/hooks/design_watch.py:195` rejects a filesystem root before resolving the path. **Path:** An operator supplies an absolute folder containing `..`, or a directory link whose target is a root. **Evidence:** Ran a read-only `python -B -c` probe against `trusted_roots()` with a mocked configuration containing `D:/work/..`. It returned `[WindowsPath('D:/')]`, and `is_trusted()` returned `True` for the checkout. Any pinned checkout on that drive then passes the authorization check for automatic execution of its dispatcher.
+2. **P1. A secret can reach the worker log through the judge’s explanation.** `plugins/agy/powertools/hooks/design_watch.py:513` prints `why` to the job log opened at line 258. **Path:** A submitted plan contains a credential and the judge quotes that excerpt in its schema-valid `reason`. **Evidence:** Traced a negative classification through lines 372–376 and 513. The reason is copied verbatim into the log. Replay also prints the first 90 characters of the plan at line 563, independently of the judge’s answer.
+3. **P2. A transient launch failure permanently consumes a design.** `plugins/agy/powertools/hooks/design_watch.py:244` creates the exclusive claim before writing the job or starting its worker. **Path:** A full disk or Windows sharing violation prevents the job write, or process creation fails. **Evidence:** Traced lines 229–251 and `plugins/agy/powertools/hooks/powertools_hook.py:1209`. The hook catches the failure and saves the digest as seen. Even with fresh session state, the surviving claim causes the next observation to skip the job. Submitting the same design after recovery cannot start its review.
+4. **P2. A shared temporary filename races across conversations.** `plugins/agy/powertools/hooks/design_watch.py:401` uses `<digest>.md.tmp` for every worker reviewing identical plan text. **Path:** Two sessions submit the same design for different repositories or sections. Their section locks differ, while their design path is shared. **Evidence:** Traced lines 399–405 and 520–523. Both workers can open the same temporary file, after which one worker’s `os.replace` removes the source the other needs. The losing worker exits without notifying its session.
+
+## Integration
+
+1. **P1. The Conclave route cannot review a revised design after the first plan pass.** `plugins/agy/powertools/hooks/design_watch.py:465` sends every revision through `--kind plan` using the same section receipt. **Path:** A writer revises a design in response to the first reviewer’s findings. **Evidence:** Traced the second digest through lines 239–251 and 452–467 to `scripts/review-dispatch.py:1416`, where the three-pass policy refuses a second plan pass. The hook then tells the writer to dispatch that same pass manually at line 496. Repeating the command hits the same refusal.
+2. **P1. Rebuild can silently truncate a vault credential and then verify the damaged copy as correct.** `global/secrets/secrets-sync.py:116` parses injected output as independent assignments and selects only the first line’s value. **Path:** A vault field contains a multiline credential, or a pasted value includes a newline and continuation text. **Evidence:** Ran a read-only `python -B -c` probe of `parse_env('VALUE=first\nsecond\n')`. It returned `{'VALUE': 'first'}`. Rebuild writes that shortened value at line 193, and `--check` compares against the same shortened vault read at lines 214–226. A one-line file format needs to refuse an unrepresentable value before replacing the local file.
+3. **P1. A case-only filename difference can overwrite the bootstrap token on Windows.** `global/secrets/secrets-sync.py:69` compares template filenames as case-sensitive strings. **Path:** An operator edits the template and gives an entry the bootstrap filename with different capitalization and the same variable name. **Evidence:** Traced template acceptance at lines 58–71, the initial bootstrap read at line 96, and replacement at line 193. On a normal case-insensitive Windows directory, both names designate the same file. The current run retains the original token in memory, while the next run reads the replacement. The same comparison allows two ordinary entries to overwrite each other.
+
+## Source-defect
+
+1. **P2. The documented model override defeats the handover’s model pin.** `global/mechanics/judge.py:280` treats `claude-opus-5-5` as a default. **Path:** A caller uses the optional `model` field documented in `global/README.md:100`. **Evidence:** Ran a read-only `python -B -c` probe of `parse_request()` with `model="claude-sonnet-5"`. It returned `claude-sonnet-5`, which line 381 passes directly to the API. The implementation and README agree with each other but deviate from the supplied governing rule.
+2. **P2. A successful judge call can return invalid JSON.** `global/mechanics/judge.py:311` rejects literal `Infinity` but accepts a JSON number whose exponent overflows Python’s float. **Path:** An API response supplies `1e400` for a schema field of type `number`. **Evidence:** Ran `parse_answer('{"x":1e400}', schema)` followed by the same `json.dumps` used for output. The observed result was `{"x": Infinity}`. Lines 715–719 can cache that value and report success to a caller whose strict JSON decoder rejects it.
+
+## Consistency
+
+1. **P2. The judge and bootstrap reader accept files that secret sync rejects.** `global/secrets/secretfile.py:161` selects the requested variable from any number of assignments. **Path:** An operator combines two distinct secrets in the mechanics key file or bootstrap file. **Evidence:** Traced the mechanics read at `global/mechanics/judge.py:358` and bootstrap read at `global/secrets/secrets-sync.py:96`. Both accept the requested value alongside a second assignment. The ordinary sync reader explicitly refuses the same contents at `global/secrets/secrets-sync.py:151`. The one-secret-per-file rule therefore depends on which consumer opens the file.
+2. **P2. Malformed schemas escape the documented bad-request handling.** `global/mechanics/judge.py:139` constructs `set(required)` before checking that the elements are property names. **Path:** A caller submits a malformed request with `"required":[[]]`. **Evidence:** Ran `check_schema()` with that input and observed `TypeError: cannot use 'list' as a set element`. `run()` catches only `BadRequest` at line 632, so the CLI produces a traceback instead of its documented exit 2 diagnostic. Wrongly typed limits likewise pass `check_schema` and reach comparisons at lines 228–235.
+
+## Quality
+
+1. **P2. The Conclave route test substitutes success for the dispatcher contract that rejects revisions.** `tests/test_agy_design_watch.py:104` supplies a fake dispatcher that appends findings and returns a configured exit code. **Path:** The production route sends a second design to a section with an existing plan receipt. **Evidence:** Traced the fake and the assertions beginning at line 227. They verify arguments for one dispatch but never exercise the existing-receipt decision at `scripts/review-dispatch.py:1416`. The revision failure therefore passes the route test. Exercising the real scheduling decision needs no live reviewer.
+
+## Optimization
+
+1. **P2. The hook still rereads and hashes an unchanged plan on every invocation after a metadata-only change.** `plugins/agy/powertools/hooks/powertools_hook.py:1212` saves state only when `design_seen` changes. **Path:** An editor rewrites an artifact with identical text, or the artifact appears after `exit_plan_mode` already supplied that text. `plan_sources()` updates `plan_stat`, but the known digest leaves `design_seen` unchanged. **Evidence:** Ran a read-only `python -B -c` probe through `_watch_design()` with a known digest, fresh state loaded per invocation, and instrumented reads and saves. Five invocations produced `reads 5 saves 0`. The regression test retains one mutable state object across events, so it misses the production persistence boundary.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS source-defect: findings  
+LENS consistency: findings  
+LENS quality: findings  
+LENS optimization: findings  
+HIGHEST: P1  
+OVERALL: needs-attention
+
+## Writer note: round 3 dispositions
+
+- adversarial 1 (`..` or a link to a root): fixed; each root is resolved before the root check.
+- adversarial 2 (judge reason in the worker log): fixed; the log and the replay print only the verdict word, never the judge's reason or plan text.
+- adversarial 3 (claim kept after a failed launch): fixed; the claim and the seen hash are given back when the job write or launch fails.
+- adversarial 4 (shared temporary name): fixed; the design file is written through `mkstemp`.
+- integration 1 (revised design on the Conclave route): the route now matches the repository's own schedule instead of being patched around it. A section whose findings file already holds a plan review is not sent a second plan pass, and the writer is told the revision goes to the next pass the schedule allows. The Impossible OS route still sends every new design, as its dispatcher accepts repeated plan passes. Test: `test_a_revised_design_after_a_conclave_plan_review_is_not_sent_again`.
+- integration 2 (multiline vault value): fixed; refused before anything is written or compared.
+- integration 3 (case-only twin of the bootstrap): fixed; file names compare without case.
+- source-defect 1 (model override): not changed. The owner's handover says "a use may name another model in its config"; the default stays `claude-opus-5-5`.
+- source-defect 2 (`1e400`): fixed; an overflowing number fails the answer.
+- consistency 1 (second secret in the key or bootstrap file): fixed in `read_private_value`, which every reader uses.
+- consistency 2 (malformed `required` and limits): fixed; both are bad requests.
+- quality 1 (Conclave revision untested): fixed with the test above.
+- optimization 1 (metadata-only change rereads every time): fixed; the hook saves when `plan_stat` changes too.

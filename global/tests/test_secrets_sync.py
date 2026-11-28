@@ -219,6 +219,21 @@ class SyncTest(unittest.TestCase):
             self.assertIn("one file holds one secret", output)
             self.assert_no_value_leaked(output, VALUE, OTHER)
 
+    def test_a_multiline_vault_value_is_refused_before_writing(self):
+        self.set_vault({REF: "first" + chr(10) + "second"})
+        code, output = self.sync()
+        self.assertEqual(code, 1)
+        self.assertIn("spans lines", output)
+        self.assertFalse((self.folder / "mech.env").exists())
+
+    def test_a_case_only_twin_of_the_bootstrap_is_refused(self):
+        data = json.loads(self.template.read_text(encoding="utf-8"))
+        data["entries"][0]["file"] = "OP-Service-Account-Token.env"
+        self.template.write_text(json.dumps(data), encoding="utf-8")
+        code, output = self.sync()
+        self.assertEqual(code, 2)
+        self.assertIn("bootstrap file", output)
+
     def test_the_bootstrap_may_not_be_anthropic_api_key(self):
         data = json.loads(self.template.read_text(encoding="utf-8"))
         data["bootstrap"]["variable"] = "ANTHROPIC_API_KEY"
