@@ -625,6 +625,19 @@ def ledger_path() -> Path:
     return Path.home() / ".conclave" / "design-dispatches.jsonl"
 
 
+def repo_identity(repo: Path) -> str | None:
+    """The repository's git common directory (absolute): the same for every linked worktree of one clone and still
+    valid after the worktree that wrote a ledger row is removed, so a reader matches rows by it, not by path."""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
+
 def _still_allowed(job: dict, roots) -> bool:
     repo = Path(job["repo"])
     return is_trusted(repo, trusted_roots() if roots is None else roots) and route_of(repo) == job["route"]
@@ -654,7 +667,9 @@ def run_job(job: dict, run=run_bounded, ledger: Path | None = None, roots=None) 
                   flush=True)
             return None
         record = dispatch(job, design, run)
-    _append_line(ledger or ledger_path(), {k: v for k, v in record.items() if k != "findings"})
+    row = {k: v for k, v in record.items() if k != "findings"}
+    row["repo_common_dir"] = repo_identity(Path(job["repo"]))
+    _append_line(ledger or ledger_path(), row)
     deliver(job, record)
     print("%s dispatched %s section %s: exit %s" % (_now(), record["todo"], record["section"], record["rc"]),
           flush=True)

@@ -184,6 +184,8 @@ class DesignWatchTest(unittest.TestCase):
         self.assertEqual(record["design_sha256"], sha)
         ledger = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
         self.assertEqual((ledger[0]["design_sha256"], ledger[0]["section"], ledger[0]["rc"]), (sha, 74, 0))
+        # The row names the clone by its git common directory, which outlives the worktree that wrote it.
+        self.assertEqual(ledger[0]["repo_common_dir"], str((self.repo / ".git").resolve()))
         messages = watch.drain_inbox(self.base, "conv-1")
         self.assertEqual(len(messages), 1)
         self.assertIn("plan pass for %s section 74" % TODO, messages[0])
