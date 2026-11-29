@@ -22,7 +22,7 @@ It needs no other kit, and the `unattended` kit brings it with it, since that ki
 
 ## Icons
 
-`python scripts/campaign-icon.py overlay <base.png or .ico> <mark> <target.ico>` draws an everyday link's icon: the project's icon with a rounded square in the bottom right (the agent shortcuts' tile: the mark's colour deepening downwards, set in a clear gap cut out of the icon, with no outline), and the mark in white from 32 pixels up. The marks are `claude`, `codex` and `agy` (the runners' colours and logos), `wordpress` (the WordPress logo, `#21759B`) and `site` (a globe, `#2563EB`). `badge` draws a campaign link's round runner badge. An unknown mark or a target that is not `.ico` exits 2 with the usage text, a base that is neither PNG nor ICO exits 1, and neither writes anything.
+`python scripts/campaign-icon.py overlay <base.png or .ico> <mark> <target.ico>` draws an everyday link's icon: the project's icon with the campaign badge drawn as a rounded square in the bottom right (the badge's size and place, the mark's colour inside the same white ring), and the mark in white from 32 pixels up. The marks are `claude`, `codex` and `agy` (the runners' colours and logos), `wordpress` (the WordPress logo, `#21759B`) and `site` (a globe, `#2563EB`). `badge` draws a campaign link's round runner badge. An unknown mark or a target that is not `.ico` exits 2 with the usage text, a base that is neither PNG nor ICO exits 1, and neither writes anything.
 
 ## Doctor
 
