@@ -3,10 +3,12 @@ schema_version: 1
 id: smart-mechanics-kits
 domain: 06-global
 status: draft
-title: "TODO-05 -- Smart mechanics in the kits"
+title: "TODO-05 -- Oliver Grant (the smart mechanics) in the kits"
 ---
 
-# TODO-05 -- Smart mechanics in the kits
+# TODO-05 -- Oliver Grant (the smart mechanics) in the kits
+
+> **Owner:** Oliver Grant (Head of Development, Rizonetech Cadence). The owner named the smart mechanics "Oliver Grant" on 2026-11-29 and made their rollout a standing order: once a use is proven it reaches every repository and moves from report-only to acting. The Cadence morning job `jobs/oliver_mechanics.py` (rizonetech/Cadence) reads this file's Implementation Order, Impossible OS's `.conclave/mechanics.json` and every kit-installed repository's record, and keeps an issue and a Heliograph job open for Oliver until the last repository acts. Keep the Implementation Order table's `§N` and `[x]` shape, which that job parses.
 
 > **Goal:** Every project forge installs gets the smart-mechanics uses that Impossible OS proved first: a spiral detector and review prompt scoping in the reviewer kit, a duplicate-section check in the todo kit, and loop detection in the unattended kit's heartbeat. Each use is a deterministic script that asks the Conclave judge one narrow question, acts only after a replay on the project's own history passes, and keeps today's behaviour on any judge failure. The judge advises and never reviews.
 
@@ -38,6 +40,7 @@ title: "TODO-05 -- Smart mechanics in the kits"
 | 3 | §3 | Review prompt scoping in the reviewer kit | §1 | [ ] |
 | 4 | §4 | Duplicate-section check in the todo kit | §1 | [ ] |
 | 5 | §5 | Loop detection in the unattended heartbeat | §1 | [ ] |
+| 6 | §6 | Rollout to every repository, report-only to acting | §2, §3, §4, §5 | [ ] |
 
 ## 1. Judge path setting and the shared report-only caller
 
@@ -55,6 +58,7 @@ Every use needs the same three things: where the judge is, whether this use may 
 - [ ] Add `[mechanics] judge = ""` with its meaning and default to `kits/base/templates/.conclave/local.example.toml`. Done when: the example documents the key and an empty value means every use is off. Cheaper substitute: a hard-coded SDK path in a kit script.
 - [ ] Write `ask(use, question, evidence, schema)` in `kits/base/templates/scripts/mechanics.py` that runs the judge by path with the request on stdin under a timeout that kills the process group (source: `global/mechanics/judge.py` contract). Done when: exit 0 and 3 return the answer, and exit 1, 2, a timeout or invalid JSON return None. Cheaper substitute: importing judge.py into the kit process.
 - [ ] Write `may_act(use)` reading `.conclave/mechanics.json` (`{"uses": {"<use>": {"replay": "passed", "evidence": "<path or commit>", "at": "<date>"}}}`) with an atomic write helper for recording a replay. Done when: an unknown or failed use returns False and a recorded pass returns True. Cheaper substitute: an environment variable flag.
+- [ ] Ship `scripts/mechanics.py` with every kit that hosts a use (reviewer, todo, unattended) through `forge.py`'s base shared-file list, the way `automations` and `wordpress` carry `.conclave/local_settings.py` (`forge.py` `_plan`). Done when: installing only `reviewer`, only `todo` or only `unattended` into an empty project installs `scripts/mechanics.py`, and a test proves it. Measured 2026-11-29: base is in 77 of 79 kit-installed repositories (`projects/jmr-online` and `D:/GitHub/Resolute` lack it). Cheaper substitute: relying on base being installed.
 - [ ] Write `report_only(use, action)` appending one JSON line to the scratch folder's `mechanics-report.jsonl`. Done when: a report-only use leaves a line naming the use and what it would have done, and nothing else changes.
 - [ ] Test `kits/base/templates/scripts/tests/test_mechanics.py` with a fake judge for every failure path and the acting record. Done when: the tests pass and fail when `ask()` returns a failed call's output.
 - [ ] Commit: `base: add the shared smart-mechanics caller and judge setting`
@@ -143,6 +147,26 @@ The heartbeat sees idle time but cannot tell a run repeating itself from one wai
 - [ ] Commit: `unattended: add loop detection to the heartbeat`
 
 **Test checkpoint:** `python -m unittest discover -s kits/unattended/templates/scripts/tests -p "test_loop*.py"` passes.
+
+## 6. Rollout to every repository, report-only to acting
+
+The standing order's last step. A use built in §2 to §5 is not done when the kit holds it: it is done when every repository with its host kit runs it acting. The Cadence `oliver_mechanics` job lists the repositories still owing each use.
+
+**Phase:** 10
+**Needs:** third-party
+**Surface:** no
+
+**Build order:**
+
+1. Update the kits in every repository the job lists. Done when: each has `scripts/mechanics.py` and the use's updated host script.
+2. Replay each use there and record the pass. Done when: the job reports no finding for two mornings running.
+
+- [ ] Run `python forge.py update` for the kits in every repository the job lists, in that repository's own pipeline and under its own `AGENTS.md`. Done when: each listed repository has `scripts/mechanics.py` and the use's updated host script.
+- [ ] Run each use's replay in each repository against its own history and record the pass in its `.conclave/mechanics.json` with the replay's evidence. Done when: `may_act(use)` returns True there. A repository whose history has no case for a use records the replay over the kit's fixture set and says so in `evidence`.
+- [ ] Done when the `oliver_mechanics` job reports no finding for two mornings running; then close its issue with `cadence done`.
+- [ ] Commit: `todo: the Oliver Grant mechanics act in every repository`
+
+**Test checkpoint:** `cadence job oliver_mechanics` (in rizonetech/Cadence) prints `ok` with 0 findings.
 
 ## Verification
 

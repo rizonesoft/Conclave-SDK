@@ -72,7 +72,9 @@ python3 <SDK>/global/secrets/secrets-sync.py [--check | --backup] [--dir DIR] [-
 - It stores credentials the owner already has and never creates or rotates one. `op` runs as the Conclave service account: the token is read from `op-service-account-token.env` in the folder (the bootstrap file, never rebuilt) and placed in the `op` child's environment only. No value is put in argv, printed or logged.
 - A template or bootstrap variable named `ANTHROPIC_API_KEY` is refused: Claude Code reads that name first, so a copy would move subscription sessions onto API credits.
 
-## Mechanics judge
+## Mechanics judge (Oliver Grant)
+
+The smart mechanics, this judge and every use that calls it, are named Oliver Grant and owned by the Rizonetech agent of that name (Head of Development, rizonetech/Cadence). By the owner's standing order of 2026-11-29, each use is proven in Impossible OS, built into the kits by `todo/06-global/TODO-05-smart-mechanics-kits.md` and rolled out to every repository with its host kit, then moved from report-only to acting there. Cadence's morning job `oliver_mechanics` tracks every stage until it is done.
 
 `mechanics/judge.py` answers one narrow question for a deterministic script in any repository. It is called by path, the way the global hooks are, and is not copied anywhere by `deploy.py`.
 

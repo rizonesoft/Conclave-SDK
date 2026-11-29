@@ -4,7 +4,7 @@
 | ---- | ----- | ------ |
 | TODO-03-private-overlay.md | Public core, private overlay, and the owner material moved into it | active |
 | TODO-04-findings-triage.md | Every open finding scheduled, fixed or closed with its reason | active |
-| TODO-05-smart-mechanics-kits.md | Smart-mechanics judge uses ported into the kits | draft |
+| TODO-05-smart-mechanics-kits.md | Oliver Grant (smart-mechanics judge uses) ported into the kits and rolled out | draft |
 
 ## Completed
 
