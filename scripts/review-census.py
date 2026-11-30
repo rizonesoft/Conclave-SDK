@@ -36,21 +36,19 @@ FINDINGS_NAME = re.compile(r"^D(\d{2})-T(\d{2})-s([1-9]\d*)"
 # reviewers write: `1. **P2 · plan · ...`, `**P2 | Adversarial ...`, `- P1: ...`, `### P3 ...`, `3. **open, P1,
 # repeated gap 3.**`, `3. **Gap 3, open, P1.**`, `7. **missing-in-scope, P2**`, `| P2 | Integration | ...`. The lead
 # is the bold run when the item opens with one, else its first LEAD_CHARS characters. Its severity is the first one
-# the lead names (a P2 "that suppresses P3 findings" is a P2). It reports a gap shut when its label, the run beside
-# that severity, says `closed` (`closed, P2:`, `P2, closed:`, `closed (original P2)`); `closed` in the title
-# (`P2: aborted reviews are marked closed`) does not (see `finding_severity`). The reply's own `HIGHEST:`,
+# the lead names (a P2 "that suppresses P3 findings" is a P2). It reports a gap shut when a label segment beside
+# that severity is `closed` (`closed, P2:`, `P2, closed:`, `closed (original P2)`); `closed` in the title
+# (`P2: Closed tickets lose receipts`) does not (see `finding_severity`). The reply's own `HIGHEST:`,
 # `RECURRING:` and `LENS` lines are not findings.
 ITEM = re.compile(r"^[ ]{0,3}(?P<heading>#{1,6}[ \t]+)?(?P<marker>(?:\d{1,3}[.)]|[-*+])[ \t]+|\|[ \t]*)?"
                   r"(?P<bold>\*\*|__)?(?P<rest>.*)$")
 SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
-STATE = re.compile(r"\b(?:closed|open|reopened|new|regression)\b", re.IGNORECASE)
-# What may stand between a state word and the severity it labels: label punctuation, and before it up to two words
-# (`closed (original P2)`, `Closed | Reconciliation 21 P2`); after it only the word `gap` (`P2, closed`, `P2 gap:
-# closed`).
-LABEL_BEFORE = re.compile(r"[ \t]*[,(|·/:]?[ \t]*(?:[\w-]+[ \t]*[,(|·/]?[ \t]*){0,2}")
-LABEL_AFTER = re.compile(r"[ \t]*(?:gap)?[ \t]*[,|·/:][ \t]*", re.IGNORECASE)
+REOPENS = re.compile(r"\b(?:open|reopened|new|regression)\b", re.IGNORECASE)
+# Label punctuation: a finding's label is written in segments these separate (`Gap 3, open, P1`, `closed (P2)`).
+SEGMENT_SPLIT = re.compile(r"[,|·/();:]|\.(?=\s|$)")
 NOT_FINDING = re.compile(r"^(?:HIGHEST|RECURRING|LENS|OVERALL|COMPLETION|RECONCILIATION|PLAN)\b", re.IGNORECASE)
-LEAD_CHARS = 48# A completion review lists every item in parts 1 and 2, then repeats each gap in one closing list
+LEAD_CHARS = 48
+# A completion review lists every item in parts 1 and 2, then repeats each gap in one closing list
 # (`docs/completion-review-prompt.md`, Reply format): `## Gap list`, `Gap list:`, `**Gap list**`,
 # `## Consolidated gaps`, `## Gaps`. Only that list is counted, so a gap is not counted twice.
 GAP_LIST = re.compile(r"^[ ]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*|__)?[ \t]*(?:consolidated[ \t]+)?gap(?:s|[ \t]+list)\b",
@@ -152,17 +150,15 @@ def finding_severity(line):
     found = SEVERITY.search(lead)
     if not found:
         return None
-    # A finding's state is part of its label, the run right beside its severity: `open, P2`, `closed (P2)`, `closed
-    # (original P2)`, `Gap 3, open, P1`, `closed in code, new P2`, `P2, closed:`. Before the severity the state word
-    # may be two words and label punctuation away; after it, only punctuation and the word `gap`. A state word anywhere else is title
-    # text (`P2: aborted reviews are marked closed`, `Lock closed on exit: missing-in-scope, P2`) and never decides it.
-    label_before = [m for m in STATE.finditer(lead, 0, found.start())
-                    if LABEL_BEFORE.fullmatch(lead[m.end():found.start()])]
-    label_after = [m for m in STATE.finditer(lead, found.end())
-                   if LABEL_AFTER.fullmatch(lead[found.end():m.start()])]
-    state = label_before[-1].group(0).lower() if label_before else (
-        label_after[0].group(0).lower() if label_after else None)
-    if state == "closed":
+    # A finding's state is part of its label. The lead splits into segments at label punctuation, and a gap is
+    # closed only when a segment beside its severity's own is nothing but `closed` (`closed, P2`, `closed (original
+    # P2)`, `Closed | Reconciliation 21 P2`, `P2, closed:`, `P2 gap: closed.`) and its own segment does not reopen it
+    # (`closed, new P2`). A segment with any other word in it is title text (`P2: Closed tickets lose receipts`,
+    # `P2 Closed tickets`, `P2: reviews marked closed`, `closed in code. P2 evidence gap`) and never closes a finding.
+    segments = SEGMENT_SPLIT.split(lead)
+    at = next(i for i, s in enumerate(segments) if SEVERITY.search(s))  # the first severity's segment
+    beside = [segments[i].strip(" \t*_`").lower() for i in (at - 1, at + 1) if 0 <= i < len(segments)]
+    if "closed" in beside and not REOPENS.search(segments[at]):
         return None
     return f"P{found.group(1)}"
 

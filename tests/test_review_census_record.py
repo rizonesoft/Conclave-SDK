@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,8 +29,9 @@ class ReviewRecordCensusTests(unittest.TestCase):
 
 
     def test_a_state_word_in_a_title_never_changes_a_recorded_finding(self):
-        """The class behind reconciliations 1 and 2 of D00 T05 §1: a finding's state read from its title. Every
-        recorded finding line with a bold lead keeps its reading when its title gains a state word."""
+        """The class behind reconciliations 1 to 3 of D00 T05 §1: a finding's state read from its title. Every
+        recorded finding line with a bold lead keeps its reading when its title gains a state word, at its end or
+        as its first word."""
         lines, changed = 0, []
         for path in sorted((ROOT / "docs" / "reviews").rglob("*.md")):
             for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -41,10 +43,17 @@ class ReviewRecordCensusTests(unittest.TestCase):
                     continue
                 lines += 1
                 cut = line.index("**", line.index("**") + 2)
-                for word in ("closed", "open", "new"):
-                    edited = f"{line[:cut]} that the reviewer marked {word}{line[cut:]}"
+                severity = census.SEVERITY.search(line, line.index("**"))
+                edits = [f"{line[:cut]} that the reviewer marked {word}{line[cut:]}" for word in ("closed", "open", "new")]
+                title = re.compile(r"[:.] ").search(line, severity.end(), cut) if severity else None
+                label_goes_on = title and census.SEGMENT_SPLIT.split(line[title.end():cut])[0].strip(" *_`").lower() in (
+                    "closed", "open", "new", "reopened")  # `P2 gap: closed.`: the label ends after the state
+                if title and not label_goes_on:  # a title that starts with a state word, right after the label
+                    edits += [f"{line[:title.end()]}{word} tickets lose receipts {line[title.end():]}"
+                              for word in ("Closed", "Open")]
+                for edited in edits:
                     if census.finding_severity(edited) != before:
-                        changed.append((path.name, word, line[:100]))
+                        changed.append((path.name, edited[:100]))
         self.assertGreater(lines, 1000)
         self.assertEqual(changed, [])
 
