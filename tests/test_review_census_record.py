@@ -29,9 +29,12 @@ class ReviewRecordCensusTests(unittest.TestCase):
 
 
     def test_a_state_word_in_a_title_never_changes_a_recorded_finding(self):
-        """The class behind reconciliations 1 to 3 of D00 T05 §1: a finding's state read from its title. Every
-        recorded finding line with a bold lead keeps its reading when its title gains a state word, at its end or
-        as its first word."""
+        """The class behind every reconciliation of D00 T05 §1: a finding's state read from its title. Every recorded
+        finding line with a bold lead keeps its reading when its title starts or ends with a state word, in every
+        Markdown form and joined by every label mark a title can carry."""
+        forms = [f.format(w=w) for w in ("closed", "Closed", "open", "new")
+                 for f in ("{w}", "`{w}`", "_{w}_", "*{w}*", "`{w}: false`")]
+        joins = (": ", ", ", "/", " ", "`: ")
         lines, changed = 0, []
         for path in sorted((ROOT / "docs" / "reviews").rglob("*.md")):
             for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -44,19 +47,18 @@ class ReviewRecordCensusTests(unittest.TestCase):
                 lines += 1
                 cut = line.index("**", line.index("**") + 2)
                 severity = census.SEVERITY.search(line, line.index("**"))
-                edits = [f"{line[:cut]} that the reviewer marked {word}{line[cut:]}" for word in ("closed", "open", "new")]
+                edits = [f"{line[:cut]} that the reviewer marked {form}{line[cut:]}" for form in forms]
                 title = re.compile(r"[:.] ").search(line, severity.end(), cut) if severity else None
                 label_goes_on = title and census.SEGMENT_SPLIT.split(line[title.end():cut])[0].strip(" *_`").lower() in (
                     "closed", "open", "new", "reopened")  # `P2 gap: closed.`: the label ends after the state
                 if title and not label_goes_on:  # a title that starts with a state word, right after the label
-                    edits += [f"{line[:title.end()]}{word} tickets lose receipts {line[title.end():]}"
-                              for word in ("Closed", "Open")]
+                    edits += [f"{line[:title.end()]}{form}{join}tickets lose receipts {line[title.end():]}"
+                              for form in forms for join in joins]
                 for edited in edits:
                     if census.finding_severity(edited) != before:
-                        changed.append((path.name, edited[:100]))
+                        changed.append((path.name, edited[:110]))
         self.assertGreater(lines, 1000)
-        self.assertEqual(changed, [])
-
+        self.assertEqual(changed[:20], [])
 
 if __name__ == "__main__":
     unittest.main()

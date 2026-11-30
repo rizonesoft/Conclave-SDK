@@ -242,7 +242,11 @@ class CensusTests(unittest.TestCase):
                  # reconciliation 6 gaps 5, 8 and 9
                  "1. **P2: `closed: false` still removes active tickets**": ("P2", False),
                  "1. **P2, closed, original gap 1.** The regression passes.": (None, False),
-                 "1. P2, _closed_: issue resolved": (None, False)}
+                 "1. P2, _closed_: issue resolved": (None, False),
+                 # reconciliation 7 gaps 5 and 10
+                 "1. **P2: `closed`: false is treated as true**": ("P2", False),
+                 "1. **P2: closed: false is treated as true**": ("P2", True),
+                 "1. `[P3]` The audit table drops a row.": ("P3", False), "1. **`[P2]` Retries lose receipts**": ("P2", False)}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.read_finding(line), want)

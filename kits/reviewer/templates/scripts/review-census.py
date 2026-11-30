@@ -50,7 +50,7 @@ STATE_WORD = re.compile(r"\b(?:closed|open|reopened|new|regression)\b", re.IGNOR
 LABEL_REFERENCE = re.compile(r"(?:original[ \t]+)?(?:gap|round|reconciliation|finding)?[ \t]*\d{1,3}"
                              r"|original(?:[ \t]+gap)?", re.IGNORECASE)
 CODE_SPAN = re.compile(r"`+([^`]*)`+")
-ONE_WORD = re.compile(r"[\w-]+")
+LABEL_CODE = re.compile(r"\[?P[123]\]?|[\w-]*scope", re.IGNORECASE)
 EMPHASIS = re.compile(r"(?<!\w)[*_]+|[*_]+(?!\w)")
 # Label punctuation: a finding's label is written in segments these separate (`Gap 3, open, P1`, `closed (P2)`). A
 # slash between two words (`Closed/open`) is part of a title, not a separator.
@@ -167,9 +167,10 @@ def read_finding(line):
         lead = rest[:end] if end >= 0 else rest[:LEAD_CHARS]
     else:
         lead = rest[:LEAD_CHARS]
-    # A code span around one word is a label token (`` `missing-in-scope` `P2` ``); any other is quoted text, never a
-    # label (`closed: false`). Emphasis only decorates a word (`_closed_`).
-    unquote = lambda m: m.group(1) if ONE_WORD.fullmatch(m.group(1).strip()) else " code "  # noqa: E731
+    # A code span around a severity or a scope tag is a label token (`` `missing-in-scope` `P2` ``, `` `[P3]` ``); any
+    # other is quoted text, never a label (`` `closed: false` ``, `` `closed`: false ``). Emphasis only decorates a
+    # word (`_closed_`).
+    unquote = lambda m: m.group(1) if LABEL_CODE.fullmatch(m.group(1).strip()) else " quoted text "  # noqa: E731
     lead = EMPHASIS.sub("", CODE_SPAN.sub(unquote, lead))
     found = SEVERITY.search(lead)
     if not found:
@@ -187,15 +188,24 @@ def read_finding(line):
     word_before = re.findall(r"[\w-]+", segments[at][:own.start()])[-1:]
     word_after = re.findall(r"[\w-]+", segments[at][own.end():])[:1]
     before = segments[at - 1].strip().lower() if at > 0 else ""
-    run, i = [], at + 1
-    while i < len(segments) and label_token(segments[i]):
-        run.append(segments[i].strip().lower())
-        i += 1
-    closes = i == len(segments) or (i - 1 < len(seps) and seps[i - 1] in (":", "."))
-    # After a `:` straight after the severity only a lone state word closed by `.` or the end is label (`P2 gap:
-    # closed.`); anything else after that colon is the title.
-    if at < len(seps) and seps[at] == ":" and not (len(run) == 1 and run[0] in STATES):
-        closes = False
+    # The run after the severity: label tokens joined by label marks, up to the first `:` or `.`, which closes the
+    # label. A run that meets title text before closing is title (`P2: Closed, revoked and superseded ...`). After a
+    # `:` the label holds one more segment only when it is a lone state word that a `.` or the lead's end closes
+    # (`P2 gap: closed.`), never more (`P2: closed: false is treated as true`, `P1. Closed: ...`).
+    run, k, closes = [], at, False
+    while True:
+        mark = seps[k] if k < len(seps) else None  # the separator after segment k
+        if mark is None or mark in (":", "."):
+            closes = True
+            break
+        if k + 1 >= len(segments) or not label_token(segments[k + 1]):
+            break
+        run.append(segments[k + 1].strip().lower())
+        k += 1
+    if closes and mark == ":" and k + 1 < len(segments):
+        lone = segments[k + 1].strip().lower()
+        if lone in STATES and (k + 1 >= len(seps) or seps[k + 1] == "."):
+            run.append(lone)
     after = [w for w in run if w in STATES] if closes and run else []
     candidates = [word_before[0].lower() if word_before else "", before,
                   word_after[0].lower() if word_after and word_after[0].lower() in REOPENING else "",
