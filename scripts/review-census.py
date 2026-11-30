@@ -85,10 +85,11 @@ dispatch = _load_beside("review-dispatch")
 review_layout = dispatch.review_layout
 # What may stand before a severity inside its own segment: label words only, a state (`new P2`), `original`, a lens
 # (`record P3`), a scope tag (`missing-in-scope P1`, `[missing-in-scope] [P2]`) or a reference (`Reconciliation 21
-# P2`). A severity inside a sentence (`Evidence: the P2 label is duplicated`) labels nothing.
+# P2`), and a state for a named finding (`open for the P2 record finding`, a recorded label). A severity inside a
+# sentence (`Evidence: the P2 label is duplicated`) labels nothing.
 LABEL_WORDS = "|".join(sorted({"closed", "open", "reopened", "new", "regression", "original",
                                 *dispatch.review_pin.LENSES}, key=len, reverse=True))
-SEVERITY_LEAD = re.compile(rf"[ \t]*(?:\[?(?:{LABEL_WORDS}|[\w-]*scope)\]?[ \t]+|"
+SEVERITY_LEAD = re.compile(rf"[ \t]*(?:\[?(?:{LABEL_WORDS}|[\w-]*scope)\]?[ \t]+(?:for[ \t]+the[ \t]+)?|"
                            r"(?:original[ \t]+)?(?:gap|round|reconciliation|finding)[ \t]*\d{1,3}[ \t]+)*\[?",
                            re.IGNORECASE)
 
@@ -136,9 +137,13 @@ def committed_levels(repo, shas):
     if not shas:
         return found
     try:
+        # Git may not look above the scanned folder: an export unpacked inside another checkout has no history of
+        # its own, and must not borrow that checkout's pins.
         run = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], capture_output=True, timeout=60,
                              input="".join(f"{sha}:{PIN.as_posix()}\n" for sha in shas).encode("ascii"),
-                             env={**os.environ, **READ_ONLY_GIT})
+                             env={**os.environ, **READ_ONLY_GIT, "GIT_CEILING_DIRECTORIES": str(Path(repo).parent)})
+        if not (Path(repo) / ".git").exists():
+            return found
     except (OSError, subprocess.SubprocessError):
         return found
     if run.returncode != 0:
@@ -279,9 +284,9 @@ def ambiguous_findings(review, kind=None, read=None):
     """How many finding lines of one review were read with a state word outside their label."""
     return sum(1 for _, ambiguous in (readings(review, kind) if read is None else read) if ambiguous)
 
-def counted_lines(review, kind=None):
-    """The lines of one review its findings are counted from: in a completion review with a closing gap list, only
-    that list."""
+def unfenced_lines(review):
+    """The lines of one review outside fenced blocks: a fenced block quotes an example, never reports a finding or a
+    heading."""
     lines, fence = [], None
     for line in (review or "").splitlines():  # a fenced block quotes an example, never reports a finding
         opened = FENCE.match(line)
@@ -291,6 +296,13 @@ def counted_lines(review, kind=None):
             fence = None
         elif fence is None:
             lines.append(line)
+    return lines
+
+
+def counted_lines(review, kind=None):
+    """The lines of one review its findings are counted from: in a completion review with a closing gap list, only
+    that list."""
+    lines = unfenced_lines(review)
     if kind == "completion":
         start = max((i for i, line in enumerate(lines) if GAP_LIST.match(line)), default=None)
         if start is not None:
@@ -304,7 +316,7 @@ def gap_list_unknown(review, kind):
     twice, so the pass is reported rather than trusted, whatever it holds."""
     if kind != "completion":
         return False
-    return not any(GAP_LIST.match(line) for line in (review or "").splitlines())
+    return not any(GAP_LIST.match(line) for line in unfenced_lines(review))
 
 
 def readings(review, kind=None):
@@ -472,7 +484,7 @@ def census(repo):
     except ValueError as exc:
         levels, pin_problem = None, str(exc)
     folder = repo / receipts
-    if folder.is_dir() and review_layout.linked(repo, receipts):  # never read through a link, never silently empty
+    if review_layout.linked(repo, receipts):  # never read through a link, a dangling one too, never silently empty
         files, problems = [], [f"the receipts folder {receipts} is reached through a link and was not read"]
     elif folder.exists() and not folder.is_dir():
         files, problems = [], [f"the receipts folder {receipts} is not a folder"]

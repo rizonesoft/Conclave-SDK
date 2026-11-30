@@ -442,49 +442,73 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(data["repos"][-1]["summary"]["chains"], 1)
         self.assertIn("reached through a link", err.getvalue())
 
-    # Each label shape the SDK's record holds, as recorded (docs/reviews), for the generated title edits below.
-    RECORDED_SHAPES = ["1. **P2 · plan · Update the active launch instructions.** Path: x",
-                       "**P2 | Adversarial, integration, plan-delivery. Forge can accept an ineffective rule.**",
-                       "3. **open, P1, repeated gap 3.** **Path:** x", "3. **Gap 3, open, P1.** **Path:** x",
-                       "7. **missing-in-scope, P2**. Both historical trial rows say old.",
-                       "1. `missing-in-scope` P1. Two pasted SHAs satisfy the check.",
-                       "1. **[missing-in-scope] [P2]** Define and test reconciliation.",
-                       "| P2 | Integration | A valid checkout path passes the helper check |",
-                       "1. **closed, P2:** All four injected setup failures now pass.",
-                       "1. **P2, closed:** Unsafe or unreadable recorded pins no longer abort planning.",
-                       "1. **closed (original P2):** Ownership checks now depend on valid lens lists.",
-                       "1. **Closed | Reconciliation 21 P2.** Both snippets now decode Git's path bytes.",
-                       "1. **P2 gap: closed.** `forge.py:3581` checks shard coverage.",
-                       "1. **Live input: closed in code. P2 regression gap.** Path: x",
-                       "1. **Open, record P3.** The two resolution entries omit the prefix.",
-                       "1. P2 data (closed): save failure fixed.", "P2: The fix is incomplete.",
-                       "1. `[P3]` The audit table drops a row.", "1. **P2.** Retries lose the receipt.",
-                       "1. **open, P2.** Retries lose the receipt.", "1. **closed.** The receipt is kept."]
+    # Each label shape the SDK's record holds, as recorded (docs/reviews), with `^` where its title starts and the
+    # reading it must have, stated here rather than taken from the parser under test.
+    RECORDED_SHAPES = [("1. **P2 · plan · Update the active launch instructions.** ^Path: x", "P2"),
+                       ("**P2 | Adversarial, integration, plan-delivery. ^Forge can accept an ineffective rule.**", "P2"),
+                       ("3. **open, P1, repeated gap 3.** ^**Path:** x", "P1"),
+                       ("3. **Gap 3, open, P1.** ^**Path:** x", "P1"),
+                       ("7. **missing-in-scope, P2**. ^Both historical trial rows say old.", "P2"),
+                       ("1. `missing-in-scope` P1. ^Two pasted SHAs satisfy the check.", "P1"),
+                       ("1. **[missing-in-scope] [P2]** ^Define and test reconciliation.", "P2"),
+                       ("| P2 | Integration | ^A valid checkout path passes the helper check |", "P2"),
+                       ("1. **closed, P2:** ^All four injected setup failures now pass.", None),
+                       ("1. **P2, closed:** ^Unsafe or unreadable recorded pins no longer abort planning.", None),
+                       ("1. **closed (original P2):** ^Ownership checks now depend on valid lens lists.", None),
+                       ("1. **Closed | Reconciliation 21 P2.** ^Both snippets now decode.", None),
+                       ("1. **P2 gap: closed.** ^`forge.py:3581` checks shard coverage.", None),
+                       ("1. **Live input: closed in code. P2 regression gap.** ^Path: x", "P2"),
+                       ("1. **Open, record P3.** ^The two resolution entries omit the prefix.", "P3"),
+                       ("1. P2 data (closed): ^save failure fixed.", None),
+                       ("P2: ^The fix is incomplete.", "P2"),
+                       ("1. `[P3]` ^The audit table drops a row.", "P3"),
+                       ("13. **closed for the WSL crash, open for the P2 record finding.** ^x", "P2"),
+                       ("1. **P2.** ^Retries lose the receipt.", "P2"),
+                       ("1. **open, P2.** ^Retries lose the receipt.", "P2"),
+                       ("1. **closed.** ^The receipt is kept.", None)]
 
     def test_a_state_word_in_a_title_never_changes_a_recorded_shape_silently(self):
         """The class behind both earlier chains of D00 T05 §1: a finding's state read from its title. Every recorded
-        label shape keeps its reading when its title starts or ends with a state word, in every Markdown form and
-        joined by every label mark, or the census reports the reading as ambiguous."""
+        label shape reads as stated, and keeps that reading when its title starts or ends with a state word, in every
+        Markdown form and joined by every label mark, or the census reports the reading as ambiguous."""
         forms = [f.format(w=w) for w in ("closed", "Closed", "open", "new", "reopened")
                  for f in ("{w}", "`{w}`", "_{w}_", "*{w}*", "`{w}: false`")]
+        joins = (": ", ", ", "/", " ", "`: ")
         changed = []
-        for line in self.RECORDED_SHAPES:
-            bold = line.find("**")
-            if bold < 0 or line.find("**", bold + 2) < 0:
-                continue  # a title edit needs a bold lead to place it after the label
-            before = census.finding_severity(line)
-            cut = line.find("**", bold + 2)
-            severity = census.SEVERITY.search(line)
-            edits = [f"{line[:cut]} that the reviewer marked {form}{line[cut:]}" for form in forms]
-            if severity and severity.end() <= cut:
-                edits += [f"{line[:severity.end()]}{mark}{form}: tickets lose receipts{line[severity.end():]}"
-                          for form in forms for mark in (", ", " | ", " / ", " · ")]
+        for shape, want in self.RECORDED_SHAPES:
+            at = shape.index("^")
+            line = shape[:at] + shape[at + 1:]
+            with self.subTest(line=line):
+                self.assertEqual(census.finding_severity(line), want)
+            edits = [f"{line[:at]}{form}{join}tickets lose receipts {line[at:]}" for form in forms for join in joins]
+            edits += [f"{line} that the reviewer marked {form}" for form in forms]
             for edited in edits:
                 now, ambiguous = census.read_finding(edited)
-                if now != before and not ambiguous:
+                if now != want and not ambiguous:
                     changed.append(edited)
-        self.assertEqual(changed[:40], [])
+        self.assertEqual(changed[:20], [])
 
+    def test_a_dangling_linked_receipts_folder_is_refused(self):
+        (self.root / "docs").mkdir()
+        try:
+            os.symlink(Path(self.tmp.name) / "gone", self.root / "docs" / "reviews", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"no symlink here: {exc}")
+        self.assertEqual(census.census(self.root)["problems"],
+                         ["the receipts folder docs/reviews is reached through a link and was not read"])
+
+    def test_an_export_inside_a_checkout_never_borrows_its_pins(self):
+        git(self.root, "init", "-q")
+        sha = commit_pin(self.root, PIN, "pin")
+        export = self.root / "export"
+        export.mkdir()
+        self.assertEqual(census.committed_levels(export, [sha]), {sha: None})
+        self.assertEqual(census.committed_levels(self.root, [sha]), {sha: ["P1", "P2"]})
+
+    def test_a_fenced_gap_list_heading_is_no_boundary(self):
+        body = "## Part 1\n1. **P2.** A.\n```\n## Gap list\n```\nHIGHEST: P2"
+        self.assertTrue(census.gap_list_unknown(body, "completion"))
+        self.assertEqual(census.finding_severities(body, "completion"), ["P2"])
     def test_completion_gap_list_is_counted_once(self):
         for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):
             with self.subTest(heading=heading):
