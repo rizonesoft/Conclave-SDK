@@ -73,9 +73,8 @@ NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seve
            "ten": 10, **{str(n): n for n in range(1, 100)}}
 # A lead-in naming how many findings of one severity the list under it holds; never one that reports them closed.
 LEAD_IN = re.compile(r"^(" + "|".join(sorted(NUMBERS, key=len, reverse=True)) + r")[ \t]+(P[123])[ \t]+"
-                     r"(?:findings?|gaps?|defects?|issues?)[ \t]+(?:remain|are[ \t]+open|open|found)\b[^:]*:[ \t]*$",
-                     re.IGNORECASE)
-CLOSED_LABEL = re.compile(r"^[^.:]*\bclosed\b", re.IGNORECASE)  # an item whose label says it is closed
+                     r"(?:findings?|gaps?|defects?|issues?)[ \t]+(?:remain|are[ \t]+open|open|found)\b"
+                     r"(?![^:]*\bclosed\b)[^:.]*:[ \t]*$", re.IGNORECASE)  # one sentence, never `remain closed. ...:`
 
 
 def _load_beside(name):
@@ -176,9 +175,10 @@ def label_token(segment):
     return len(words) == 1 or bool(LABEL_REFERENCE.fullmatch(segment.strip()))
 
 
-def read_finding(line):
+def read_label(line):
     """(the severity a line opens a finding with, `P1`, `P2` or `P3`, or None when it opens none or reports a gap
-    closed; whether the reading is ambiguous). A reading is ambiguous when the lead holds, outside its label, a state
+    closed; whether the reading is ambiguous; whether the line carries a label at all, open or closed, so a lead-in
+    never relabels a gap its own label closed). A reading is ambiguous when the lead holds, outside its label, a state
     word that would flip it (`P2: Closed, revoked and superseded chains disappear`): the census counts it as its label
     says and reports it, so a count that rests on a reviewer's free wording is never silent."""
     item = ITEM.match(line)
@@ -186,10 +186,10 @@ def read_finding(line):
     # label (`P2: The fix is incomplete.`).
     if not item or not (item.group("heading") or item.group("marker") or item.group("bold")
                         or BARE_LABEL.match(item.group("rest"))):
-        return None, False
+        return None, False, False
     rest = item.group("rest")
     if NOT_FINDING.match(rest.strip()):
-        return None, False
+        return None, False, False
     if item.group("bold"):
         end = rest.find(item.group("bold"))
         lead = rest[:end] if end >= 0 else rest[:LEAD_CHARS]
@@ -202,8 +202,11 @@ def read_finding(line):
     unquote = lambda m: m.group(1) if LABEL_CODE.fullmatch(m.group(1).strip()) else " quoted text "  # noqa: E731
     lead = EMPHASIS.sub("", CODE_SPAN.sub(unquote, lead))
     found = SEVERITY.search(lead)
-    if not found:
-        return None, False
+    if not found:  # a label with a state and no severity (`closed.`, `Gap 1, closed.`) still closes its gap
+        head = re.split(r"[:.](?:\s|$)", lead, maxsplit=1)[0]
+        parts = [p.strip().lower() for p in SEGMENT_SPLIT.split(head) if p.strip()]
+        labelled = bool(parts) and all(label_token(p) for p in parts) and any(p in STATES for p in parts)
+        return None, False, labelled
     # The label: the severity's own segment, the segment before it, and the run of label tokens after it, which is
     # label only when a `:`, a `.` or the lead's end closes it (`P2, closed, original gap 1.`, `P2 gap: closed.`);
     # a run that runs into title text (`P2: Closed, revoked and superseded chains disappear`) is title. The state is
@@ -224,7 +227,7 @@ def read_finding(line):
     own = SEVERITY.search(segments[at])
     # The severity opens its own segment or follows only label words (`SEVERITY_LEAD`).
     if not SEVERITY_LEAD.fullmatch(segments[at][:own.start()]):
-        return None, False
+        return None, False, False
     word_before = re.findall(r"[\w-]+", segments[at][:own.start()])[-1:]
     word_after = re.findall(r"[\w-]+", segments[at][own.end():])[:1]
     before = segments[at - 1].strip().lower() if at > 0 else ""
@@ -265,8 +268,12 @@ def read_finding(line):
     if state and not (word_before and state == word_before[0].lower()) and state != before and titled:
         ambiguous = True
     if state == "closed":
-        return None, ambiguous
-    return f"P{found.group(1)}", ambiguous
+        return None, ambiguous, True
+    return f"P{found.group(1)}", ambiguous, True
+
+def read_finding(line):
+    """(severity or None, ambiguous) for one line: `read_label` without its labelled flag."""
+    return read_label(line)[:2]
 
 def finding_severity(line):
     """The severity a line opens a finding with (`P1`, `P2`, `P3`), or None when it opens none (see read_finding)."""
@@ -308,26 +315,34 @@ def gap_list_unknown(review, kind):
 def readings(review, kind=None):
     """(severity, ambiguous) of every finding line of one review, read once, in order (severity None for a closed
     gap). A numbered lead-in (`Two P2 findings remain in --rerun:`) labels exactly that many top-level list items
-    under it: an item with a label of its own keeps it (a closed one counts toward the number and reports nothing),
-    a nested bullet or a continuation line is part of the item above it, and the lead-in ends at its number or at
-    the next paragraph."""
-    found, introduced, left = [], None, 0
+    under it that carry no label of their own (a labelled item keeps its label, a closed one too, and counts toward
+    the number). Within the lead-in everything that belongs to an item, as Markdown reads it, is part of that item:
+    an indented line or nested bullet, and a line that runs straight on from it. The lead-in ends at its number or
+    at a paragraph after a blank line."""
+    found, introduced, left, blank = [], None, 0, False
     for line in counted_lines(review, kind):
-        reading = read_finding(line)
+        severity, ambiguous, labelled = read_label(line)
+        if introduced:
+            if TOP_LIST_ITEM.match(line):
+                if not labelled:
+                    severity, ambiguous = introduced, False
+                left -= 1
+                introduced = introduced if left else None
+            elif not line.strip():
+                blank = True
+                continue
+            elif line[:1].isspace() or not blank:
+                blank = False
+                continue  # part of the item above: never a finding of its own
+            else:
+                introduced = None  # a new paragraph ends the lead-in
         lead_in = LEAD_IN.match(line)
-        top_item = TOP_LIST_ITEM.match(line)
-        if lead_in and not reading[0]:
-            introduced, left = lead_in.group(2).upper(), NUMBERS[lead_in.group(1).lower()]
-        elif introduced and top_item:
-            if not reading[0] and not reading[1] and not CLOSED_LABEL.search(line):
-                reading = (introduced, False)
-            left -= 1
-            if left == 0:
-                introduced = None
-        elif introduced and line.strip() and not line[:1].isspace():
-            introduced = None  # a new paragraph ends the lead-in
-        if reading[0] or reading[1]:
-            found.append(reading)
+        if lead_in and not severity and not introduced:
+            introduced, left, blank = lead_in.group(2).upper(), NUMBERS[lead_in.group(1).lower()], False
+            continue
+        blank = not line.strip()
+        if severity or ambiguous:
+            found.append((severity, ambiguous))
     return found
 
 def finding_severities(review, kind=None, read=None):

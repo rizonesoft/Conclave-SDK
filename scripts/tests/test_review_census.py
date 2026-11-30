@@ -266,14 +266,14 @@ class CensusTests(unittest.TestCase):
     def test_a_file_the_census_cannot_count_is_refused_alone(self):
         write_chain(self.live)
         write_chain(self.live.with_name("D00-T05-s2.md"), blocking=("1. **P2 · boom · A.**",))
-        real = census.read_finding
+        real = census.read_label
 
         def read(line):
             if "boom" in line:
                 raise ValueError("list.remove(x): x not in list")
             return real(line)
 
-        with unittest.mock.patch.object(census, "read_finding", read):
+        with unittest.mock.patch.object(census, "read_label", read):
             result = census.census(self.root)
         rows = {r["ref"]: r for r in result["chains"]}
         self.assertEqual(rows["D00 T05 §1"]["reconciliations"], 2)
@@ -388,6 +388,16 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(census.finding_severities(two), ["P2", "P2"])
         self.assertEqual(census.finding_severities("No P2 findings remain. Verification steps:\n- Ran the suite"), [])
         self.assertEqual(census.finding_severities("Two P2 findings remain:\n- **closed.** A\n- **B.** y"), ["P2"])
+        # reconciliation 2 of the re-planned chain, gaps 3 to 6
+        self.assertEqual(census.finding_severities("Two P2 findings remain:\n1. **closed, P2.** Old issue.\n2. **B.** y"),
+                         ["P2"])
+        nested = "Two P2 findings remain:\n- **A.** x\n  - quoted: 1. **P2.** earlier\n- **B.** y\nHIGHEST: P2"
+        self.assertEqual(census.finding_severities(nested), ["P2", "P2"])
+        lazy = "Two P2 findings remain:\n- **A.** x\nruns on here\n- **B.** y\nHIGHEST: P2"
+        self.assertEqual(census.finding_severities(lazy), ["P2", "P2"])
+        self.assertEqual(census.finding_severities("Two P2 findings remain closed. Verification steps:\n- a\n- b"), [])
+        self.assertEqual(census.finding_severities("Two P2 findings remain:\n- A closed file handle is reused.\n- B."),
+                         ["P2", "P2"])
 
     def test_completion_gap_list_is_counted_once(self):
 
