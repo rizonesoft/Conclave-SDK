@@ -41,7 +41,7 @@ title: "TODO-05 -- Review chains that converge"
 
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
-| 1 | §1 | Review chain census across repositories | -- | [ ] |
+| 1 | §1 | Review chain census across repositories | -- | [x] |
 | 2 | §2 | Finding ledger with a class per blocking finding | §1 | [ ] |
 | 3 | §3 | Recurrence counted from the ledger and forced redesign | §2 | [ ] |
 | 4 | §4 | Threat model fixed at plan review | §2 | [ ] |
@@ -88,7 +88,7 @@ Nobody can see the spiral until it has cost a day. A read-only census turns the 
 - [x] Count a finding from the lead of each list item, table row or bold-led paragraph in `finding_severity` in `review-census.py`, in the shapes the SDK's record holds (`P2 · lens`, `open, P1`, `Gap 3, open, P1`, `missing-in-scope, P2`, `| P2 |`), never a `closed` gap or a `HIGHEST:` line. Done when: every pass of the SDK's record whose `HIGHEST:` is `P1` or `P2` counts at least one blocking finding or is reported unlabelled, and a test covers each shape.
 - [x] Read revoked (`.revoked-<date>.md`) and superseded (`.superseded-<date>.md`) findings files as kept chains in `FINDINGS_NAME`. Done when: a fixture with both lists them beside the live chain.
 - [x] Run `python forge.py self-sync` and record the SDK's baseline (chains, reconciliations, chains of 5 or more, top 10) in this section at a named commit. Done when: a census of that commit's export reproduces the recorded numbers.
-- [ ] Commit: `reviewer: review-census.py reports every chain's passes and blocking findings`
+- [x] Commit: `reviewer: review-census.py reports every chain's passes and blocking findings`
 
 **Corrected 2026-11-30 (second re-plan plan review):** the plan review of the second re-plan added an unknown count printed as `null` and `?`, the pin source and per-pass warning marks in the text report, refusals for a linked repository path and a receipts path that is a file, and moved the generated title edits onto a fixed fixture of the record's label shapes.
 
@@ -107,6 +107,9 @@ Nobody can see the spiral until it has cost a day. A read-only census turns the 
 **Baseline 2026-11-30 at `2aa97090`** (that commit's own `scripts/review-census.py` over its own export, `git archive 2aa97090 docs/reviews .conclave/reviewers.toml todo/plan.json scripts/review-census.py scripts/review-dispatch.py scripts/review_pin.py scripts/review_layout.py`; the export has no git history, so every chain reads the working pin there, and the live run at that commit gives the same summary): 188 chains (142 live, 16 kept, 3 revoked, 1 superseded, 26 standalone review records; this section's own live file and two kept chains among them), 999 returned passes, 434 returned reconciliations, 23 chains of 5 or more, none unreadable, 0 passes whose count disagrees with their `HIGHEST:` line, 27 findings read with a state word outside their label, 6 completions without a gap list, 1 pass with no finding label (`01-forge/stamp-evidence-red-fix.md` pass 3). Top 10 by reconciliations: `D00 T01 §12` chain 1 (30), `D06 T03 §1` (30), `D00 T04 §1` (22), `D02 T02 §12` (20), `D04 T04 §1` (20), `D00 T03 §4` (19), `D07 T01 §7` chain 1 (16), `D00 T01 §13` (14), `D00 T03 §11` (12), `D02 T01 §8` (11).
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_census.py"`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_dispatch.py"` and, after `python forge.py self-sync`, `python -m unittest tests.test_review_census_record` pass, and `python scripts/review-census.py --json` lists `D00 T01 §12` with 30 reconciliations in its first kept chain.
+
+> **Verified:** 2026-11-30 | §1 | c350f044a3c7c83eac89f4aaa9695741095914d3
+> **Review:** `docs/reviews/d00-t05-s1.json`
 
 ## 2. Finding ledger with a class per blocking finding
 
