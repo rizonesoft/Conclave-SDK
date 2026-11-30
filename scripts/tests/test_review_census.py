@@ -376,6 +376,13 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["chains"], [])
         self.assertEqual(result["problems"], ["the receipts folder docs/reviews is reached through a link and was not read"])
 
+    def test_a_lead_in_labels_the_list_under_it(self):
+        body = "\n".join(["Two P2 findings remain in `--rerun`:", "", "- **The idle check misses older runs.** x",
+                          "- **An idle snapshot does not guarantee execution.** y", "", "The exception is sound.",
+                          "- **Not a finding.** z", "Two P2 gaps are closed:", "- **A.** done", "HIGHEST: P2"])
+        self.assertEqual(census.finding_severities(body), ["P2", "P2"])
+        self.assertTrue(census.agrees(body, "round"))
+
     def test_completion_gap_list_is_counted_once(self):
 
         for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):

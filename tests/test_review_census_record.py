@@ -28,9 +28,7 @@ class ReviewRecordCensusTests(unittest.TestCase):
         # its job on a reviewer's reply, reported rather than failed here.
         disagreeing = [(r["file"], n) for r in repo["chains"] for n in r["disagreeing_passes"]
                        if (r["runs_per_pass"][n - 1] or "") <= CUT]
-        # One recorded pass names its findings only in prose ("Two P2 findings remain in `--rerun`:" and no label):
-        # the census cannot count it and says so, which is the self-check working.
-        self.assertEqual(disagreeing, [("01-forge/stamp-evidence-red-fix.md", 3)])
+        self.assertEqual(disagreeing, [])
         self.assertGreater(sum(1 for r in repo["chains"] for run in r["runs_per_pass"] if (run or "") <= CUT), 900)
 
 

@@ -68,6 +68,10 @@ GAP_LIST = re.compile(r"^[ ]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*|__)?[ \t]*(?:consolida
 KINDS = ("plan", "round", "completion", "reconciliation")
 FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 BARE_LABEL = re.compile(r"\[?P[123]\]?[ \t]*[:.|]")
+LIST_ITEM = re.compile(r"^[ ]{0,3}(?:\d{1,3}[.)]|[-*+])[ \t]+")
+# A lead-in naming the severity of the list under it; never one that reports gaps closed.
+LEAD_IN = re.compile(r"^[ ]{0,3}(?:\w+[ \t]+)?(P[123])[ \t]+(?:findings?|gaps?|defects?|issues?)\b(?![^:]*\bclosed\b)"
+                     r"[^:]*:[ \t]*$", re.IGNORECASE)
 
 
 def _load_beside(name):
@@ -299,8 +303,22 @@ def gap_list_unknown(review, kind):
 
 def readings(review, kind=None):
     """(severity, ambiguous) of every finding line of one review, read once, in order (severity None for a closed
-    gap)."""
-    return [r for r in map(read_finding, counted_lines(review, kind)) if r[0] or r[1]]
+    gap). A lead-in that names a severity (`Two P2 findings remain in --rerun:`) labels the list items under it that
+    carry no label of their own, until the next paragraph."""
+    found, introduced = [], None
+    for line in counted_lines(review, kind):
+        reading = read_finding(line)
+        item = LIST_ITEM.match(line)
+        lead_in = LEAD_IN.match(line)
+        if lead_in and not reading[0]:
+            introduced = lead_in.group(1).upper()
+        elif item and introduced and not reading[0] and not reading[1]:
+            reading = (introduced, False)
+        elif line.strip() and not item:
+            introduced = None
+        if reading[0] or reading[1]:
+            found.append(reading)
+    return found
 
 
 def finding_severities(review, kind=None, read=None):
