@@ -125,7 +125,10 @@ class CensusTests(unittest.TestCase):
                  "2. **closed, P2: Working-directory proof, including the earlier reconciliation's open gap.**": None,
                  "2. **P2, §11 lines 396 and 412. The replays can pass while reviews still suppress P3 findings.**": "P2",
                  "2. **Legacy ledger: closed in code. P2 evidence gap.**": "P2",
-                 "1. **closed (P2), one-commit instruction.**": None}
+                 "1. **closed (P2), one-commit instruction.**": None,
+                 # completion gap 1: the state after the severity (docs/reviews/01-forge/D01-T01-s3.md:122)
+                 "1. **P2, closed:** Unsafe or unreadable recorded WordPress pins no longer abort planning.": None,
+                 "2. **P2 | stays open when closed by hand.**": "P2"}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.finding_severity(line), want)
@@ -345,6 +348,19 @@ class CensusTests(unittest.TestCase):
         text = census.table(census.census(self.root))
         self.assertEqual(text.count("blocking per pass"), 12)
         self.assertEqual(census.table(census.census(self.root), 3).count("blocking per pass"), 3)
+
+    def test_malformed_schedule_is_refused_not_read_as_every_level(self):
+        (self.root / ".conclave" / "reviewers.toml").write_text("schedule = 7\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must be a table"):
+            census.census(self.root)
+
+    def test_malformed_pin_at_the_plan_candidate_falls_back_and_says_so(self):
+        git(self.root, "init", "-q")
+        bad = commit_pin(self.root, "schedule = 7\n", "bad pin")
+        (self.root / ".conclave" / "reviewers.toml").write_text(PIN, encoding="utf-8")
+        write_chain(self.live, reconciliations=1, plan_sha=bad)
+        row = census.census(self.root)["chains"][0]
+        self.assertEqual((row["blocking"], row["blocking_source"]), (["P1", "P2"], "current"))
 
     def test_blocking_without_p1_is_refused_like_the_pin_refuses_it(self):
         (self.root / ".conclave" / "reviewers.toml").write_text('[schedule]\nblocking = ["P2"]\n', encoding="utf-8")

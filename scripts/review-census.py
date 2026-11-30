@@ -72,10 +72,13 @@ review_layout = dispatch.review_layout
 
 def pin_levels(text):
     """The severities that hold a stamp in a pin's text: `[schedule] blocking`, or every level when it sets none. The
-    list is checked by the pin's own rule (`review_pin.check_blocking`: distinct levels, P1 among them)."""
+    list is checked by the pin's own rule (`review_pin.check_blocking`: distinct levels, P1 among them), and a
+    `schedule` that is not a table is refused as the dispatcher refuses it, never read as "every level"."""
     data = tomllib.loads(text)
     schedule = data.get("schedule", {})
-    if not isinstance(schedule, dict) or "blocking" not in schedule:
+    if not isinstance(schedule, dict):
+        raise ValueError(f"{PIN.as_posix()}: [schedule] must be a table")
+    if "blocking" not in schedule:
         return list(SEVERITIES)
     try:
         dispatch.review_pin.check_blocking(schedule)
@@ -146,10 +149,15 @@ def finding_severity(line):
     found = SEVERITY.search(lead)
     if not found:
         return None
-    closed = [m for m in CLOSED.finditer(lead, 0, found.start())]
-    if closed:
-        between = lead[closed[-1].end():found.start()]
-        if not SENTENCE_END.search(between) and not REOPENED.search(between):
+    # The sentence that names the severity: `closed, P2:`, `P2, closed:` and `closed (original P2)` shut a gap there,
+    # unless a word between `closed` and the severity reopens it (`closed in code, new P2`).
+    start = max((m.end() for m in SENTENCE_END.finditer(lead, 0, found.start())), default=0)
+    after = SENTENCE_END.search(lead, found.end())
+    sentence = lead[start:after.start() if after else len(lead)]
+    at = found.start() - start
+    for closed in CLOSED.finditer(sentence):
+        between = sentence[closed.end():at] if closed.start() < at else sentence[at + 2:closed.start()]
+        if not REOPENED.search(between):
             return None
     return f"P{found.group(1)}"
 
@@ -238,7 +246,7 @@ def findings_files(folder):
     for top, dirs, names in os.walk(folder, onerror=failed, followlinks=False):
         here = Path(top)
         for name in list(dirs):
-            if (here / name).is_symlink() or (here / name).is_junction():
+            if review_layout.is_link(here / name):
                 dirs.remove(name)
                 problems.append(f"linked folder {(here / name).relative_to(folder).as_posix()} was not read")
         for name in names:

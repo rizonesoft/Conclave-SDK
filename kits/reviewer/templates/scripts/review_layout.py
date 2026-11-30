@@ -9,8 +9,10 @@ is the todo kit's to check.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 PLAN_CONFIG = "todo/plan.json"
@@ -25,13 +27,28 @@ class LayoutError(ValueError):
     """todo/plan.json's layout cannot be read."""
 
 
+def is_link(path):
+    """Whether path is a symlink or a Windows junction, on every supported Python: `Path.is_junction` arrived in 3.12,
+    so 3.11 reads the reparse tag itself."""
+    path = Path(path)
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction"):
+        return path.is_junction()
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
 def linked(root, relative):
     """Whether a folder on the way to root/relative, or the path itself, is a symlink or a junction: a findings file
     is never read through a link, so its folder is never reached through one."""
     cur = Path(root)
     for part in relative.split("/"):
         cur = cur / part
-        if cur.is_symlink() or cur.is_junction():
+        if is_link(cur):
             return True
     return False
 
