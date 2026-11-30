@@ -132,7 +132,12 @@ class CensusTests(unittest.TestCase):
                  # reconciliation 1 gap 4: an explicit state before the severity wins over a title word after it
                  "1. **open, P2: aborted reviews are marked closed**": "P2",
                  "1. **closed in code, new P2: the guard misses links.**": "P2",
-                 "1. **reopened, P1: closed once, back again.**": "P1"}
+                 "1. **reopened, P1: closed once, back again.**": "P1",
+                 # reconciliation 2 gap 5: a state word in the title after a bare severity is title text
+                 "1. **P2: aborted reviews are marked closed**": "P2",
+                 "1. **Lock closed on exit: `missing-in-scope`, P2.**": "P2",
+                 "1. **Closed | Reconciliation 21 P2.** Both snippets now decode": None,
+                 "1. **P2 gap: closed.** `forge.py:3581` checks shard coverage": None}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.finding_severity(line), want)

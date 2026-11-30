@@ -27,5 +27,27 @@ class ReviewRecordCensusTests(unittest.TestCase):
         self.assertEqual(disagreeing, [])
 
 
+    def test_a_state_word_in_a_title_never_changes_a_recorded_finding(self):
+        """The class behind reconciliations 1 and 2 of D00 T05 §1: a finding's state read from its title. Every
+        recorded finding line with a bold lead keeps its reading when its title gains a state word."""
+        lines, changed = 0, []
+        for path in sorted((ROOT / "docs" / "reviews").rglob("*.md")):
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                item = census.ITEM.match(line)
+                if not item or item.group("bold") != "**" or "**" not in item.group("rest"):
+                    continue
+                before = census.finding_severity(line)
+                if before is None and not census.SEVERITY.search(item.group("rest").split("**")[0]):
+                    continue
+                lines += 1
+                cut = line.index("**", line.index("**") + 2)
+                for word in ("closed", "open", "new"):
+                    edited = f"{line[:cut]} that the reviewer marked {word}{line[cut:]}"
+                    if census.finding_severity(edited) != before:
+                        changed.append((path.name, word, line[:100]))
+        self.assertGreater(lines, 1000)
+        self.assertEqual(changed, [])
+
+
 if __name__ == "__main__":
     unittest.main()
