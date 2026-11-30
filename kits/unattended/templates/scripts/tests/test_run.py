@@ -1643,7 +1643,8 @@ class HeartbeatTickTest(unittest.TestCase):
         self.run = load_run_module()
         self.marker = {"session": "tag-1", "agent_session": "tag-1", "tmux_session": "demo-run",
                        "heartbeat_session": "demo-heartbeat", "agent": "claude", "pgid": 4242,
-                       "started": "2026-11-12T00:00:00Z", "resumed": False}
+                       "started": "2026-11-12T00:00:00Z", "resumed": False,
+                       "tmux_socket": self.run.lib.tmux_socket_path()}  # a run on this kit's server
         (self.root / "build").mkdir()
         (self.root / "build" / "unattended-run.json").write_text(json.dumps(self.marker), encoding="utf-8")
         self.alive = True
@@ -1974,7 +1975,8 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.marker = {"session": "tag-1", "agent_session": "tag-1", "tmux_session": "demo-run",
                        "heartbeat_session": "demo-heartbeat", "agent": "claude", "pgid": 4242,
                        "started": self.run._iso(T0), "resumed": False, "start_commit": self.base,
-                       "run_started": self.run._iso(T0), "ship_limit": None}
+                       "run_started": self.run._iso(T0), "ship_limit": None,
+                       "tmux_socket": self.run.lib.tmux_socket_path()}  # a run on this kit's server
         self.write_marker()
         self.alive, self.ended, self.out = True, [], __import__("io").StringIO()
 
