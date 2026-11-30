@@ -113,11 +113,14 @@ Nobody can see the spiral until it has cost a day. A read-only census turns the 
 
 ## 2. Finding ledger with a class per blocking finding
 
+> **Started:** 2026-11-30T19:08:02Z
+
 Recurrence today is whatever the reviewer chooses to mark. Each blocking finding gets a `Class:` slug, the reconciliation prompt shows the open and closed classes so the reviewer reuses a slug for the same cause, and the dispatcher keeps the ledger. The ledger is what every later rule reads.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** the input is completion and reconciliation replies of the pinned reviewer, read in the canonical label every pass now asks for (`FINDING_LABEL`, `D00 T05 §1`): a numbered item at the margin whose bold label names its state and severity. A class is the reviewer's own slug; the dispatcher never invents one. The ledger is derived data: it is rebuilt wholly from the findings file under the section lock the dispatcher already holds, so it has no state of its own to drift, and the findings file stays the record. Windows and Linux, Python 3.11 and later. A reply that hides a blocking finding outside the canonical label is out of this model (the census reports such replies).
 
 **Build order:**
 
@@ -126,14 +129,17 @@ Recurrence today is whatever the reviewer chooses to mark. Each blocking finding
 
 - [ ] Add the `Class:` field and the "same cause, same slug, even when the line or wording moved" rule to `kits/reviewer/templates/docs/completion-review-prompt.md` and `reconciliation-review-prompt.md`. Done when: `test_review_prompt.py` finds both in the filled prompts.
 - [ ] Append `## Finding ledger (from scripts/review-dispatch.py)` with each class, its state and its passes to the reconciliation prompt in `review()`. Done when: a stub reviewer receives the ledger of a fixture chain.
-- [ ] Treat a blocking finding without a `Class:` line as an incomplete reply, the way a missing `RECURRING:` line is today. Done when: the dispatcher records the attempt as incomplete and the test proves it. Cheaper substitute: inventing a slug from the title.
+- [ ] Treat an open finding whose canonical label names a blocking severity and whose item has no `Class:` line as an incomplete reply of a completion or reconciliation, the way a missing `RECURRING:` line is today. Done when: the dispatcher records the attempt as incomplete and the test proves it, and a closed gap or a `P3` without a class does not make it incomplete. Cheaper substitute: inventing a slug from the title.
+- [ ] Ask every gap a reconciliation closes to carry its `Class:` too, and close that class in the ledger at the candidate the reconciliation reviewed. Done when: a fixture chain that opens a class in the completion and closes it in reconciliation 1 shows it `closed` with that candidate, and one that reopens it later counts one reopen.
 - [ ] Write the ledger beside the findings file through a temporary file and `os.replace`. Done when: a test interrupting the write leaves the earlier ledger intact.
-- [ ] Rebuild a missing ledger from the findings file. Done when: deleting the ledger and dispatching again recreates it byte for byte.
-- [ ] Read the ledger in `review-census.py` to report classes opened, reopened and closed. Done when: the census fixture reports one reopened class.
+- [ ] Derive the ledger wholly from the findings file (`build_ledger` in `review-dispatch.py`), written after every recorded pass and before each dispatch, so a missing or stale ledger is rebuilt. Done when: deleting the ledger and dispatching again recreates it byte for byte, and a hand-edited ledger is replaced by the derived one.
+- [ ] Read the ledger in `review-census.py` (deriving it with `build_ledger` when the file is absent, never writing it) to report each chain's classes opened, reopened and closed. Done when: the census fixture reports one reopened class, and a scanned tree is byte-identical after the run.
 - [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `skill-copies --check` exits 0 and the self-sync test passes.
 - [ ] Commit: `reviewer: every blocking finding carries a class the dispatcher tracks`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_*ledger*.py"` and `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_prompt.py"` pass.
+
+**Corrected 2026-11-30:** before the plan review: a `**Threat model:**` line; the incomplete-reply item names the canonical label and its exceptions; a new item has closed gaps carry their class so the ledger can close one; the ledger is derived wholly from the findings file instead of kept beside it; the census derives it without writing.
 
 ## 3. Recurrence counted from the ledger and forced redesign
 
