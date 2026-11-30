@@ -10,6 +10,8 @@ title: "TODO-05 -- Review chains that converge"
 
 > **Goal:** A section's review chain converges by construction: every blocking finding carries an identity the dispatcher tracks across passes, a class that comes back forces a redesign of the mechanism instead of another patch, a finding outside the threat model the plan review fixed is filed and never holds the stamp, the convergence caps are on by default, and every repository with the reviewer kit runs the same rules. The order is fixed (owner, 2026-11-30): correct the SDK first (§1 to §5: the code is written in the kit sources and reaches the SDK's installed copy through `self-sync`, but only the SDK's own pin turns it on), test it on the SDK (§6), then correct the kits' shipped defaults (§7), then roll out (§8). No other repository receives any of it before §6 passes. The smart mechanics (`D06 T05 §2`, `§3`) then watch a system that converges rather than catch one that does not.
 
+> **Corrected 2026-11-30:** the counts below were read from heading text; the dispatcher's own reader (`read_findings`, as `D00 T05 §1` measures them) finds 159 chain files (141 live, 14 kept, 3 revoked, 1 superseded), 417 returned reconciliations and 21 chains of 5 or more: `D00 T01 §12` chain 1 and `D06 T03 §1` 30 each, `D00 T04 §1` 22, `D04 T04 §1` and `D02 T02 §12` 20, `D00 T03 §4` 19, `D07 T01 §7` chain 1 16. The shapes and the order of the worst chains stand.
+
 > **Current state:** Measured 2026-11-30. The SDK's own record (`docs/reviews/**/D*-T*-s*.md`) holds 161 chains with 480 reconciliations; 23 chains ran 5 or more. The worst: `D00 T01 §12` chain 1 (59 reconciliations, 32 passes with `HIGHEST: P1`), `D06 T03 §1` (31), `D00 T04 §1` (22), `D04 T04 §1` and `D02 T02 §12` (20 each), `D00 T03 §4` (19), `D07 T01 §7` chain 1 (18). Two failure shapes repeat. (a) The same class returns reworded: `D06 T03 §1` reported an ineffective or blocking ignore rule open in about 12 reconciliations ("Forge accepts an indented ignore rule", "a CR-only ignore file", "a root-anchored rule", "an unrelated recursive exception", "an ineffective `local.toml` rule"), because each repair patched the named case of a hand-written ignore matcher. (b) Each repair widens the attack surface and the adversarial pass grades the new edge `P2`: the same chain moved on to concurrent editor saves, FIFOs, dangling junctions, hard links and Python 3.11, none of which the section planned for. The brakes exist but are off: `kits/reviewer/templates/scripts/review_pin.py` has `recurrence_cap` (`recurrence_stalled`, `declared_recurring`) and `no_progress_cap`, and `kits/reviewer/templates/.conclave/reviewers.toml` shows both only as commented examples; the SDK's `.conclave/reviewers.toml` sets neither (only `pass_cap = 33`), and 3 of 21 repositories sampled under `D:/GitHub` set `recurrence_cap`. Recurrence rests on the reviewer's own `RECURRING:` marks, so a reworded class counts as new; zero `RECURRING:` lines appear in either of the two worst chains. The "gap reopened twice" rule (`kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` step 3) is prose that nothing enforces. `D00 T01 §11` fixed the grade by likelihood but has no notion of a section's declared scope, and `D00 T01 §9`'s `replan` resets the chain, so `pass_cap` never stops a section that re-plans.
 
 ## Inputs
@@ -50,6 +52,8 @@ title: "TODO-05 -- Review chains that converge"
 
 ## 1. Review chain census across repositories
 
+> **Started:** 2026-11-30T15:06:13Z
+
 Nobody can see the spiral until it has cost a day. A read-only census turns the findings files every repository already keeps into numbers, so each later section is measured against a baseline and the rollout can prove it worked.
 
 **Phase:** 0
@@ -67,10 +71,14 @@ Nobody can see the spiral until it has cost a day. A read-only census turns the 
 - [ ] Read the receipts folder from `todo/plan.json` `layout.receipts` with `docs/reviews` as the default. Done when: a fixture with a custom layout is read.
 - [ ] Add `--repo` (repeatable) and `--json`, never writing inside a scanned repository. Done when: a test proves the scanned trees are byte-identical after a run.
 - [ ] Test in `kits/reviewer/templates/scripts/tests/test_review_census.py`. Done when: the tests pass and fail when the reconciliation count is off by one.
+- [ ] Count a finding from the lead of each list item, table row or bold-led paragraph in `finding_severity` in `review-census.py`, in the shapes the SDK's record holds (`P2 · lens`, `open, P1`, `Gap 3, open, P1`, `missing-in-scope, P2`, `| P2 |`), never a `closed` gap or a `HIGHEST:` line. Done when: every pass of the SDK's record whose `HIGHEST:` is `P1` or `P2` counts at least one blocking finding, and a test covers each shape.
+- [ ] Read revoked (`.revoked-<date>.md`) and superseded (`.superseded-<date>.md`) findings files as kept chains in `FINDINGS_NAME`. Done when: a fixture with both lists them beside the live chain.
 - [ ] Run `python forge.py self-sync` and record the SDK's baseline (chains, reconciliations, chains of 5 or more, top 10) in this section. Done when: the numbers match Current state or the difference is explained.
 - [ ] Commit: `reviewer: review-census.py reports every chain's passes and blocking findings`
 
-**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_census.py"` passes, and `python scripts/review-census.py --json` lists `D00 T01 §12` with 59 reconciliations in its first kept chain.
+**Corrected 2026-11-30:** the checkpoint said `D00 T01 §12` has 59 reconciliations in its first kept chain; the dispatcher's own reader finds 30 returned reconciliations there (see the Current state correction).
+
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_census.py"` passes, and `python scripts/review-census.py --json` lists `D00 T01 §12` with 30 reconciliations in its first kept chain.
 
 ## 2. Finding ledger with a class per blocking finding
 
