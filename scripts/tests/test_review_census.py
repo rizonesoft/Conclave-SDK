@@ -237,16 +237,20 @@ class CensusTests(unittest.TestCase):
         cases = {"1. **P2: Closed, revoked and superseded chains disappear from the report**": ("P2", True),
                  "1. **open, P2: Closed/open filter drops pending tickets**": ("P2", True),
                  "2. **closed, P2: Working-directory proof, including the earlier open gap.**": (None, True),
+                 "1. **P2, closed:** done": (None, False),
                  "1. **P2 · plan · Fix the guard.**": ("P2", False), "1. **closed, P2:** done": (None, False),
                  "1. **P2 regression: new links slip past**": ("P2", False),
                  # reconciliation 6 gaps 5, 8 and 9
                  "1. **P2: `closed: false` still removes active tickets**": ("P2", False),
                  "1. **P2, closed, original gap 1.** The regression passes.": (None, False),
-                 "1. P2, _closed_: issue resolved": (None, False),
+                 "1. P2, _closed_: issue resolved": (None, True),
                  # reconciliation 7 gaps 5 and 10
-                 "1. **P2: `closed`: false is treated as true**": ("P2", False),
+                 "1. **P2: `closed`: false is treated as true**": ("P2", True),
                  "1. **P2: closed: false is treated as true**": ("P2", True),
-                 "1. `[P3]` The audit table drops a row.": ("P3", False), "1. **`[P2]` Retries lose receipts**": ("P2", False)}
+                 "1. `[P3]` The audit table drops a row.": ("P3", False), "1. **`[P2]` Retries lose receipts**": ("P2", False),
+                 # reconciliation 8 gaps 5 and 11: a state after the severity with title text after it is ambiguous
+                 "1. **P2 | Closed: false is treated as true**": (None, True), "1. **P2, `closed`: issue resolved**": (None, True),
+                 "1. **P2, closed.**": (None, False), "1. **P2 gap: closed.** `forge.py:3581` checks": (None, False)}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.read_finding(line), want)

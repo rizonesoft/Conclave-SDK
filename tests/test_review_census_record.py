@@ -31,7 +31,8 @@ class ReviewRecordCensusTests(unittest.TestCase):
     def test_a_state_word_in_a_title_never_changes_a_recorded_finding(self):
         """The class behind every reconciliation of D00 T05 §1: a finding's state read from its title. Every recorded
         finding line with a bold lead keeps its reading when its title starts or ends with a state word, in every
-        Markdown form and joined by every label mark a title can carry."""
+        Markdown form and joined by every label mark a title can carry, or the census reports the reading as
+        ambiguous: a count that rests on such a wording is never silent."""
         forms = [f.format(w=w) for w in ("closed", "Closed", "open", "new")
                  for f in ("{w}", "`{w}`", "_{w}_", "*{w}*", "`{w}: false`")]
         joins = (": ", ", ", "/", " ", "`: ")
@@ -54,8 +55,13 @@ class ReviewRecordCensusTests(unittest.TestCase):
                 if title and not label_goes_on:  # a title that starts with a state word, right after the label
                     edits += [f"{line[:title.end()]}{form}{join}tickets lose receipts {line[title.end():]}"
                               for form in forms for join in joins]
+                if severity and severity.end() <= cut:  # a title joined straight to the severity by a label mark
+                    edits += [f"{line[:severity.end()]}{mark}{form}: tickets lose receipts{line[severity.end():]}"
+                              for form in forms for mark in (", ", " | ", " / ", " · ")]
                 for edited in edits:
-                    if census.finding_severity(edited) != before:
+                    # A reading may change only where the census says it cannot tell label from title.
+                    severity_now, ambiguous = census.read_finding(edited)
+                    if severity_now != before and not ambiguous:
                         changed.append((path.name, edited[:110]))
         self.assertGreater(lines, 1000)
         self.assertEqual(changed[:20], [])

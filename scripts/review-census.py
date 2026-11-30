@@ -50,7 +50,7 @@ STATE_WORD = re.compile(r"\b(?:closed|open|reopened|new|regression)\b", re.IGNOR
 LABEL_REFERENCE = re.compile(r"(?:original[ \t]+)?(?:gap|round|reconciliation|finding)?[ \t]*\d{1,3}"
                              r"|original(?:[ \t]+gap)?", re.IGNORECASE)
 CODE_SPAN = re.compile(r"`+([^`]*)`+")
-LABEL_CODE = re.compile(r"\[?P[123]\]?|[\w-]*scope", re.IGNORECASE)
+LABEL_CODE = re.compile(r"\[?P[123]\]?|[\w-]*scope|closed|open|reopened|new", re.IGNORECASE)
 EMPHASIS = re.compile(r"(?<!\w)[*_]+|[*_]+(?!\w)")
 # Label punctuation: a finding's label is written in segments these separate (`Gap 3, open, P1`, `closed (P2)`). A
 # slash between two words (`Closed/open`) is part of a title, not a separator.
@@ -167,8 +167,9 @@ def read_finding(line):
         lead = rest[:end] if end >= 0 else rest[:LEAD_CHARS]
     else:
         lead = rest[:LEAD_CHARS]
-    # A code span around a severity or a scope tag is a label token (`` `missing-in-scope` `P2` ``, `` `[P3]` ``); any
-    # other is quoted text, never a label (`` `closed: false` ``, `` `closed`: false ``). Emphasis only decorates a
+    # A code span around a severity, a scope tag or a state word is a label token (`` `missing-in-scope` `P2` ``,
+    # `` `[P3]` ``, `` P2, `closed`: ``); any other is quoted text (`` `closed: false` ``). Where a lone word sits
+    # decides whether it is label (`` P2: `closed`: false `` is title, see the run below). Emphasis only decorates a
     # word (`_closed_`).
     unquote = lambda m: m.group(1) if LABEL_CODE.fullmatch(m.group(1).strip()) else " quoted text "  # noqa: E731
     lead = EMPHASIS.sub("", CODE_SPAN.sub(unquote, lead))
@@ -206,7 +207,12 @@ def read_finding(line):
         lone = segments[k + 1].strip().lower()
         if lone in STATES and (k + 1 >= len(seps) or seps[k + 1] == "."):
             run.append(lone)
+            k += 1
     after = [w for w in run if w in STATES] if closes and run else []
+    # A state after the severity with title text after its closing mark (`P2, closed: issue resolved`) reads the
+    # same as a title that starts with that word (`P2 | Closed: false is treated as true`): no wording can tell them
+    # apart, so it is counted as label and reported as ambiguous.
+    titled = closes and bool(after) and k + 1 < len(segments) and bool(re.search(r"\w", "".join(segments[k + 1:])))
     candidates = [word_before[0].lower() if word_before else "", before,
                   word_after[0].lower() if word_after and word_after[0].lower() in REOPENING else "",
                   after[0] if after else ""]
@@ -217,6 +223,8 @@ def read_finding(line):
     # Ambiguous only when a word outside the label would flip the count: `closed` beside an open reading, or a
     # reopening word beside a closed one.
     ambiguous = any(w in REOPENING for w in words) if state == "closed" else "closed" in words
+    if state and not (word_before and state == word_before[0].lower()) and state != before and titled:
+        ambiguous = True
     if state == "closed":
         return None, ambiguous
     return f"P{found.group(1)}", ambiguous
