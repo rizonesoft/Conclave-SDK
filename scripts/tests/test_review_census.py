@@ -128,7 +128,11 @@ class CensusTests(unittest.TestCase):
                  "1. **closed (P2), one-commit instruction.**": None,
                  # completion gap 1: the state after the severity (docs/reviews/01-forge/D01-T01-s3.md:122)
                  "1. **P2, closed:** Unsafe or unreadable recorded WordPress pins no longer abort planning.": None,
-                 "2. **P2 | stays open when closed by hand.**": "P2"}
+                 "2. **P2 | stays open when closed by hand.**": "P2",
+                 # reconciliation 1 gap 4: an explicit state before the severity wins over a title word after it
+                 "1. **open, P2: aborted reviews are marked closed**": "P2",
+                 "1. **closed in code, new P2: the guard misses links.**": "P2",
+                 "1. **reopened, P1: closed once, back again.**": "P1"}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.finding_severity(line), want)
@@ -207,6 +211,15 @@ class CensusTests(unittest.TestCase):
             f.write("\n- Implemented: P1 gap 1, fixed in abc1234\n- Filed: D00 T05 §2 (P2 thing)\n")
         row = census.census(self.root)["chains"][0]
         self.assertEqual(row["blocking_per_pass"], [0, 0, 2, 0])
+
+    def test_a_count_that_disagrees_with_highest_is_reported(self):
+        write_chain(self.live, reconciliations=1)  # every pass agrees with its HIGHEST line
+        self.assertEqual(census.census(self.root)["summary"]["passes_disagreeing_with_highest"], 0)
+        other = self.live.with_name("D00-T05-s2.md")
+        write_chain(other, reconciliations=1, blocking=("1. **closed, P2:** done", "2. **P3 · quality · tidy.**"))
+        rows = {r["ref"]: r for r in census.census(self.root)["chains"]}
+        self.assertEqual(rows["D00 T05 §2"]["disagreeing_passes"], [3])  # the completion declares P2, counts P3
+        self.assertIn("disagrees with their HIGHEST line 1", census.table(census.census(self.root)))
 
     def test_completion_gap_list_is_counted_once(self):
         for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):

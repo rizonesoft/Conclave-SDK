@@ -36,15 +36,15 @@ FINDINGS_NAME = re.compile(r"^D(\d{2})-T(\d{2})-s([1-9]\d*)"
 # reviewers write: `1. **P2 · plan · ...`, `**P2 | Adversarial ...`, `- P1: ...`, `### P3 ...`, `3. **open, P1,
 # repeated gap 3.**`, `3. **Gap 3, open, P1.**`, `7. **missing-in-scope, P2**`, `| P2 | Integration | ...`. The lead
 # is the bold run when the item opens with one, else its first LEAD_CHARS characters. Its severity is the first one
-# the lead names (a P2 "that suppresses P3 findings" is a P2). It reports a gap shut when `closed` comes before that
-# severity in the same sentence (`closed, P2:`, `closed (original P2)`), unless a word between them reopens it; a
-# `closed` in an earlier sentence (`closed in code. P2 regression gap.`) or in the title after the severity (`P1 | ...
-# that stamp has just closed`) does not. The reply's own `HIGHEST:`, `RECURRING:` and `LENS` lines are not findings.
+# the lead names (a P2 "that suppresses P3 findings" is a P2). It reports a gap shut when `closed` is the state word
+# nearest before that severity in its sentence, or with none before, the nearest after it (`closed, P2:`, `P2,
+# closed:`, `closed (original P2)`); a `closed` in an earlier sentence (`closed in code. P2 regression gap.`) or after
+# an earlier state (`open, P2: reviews marked closed`) does not. The reply's own `HIGHEST:`, `RECURRING:` and `LENS`
+# lines are not findings.
 ITEM = re.compile(r"^[ ]{0,3}(?P<heading>#{1,6}[ \t]+)?(?P<marker>(?:\d{1,3}[.)]|[-*+])[ \t]+|\|[ \t]*)?"
                   r"(?P<bold>\*\*|__)?(?P<rest>.*)$")
 SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
-CLOSED = re.compile(r"\bclosed\b", re.IGNORECASE)
-REOPENED = re.compile(r"\b(?:open|reopened|new|regression)\b", re.IGNORECASE)
+STATE = re.compile(r"\b(?:closed|open|reopened|new|regression)\b", re.IGNORECASE)
 SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
 NOT_FINDING = re.compile(r"^(?:HIGHEST|RECURRING|LENS|OVERALL|COMPLETION|RECONCILIATION|PLAN)\b", re.IGNORECASE)
 LEAD_CHARS = 48# A completion review lists every item in parts 1 and 2, then repeats each gap in one closing list
@@ -149,27 +149,47 @@ def finding_severity(line):
     found = SEVERITY.search(lead)
     if not found:
         return None
-    # The sentence that names the severity: `closed, P2:`, `P2, closed:` and `closed (original P2)` shut a gap there,
-    # unless a word between `closed` and the severity reopens it (`closed in code, new P2`).
+    # A finding's state is the state word nearest before its severity in the sentence that names it, or when there is
+    # none the nearest after it: `closed, P2:`,
+    # `P2, closed:` and `closed (original P2)` are shut; `open, P2: ... marked closed`, `Gap 3, open, P1` and `closed
+    # in code, new P2` are open; a sentence with no state word is open. One rule for every order and wording, so a
+    # state word in the title or in another sentence never decides it.
     start = max((m.end() for m in SENTENCE_END.finditer(lead, 0, found.start())), default=0)
     after = SENTENCE_END.search(lead, found.end())
     sentence = lead[start:after.start() if after else len(lead)]
     at = found.start() - start
-    for closed in CLOSED.finditer(sentence):
-        between = sentence[closed.end():at] if closed.start() < at else sentence[at + 2:closed.start()]
-        if not REOPENED.search(between):
-            return None
+    before = [m.group(0).lower() for m in STATE.finditer(sentence, 0, at)]
+    following = [m.group(0).lower() for m in STATE.finditer(sentence, at + 2)]
+    state = before[-1] if before else (following[0] if following else None)
+    if state == "closed":
+        return None
     return f"P{found.group(1)}"
 
-def findings_count(review, levels, kind=None):
-    """How many findings in one review carry a severity in `levels`. In a completion review with a closing gap list,
-    only that list counts."""
+def finding_severities(review, kind=None):
+    """The severity of every finding one review reports open, in order. In a completion review with a closing gap
+    list, only that list counts."""
     lines = (review or "").splitlines()
     if kind == "completion":
         start = max((i for i, line in enumerate(lines) if GAP_LIST.match(line)), default=None)
         if start is not None:
             lines = lines[start + 1:]
-    return sum(1 for line in lines if finding_severity(line) in levels)
+    return [s for s in map(finding_severity, lines) if s]
+
+
+def findings_count(review, levels, kind=None):
+    """How many findings in one review carry a severity in `levels`."""
+    return sum(1 for s in finding_severities(review, kind) if s in levels)
+
+
+def agrees(review, kind):
+    """Whether the worst finding counted in a review is the one its own `HIGHEST:` line declares (`none` when it
+    counts none). A pass where they differ is one the census misread or the reviewer misgraded, so the census reports
+    it rather than trusting either."""
+    declared = dispatch.declared_highest(review)
+    if declared is None:  # a reply from before HIGHEST lines were asked for declares nothing to agree with
+        return True
+    found = finding_severities(review, kind)
+    return (min(found) if found else "none") == declared
 
 
 def returned(kind, entry):
@@ -181,7 +201,7 @@ def returned(kind, entry):
 
 def passes(found, levels):
     """Every recorded pass of one findings file in file order, each with its kind, whether it returned, its
-    `HIGHEST:` line and the count of its findings that hold the stamp."""
+    `HIGHEST:` line, the count of its findings that hold the stamp and whether that count agrees with the line."""
     keyed = {"plan": "plans", "round": "rounds", "completion": "completions", "reconciliation": "reconciliations"}
     rows = []
     for kind in KINDS:
@@ -189,7 +209,8 @@ def passes(found, levels):
             back = returned(kind, entry)
             rows.append({"kind": kind, "line": entry["line"], "returned": back, "candidate": entry.get("candidate"),
                          "highest": dispatch.declared_highest(entry.get("review")) if back else None,
-                         "blocking": findings_count(entry.get("review"), levels, kind) if back else 0})
+                         "blocking": findings_count(entry.get("review"), levels, kind) if back else 0,
+                         "agrees": agrees(entry.get("review"), kind) if back else True})
     rows.sort(key=lambda row: row["line"])
     return rows
 
@@ -226,7 +247,8 @@ def count_chain(row, found, levels, held):
                 "reconciliations": sum(1 for r in back if r["kind"] == "reconciliation"),
                 "blocking_per_pass": [r["blocking"] for r in back],
                 "highest_per_pass": [r["highest"] for r in back],
-                "pass_kinds": [r["kind"] for r in back]})
+                "pass_kinds": [r["kind"] for r in back],
+                "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]]})
 
 
 def plan_candidate(found):
@@ -293,7 +315,8 @@ def census(repo):
     summary = {"chains": len(chains), "unreadable": len(chains) - len(readable),
                "passes": sum(r["passes"] for r in readable),
                "reconciliations": sum(r["reconciliations"] for r in readable),
-               "chains_with_5_or_more_reconciliations": sum(1 for r in readable if r["reconciliations"] >= 5)}
+               "chains_with_5_or_more_reconciliations": sum(1 for r in readable if r["reconciliations"] >= 5),
+               "passes_disagreeing_with_highest": sum(len(r["disagreeing_passes"]) for r in readable)}
     return {"repo": str(repo), "receipts": receipts, "blocking": levels, "summary": summary, "chains": chains,
             "sections": totals, "problems": problems}
 
@@ -318,7 +341,8 @@ def table(result, top=None):
     out = [f"{result['repo']} ({result['receipts']}, blocking {', '.join(result['blocking'])})",
            f"  chains {s['chains']}, passes {s['passes']}, reconciliations {s['reconciliations']}, "
            f"chains with 5 or more reconciliations {s['chains_with_5_or_more_reconciliations']}, "
-           f"unreadable {s['unreadable']}"]
+           f"unreadable {s['unreadable']}, passes whose count disagrees with their HIGHEST line "
+           f"{s['passes_disagreeing_with_highest']}"]
     for r in longest(result, top):
         per = " ".join(str(n) for n in r["blocking_per_pass"])
         out.append(f"  {r['ref']:<13} {r['chain']:<20} passes {r['passes']:>3}  reconciliations "
