@@ -1077,7 +1077,8 @@ def class_problems(review, kind, levels, ledger):
     # lesser HIGHEST (`HIGHEST: none`, `COMPLETION: complete`) would close the section with it open.
     declared = declared_highest(review)
     worst = min((i["severity"] for i in items if i["state"] == "open" and i["severity"]), default="none")
-    if (declared in levels or worst in levels) and not problems and worst != declared:  # either way round
+    any_blocking = any(i["state"] == "open" and i["severity"] in levels for i in items)
+    if (declared in levels or any_blocking) and not problems and worst != declared:  # either way round, any levels
         where = "gap list" if kind == "completion" else "tracked"
         problems.append(f"no {where} item at its HIGHEST {declared}" if worst == "none"
                         else f"the {where} items' worst is {worst}, not its HIGHEST {declared}")
