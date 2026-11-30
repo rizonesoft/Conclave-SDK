@@ -141,7 +141,10 @@ class CensusTests(unittest.TestCase):
                  # reconciliation 3 gap 5: a title that starts with a state word
                  "1. **P2: Closed tickets lose their receipts**": "P2", "2. **P2: retries lose the receipt**": "P2",
                  "1. **Closed tickets lose receipts, P2.**": "P2", "1. **P2, closed tickets lose receipts.**": "P2",
-                 "1. **P2 Closed tickets lose receipts**": "P2", "1. **closed, new P2: the guard misses links.**": "P2"}
+                 "1. **P2 Closed tickets lose receipts**": "P2", "1. **closed, new P2: the guard misses links.**": "P2",
+                 # reconciliation 4 gaps 4, 5 and 7
+                 "1. **open, P2: Closed/open filter drops pending tickets**": "P2",
+                 "1. **P2: Closed/open filter drops pending tickets**": "P2", "1. **Closed P2: retries now preserve receipts**": None}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.finding_severity(line), want)

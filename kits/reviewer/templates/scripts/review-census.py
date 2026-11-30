@@ -36,16 +36,18 @@ FINDINGS_NAME = re.compile(r"^D(\d{2})-T(\d{2})-s([1-9]\d*)"
 # reviewers write: `1. **P2 · plan · ...`, `**P2 | Adversarial ...`, `- P1: ...`, `### P3 ...`, `3. **open, P1,
 # repeated gap 3.**`, `3. **Gap 3, open, P1.**`, `7. **missing-in-scope, P2**`, `| P2 | Integration | ...`. The lead
 # is the bold run when the item opens with one, else its first LEAD_CHARS characters. Its severity is the first one
-# the lead names (a P2 "that suppresses P3 findings" is a P2). It reports a gap shut when a label segment beside
-# that severity is `closed` (`closed, P2:`, `P2, closed:`, `closed (original P2)`); `closed` in the title
+# the lead names (a P2 "that suppresses P3 findings" is a P2). It reports a gap shut when the label around that
+# severity says `closed` (`closed, P2:`, `P2, closed:`, `Closed P2`, `closed (original P2)`); `closed` in the title
 # (`P2: Closed tickets lose receipts`) does not (see `finding_severity`). The reply's own `HIGHEST:`,
 # `RECURRING:` and `LENS` lines are not findings.
 ITEM = re.compile(r"^[ ]{0,3}(?P<heading>#{1,6}[ \t]+)?(?P<marker>(?:\d{1,3}[.)]|[-*+])[ \t]+|\|[ \t]*)?"
                   r"(?P<bold>\*\*|__)?(?P<rest>.*)$")
 SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
-REOPENS = re.compile(r"\b(?:open|reopened|new|regression)\b", re.IGNORECASE)
-# Label punctuation: a finding's label is written in segments these separate (`Gap 3, open, P1`, `closed (P2)`).
-SEGMENT_SPLIT = re.compile(r"[,|·/();:]|\.(?=\s|$)")
+REOPENING = ("open", "reopened", "new", "regression")
+STATES = ("closed", *REOPENING)
+# Label punctuation: a finding's label is written in segments these separate (`Gap 3, open, P1`, `closed (P2)`). A
+# slash between two words (`Closed/open`) is part of a title, not a separator.
+SEGMENT_SPLIT = re.compile(r"[,|·();:]|(?<!\w)/|/(?!\w)|\.(?=\s|$)")
 NOT_FINDING = re.compile(r"^(?:HIGHEST|RECURRING|LENS|OVERALL|COMPLETION|RECONCILIATION|PLAN)\b", re.IGNORECASE)
 LEAD_CHARS = 48
 # A completion review lists every item in parts 1 and 2, then repeats each gap in one closing list
@@ -150,16 +152,25 @@ def finding_severity(line):
     found = SEVERITY.search(lead)
     if not found:
         return None
-    # A finding's state is part of its label. The lead splits into segments at label punctuation, and a gap is
-    # closed only when a segment beside its severity's own is nothing but `closed` (`closed, P2`, `closed (original
-    # P2)`, `Closed | Reconciliation 21 P2`, `P2, closed:`, `P2 gap: closed.`) and its own segment does not reopen it
-    # (`closed, new P2`). A segment with any other word in it is title text (`P2: Closed tickets lose receipts`,
-    # `P2 Closed tickets`, `P2: reviews marked closed`, `closed in code. P2 evidence gap`) and never closes a finding.
+    # A finding's state is part of its label. The lead splits into segments at label punctuation, and the state is
+    # the first of, in order: the word just before the severity in its own segment (`Closed P2`, `new P2`); the
+    # segment just before it when that segment is nothing but a state word (`open, P2`, `closed (original P2)`,
+    # `Closed | Reconciliation 21 P2`); a reopening word just after the severity in its own segment (`P2 regression
+    # gap`); the segment just after it when that is nothing but a state word (`P2, closed:`, `P2 gap: closed.`). A
+    # segment with any other word in it is title text (`P2: Closed tickets lose receipts`, `P2: Closed/open filter`)
+    # and never decides the state.
     segments = SEGMENT_SPLIT.split(lead)
     at = next(i for i, s in enumerate(segments) if SEVERITY.search(s))  # the first severity's segment
-    beside = [segments[i].strip(" \t*_`").lower() for i in (at - 1, at + 1) if 0 <= i < len(segments)]
-    if "closed" in beside and not REOPENS.search(segments[at]):
-        return None
+    own = SEVERITY.search(segments[at])
+    word_before = re.findall(r"[\w-]+", segments[at][:own.start()])[-1:]
+    word_after = re.findall(r"[\w-]+", segments[at][own.end():])[:1]
+    whole = [segments[i].strip(" \t*_`").lower() if 0 <= i < len(segments) else "" for i in (at - 1, at + 1)]
+    for found_state in (word_before[0].lower() if word_before else "", whole[0],
+                        word_after[0].lower() if word_after and word_after[0].lower() in REOPENING else "", whole[1]):
+        if found_state in STATES:
+            if found_state == "closed":
+                return None
+            break
     return f"P{found.group(1)}"
 
 def finding_severities(review, kind=None):
