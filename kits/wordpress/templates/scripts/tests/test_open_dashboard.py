@@ -898,7 +898,10 @@ class BrowserTest(unittest.TestCase):
         _wait_accepted(1)
         # 1. While idle1 is accepted and held open, a second connection must be served concurrently before idle1 expires.
         t0 = time.monotonic()
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/?conclave_ticket=concurrent", timeout=2.0) as resp:
+        # No proxy lookup for a loopback request: on Windows urllib's proxy bypass check calls socket.getfqdn, whose
+        # reverse lookup stalled a CI runner for 11 s (run 46484470136) and looked like serial handling.
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with direct.open(f"http://127.0.0.1:{port}/?conclave_ticket=concurrent", timeout=2.0) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.read(), b"ok")
         self.assertLess(time.monotonic() - t0, 2.0, "second request waited on idle socket instead of running concurrently")
