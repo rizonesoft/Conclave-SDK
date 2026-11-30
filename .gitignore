@@ -16,3 +16,6 @@ Thumbs.db
 .env
 *.env
 !*.env.tpl
+
+# secrets-sync.py --backup holds its lock on this file beside the template and leaves it in place.
+global/secrets/secrets.tpl.json.lock
