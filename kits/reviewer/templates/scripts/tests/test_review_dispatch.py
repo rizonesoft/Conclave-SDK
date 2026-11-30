@@ -353,7 +353,7 @@ class Dispatch(Harness):
         for flag in ("--sandbox", "read-only", "--ephemeral", "model_reasoning_effort=xhigh"):
             self.assertIn(flag, call["argv"])
         self.assertEqual(call["argv"][-1], "-", "the prompt goes on stdin, never on the command line")
-        self.assertEqual(call["stdin"], self.prompt.read_text().rstrip("\n") + self.module().review_pin.SEVERITY_RUBRIC)
+        self.assertEqual(call["stdin"], self.prompt.read_text().rstrip("\n") + self.module().review_pin.APPENDED_TO_EVERY_PASS)
         self.assertEqual(Path(call["cwd"]).resolve(), self.repo.resolve())
 
     def test_one_reviewer_and_no_fallback(self):
@@ -1343,13 +1343,13 @@ class Schedule(Harness):
         (call,) = self.calls()
         self.assertEqual(self.effort_of(call), "medium")
         self.assertNotIn("## Lenses for this pass", call["stdin"])
-        self.assertEqual(call["stdin"], self.prompt.read_text().rstrip("\n") + self.module().review_pin.SEVERITY_RUBRIC)
+        self.assertEqual(call["stdin"], self.prompt.read_text().rstrip("\n") + self.module().review_pin.APPENDED_TO_EVERY_PASS)
 
     def test_a_pin_without_a_schedule_keeps_the_reviewers_effort_and_prompt(self):
         (self.repo / ".conclave/reviewers.toml").write_text(FIXTURE_PIN, encoding="utf-8")
         summary, (call,) = self.round()
         self.assertEqual(self.effort_of(call), "xhigh")
-        self.assertEqual(call["stdin"], self.prompt.read_text().rstrip("\n") + self.module().review_pin.SEVERITY_RUBRIC)
+        self.assertEqual(call["stdin"], self.prompt.read_text().rstrip("\n") + self.module().review_pin.APPENDED_TO_EVERY_PASS)
         self.assertNotIn("position", summary)
 
     def test_check_pin_reports_the_schedule(self):
@@ -1446,7 +1446,7 @@ class MultiCli(Harness):
         self.assertEqual(json.loads(call["settings"]),
                          {"permissions": {"deny": ["write_file(*)", "edit_file(*)", "mcp(*)"]}})
         self.assertFalse(Path(call["argv"][call["argv"].index("--settings") + 1]).exists(), "the settings file is scratch")
-        expected_prompt = self.prompt.read_text().rstrip("\n") + self.module().review_pin.SEVERITY_RUBRIC
+        expected_prompt = self.prompt.read_text().rstrip("\n") + self.module().review_pin.APPENDED_TO_EVERY_PASS
         if os.name == "nt":
             # The fake is a .cmd shim on Windows, so the prompt must arrive by file, never as argument text.
             self.assertTrue(call["argv"][-1].startswith("-p=Follow the review instructions in the file "))
@@ -1463,14 +1463,14 @@ class MultiCli(Harness):
         self.assertEqual(call["argv"][call["argv"].index("--permission-mode") + 1], "plan")
         self.assertEqual(call["argv"][call["argv"].index("--model") + 1], "claude-sonnet-5-5")
         self.assertEqual(call["argv"][call["argv"].index("--effort") + 1], "high")
-        self.assertEqual(call["stdin"], self.prompt.read_text().rstrip("\n") + self.module().review_pin.SEVERITY_RUBRIC)
+        self.assertEqual(call["stdin"], self.prompt.read_text().rstrip("\n") + self.module().review_pin.APPENDED_TO_EVERY_PASS)
 
     def test_a_large_prompt_reaches_gemini_by_file(self):
         self.prompt.write_text("x" * 150_000, encoding="utf-8")
         self.dispatch("--writer", "codex", "--prompt", str(self.prompt))
         (call,) = self.calls()
         self.assertTrue(call["argv"][-1].startswith("-p=Follow the review instructions in the file "))
-        self.assertEqual(call["from_file"], ("x" * 150_000) + self.module().review_pin.SEVERITY_RUBRIC)
+        self.assertEqual(call["from_file"], ("x" * 150_000) + self.module().review_pin.APPENDED_TO_EVERY_PASS)
 
     def test_a_windows_shim_never_gets_prompt_text_in_its_arguments(self):
         reviewer = {"cli": "agy", "model": "gemini-4-argon-high"}
@@ -1548,7 +1548,8 @@ class MultiCli(Harness):
 
 
 class SeverityRubricDispatch(Harness):
-    """Every dispatched pass receives review_pin.SEVERITY_RUBRIC once, regardless of schedule or lens list (D00 T01 §11)."""
+    """Every dispatched pass receives review_pin.SEVERITY_RUBRIC (D00 T01 §11) and review_pin.FINDING_LABEL (D00 T05 §1)
+    once each, regardless of schedule, pass kind or lens list."""
 
     CANDIDATE = "a" * 40
 
@@ -1579,6 +1580,7 @@ class SeverityRubricDispatch(Harness):
 
     def test_unscheduled_and_lensless_rotation_and_three_pass_passes_receive_rubric_once(self):
         rubric = self._rubric()
+        label = self.module().review_pin.FINDING_LABEL.strip()
         # 1. Unscheduled pin (no [schedule]).
         (self.repo / ".conclave/reviewers.toml").write_text(FIXTURE_PIN, encoding="utf-8")
         self.log.unlink(missing_ok=True)
@@ -1588,7 +1590,7 @@ class SeverityRubricDispatch(Harness):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(summary["review"].splitlines()[-1], "OVERALL: approve")
         (call,) = self.calls()
-        self.assertEqual(call["stdin"].count(rubric), 1)
+        self.assertEqual((call["stdin"].count(rubric), call["stdin"].count(label)), (1, 1))
 
         # 2. Rotation pin: lensless completion, plan, and round.
         (self.repo / ".conclave/reviewers.toml").write_text(SCHEDULED_PIN, encoding="utf-8")
@@ -1605,7 +1607,7 @@ class SeverityRubricDispatch(Harness):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(summary["review"].splitlines()[-1], reply.splitlines()[-1])
                 (call,) = self.calls()
-                self.assertEqual(call["stdin"].count(rubric), 1)
+                self.assertEqual((call["stdin"].count(rubric), call["stdin"].count(label)), (1, 1))
 
         # 3. Three-pass pin with lensless completion: plan, round, completion (gaps), and reconciliation (contested grade -> P3).
         (self.repo / ".conclave/reviewers.toml").write_text(self.THREE_PASS_LENSLESS_COMPLETION, encoding="utf-8")
@@ -1622,7 +1624,7 @@ class SeverityRubricDispatch(Harness):
                                              "--record", str(tp_rec), codex="say", say=reply)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 (call,) = self.calls()
-                self.assertEqual(call["stdin"].count(rubric), 1)
+                self.assertEqual((call["stdin"].count(rubric), call["stdin"].count(label)), (1, 1))
         # Fill the real production reconciliation-review-prompt.md and have the stub read the findings file on disk
         # for both a named-path finding (retains P2, blocking=True) and a pathless Writer-note dispute (P3, blocking=False).
         (self.repo / "docs").mkdir(exist_ok=True)
@@ -1659,7 +1661,7 @@ class SeverityRubricDispatch(Harness):
                 self.assertEqual(summary["highest"], want_grade)
                 self.assertIs(summary["blocking"], want_blocking)
                 (call,) = self.calls()
-                self.assertEqual(call["stdin"].count(rubric), 1)
+                self.assertEqual((call["stdin"].count(rubric), call["stdin"].count(label)), (1, 1))
                 self.assertIn(case_rec.name, call["stdin"])
 
 

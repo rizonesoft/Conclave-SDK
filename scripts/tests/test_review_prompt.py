@@ -853,7 +853,7 @@ class ThroughTheDispatcher(Harness):
         self.assertIsNotNone(summary)
         sent = self.calls()[-1]["stdin"]
         self.assertIn(CAND, sent)
-        self.assertEqual(sent, filled.read_text(encoding="utf-8").rstrip("\n") + self.module().review_pin.SEVERITY_RUBRIC)
+        self.assertEqual(sent, filled.read_text(encoding="utf-8").rstrip("\n") + self.module().review_pin.APPENDED_TO_EVERY_PASS)
         self.assertEqual(PLACEHOLDER.findall(sent), [])
 
 

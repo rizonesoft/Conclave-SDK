@@ -257,6 +257,16 @@ def counted_lines(review, kind=None):
     return lines
 
 
+def gap_list_unknown(review, kind):
+    """Whether a completion review reports findings but no closing gap list the census can find (`## Gap list`, which
+    the prompt asks for, or a heading `GAP_LIST` recognises): its parts 1 and 2 are then counted, and a gap listed in
+    both is counted twice, so the pass is reported rather than trusted."""
+    if kind != "completion":
+        return False
+    lines = (review or "").splitlines()
+    return not any(GAP_LIST.match(line) for line in lines) and any(finding_severity(line) for line in lines)
+
+
 def finding_severities(review, kind=None):
     """The severity of every finding one review reports open, in order."""
     return [s for s in map(finding_severity, counted_lines(review, kind)) if s]
@@ -297,7 +307,9 @@ def passes(found, levels):
                          "highest": dispatch.declared_highest(entry.get("review")) if back else None,
                          "blocking": findings_count(entry.get("review"), levels, kind) if back else 0,
                          "agrees": agrees(entry.get("review"), kind) if back else True,
-                         "ambiguous": ambiguous_findings(entry.get("review"), kind) if back else 0})
+                         "ambiguous": ambiguous_findings(entry.get("review"), kind) if back else 0,
+                         "gap_list_unknown": back and gap_list_unknown(entry.get("review"), kind),
+                         "run": entry.get("run")})
     rows.sort(key=lambda row: row["line"])
     return rows
 
@@ -326,7 +338,9 @@ def read_chain(path, receipts_root):
 def count_chain(row, found, levels, held):
     """Fill a readable row: its findings counted under the pin committed at its plan review's candidate
     (`blocking_source: plan-candidate`), or under the working pin's `levels` when there is no such review or git
-    cannot show that pin (`current`)."""
+    cannot show that pin (`current`). With neither (the working pin cannot be read) the chain cannot be counted."""
+    if not held and levels is None:
+        raise WorkingPinUnreadable("it needs the working pin, which cannot be read")
     row["blocking"], row["blocking_source"] = (held, "plan-candidate") if held else (levels, "current")
     rows = passes(found, row["blocking"])
     back = [r for r in rows if r["returned"]]
@@ -336,7 +350,13 @@ def count_chain(row, found, levels, held):
                 "highest_per_pass": [r["highest"] for r in back],
                 "pass_kinds": [r["kind"] for r in back],
                 "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]],
-                "ambiguous_per_pass": [r["ambiguous"] for r in back]})
+                "ambiguous_per_pass": [r["ambiguous"] for r in back],
+                "gap_list_unknown_passes": [n for n, r in enumerate(back, 1) if r["gap_list_unknown"]],
+                "runs_per_pass": [r["run"] for r in back]})
+
+
+class WorkingPinUnreadable(ValueError):
+    """A chain with no readable pin at its plan candidate, in a repository whose working pin cannot be read."""
 
 
 def plan_candidate(found):
@@ -373,13 +393,20 @@ def findings_files(folder):
 def census(repo):
     """The census of one repository: its findings folder, its working pin's blocking levels, one row per chain, one
     total per section with kept chains, the summary and the problems that leave it incomplete (`problems`: a linked
-    or unlistable path, an unreadable findings file). A repository with no findings folder has no chains."""
+    or unlistable path, an unreadable findings file, a working pin that cannot be read). A repository with no
+    findings folder has no chains. A working pin that cannot be read refuses only the chains that need it: a chain
+    whose plan candidate holds a readable pin is still counted under that pin."""
     repo = Path(repo).resolve()
     receipts = review_layout.receipts_folder(repo)
-    levels = blocking_levels(repo)
+    try:
+        levels, pin_problem = blocking_levels(repo), None
+    except ValueError as exc:
+        levels, pin_problem = None, str(exc)
     folder = repo / receipts
     files, problems = findings_files(folder) if folder.is_dir() and not review_layout.linked(repo, receipts) \
         else ([], [])
+    if pin_problem:
+        problems.append(pin_problem)
     read = [read_chain(p, folder) for p in files]
     held = committed_levels(repo, [plan_candidate(found) for _, found in read if found and plan_candidate(found)])
     chains = []
@@ -387,6 +414,8 @@ def census(repo):
         if found is not None:
             try:
                 count_chain(row, found, levels, held.get(plan_candidate(found)))
+            except WorkingPinUnreadable as exc:
+                found, row["unreadable"] = None, str(exc)
             except Exception as exc:  # one file the census cannot count is that file's refusal, never the repository's
                 found, row["unreadable"] = None, f"the census could not count it: {type(exc).__name__}: {exc}"
         if found is None:
@@ -408,7 +437,8 @@ def census(repo):
                "reconciliations": sum(r["reconciliations"] for r in readable),
                "chains_with_5_or_more_reconciliations": sum(1 for r in readable if r["reconciliations"] >= 5),
                "passes_disagreeing_with_highest": sum(len(r["disagreeing_passes"]) for r in readable),
-               "findings_read_with_a_state_word_outside_the_label": sum(sum(r["ambiguous_per_pass"]) for r in readable)}
+               "findings_read_with_a_state_word_outside_the_label": sum(sum(r["ambiguous_per_pass"]) for r in readable),
+               "completions_without_a_gap_list": sum(len(r["gap_list_unknown_passes"]) for r in readable)}
     return {"repo": str(repo), "receipts": receipts, "blocking": levels, "summary": summary, "chains": chains,
             "sections": totals, "problems": problems}
 
@@ -430,12 +460,14 @@ def table(result, top=None):
     """One repository's census as text: the summary, one row per chain (the `top` longest when given), every
     unreadable chain, then each section's total."""
     s = result["summary"]
-    out = [f"{result['repo']} ({result['receipts']}, blocking {', '.join(result['blocking'])})",
+    blocking = ", ".join(result["blocking"]) if result["blocking"] else "unreadable working pin"
+    out = [f"{result['repo']} ({result['receipts']}, blocking {blocking})",
            f"  chains {s['chains']}, passes {s['passes']}, reconciliations {s['reconciliations']}, "
            f"chains with 5 or more reconciliations {s['chains_with_5_or_more_reconciliations']}, "
            f"unreadable {s['unreadable']}, passes whose count disagrees with their HIGHEST line "
            f"{s['passes_disagreeing_with_highest']}, findings read with a state word outside their label "
-           f"{s['findings_read_with_a_state_word_outside_the_label']}"]
+           f"{s['findings_read_with_a_state_word_outside_the_label']}, completions without a gap list "
+           f"{s['completions_without_a_gap_list']}"]
     for r in longest(result, top):
         per = " ".join(str(n) for n in r["blocking_per_pass"])
         out.append(f"  {r['ref']:<13} {r['chain']:<20} passes {r['passes']:>3}  reconciliations "

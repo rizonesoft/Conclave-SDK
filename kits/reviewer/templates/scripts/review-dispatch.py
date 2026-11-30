@@ -566,8 +566,9 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round"):
     recurrence = three_pass and kind == "reconciliation" and review_pin.recurrence_cap(schedule) is not None
     if recurrence:
         prompt = prompt.rstrip("\n") + review_pin.recurrence_block(schedule)
-    # Every dispatched pass receives the single likelihood-weighted severity rubric once, outside the schedule gate.
-    prompt = prompt.rstrip("\n") + review_pin.SEVERITY_RUBRIC
+    # Every dispatched pass receives the single likelihood-weighted severity rubric and the finding label rule once,
+    # outside the schedule gate.
+    prompt = prompt.rstrip("\n") + review_pin.APPENDED_TO_EVERY_PASS
     scheduled_fields = {"effort": effort, "lenses": lenses} if plan else {}
 
     def none(reason):

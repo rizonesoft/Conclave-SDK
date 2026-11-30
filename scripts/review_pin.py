@@ -982,6 +982,17 @@ SEVERITY_RUBRIC = (
     "code exists or a static contract trace). A `traced` finding without a named real `Path:` grades `P3`.\n"
 )
 
+# One label shape for every finding, appended to every pass after the rubric, so a finding's severity and state are
+# read from a fixed place rather than from its wording (scripts/review-census.py reads this shape exactly, D00 T05 §1).
+FINDING_LABEL = (
+    "\n\n## Finding label (appended by scripts/review-dispatch.py)\n\n"
+    "Open each numbered finding or gap with its label in bold, ending at its first full stop, then its title: "
+    "`1. **P2.** Retries lose the receipt.` for a finding, `1. **open, P2.** ...` or `1. **closed.** ...` for a gap a "
+    "reconciliation rechecks. Put nothing else inside the label, and never start a title with a state word "
+    "(`open`, `closed`, `new`, `reopened`).\n"
+)
+# Everything appended to every dispatched pass, in order.
+APPENDED_TO_EVERY_PASS = SEVERITY_RUBRIC + FINDING_LABEL
 
 def missing_lens_verdicts(lenses, review):
     """The scheduled lenses a reply gave no `LENS <name>: clean` or `LENS <name>: findings` line for, in schedule

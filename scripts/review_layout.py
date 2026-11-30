@@ -62,7 +62,9 @@ def receipts_folder(root):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise LayoutError(f"unreadable {PLAN_CONFIG}: {exc}") from None
-    layout = data.get("layout", {}) if isinstance(data, dict) else {}
+    if not isinstance(data, dict):  # `[]` or a bare value names no layout: refused, never read as the default folder
+        raise LayoutError(f"{PLAN_CONFIG} must be a JSON object")
+    layout = data.get("layout", {})
     if not isinstance(layout, dict):
         raise LayoutError(f"{PLAN_CONFIG}: layout must be an object naming {', '.join(LAYOUT)}")
     for name in layout:

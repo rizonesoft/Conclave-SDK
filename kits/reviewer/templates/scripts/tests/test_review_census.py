@@ -280,6 +280,53 @@ class CensusTests(unittest.TestCase):
         self.assertIn("could not count it: ValueError", rows["D00 T05 §2"]["unreadable"])
         self.assertEqual(len(result["problems"]), 1)
 
+    def test_a_broken_working_pin_refuses_only_the_chains_that_need_it(self):
+        git(self.root, "init", "-q")
+        good = commit_pin(self.root, PIN, "pin")
+        (self.root / ".conclave" / "reviewers.toml").write_text("[schedule\n", encoding="utf-8")
+        write_chain(self.live, reconciliations=2, plan_sha=good)
+        write_chain(self.live.with_name("D00-T05-s2.md"), reconciliations=1)  # its plan candidate is no commit
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = census.main(["--json", "--repo", str(self.root)])
+        rows = {r["ref"]: r for r in json.loads(out.getvalue())["repos"][0]["chains"]}
+        self.assertEqual(code, 2)
+        self.assertEqual((rows["D00 T05 §1"]["blocking_per_pass"], rows["D00 T05 §1"]["blocking_source"]),
+                         ([0, 0, 2, 1, 0], "plan-candidate"))
+        self.assertIn("needs the working pin", rows["D00 T05 §2"]["unreadable"])
+        self.assertIn("unreadable .conclave/reviewers.toml", err.getvalue())
+
+    def test_a_non_object_plan_json_is_refused(self):
+        (self.root / "todo").mkdir()
+        (self.root / "todo" / "plan.json").write_text("[]", encoding="utf-8")
+        write_chain(self.live)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = census.main(["--json", "--repo", str(self.root)])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["refused"][0]["refused"], "todo/plan.json must be a JSON object")
+        self.assertIn("todo/plan.json must be a JSON object", err.getvalue())
+
+    def test_canonical_labels_read_exactly(self):
+        for line, want in {"1. **P2.** Retries lose the receipt.": ("P2", False),
+                           "1. **open, P2.** Retries lose the receipt.": ("P2", False),
+                           "1. **closed.** The receipt is kept.": (None, False),
+                           "2. **P1.** Closed tickets lose receipts.": ("P1", False)}.items():
+            with self.subTest(line=line):
+                self.assertEqual(census.read_finding(line), want)
+
+    def test_a_completion_without_a_gap_list_is_reported(self):
+        canonical = "\n\n".join(["## Part 1", "1. **P2.** A is missing.", "## Gap list", "1. **P2.** A is missing."])
+        write_chain(self.live, reconciliations=1, blocking=(canonical,))
+        old = "\n\n".join(["## Part 1", "1. **P2.** A is missing.", "## Part 2", "1. **P2.** A is missing."])
+        write_chain(self.live.with_name("D00-T05-s2.md"), reconciliations=1, blocking=(old,))
+        result = census.census(self.root)
+        rows = {r["ref"]: r for r in result["chains"]}
+        self.assertEqual((rows["D00 T05 §1"]["blocking_per_pass"][2], rows["D00 T05 §1"]["gap_list_unknown_passes"]),
+                         (1, []))
+        self.assertEqual(rows["D00 T05 §2"]["gap_list_unknown_passes"], [3])
+        self.assertEqual(result["summary"]["completions_without_a_gap_list"], 1)
+
     def test_completion_gap_list_is_counted_once(self):
         for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):
             with self.subTest(heading=heading):
@@ -423,8 +470,9 @@ class CensusTests(unittest.TestCase):
 
     def test_malformed_schedule_is_refused_not_read_as_every_level(self):
         (self.root / ".conclave" / "reviewers.toml").write_text("schedule = 7\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "must be a table"):
-            census.census(self.root)
+        result = census.census(self.root)
+        self.assertIn(".conclave/reviewers.toml: [schedule] must be a table", result["problems"])
+        self.assertIsNone(result["blocking"])
 
     def test_malformed_pin_at_the_plan_candidate_falls_back_and_says_so(self):
         git(self.root, "init", "-q")
@@ -436,8 +484,7 @@ class CensusTests(unittest.TestCase):
 
     def test_blocking_without_p1_is_refused_like_the_pin_refuses_it(self):
         (self.root / ".conclave" / "reviewers.toml").write_text('[schedule]\nblocking = ["P2"]\n', encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "blocking"):
-            census.census(self.root)
+        self.assertTrue(any("blocking" in p for p in census.census(self.root)["problems"]))
 
     def test_one_git_process_reads_every_candidate_pin(self):
         git(self.root, "init", "-q")
