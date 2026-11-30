@@ -32,18 +32,26 @@ SEVERITIES = ("P1", "P2", "P3")
 # Windows folds the case, so the match does too.
 FINDINGS_NAME = re.compile(r"^D(\d{2})-T(\d{2})-s([1-9]\d*)"
                            r"(?:-chain([1-9]\d*)|\.(revoked|superseded)-(\d{4}-\d{2}-\d{2}))?\.md$", re.IGNORECASE)
-# A finding is a list item, heading or bold-led paragraph whose lead names its severity, in the many shapes reviewers
-# write: `1. **P2 · plan · ...`, `**P2 | Adversarial ...`, `- P1: ...`, `### P3 ...`, `3. **open, P1, repeated gap
-# 3.**`, `3. **Gap 3, open, P1.**`, `7. **missing-in-scope, P2**`, and a table row `| P2 | Integration | ...`. The
-# lead is the bold run when the item opens with one, else its first LEAD_CHARS characters. A lead whose last word on
-# the gap is `closed` reports it shut, and the reply's own `HIGHEST:`, `RECURRING:` and `LENS` lines are not findings.
-ITEM = re.compile(r"^[ ]{0,3}(?:#{1,6}[ \t]+)?(?P<marker>(?:\d{1,3}[.)]|[-*+])[ \t]+|\|[ \t]*)?(?P<bold>\*\*|__)?"
-                  r"(?P<rest>.*)$")
+# A finding is a list item, heading, table row or bold-led paragraph whose lead names its severity, in the many shapes
+# reviewers write: `1. **P2 · plan · ...`, `**P2 | Adversarial ...`, `- P1: ...`, `### P3 ...`, `3. **open, P1,
+# repeated gap 3.**`, `3. **Gap 3, open, P1.**`, `7. **missing-in-scope, P2**`, `| P2 | Integration | ...`. The lead
+# is the bold run when the item opens with one, else its first LEAD_CHARS characters. Its severity is the first one
+# the lead names (a P2 "that suppresses P3 findings" is a P2). It reports a gap shut when `closed` comes before that
+# severity in the same sentence (`closed, P2:`, `closed (original P2)`), unless a word between them reopens it; a
+# `closed` in an earlier sentence (`closed in code. P2 regression gap.`) or in the title after the severity (`P1 | ...
+# that stamp has just closed`) does not. The reply's own `HIGHEST:`, `RECURRING:` and `LENS` lines are not findings.
+ITEM = re.compile(r"^[ ]{0,3}(?P<heading>#{1,6}[ \t]+)?(?P<marker>(?:\d{1,3}[.)]|[-*+])[ \t]+|\|[ \t]*)?"
+                  r"(?P<bold>\*\*|__)?(?P<rest>.*)$")
 SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
 CLOSED = re.compile(r"\bclosed\b", re.IGNORECASE)
 REOPENED = re.compile(r"\b(?:open|reopened|new|regression)\b", re.IGNORECASE)
+SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
 NOT_FINDING = re.compile(r"^(?:HIGHEST|RECURRING|LENS|OVERALL|COMPLETION|RECONCILIATION|PLAN)\b", re.IGNORECASE)
-LEAD_CHARS = 48
+LEAD_CHARS = 48# A completion review lists every item in parts 1 and 2, then repeats each gap in one closing list
+# (`docs/completion-review-prompt.md`, Reply format): `## Gap list`, `Gap list:`, `**Gap list**`,
+# `## Consolidated gaps`, `## Gaps`. Only that list is counted, so a gap is not counted twice.
+GAP_LIST = re.compile(r"^[ ]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*|__)?[ \t]*(?:consolidated[ \t]+)?gap(?:s|[ \t]+list)\b",
+                      re.IGNORECASE)
 KINDS = ("plan", "round", "completion", "reconciliation")
 
 
@@ -63,13 +71,17 @@ review_layout = dispatch.review_layout
 
 
 def pin_levels(text):
-    """The severities that hold a stamp in a pin's text: `[schedule] blocking`, or every level when it sets none."""
+    """The severities that hold a stamp in a pin's text: `[schedule] blocking`, or every level when it sets none. The
+    list is checked by the pin's own rule (`review_pin.check_blocking`: distinct levels, P1 among them)."""
     data = tomllib.loads(text)
     schedule = data.get("schedule", {})
-    levels = schedule.get("blocking", list(SEVERITIES)) if isinstance(schedule, dict) else list(SEVERITIES)
-    if not (isinstance(levels, list) and levels and all(level in SEVERITIES for level in levels)):
-        raise ValueError(f"{PIN.as_posix()}: [schedule] blocking is not a list of {', '.join(SEVERITIES)}")
-    return levels
+    if not isinstance(schedule, dict) or "blocking" not in schedule:
+        return list(SEVERITIES)
+    try:
+        dispatch.review_pin.check_blocking(schedule)
+    except dispatch.review_pin.Refused as exc:
+        raise ValueError(f"{PIN.as_posix()}: {exc}") from None
+    return list(schedule["blocking"])
 
 
 def blocking_levels(repo):
@@ -84,25 +96,44 @@ def blocking_levels(repo):
         raise ValueError(f"unreadable {PIN.as_posix()}: {exc}") from None
 
 
-def committed_levels(repo, sha, cache):
-    """The blocking levels of the pin committed at `sha` in `repo`, or None when git cannot show a readable one. A
+def committed_levels(repo, shas):
+    """{sha: blocking levels of the pin committed at sha in repo, or None when git cannot show a readable one}. A
     three-pass chain runs under the pin committed at its plan review's candidate, so that pin, not today's, says which
-    of its findings held the stamp. Reads only: `git show` with optional locks off."""
-    if sha not in cache:
-        cache[sha] = None
-        try:
-            shown = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{PIN.as_posix()}"], capture_output=True,
-                                   timeout=30, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-            if shown.returncode == 0:
-                cache[sha] = pin_levels(shown.stdout.decode("utf-8"))
-        except (OSError, subprocess.SubprocessError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
-            pass
-    return cache[sha]
+    of its findings held the stamp. One `git cat-file --batch` reads every candidate's pin; it only reads, with
+    optional locks off."""
+    shas = sorted(set(shas))
+    found = dict.fromkeys(shas)
+    if not shas:
+        return found
+    try:
+        run = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], capture_output=True, timeout=60,
+                             input="".join(f"{sha}:{PIN.as_posix()}\n" for sha in shas).encode("ascii"),
+                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    except (OSError, subprocess.SubprocessError):
+        return found
+    if run.returncode != 0:
+        return found
+    out, at = run.stdout, 0
+    for sha in shas:
+        end = out.find(b"\n", at)
+        if end < 0:
+            break
+        header = out[at:end].split()
+        at = end + 1
+        if len(header) == 3 and header[1] == b"blob":
+            size = int(header[2])
+            try:
+                found[sha] = pin_levels(out[at:at + size].decode("utf-8"))
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+                pass
+            at += size + 1
+    return found
+
 
 def finding_severity(line):
     """The severity a line opens a finding with (`P1`, `P2`, `P3`), or None when it opens none."""
     item = ITEM.match(line)
-    if not item or not (item.group("marker") or item.group("bold")):
+    if not item or not (item.group("heading") or item.group("marker") or item.group("bold")):
         return None
     rest = item.group("rest")
     if NOT_FINDING.match(rest.strip()):
@@ -112,17 +143,25 @@ def finding_severity(line):
         lead = rest[:end] if end >= 0 else rest[:LEAD_CHARS]
     else:
         lead = rest[:LEAD_CHARS]
-    found = list(SEVERITY.finditer(lead))
-    closed = list(CLOSED.finditer(lead))
-    # `Gap 1, closed.` and `closed, P2:` shut a gap; `closed in code. P2 regression gap.` shuts one and opens another.
-    if not found or (closed and not REOPENED.search(lead, closed[-1].end())):
+    found = SEVERITY.search(lead)
+    if not found:
         return None
-    return f"P{found[-1].group(1)}"
+    closed = [m for m in CLOSED.finditer(lead, 0, found.start())]
+    if closed:
+        between = lead[closed[-1].end():found.start()]
+        if not SENTENCE_END.search(between) and not REOPENED.search(between):
+            return None
+    return f"P{found.group(1)}"
 
-
-def findings_count(review, levels):
-    """How many findings in one review carry a severity in `levels`."""
-    return sum(1 for line in (review or "").splitlines() if finding_severity(line) in levels)
+def findings_count(review, levels, kind=None):
+    """How many findings in one review carry a severity in `levels`. In a completion review with a closing gap list,
+    only that list counts."""
+    lines = (review or "").splitlines()
+    if kind == "completion":
+        start = max((i for i, line in enumerate(lines) if GAP_LIST.match(line)), default=None)
+        if start is not None:
+            lines = lines[start + 1:]
+    return sum(1 for line in lines if finding_severity(line) in levels)
 
 
 def returned(kind, entry):
@@ -142,15 +181,13 @@ def passes(found, levels):
             back = returned(kind, entry)
             rows.append({"kind": kind, "line": entry["line"], "returned": back, "candidate": entry.get("candidate"),
                          "highest": dispatch.declared_highest(entry.get("review")) if back else None,
-                         "blocking": findings_count(entry.get("review"), levels) if back else 0})
+                         "blocking": findings_count(entry.get("review"), levels, kind) if back else 0})
     rows.sort(key=lambda row: row["line"])
     return rows
 
 
-def chain_row(repo, path, receipts_root, levels, cache):
-    """One findings file as a census row, or a row naming it unreadable. Its findings are counted under the pin
-    committed at its plan review's candidate (`blocking_source: plan-candidate`), or under the working pin's `levels`
-    when there is no such review or git cannot show that pin (`current`)."""
+def read_chain(path, receipts_root):
+    """One findings file as a census row and its parsed passes (None when it cannot be read, named in the row)."""
     match = FINDINGS_NAME.match(path.name)
     ref = f"D{match.group(1)} T{match.group(2)} §{int(match.group(3))}"
     if match.group(4):
@@ -164,9 +201,16 @@ def chain_row(repo, path, receipts_root, levels, cache):
         found, row["unreadable"] = None, str(exc)
     if found is None:
         row.setdefault("unreadable", "not as review-dispatch.py records it")
-        return row
-    plan = next((e for e in found["plans"] if returned("plan", e) and e.get("candidate")), None)
-    held = committed_levels(repo, plan["candidate"], cache) if plan else None
+    elif not any(found.values()):
+        # The dispatcher creates a findings file only to record a pass, so an empty one is damaged, not a chain.
+        found, row["unreadable"] = None, "holds no recorded pass"
+    return row, found
+
+
+def count_chain(row, found, levels, held):
+    """Fill a readable row: its findings counted under the pin committed at its plan review's candidate
+    (`blocking_source: plan-candidate`), or under the working pin's `levels` when there is no such review or git
+    cannot show that pin (`current`)."""
     row["blocking"], row["blocking_source"] = (held, "plan-candidate") if held else (levels, "current")
     rows = passes(found, row["blocking"])
     back = [r for r in rows if r["returned"]]
@@ -175,20 +219,58 @@ def chain_row(repo, path, receipts_root, levels, cache):
                 "blocking_per_pass": [r["blocking"] for r in back],
                 "highest_per_pass": [r["highest"] for r in back],
                 "pass_kinds": [r["kind"] for r in back]})
-    return row
+
+
+def plan_candidate(found):
+    plan = next((e for e in found["plans"] if returned("plan", e) and e.get("candidate")), None)
+    return plan["candidate"] if plan else None
+
+
+def findings_files(folder):
+    """(the findings files under folder, the problems that leave the walk incomplete). A file or folder reached
+    through a link is never read (`review_layout.linked`: a findings file is never read through one), and a folder
+    that cannot be listed is a problem, not a silent skip."""
+    files, problems = [], []
+
+    def failed(error):
+        problems.append(f"cannot list {Path(error.filename).relative_to(folder).as_posix() or '.'}: {error.strerror}")
+
+    for top, dirs, names in os.walk(folder, onerror=failed, followlinks=False):
+        here = Path(top)
+        for name in list(dirs):
+            if (here / name).is_symlink() or (here / name).is_junction():
+                dirs.remove(name)
+                problems.append(f"linked folder {(here / name).relative_to(folder).as_posix()} was not read")
+        for name in names:
+            if not FINDINGS_NAME.match(name):
+                continue
+            path = here / name
+            if path.is_symlink():
+                problems.append(f"linked findings file {path.relative_to(folder).as_posix()} was not read")
+            elif path.is_file():
+                files.append(path)
+    return sorted(files), problems
 
 
 def census(repo):
     """The census of one repository: its findings folder, its working pin's blocking levels, one row per chain, one
-    total per section with kept chains, and the summary. A repository with no findings folder has no chains."""
+    total per section with kept chains, the summary and the problems that leave it incomplete (`problems`: a linked
+    or unlistable path, an unreadable findings file). A repository with no findings folder has no chains."""
     repo = Path(repo).resolve()
     receipts = review_layout.receipts_folder(repo)
     levels = blocking_levels(repo)
     folder = repo / receipts
-    files = sorted(p for p in folder.rglob("*.md") if FINDINGS_NAME.match(p.name) and p.is_file()) \
-        if folder.is_dir() and not review_layout.linked(repo, receipts) else []
-    cache = {}
-    chains = [chain_row(repo, p, folder, levels, cache) for p in files]
+    files, problems = findings_files(folder) if folder.is_dir() and not review_layout.linked(repo, receipts) \
+        else ([], [])
+    read = [read_chain(p, folder) for p in files]
+    held = committed_levels(repo, [plan_candidate(found) for _, found in read if found and plan_candidate(found)])
+    chains = []
+    for row, found in read:
+        if found is not None:
+            count_chain(row, found, levels, held.get(plan_candidate(found)))
+        else:
+            problems.append(f"unreadable findings file {row['file']}: {row['unreadable']}")
+        chains.append(row)
     sections = {}
     for row in chains:
         sections.setdefault(row["ref"], []).append(row)
@@ -205,22 +287,25 @@ def census(repo):
                "reconciliations": sum(r["reconciliations"] for r in readable),
                "chains_with_5_or_more_reconciliations": sum(1 for r in readable if r["reconciliations"] >= 5)}
     return {"repo": str(repo), "receipts": receipts, "blocking": levels, "summary": summary, "chains": chains,
-            "sections": totals}
+            "sections": totals, "problems": problems}
 
 
-def longest(result, top):
-    """The `top` chains with the most reconciliations, ties broken by section number (`§2` before `§10`) and chain
-    so the cut is stable."""
+def longest(result, top=None):
+    """The chains by reconciliations, most first, ties broken by section number (`§2` before `§10`) and chain so the
+    cut is stable; the first `top` when it is given."""
     readable = [r for r in result["chains"] if "unreadable" not in r]
-    return sorted(readable, key=lambda r: (-r["reconciliations"], ref_order(r["ref"]), r["chain"]))[:top]
+    ranked = sorted(readable, key=lambda r: (-r["reconciliations"], ref_order(r["ref"]), r["chain"]))
+    return ranked if top is None else ranked[:top]
 
 
 def ref_order(ref):
     """`D02 T01 §10` as (2, 1, 10), so sections sort by number rather than by text."""
     return tuple(int(n) for n in re.findall(r"\d+", ref))
 
-def table(result, top):
-    """One repository's census as text: the summary, then the `top` longest chains, then each section's total."""
+
+def table(result, top=None):
+    """One repository's census as text: the summary, one row per chain (the `top` longest when given), every
+    unreadable chain, then each section's total."""
     s = result["summary"]
     out = [f"{result['repo']} ({result['receipts']}, blocking {', '.join(result['blocking'])})",
            f"  chains {s['chains']}, passes {s['passes']}, reconciliations {s['reconciliations']}, "
@@ -243,7 +328,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Census every review chain a repository keeps.")
     parser.add_argument("--repo", action="append", help="a repository to read (repeatable; this one by default)")
     parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
-    parser.add_argument("--top", type=int, default=10, help="the longest chains the table lists (default 10)")
+    parser.add_argument("--top", type=int, help="list only the N chains with the most reconciliations")
     args = parser.parse_args(argv)
     results, refused = [], []
     for repo in args.repo or [str(ROOT)]:
@@ -256,15 +341,14 @@ def main(argv=None):
             refused.append({"repo": repo, "refused": str(exc)})
             continue
         results.append(result)
-        # A findings file that cannot be read leaves the census incomplete: its row stays, and the run says so.
-        refused += [{"repo": repo, "refused": f"unreadable findings file {r['file']}: {r['unreadable']}"}
-                    for r in result["chains"] if "unreadable" in r]
+        # A path the census could not read leaves it incomplete: every readable row stays, and the run says so.
+        refused += [{"repo": repo, "refused": problem} for problem in result["problems"]]
     if args.json:
         print(json.dumps({"repos": results, "refused": refused}, indent=2, ensure_ascii=False))
     else:
         print("\n\n".join(table(r, args.top) for r in results))
-        for r in refused:
-            print(f"refused: {r['repo']}: {r['refused']}", file=sys.stderr)
+    for r in refused:
+        print(f"refused: {r['repo']}: {r['refused']}", file=sys.stderr)
     return 2 if refused else 0
 
 

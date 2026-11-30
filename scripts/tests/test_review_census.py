@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("review_census_under_test", SCRIPTS / "review-census.py")
@@ -118,7 +119,13 @@ class CensusTests(unittest.TestCase):
                  "1. **closed, P2:** done": None, "1. **Gap 1, closed.** P2 fixed": None,
                  "2. **closed (original P2):** done": None, "1. **Live input: closed in code. P2 regression gap.**": "P2",
                  "HIGHEST: P2": None, "LENS adversarial: findings": None, "The P2 from before is gone.": None,
-                 "**Path:** P1 user": None, "| Severity | Lens |": None}
+                 "**Path:** P1 user": None, "| Severity | Lens |": None, "### P3 Quality": "P3",
+                 # round 1 findings 5, 6 and 10 (docs/reviews/00-reviewer/D00-T05-s1.md)
+                 "1. **P1 | §13 line 544. A queued `replan` can archive a section that `stamp` has just closed.**": "P1",
+                 "2. **closed, P2: Working-directory proof, including the earlier reconciliation's open gap.**": None,
+                 "2. **P2, §11 lines 396 and 412. The replays can pass while reviews still suppress P3 findings.**": "P2",
+                 "2. **Legacy ledger: closed in code. P2 evidence gap.**": "P2",
+                 "1. **closed (P2), one-commit instruction.**": None}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.finding_severity(line), want)
@@ -198,6 +205,15 @@ class CensusTests(unittest.TestCase):
         row = census.census(self.root)["chains"][0]
         self.assertEqual(row["blocking_per_pass"], [0, 0, 2, 0])
 
+    def test_completion_gap_list_is_counted_once(self):
+        for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):
+            with self.subTest(heading=heading):
+                body = "\n\n".join(["## Part 1", "1. **missing-in-scope, P2**. A.", "2. **missing-in-scope, P1**. B.",
+                                    heading, "1. **missing-in-scope, P2**. A.", "2. **missing-in-scope, P1**. B."])
+                self.live.unlink(missing_ok=True)
+                write_chain(self.live, reconciliations=1, blocking=(body,))
+                self.assertEqual(census.census(self.root)["chains"][0]["blocking_per_pass"][2], 2)
+
     def test_blocking_levels_come_from_the_pin_at_the_plan_candidate(self):
         git(self.root, "init", "-q")
         strict = commit_pin(self.root, '[schedule]\nblocking = ["P1"]\n', "p1")
@@ -223,13 +239,15 @@ class CensusTests(unittest.TestCase):
         write_chain(self.live)
         broken = self.live.with_name("D00-T05-s2.md")
         broken.write_text("## Round 1: astra\n\nnot a record\n", encoding="utf-8")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = census.main(["--json", "--repo", str(empty), "--repo", str(missing), "--repo", str(malformed),
                                 "--repo", str(self.root)])
         data = json.loads(out.getvalue())
         self.assertEqual(code, 2)
         self.assertEqual([r["summary"]["chains"] for r in data["repos"]], [0, 2])
+        self.assertIn("not a folder", err.getvalue())
+        self.assertIn("unreadable findings file 00-reviewer/D00-T05-s2.md", err.getvalue())
         reasons = {r["repo"]: r["refused"] for r in data["refused"]}
         self.assertEqual(reasons[str(missing)], "not a folder")
         self.assertIn("layout receipts", reasons[str(malformed)])
@@ -289,6 +307,66 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("reconciliations 1", run.stdout)
         self.assertEqual((tree_digest(installed), tree_digest(self.root)), before)
+    def test_empty_findings_file_is_unreadable(self):
+        write_chain(self.live)
+        self.live.with_name("D00-T05-s2.md").write_bytes(b"")
+        result = census.census(self.root)
+        self.assertEqual(result["summary"]["unreadable"], 1)
+        self.assertIn("unreadable findings file 00-reviewer/D00-T05-s2.md: holds no recorded pass", result["problems"])
+
+    def test_linked_findings_file_is_not_read(self):
+        outside = Path(self.tmp.name) / "outside.md"
+        write_chain(outside)
+        self.live.parent.mkdir(parents=True)
+        try:
+            os.symlink(outside, self.live)
+        except OSError as exc:
+            self.skipTest(f"no symlink here: {exc}")
+        result = census.census(self.root)
+        self.assertEqual(result["chains"], [])
+        self.assertEqual(result["problems"], ["linked findings file 00-reviewer/D00-T05-s1.md was not read"])
+
+    def test_unlistable_folder_leaves_the_scan_incomplete(self):
+        write_chain(self.live)
+        real = os.walk
+
+        def walk(top, onerror=None, followlinks=False):
+            onerror(PermissionError(13, "Access is denied", str(Path(top) / "01-forge")))
+            yield from real(top, onerror=onerror, followlinks=followlinks)
+
+        with unittest.mock.patch.object(census.os, "walk", walk):
+            result = census.census(self.root)
+        self.assertEqual(result["summary"]["chains"], 1)
+        self.assertEqual(result["problems"], ["cannot list 01-forge: Access is denied"])
+
+    def test_default_table_lists_every_chain(self):
+        for n in range(1, 13):
+            write_chain(self.live.with_name(f"D00-T05-s{n}.md"), reconciliations=1)
+        text = census.table(census.census(self.root))
+        self.assertEqual(text.count("blocking per pass"), 12)
+        self.assertEqual(census.table(census.census(self.root), 3).count("blocking per pass"), 3)
+
+    def test_blocking_without_p1_is_refused_like_the_pin_refuses_it(self):
+        (self.root / ".conclave" / "reviewers.toml").write_text('[schedule]\nblocking = ["P2"]\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "blocking"):
+            census.census(self.root)
+
+    def test_one_git_process_reads_every_candidate_pin(self):
+        git(self.root, "init", "-q")
+        shas = [commit_pin(self.root, f"# pin {n}\n" + PIN, f"pin {n}") for n in range(3)]
+        for n, sha in enumerate(shas, 1):
+            write_chain(self.live.with_name(f"D00-T05-s{n}.md"), reconciliations=1, plan_sha=sha)
+        calls = []
+        real = census.subprocess.run
+
+        def run(*args, **kwargs):
+            calls.append(args[0])
+            return real(*args, **kwargs)
+
+        with unittest.mock.patch.object(census.subprocess, "run", run):
+            rows = census.census(self.root)["chains"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual({r["blocking_source"] for r in rows}, {"plan-candidate"})
 
 if __name__ == "__main__":
     unittest.main()
