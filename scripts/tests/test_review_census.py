@@ -376,37 +376,25 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["chains"], [])
         self.assertEqual(result["problems"], ["the receipts folder docs/reviews is reached through a link and was not read"])
 
-    def test_a_lead_in_labels_the_list_under_it(self):
+    def test_a_lead_in_labels_nothing_and_its_pass_is_reported_unlabelled(self):
         body = "\n".join(["Two P2 findings remain in `--rerun`:", "", "- **The idle check misses older runs.** x",
-                          "- **An idle snapshot does not guarantee execution.** y", "", "The exception is sound.",
-                          "- **Not a finding.** z", "Two P2 gaps are closed:", "- **A.** done", "HIGHEST: P2"])
-        self.assertEqual(census.finding_severities(body), ["P2", "P2"])
-        self.assertTrue(census.agrees(body, "round"))
-        # reconciliation 1 of the re-planned chain, gaps 3 to 5
-        self.assertEqual(census.finding_severities("P2 findings considered:\n1. **closed, P2.** Old issue.\nHIGHEST: none"), [])
-        two = "Two P2 findings remain:\n- **A.** x\n  - Evidence: ran it\n  continued here\n- **B.** y\nHIGHEST: P2"
-        self.assertEqual(census.finding_severities(two), ["P2", "P2"])
-        self.assertEqual(census.finding_severities("No P2 findings remain. Verification steps:\n- Ran the suite"), [])
-        self.assertEqual(census.finding_severities("Two P2 findings remain:\n- **closed.** A\n- **B.** y"), ["P2"])
-        # reconciliation 2 of the re-planned chain, gaps 3 to 6
-        self.assertEqual(census.finding_severities("Two P2 findings remain:\n1. **closed, P2.** Old issue.\n2. **B.** y"),
-                         ["P2"])
-        nested = "Two P2 findings remain:\n- **A.** x\n  - quoted: 1. **P2.** earlier\n- **B.** y\nHIGHEST: P2"
-        self.assertEqual(census.finding_severities(nested), ["P2", "P2"])
-        lazy = "Two P2 findings remain:\n- **A.** x\nruns on here\n- **B.** y\nHIGHEST: P2"
-        self.assertEqual(census.finding_severities(lazy), ["P2", "P2"])
-        self.assertEqual(census.finding_severities("Two P2 findings remain closed. Verification steps:\n- a\n- b"), [])
-        self.assertEqual(census.finding_severities("Two P2 findings remain:\n- A closed file handle is reused.\n- B."),
-                         ["P2", "P2"])
-        # reconciliation 3 of the re-planned chain, gaps 4, 5, 7 and 8
-        last = "Two P2 findings remain:\n- **A.** x\n- **B.** y\n  - **P2.** Earlier finding quoted as evidence.\nHIGHEST: P2"
-        self.assertEqual(census.finding_severities(last), ["P2", "P2"])
-        self.assertEqual(census.finding_severities("Two P2 findings remain resolved after retesting:\n- a\n- b"), [])
-        self.assertEqual(census.finding_severities("Two P2 findings remain:\n1. **open.** First defect.\n2. B."),
-                         ["P2", "P2"])
-        self.assertEqual(census.finding_severities("Two P2 findings remain:\n\n  - **A.** x\n  - **B.** y\nHIGHEST: P2"),
-                         ["P2", "P2"])
-        self.assertEqual(census.finding_severities("Two P2 findings remain in `--rerun`:\n- a\n- b\n- c\n"), ["P2", "P2"])
+                          "- **An idle snapshot does not guarantee execution.** y", "", "HIGHEST: P2"])
+        self.assertEqual(census.finding_severities(body), [])
+        self.assertTrue(census.unlabelled(body, "round"))
+        self.assertTrue(census.agrees(body, "round"))  # nothing readable to disagree with
+        # the edges reconciliations 1 to 4 of the re-planned chain built on the lead-in rule label nothing either
+        for text in ("Two P2 findings are open:\n- a\n- b", "Two P2 findings remain:\n- A\n - B",
+                     "Two P2 findings remain:\n- **A.**\n\n\t- **P2.** quoted\n- **B.**",
+                     "Two P2 findings remain:\n    - example\n    - example\n- **closed.** A\n- **P2.** B"):
+            with self.subTest(text=text):
+                self.assertEqual(census.finding_severities(text), [] if "**P2.** B" not in text else ["P2"])
+        self.assertEqual(census.finding_severities("Two P2 findings remain:\n- **A.**\n### **P1.** Independent."),
+                         ["P1"])
+        write_chain(self.live, reconciliations=1, blocking=("Two P2 findings remain:\n\n- **A.** x\n- **B.** y",))
+        result = census.census(self.root)
+        self.assertEqual((result["chains"][0]["unlabelled_passes"], result["summary"]["passes_with_no_finding_label"]),
+                         ([3], 1))
+        self.assertIn("passes with no finding label 1", census.table(result))
 
     def test_completion_gap_list_is_counted_once(self):
 

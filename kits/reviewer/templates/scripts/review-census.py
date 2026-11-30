@@ -68,13 +68,6 @@ GAP_LIST = re.compile(r"^[ ]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*|__)?[ \t]*(?:consolida
 KINDS = ("plan", "round", "completion", "reconciliation")
 FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 BARE_LABEL = re.compile(r"\[?P[123]\]?[ \t]*[:.|]")
-LIST_MARK = re.compile(r"^[ ]*(?:\d{1,3}[.)]|[-*+])[ \t]+")
-NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
-           "ten": 10, **{str(n): n for n in range(1, 100)}}
-# A lead-in naming how many findings of one severity the list under it holds; never one that reports them closed.
-LEAD_IN = re.compile(r"^(" + "|".join(sorted(NUMBERS, key=len, reverse=True)) + r")[ \t]+(P[123])[ \t]+"
-                     r"(?:findings?|gaps?|defects?|issues?)[ \t]+remain(?:[ \t]+open)?"
-                     r"(?:[ \t]+(?:in|at|on|for)[ \t]+[^:.]+)?:[ \t]*$", re.IGNORECASE)  # `remain resolved:` is none
 
 
 def _load_beside(name):
@@ -316,40 +309,17 @@ def gap_list_unknown(review, kind):
 
 def readings(review, kind=None):
     """(severity, ambiguous) of every finding line of one review, read once, in order (severity None for a closed
-    gap). A numbered lead-in (`Two P2 findings remain in --rerun:`) labels exactly that many items of the list under
-    it, as Markdown reads that list: its items sit at the indent of its first item, and a deeper line, a nested
-    bullet or a line that runs straight on belongs to the item above it, the last one included, and is never a
-    finding of its own. An item with a severity or a closed label keeps it and counts toward the number; one with no
-    label or only `open` takes the lead-in's severity. The list ends at a paragraph after a blank line or at a line
-    less indented than its items."""
-    found, introduced, left, indent, blank = [], None, 0, None, False
-    for line in counted_lines(review, kind):
-        severity, ambiguous, label = read_label(line)
-        if introduced or (indent is not None):
-            item = LIST_MARK.match(line)
-            depth = len(line) - len(line.lstrip(" "))
-            if item and (indent is None or depth == indent) and left:
-                indent = depth if indent is None else indent
-                if label in (None, "open"):
-                    severity, ambiguous = introduced, False
-                left -= 1
-                blank = False
-                if severity or ambiguous:
-                    found.append((severity, ambiguous))
-                continue
-            if not line.strip():
-                blank = True
-                continue
-            if indent is not None and (depth > indent or (not blank and not item)):
-                continue  # part of the item above: never a finding of its own
-            introduced, indent = None, None  # the list has ended
-        lead_in = LEAD_IN.match(line)
-        if lead_in and not severity:
-            introduced, left, indent, blank = lead_in.group(2).upper(), NUMBERS[lead_in.group(1).lower()], None, False
-            continue
-        if severity or ambiguous:
-            found.append((severity, ambiguous))
-    return found
+    gap). Only a line's own label counts: a lead-in sentence that names a severity for a list below it (`Two P2
+    findings remain in --rerun:`) labels nothing, so such a pass has no finding to count and is reported as
+    unlabelled (see `unlabelled`)."""
+    return [r[:2] for r in map(read_label, counted_lines(review, kind)) if r[0] or r[1]]
+
+
+def unlabelled(review, kind, read=None):
+    """Whether a review declares a blocking-capable `HIGHEST:` (`P1`, `P2` or `P3`) but labels none of its findings:
+    its count is unknown, not zero, and the census reports it instead of counting it or calling it a disagreement."""
+    declared = dispatch.declared_highest(review)
+    return declared in SEVERITIES and not finding_severities(review, kind, read)
 
 def finding_severities(review, kind=None, read=None):
     """The severity of every finding one review reports open, in order."""
@@ -366,9 +336,11 @@ def agrees(review, kind, read=None):
     counts none). A pass where they differ is one the census misread or the reviewer misgraded, so the census reports
     it rather than trusting either."""
     declared = dispatch.declared_highest(review)
-    if declared is None:  # a reply from before HIGHEST lines were asked for declares nothing to agree with
-        return True
     found = finding_severities(review, kind, read)
+    # A reply from before HIGHEST lines declares nothing to agree with, and one with no labelled finding has nothing
+    # readable to disagree with (`unlabelled`).
+    if declared is None or (declared in SEVERITIES and not found):
+        return True
     return (min(found) if found else "none") == declared
 
 
@@ -393,6 +365,7 @@ def passes(found, levels):
                          "highest": dispatch.declared_highest(review) if back else None,
                          "blocking": findings_count(review, levels, kind, read),
                          "agrees": agrees(review, kind, read) if back else True,
+                         "unlabelled": back and unlabelled(review, kind, read),
                          "ambiguous": ambiguous_findings(review, kind, read),
                          "gap_list_unknown": back and gap_list_unknown(entry.get("review"), kind),
                          "run": entry.get("run")})
@@ -447,6 +420,7 @@ def count_chain(row, found, levels, held):
                 "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]],
                 "ambiguous_per_pass": [r["ambiguous"] for r in back],
                 "gap_list_unknown_passes": [n for n, r in enumerate(back, 1) if r["gap_list_unknown"]],
+                "unlabelled_passes": [n for n, r in enumerate(back, 1) if r["unlabelled"]],
                 "runs_per_pass": [r["run"] for r in back]})
 
 
@@ -535,7 +509,8 @@ def census(repo):
                "chains_with_5_or_more_reconciliations": sum(1 for r in readable if r["reconciliations"] >= 5),
                "passes_disagreeing_with_highest": sum(len(r["disagreeing_passes"]) for r in readable),
                "findings_read_with_a_state_word_outside_the_label": sum(sum(r["ambiguous_per_pass"]) for r in readable),
-               "completions_without_a_gap_list": sum(len(r["gap_list_unknown_passes"]) for r in readable)}
+               "completions_without_a_gap_list": sum(len(r["gap_list_unknown_passes"]) for r in readable),
+               "passes_with_no_finding_label": sum(len(r["unlabelled_passes"]) for r in readable)}
     return {"repo": str(repo), "receipts": receipts, "blocking": levels, "summary": summary, "chains": chains,
             "sections": totals, "problems": problems}
 
@@ -564,7 +539,7 @@ def table(result, top=None):
            f"unreadable {s['unreadable']}, passes whose count disagrees with their HIGHEST line "
            f"{s['passes_disagreeing_with_highest']}, findings read with a state word outside their label "
            f"{s['findings_read_with_a_state_word_outside_the_label']}, completions without a gap list "
-           f"{s['completions_without_a_gap_list']}"]
+           f"{s['completions_without_a_gap_list']}, passes with no finding label {s['passes_with_no_finding_label']}"]
     for r in longest(result, top):
         per = " ".join(str(n) for n in r["blocking_per_pass"])
         out.append(f"  {r['ref']:<13} {r['chain']:<20} passes {r['passes']:>3}  reconciliations "

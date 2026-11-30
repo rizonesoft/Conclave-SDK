@@ -29,6 +29,11 @@ class ReviewRecordCensusTests(unittest.TestCase):
         disagreeing = [(r["file"], n) for r in repo["chains"] for n in r["disagreeing_passes"]
                        if (r["runs_per_pass"][n - 1] or "") <= CUT]
         self.assertEqual(disagreeing, [])
+        # One recorded pass names its findings only in a lead-in sentence (Two P2 findings remain in `--rerun`:) and
+        # labels none of them: its count is unknown and the census reports it as unlabelled.
+        unlabelled = [(r["file"], n) for r in repo["chains"] for n in r["unlabelled_passes"]
+                      if (r["runs_per_pass"][n - 1] or "") <= CUT]
+        self.assertEqual(unlabelled, [("01-forge/stamp-evidence-red-fix.md", 3)])
         self.assertGreater(sum(1 for r in repo["chains"] for run in r["runs_per_pass"] if (run or "") <= CUT), 900)
 
 
