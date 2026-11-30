@@ -856,6 +856,20 @@ class CommandLine(unittest.TestCase):
                     self.assertEqual(done.returncode, 2)
                     self.assertIn("recurrence_cap needs a whole number of passes from 2 to pass_cap", done.stderr)
 
+    def test_finding_classes_is_a_boolean_and_off_when_absent(self):
+        for value, ok in (("true", True), ("false", True), ("1", False), ('"yes"', False)):
+            with self.subTest(value):
+                text = THREE_PASS.replace("pass_cap = 45", f"pass_cap = 45\nfinding_classes = {value}")
+                done = self.run_cli(text, "--check")
+                if ok:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                else:
+                    self.assertEqual(done.returncode, 2)
+                    self.assertIn("finding_classes needs true or false", done.stderr)
+        schedule = tomllib.loads(THREE_PASS)["schedule"]
+        self.assertFalse(review_pin.finding_classes(schedule))
+        self.assertTrue(review_pin.finding_classes({**schedule, "finding_classes": True}))
+
     def test_a_recurrence_count_holds_only_as_far_as_its_marks_cite(self):
         schedule = {"recurrence_cap": 3, "blocking": ["P1", "P2"]}
         def chain(review):

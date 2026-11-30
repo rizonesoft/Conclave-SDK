@@ -503,7 +503,7 @@ class CensusTests(unittest.TestCase):
         export = self.root / "export"
         export.mkdir()
         self.assertEqual(census.committed_levels(export, [sha]), {sha: None})
-        self.assertEqual(census.committed_levels(self.root, [sha]), {sha: ["P1", "P2"]})
+        self.assertEqual(census.committed_levels(self.root, [sha]), {sha: (["P1", "P2"], False)})
 
     def test_inherited_git_variables_never_pick_the_repository(self):
         git(self.root, "init", "-q")
@@ -512,7 +512,7 @@ class CensusTests(unittest.TestCase):
         other.mkdir()
         git(other, "init", "-q")
         with unittest.mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
-            self.assertEqual(census.committed_levels(self.root, [sha]), {sha: ["P1", "P2"]})
+            self.assertEqual(census.committed_levels(self.root, [sha]), {sha: (["P1", "P2"], False)})
 
     def test_a_dangling_todo_link_is_refused(self):
         try:
@@ -613,8 +613,29 @@ class CensusTests(unittest.TestCase):
             if not trace.exists():
                 self.skipTest("this git does not honour GIT_CONFIG_GLOBAL trace2 targets")
             trace.unlink()
-            self.assertEqual(census.committed_levels(self.root, [sha]), {sha: ["P1", "P2"]})
+            self.assertEqual(census.committed_levels(self.root, [sha]), {sha: (["P1", "P2"], False)})
         self.assertFalse(trace.exists())
+
+    def test_classified_chains_report_their_classes_and_others_are_unclassified(self):
+        git(self.root, "init", "-q")
+        on = commit_pin(self.root, PIN.replace("blocking", "finding_classes = true\nblocking"), "classes on")
+        off = commit_pin(self.root, PIN, "classes off")
+        body = "## Gap list\n1. **P2.** A. Class: alpha\n2. **P2.** B. Class: beta"
+        write_chain(self.live, reconciliations=1, plan_sha=on, blocking=(body,))
+        with self.live.open("a", encoding="utf-8") as f:
+            f.write("\n")
+        # reconciliation 1 closes alpha; a second chain reopens it, under the same pin
+        reopen = self.live.with_name("D00-T05-s2.md")
+        write_chain(reopen, reconciliations=0, plan_sha=on, blocking=(body,))
+        for text, top, verdict in (("1. **closed.** a. Class: alpha\n2. **open, P2.** b. Class: beta", "P2", "gaps"),
+                                   ("1. **open, P2.** a. Class: alpha\n2. **closed.** b. Class: beta", "P2", "gaps")):
+            census.dispatch.record_completion(reopen, reply("reconciliation", text, top, verdict),
+                                              "2026-11-30T01:00:00Z", SHA[3], kind="reconciliation")
+        write_chain(self.live.with_name("D00-T05-s3.md"), reconciliations=1, plan_sha=off)
+        rows = {r["ref"]: r for r in census.census(self.root)["chains"]}
+        self.assertEqual(rows["D00 T05 §2"]["classes"], {"opened": 2, "reopened": 1, "closed": 1})
+        self.assertEqual(rows["D00 T05 §3"]["classes"], "unclassified")
+        self.assertEqual(rows["D00 T05 §1"]["classes"]["opened"], 2)
 
     def test_a_fenced_gap_list_heading_is_no_boundary(self):
         body = "## Part 1\n1. **P2.** A.\n```\n## Gap list\n```\nHIGHEST: P2"

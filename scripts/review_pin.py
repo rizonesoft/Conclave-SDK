@@ -361,6 +361,8 @@ def faults(path=PIN, data=None):
         into(per["at_cap"], check_at_cap, schedule)
     if "blocking" in schedule:
         into(per["blocking"], check_blocking, schedule)
+    if "finding_classes" in schedule:
+        into(per["finding_classes"], check_finding_classes, schedule)
     # The one-owner rule and a conditional entry's overlap read the steps' lens lists, not their efforts: a step
     # whose effort is at fault still has lenses to hold to the rule.
 
@@ -434,7 +436,8 @@ SURFACE_GATED = {"round": ("design",)}
 STEP_KEYS = {"effort", "lenses"}
 ROTATION_KEYS = {"plan", "completion", "rounds", "rotation", "escalation", "severity_stop_after"}
 THREE_PASS_KEYS = {"policy", "plan", "completion", "rounds", "reconciliation"}
-THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "blocking", "lenses", "conditional"}
+THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "blocking", "lenses", "conditional",
+                       "finding_classes"}
 CONDITIONAL_KEYS = {"lenses", "passes", "paths"}
 
 
@@ -626,6 +629,32 @@ def check_blocking(schedule):
                       f"among them")
 
 
+def check_finding_classes(schedule):
+    if type(schedule["finding_classes"]) is not bool:
+        raise Refused("[schedule] finding_classes needs true or false")
+
+
+def finding_classes(schedule):
+    """Whether completion and reconciliation replies give each blocking finding a `Class:` the dispatcher tracks
+    (`D00 T05 §2`); off when the pin does not say so."""
+    return schedule.get("policy") == THREE_PASS and schedule.get("finding_classes") is True
+
+
+def class_rule(schedule):
+    """The prompt section asking a completion or reconciliation for a class on every blocking finding, naming the
+    pin's own blocking levels."""
+    levels = " or ".join(schedule.get("blocking", list(SEVERITIES)))
+    return "\n".join(["", "", "## Finding classes (asked for by scripts/review-dispatch.py)", "",
+                      f"Give every numbered gap or finding you report at {levels} one line `Class: <slug>` inside its "
+                      "item, after its label: a short lowercase name for its cause (letters, digits and hyphens, "
+                      "at most 63 characters, starting with a letter or digit), such as `Class: ignore-matcher`. Use "
+                      "the same slug for the same cause, even when its line moved or its wording changed, and a new "
+                      "slug only for a new cause. A gap you report closed carries the class it was reported under. "
+                      "In a completion review only the items under `## Gap list` count, so give the class there. In "
+                      "a reconciliation, account for every class the finding ledger below holds open: report each "
+                      "one closed or still open."]) + "\n"
+
+
 def check_conditional_table(entries):
     if not isinstance(entries, list):
         raise Refused("[[schedule.conditional]] must be an array of tables")
@@ -710,6 +739,8 @@ def check_three_pass(schedule, efforts):
         check_at_cap(schedule)
     if "blocking" in schedule:
         check_blocking(schedule)
+    if "finding_classes" in schedule:
+        check_finding_classes(schedule)
     entries = schedule.get("conditional", [])
     check_conditional_table(entries)
     for n, entry in enumerate(entries, 1):

@@ -111,6 +111,14 @@ def pin_levels(text):
     return list(schedule["blocking"])
 
 
+def pin_classes(text):
+    """Whether a pin's text turns finding classes on (`[schedule] finding_classes = true` under three-pass)."""
+    try:
+        return dispatch.review_pin.finding_classes(tomllib.loads(text).get("schedule", {}))
+    except (tomllib.TOMLDecodeError, AttributeError):
+        return False
+
+
 def blocking_levels(repo):
     """The blocking levels of `repo`'s working pin, every level when it has none. A pin that cannot be read is a
     refusal, not a guess."""
@@ -150,12 +158,13 @@ def read_only_git_env(repo):
 
 
 def committed_levels(repo, shas):
-    """{sha: blocking levels of the pin committed at sha in repo, or None when git cannot show a readable one}. A
+    """{sha: (blocking levels, finding classes on) of the pin committed at sha in repo, or None when git cannot show
+    a readable one}. A
     three-pass chain runs under the pin committed at its plan review's candidate, so that pin, not today's, says which
     of its findings held the stamp. One `git cat-file --batch` reads every candidate's pin; it only reads
     (`READ_ONLY_GIT`), and a pin a partial clone lacks reads as unavailable."""
     shas = sorted(set(shas))
-    found = dict.fromkeys(shas)
+    found, classes_at = dict.fromkeys(shas), {}
     if not shas:
         return found
     try:
@@ -180,11 +189,13 @@ def committed_levels(repo, shas):
         if len(header) == 3 and header[1] == b"blob":
             size = int(header[2])
             try:
-                found[sha] = pin_levels(out[at:at + size].decode("utf-8"))
+                pin_text = out[at:at + size].decode("utf-8")
+                found[sha] = pin_levels(pin_text)
+                classes_at[sha] = pin_classes(pin_text)
             except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
                 pass
             at += size + 1
-    return found
+    return {sha: (levels, classes_at.get(sha, False)) if levels else None for sha, levels in found.items()}
 
 
 def label_token(segment):
@@ -425,6 +436,8 @@ def read_chain(path, receipts_root):
     try:
         text = path.read_bytes().decode("utf-8")
         found = dispatch.read_findings(text)
+        if found is not None:
+            found["text"] = text  # the ledger is derived from the file itself (dispatch.build_ledger)
     except (OSError, UnicodeDecodeError, ValueError, RuntimeError) as exc:
         text, found, row["unreadable"] = None, None, str(exc)
     if not match and (text is None or not any(line.startswith(dispatch.RESERVED) for line in text.splitlines())):
@@ -437,10 +450,11 @@ def read_chain(path, receipts_root):
     return row, found
 
 
-def count_chain(row, found, levels, held):
+def count_chain(row, found, levels, held, working_classes=False):
     """Fill a readable row: its findings counted under the pin committed at its plan review's candidate
     (`blocking_source: plan-candidate`), or under the working pin's `levels` when there is no such review or git
     cannot show that pin (`current`). With neither (the working pin cannot be read) the chain cannot be counted."""
+    held, classes_on = held if held else (None, working_classes)
     if not held and levels is None:
         raise WorkingPinUnreadable("it needs the working pin, which cannot be read")
     row["blocking"], row["blocking_source"] = (held, "plan-candidate") if held else (levels, "current")
@@ -453,9 +467,19 @@ def count_chain(row, found, levels, held):
                 "pass_kinds": [r["kind"] for r in back],
                 "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]],
                 "ambiguous_per_pass": [r["ambiguous"] for r in back],
+                "classes": class_counts(found, row["blocking"]) if classes_on else "unclassified",
                 "gap_list_unknown_passes": [n for n, r in enumerate(back, 1) if r["gap_list_unknown"]],
                 "unlabelled_passes": [n for n, r in enumerate(back, 1) if r["unlabelled"]],
                 "runs_per_pass": [r["run"] for r in back]})
+
+
+def class_counts(found, levels):
+    """A classified chain's classes from its ledger (`dispatch.build_ledger`, derived from the findings file, never
+    stored): how many it opened, how many reopened after being closed, how many stand closed."""
+    ledger = dispatch.build_ledger(found["text"], levels)["classes"]
+    return {"opened": sum(1 for r in ledger.values() if r["open_in"]),
+            "reopened": sum(1 for r in ledger.values() if r["reopened"]),
+            "closed": sum(1 for r in ledger.values() if r["state"] == "closed")}
 
 
 class WorkingPinUnreadable(ValueError):
@@ -505,6 +529,9 @@ def census(repo):
         levels, pin_problem = blocking_levels(repo), None
     except ValueError as exc:
         levels, pin_problem = None, str(exc)
+    working_pin = repo / PIN
+    working_classes = pin_problem is None and working_pin.is_file() \
+        and pin_classes(working_pin.read_bytes().decode("utf-8", errors="replace"))
     folder = repo / receipts
     if review_layout.linked(repo, receipts):  # never read through a link, a dangling one too, never silently empty
         files, problems = [], [f"the receipts folder {receipts} is reached through a link and was not read"]
@@ -520,7 +547,7 @@ def census(repo):
     for row, found in read:
         if found is not None:
             try:
-                count_chain(row, found, levels, held.get(plan_candidate(found)))
+                count_chain(row, found, levels, held.get(plan_candidate(found)), working_classes)
             except WorkingPinUnreadable as exc:
                 found, row["unreadable"] = None, str(exc)
             except Exception as exc:  # one file the census cannot count is that file's refusal, never the repository's

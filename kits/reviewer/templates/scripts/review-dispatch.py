@@ -527,7 +527,7 @@ def run(argv, stdin_text, timeout, watched):
     return process.returncode, None
 
 
-def review(pin, writer, prompt_path, timeout, plan=None, kind="round"):
+def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=None):
     """Run the writer's one reviewer. Returns the summary dict: `reviewer` is None when no review came back, and
     `failover` then names the reviewer and why (there is no fallback). `plan` is the scheduled step (see `scheduled`):
     its effort replaces the reviewer's, and its lenses are appended to the prompt and recorded.
@@ -566,6 +566,13 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round"):
     recurrence = three_pass and kind == "reconciliation" and review_pin.recurrence_cap(schedule) is not None
     if recurrence:
         prompt = prompt.rstrip("\n") + review_pin.recurrence_block(schedule)
+    # Under a pin with finding classes a completion and a reconciliation name each blocking finding's class, and a
+    # reconciliation sees the ledger it must account for (D00 T05 §2).
+    classes = three_pass and kind in ("completion", "reconciliation") and review_pin.finding_classes(schedule)
+    if classes:
+        prompt = prompt.rstrip("\n") + review_pin.class_rule(schedule)
+        if kind == "reconciliation":
+            prompt = prompt.rstrip("\n") + ledger_block(ledger or empty_ledger())
     # Every dispatched pass receives the single likelihood-weighted severity rubric and the finding label rule once,
     # outside the schedule gate.
     prompt = prompt.rstrip("\n") + review_pin.APPENDED_TO_EVERY_PASS
@@ -626,11 +633,16 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round"):
         undeclared = worst is None
         # Without its RECURRING line a reconciliation would hide a repeating finding from the recurrence stop.
         unrecurring = recurrence and review_pin.declared_recurring(text) is None
-        if not final or missing or contradicts or undeclared or unrecurring:
+        # Without a class on each blocking finding, or with a class the ledger holds open left unaccounted for, the
+        # ledger could not follow the chain.
+        unclassed = class_problems(text, kind, schedule.get("blocking", list(review_pin.SEVERITIES)),
+                                   ledger or empty_ledger()) if classes else []
+        if not final or missing or contradicts or undeclared or unrecurring or unclassed:
             why = ([f"no final {kind} verdict line"] if not final else []) \
                 + ([f"no LENS verdict line for {', '.join(missing)}"] if missing else []) \
                 + (["no HIGHEST line"] if undeclared else []) \
                 + (["no single RECURRING line"] if unrecurring else []) \
+                + unclassed \
                 + ([f"it ends {kind.upper()}: complete but declares HIGHEST: {worst}, which holds the stamp"]
                    if contradicts else [])
             return {**none(f"incomplete: {' and '.join(why)}"), "review": text.strip(), "incomplete": missing}
@@ -912,6 +924,157 @@ def read_plans(text):
     found = read_findings(text)
     return None if found is None else found["plans"]
 
+
+# The finding ledger (D00 T05 §2): which cause, by the reviewer's own `Class:` slug, each blocking finding of a
+# section's chain belongs to, and where each class stands. It is derived from the findings file every time it is read
+# and never stored, so it cannot go stale; the findings file stays the record.
+CLASS_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+CLASS_LINE = re.compile(r"(?:^|[\s(*_>-])Class:[ \t]*`?([^\s`]*)`?", re.IGNORECASE)
+ITEM_START = re.compile(r"^(\d{1,3})[.)][ \t]+(.*)$")
+HEADING_LINE = re.compile(r"^#{1,6}[ \t]")
+GAP_LIST_HEADING = re.compile(r"^##[ \t]+gap[ \t]+list[ \t]*$", re.IGNORECASE)
+LABEL_SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
+LABEL_CLOSED = re.compile(r"\bclosed\b", re.IGNORECASE)
+
+
+def finding_items(review, kind):
+    """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
+    `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
+    `Class:` value in the item. An item runs from a numbered line at the margin to the next one or a heading; a fenced
+    block is skipped. In a completion review only the items under its last `## Gap list` heading count."""
+    lines, fence = [], None
+    for line in (review or "").splitlines():
+        opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+        if fence is None and opened:
+            fence = opened.group(1)
+        elif fence is not None and line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+            fence = None
+        elif fence is None:
+            lines.append(line)
+    if kind == "completion":
+        start = max((i for i, line in enumerate(lines) if GAP_LIST_HEADING.match(line.strip())), default=None)
+        lines = lines[start + 1:] if start is not None else lines
+    items, current = [], None
+    for line in lines:
+        started = ITEM_START.match(line)
+        if started or HEADING_LINE.match(line):
+            current = None
+        if started:
+            rest = started.group(2)
+            label = rest[2:rest.find("**", 2)] if rest.startswith("**") and rest.find("**", 2) > 0 \
+                else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
+            severity = LABEL_SEVERITY.search(label)
+            current = {"number": int(started.group(1)), "state": "closed" if LABEL_CLOSED.search(label) else "open",
+                       "severity": f"P{severity.group(1)}" if severity else None, "classes": []}
+            items.append(current)
+        if current is not None:
+            current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
+    return items
+
+
+def item_class(item):
+    """(the item's one class or None, the problem with it or None): an empty or malformed slug, or two different
+    slugs, is a problem; the same slug twice is one class."""
+    found = set(item["classes"])
+    if not found:
+        return None, None
+    if len(found) > 1:
+        return None, f"item {item['number']} names {len(found)} classes ({', '.join(sorted(found))})"
+    (slug,) = found
+    if not CLASS_SLUG.fullmatch(slug):
+        return None, f"item {item['number']} has no valid class (`Class: {slug}`)"
+    return slug, None
+
+
+def empty_ledger():
+    return {"passes": [], "classes": {}}
+
+
+def build_ledger(text, levels):
+    """The section's ledger from its findings file: the returned completion review, then each returned
+    reconciliation (an incomplete attempt or an outage counts for nothing), read item by item. A class is `open` in a
+    pass when any of its items is open at one of `levels`, `below` when its open items are all below them, `closed`
+    when its items are all closed; a class a pass does not name keeps its state. Each class records the passes it was
+    open in, how often it reopened after being closed, and the pass and candidate that closed it."""
+    found = read_findings(text or "")
+    ledger = empty_ledger()
+    if not found:
+        return ledger
+    chain = [("completion", e) for e in found["completions"] if returned_one_pass(e, "completion")][:1]
+    chain += [(f"reconciliation {n}", e) for n, e in
+              enumerate((e for e in found["reconciliations"] if returned_one_pass(e, "reconciliation")), 1)]
+    for name, entry in chain:
+        kind = "completion" if name == "completion" else "reconciliation"
+        by_class = {}
+        for item in finding_items(entry.get("review"), kind):
+            slug, _ = item_class(item)
+            if slug:
+                by_class.setdefault(slug, []).append(item)
+        ledger["passes"].append({"pass": name, "candidate": entry.get("candidate")})
+        for slug, items in sorted(by_class.items()):
+            if any(i["state"] == "open" and i["severity"] in levels for i in items):
+                state = "open"
+            elif any(i["state"] == "open" for i in items):
+                state = "below"
+            else:
+                state = "closed"
+            record = ledger["classes"].setdefault(slug, {"state": None, "open_in": [], "reopened": 0,
+                                                         "closed_at": None})
+            if state == "open" and record["state"] == "closed":
+                record["reopened"] += 1
+            if state == "open":
+                record["open_in"].append(name)
+                record["closed_at"] = None
+            elif state == "closed" and record["state"] != "closed":
+                record["closed_at"] = {"pass": name, "candidate": entry.get("candidate")}
+            record["state"] = state
+    return ledger
+
+
+def class_problems(review, kind, levels, ledger):
+    """Why a completion or reconciliation reply cannot be followed by the ledger, as reasons (empty when it can): an
+    open item at a blocking level with no single valid class, a reconciliation that leaves a class the ledger holds
+    open unaccounted for, or a closed item naming a class the ledger does not hold. A classless closed item is a gap
+    from before classes and is accepted."""
+    problems, named = [], set()
+    for item in finding_items(review, kind):
+        slug, problem = item_class(item)
+        if problem:
+            problems.append(problem)
+            continue
+        if slug:
+            named.add(slug)
+        if item["state"] == "open" and item["severity"] in levels and not slug:
+            problems.append(f"item {item['number']} ({item['severity']}) has no Class line")
+        if kind == "reconciliation" and item["state"] == "closed" and slug and slug not in ledger["classes"]:
+            problems.append(f"item {item['number']} closes class {slug}, which the ledger does not hold")
+    if kind == "reconciliation":
+        unaccounted = sorted(s for s, r in ledger["classes"].items() if r["state"] == "open" and s not in named)
+        if unaccounted:
+            problems.append(f"the ledger's open class{'es' if len(unaccounted) > 1 else ''} "
+                            f"{', '.join(unaccounted)} not reported closed or open")
+    return problems
+
+
+def ledger_lines(ledger):
+    """The ledger as the lines a reconciliation prompt and `--ledger` print."""
+    if not ledger["classes"]:
+        return ["No class recorded yet."]
+    out = []
+    for slug, r in sorted(ledger["classes"].items()):
+        where = f"open in {', '.join(r['open_in'])}" if r["open_in"] else "never open at a blocking level"
+        if r["state"] == "closed" and r["closed_at"]:
+            now = f"closed at {r['closed_at']['pass']} (`{(r['closed_at']['candidate'] or '')[:8]}`)"
+        else:
+            now = {"open": "open", "below": "below the blocking levels", "closed": "closed"}[r["state"]]
+        reopened = f", reopened {r['reopened']} time{'s' if r['reopened'] != 1 else ''}" if r["reopened"] else ""
+        out.append(f"- `{slug}`: {now}; {where}{reopened}")
+    return out
+
+
+def ledger_block(ledger):
+    """The prompt section showing a reconciliation the ledger it must account for."""
+    return "\n".join(["", "", "## Finding ledger (from scripts/review-dispatch.py)", "", *ledger_lines(ledger)]) + "\n"
 
 class Unrecorded(Exception):
     """The findings file cannot be read back, so a round is not appended to it."""
@@ -3140,6 +3303,25 @@ def list_rounds(records_dir):
     return {"records": records, **({"unreadable": unreadable} if unreadable else {})}
 
 
+def print_ledger(record, pin_path, as_json):
+    """`--ledger`: the ledger of one findings file under the blocking levels of the pin its chain runs under (the one
+    committed at its plan review's candidate, else the working pin). It writes nothing."""
+    try:
+        text = Path(record).read_bytes().decode("utf-8")
+        plan = returned_plan(record) if section_record(record) else None
+        schedule = (committed_pin(plan["candidate"]) if plan else None) or load_pin(pin_path)
+        schedule = schedule.get("schedule", {})
+    except (OSError, UnicodeDecodeError, Refused) as exc:
+        print(f"review-dispatch refused: {record}: {exc}", file=sys.stderr)
+        return 2
+    if read_findings(text) is None:
+        print(f"review-dispatch refused: {record} cannot be read back{unreadable_heading(text)}", file=sys.stderr)
+        return 2
+    ledger = build_ledger(text, schedule.get("blocking", list(review_pin.SEVERITIES)))
+    print(json.dumps(ledger, indent=2) if as_json else "\n".join(ledger_lines(ledger)))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--writer", choices=WRITERS, help="The agent whose work is under review")
@@ -3170,6 +3352,9 @@ def main(argv=None):
     parser.add_argument("--list-rounds", action="store_true",
                         help="List the recorded review rounds instead of running one; no reviewer runs")
     parser.add_argument("--json", action="store_true", help="With --list-rounds, print the listing as JSON")
+    parser.add_argument("--ledger", metavar="FINDINGS",
+                        help="Print the finding ledger of one findings file, derived from it, read-only (with --json "
+                             "as JSON)")
     parser.add_argument("--records",
                         help="With --list-rounds, the folder of findings files (default todo/plan.json's "
                              "layout.receipts, docs/reviews without it)")
@@ -3212,8 +3397,10 @@ def main(argv=None):
             for path in listing.get("unreadable", []):
                 print(f"{path}  unreadable: a round heading or line is not in the record format")
         return 0
+    if args.ledger:
+        return print_ledger(args.ledger, args.pin, args.json)
     if not args.writer or not args.prompt:
-        parser.error("--writer and --prompt are required unless --check-pin or --list-rounds is given")
+        parser.error("--writer and --prompt are required unless --check-pin, --list-rounds or --ledger is given")
     one_pass = args.kind in PASSES
     if one_pass and not (args.candidate and CANDIDATE.fullmatch(args.candidate)):
         parser.error(f"--kind {args.kind} needs --candidate, the full 40-character commit under review")
@@ -3258,7 +3445,11 @@ def main(argv=None):
                                      f"format --record writes{unreadable_heading(existing)}; {RESERVED_NAMES}), so "
                                      f"no round was run")
             plan = scheduled(schedule, args.kind, rounds, args.surface, paths)
-        result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind)
+        ledger = None
+        if three_pass and review_pin.finding_classes(schedule) and args.kind == "reconciliation" and args.record:
+            ledger = build_ledger(existing_findings(Path(args.record), "reconciliation"),
+                                  schedule.get("blocking", list(review_pin.SEVERITIES)))
+        result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger)
     except (Refused, Unrecorded, OSError) as exc:
         print("review-dispatch refused: " + str(exc), file=sys.stderr)
         return 2
