@@ -414,7 +414,7 @@ def count_chain(row, found, levels, held):
     back = [r for r in rows if r["returned"]]
     row.update({"passes": len(back), "attempts": len(rows),
                 "reconciliations": sum(1 for r in back if r["kind"] == "reconciliation"),
-                "blocking_per_pass": [r["blocking"] for r in back],
+                "blocking_per_pass": [None if r["unlabelled"] else r["blocking"] for r in back],
                 "highest_per_pass": [r["highest"] for r in back],
                 "pass_kinds": [r["kind"] for r in back],
                 "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]],
@@ -474,6 +474,8 @@ def census(repo):
     folder = repo / receipts
     if folder.is_dir() and review_layout.linked(repo, receipts):  # never read through a link, never silently empty
         files, problems = [], [f"the receipts folder {receipts} is reached through a link and was not read"]
+    elif folder.exists() and not folder.is_dir():
+        files, problems = [], [f"the receipts folder {receipts} is not a folder"]
     else:
         files, problems = findings_files(folder) if folder.is_dir() else ([], [])
     if pin_problem:
@@ -528,9 +530,19 @@ def ref_order(ref):
     return tuple(int(n) for n in re.findall(r"\d+", ref))
 
 
+def pass_mark(row, n):
+    """Pass n of a chain as the text report prints it: its blocking count, `?` when unknown (no finding labelled),
+    then a mark for each self-check it failed: `!` disagrees with its HIGHEST line, `~` an ambiguous reading, `g` a
+    completion with no gap list."""
+    count = row["blocking_per_pass"][n - 1]
+    marks = ("!" if n in row["disagreeing_passes"] else "") + ("~" if row["ambiguous_per_pass"][n - 1] else "") \
+        + ("g" if n in row["gap_list_unknown_passes"] else "")
+    return ("?" if count is None else str(count)) + marks
+
+
 def table(result, top=None):
-    """One repository's census as text: the summary, one row per chain (the `top` longest when given), every
-    unreadable chain, then each section's total."""
+    """One repository's census as text: the summary, one row per chain (the `top` longest when given) with its pin
+    source and each pass's count and marks (`pass_mark`), every unreadable chain, then each section's total."""
     s = result["summary"]
     blocking = ", ".join(result["blocking"]) if result["blocking"] else "unreadable working pin"
     out = [f"{result['repo']} ({result['receipts']}, blocking {blocking})",
@@ -541,9 +553,9 @@ def table(result, top=None):
            f"{s['findings_read_with_a_state_word_outside_the_label']}, completions without a gap list "
            f"{s['completions_without_a_gap_list']}, passes with no finding label {s['passes_with_no_finding_label']}"]
     for r in longest(result, top):
-        per = " ".join(str(n) for n in r["blocking_per_pass"])
+        per = " ".join(pass_mark(r, n) for n in range(1, r["passes"] + 1))
         out.append(f"  {r['ref']:<13} {r['chain']:<20} passes {r['passes']:>3}  reconciliations "
-                   f"{r['reconciliations']:>3}  blocking per pass: {per}")
+                   f"{r['reconciliations']:>3}  pin {r['blocking_source']}  blocking per pass: {per}")
     for r in result["chains"]:
         if "unreadable" in r:
             out.append(f"  {r['ref']:<13} {r['chain']:<20} unreadable: {r['unreadable']}")
@@ -563,6 +575,9 @@ def main(argv=None):
     for repo in args.repo or [str(ROOT)]:
         if not Path(repo).is_dir():
             refused.append({"repo": repo, "refused": "not a folder"})
+            continue
+        if review_layout.is_link(Path(repo)):  # a repository reached through a link is not read, like its records
+            refused.append({"repo": repo, "refused": "the repository is reached through a link and was not read"})
             continue
         try:
             result = census(repo)

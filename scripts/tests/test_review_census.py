@@ -400,8 +400,92 @@ class CensusTests(unittest.TestCase):
         self.assertEqual((census.agrees(closed_only, "reconciliation"), census.unlabelled(closed_only, "reconciliation")),
                          (False, False))
 
-    def test_completion_gap_list_is_counted_once(self):
+    def test_an_unlabelled_count_is_unknown_beside_a_clean_zero(self):
+        write_chain(self.live, reconciliations=1, blocking=("Two P2 findings remain:\n\n- **A.** x\n- **B.** y",))
+        row = census.census(self.root)["chains"][0]
+        self.assertEqual(row["blocking_per_pass"], [0, 0, None, 0])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            census.main(["--json", "--repo", str(self.root)])
+        self.assertEqual(json.loads(out.getvalue())["repos"][0]["chains"][0]["blocking_per_pass"], [0, 0, None, 0])
+        self.assertIn("blocking per pass: 0 0 ?g 0", census.table(census.census(self.root)))  # g: no gap list
 
+    def test_the_text_report_names_the_pin_source_and_marks_each_warning(self):
+        write_chain(self.live, reconciliations=1,
+                    blocking=("1. **P2: Closed, revoked and superseded chains disappear**",))
+        write_chain(self.live.with_name("D00-T05-s2.md"), reconciliations=1, blocking=("1. **closed, P2:** done",))
+        text = census.table(census.census(self.root))
+        self.assertIn("D00 T05 §1    live                 passes   4  reconciliations   1  pin current  "
+                      "blocking per pass: 0 0 1~g 0", text)
+        self.assertIn("D00 T05 §2    live                 passes   4  reconciliations   1  pin current  "
+                      "blocking per pass: 0 0 0!g 0", text)
+
+    def test_a_linked_repository_and_a_receipts_file_are_refused(self):
+        write_chain(self.live)
+        filed = Path(self.tmp.name) / "filed"
+        (filed / "todo").mkdir(parents=True)
+        (filed / "todo" / "plan.json").write_text(json.dumps({"layout": {"receipts": "records"}}), encoding="utf-8")
+        (filed / "records").write_text("not a folder", encoding="utf-8")
+        linked = Path(self.tmp.name) / "linked"
+        try:
+            os.symlink(self.root, linked, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"no symlink here: {exc}")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = census.main(["--json", "--repo", str(linked), "--repo", str(filed), "--repo", str(self.root)])
+        data = json.loads(out.getvalue())
+        self.assertEqual(code, 2)
+        reasons = {r["repo"]: r["refused"] for r in data["refused"]}
+        self.assertEqual(reasons[str(linked)], "the repository is reached through a link and was not read")
+        self.assertEqual(reasons[str(filed)], "the receipts folder records is not a folder")
+        self.assertEqual(data["repos"][-1]["summary"]["chains"], 1)
+        self.assertIn("reached through a link", err.getvalue())
+
+    # Each label shape the SDK's record holds, as recorded (docs/reviews), for the generated title edits below.
+    RECORDED_SHAPES = ["1. **P2 · plan · Update the active launch instructions.** Path: x",
+                       "**P2 | Adversarial, integration, plan-delivery. Forge can accept an ineffective rule.**",
+                       "3. **open, P1, repeated gap 3.** **Path:** x", "3. **Gap 3, open, P1.** **Path:** x",
+                       "7. **missing-in-scope, P2**. Both historical trial rows say old.",
+                       "1. `missing-in-scope` P1. Two pasted SHAs satisfy the check.",
+                       "1. **[missing-in-scope] [P2]** Define and test reconciliation.",
+                       "| P2 | Integration | A valid checkout path passes the helper check |",
+                       "1. **closed, P2:** All four injected setup failures now pass.",
+                       "1. **P2, closed:** Unsafe or unreadable recorded pins no longer abort planning.",
+                       "1. **closed (original P2):** Ownership checks now depend on valid lens lists.",
+                       "1. **Closed | Reconciliation 21 P2.** Both snippets now decode Git's path bytes.",
+                       "1. **P2 gap: closed.** `forge.py:3581` checks shard coverage.",
+                       "1. **Live input: closed in code. P2 regression gap.** Path: x",
+                       "1. **Open, record P3.** The two resolution entries omit the prefix.",
+                       "1. P2 data (closed): save failure fixed.", "P2: The fix is incomplete.",
+                       "1. `[P3]` The audit table drops a row.", "1. **P2.** Retries lose the receipt.",
+                       "1. **open, P2.** Retries lose the receipt.", "1. **closed.** The receipt is kept."]
+
+    def test_a_state_word_in_a_title_never_changes_a_recorded_shape_silently(self):
+        """The class behind both earlier chains of D00 T05 §1: a finding's state read from its title. Every recorded
+        label shape keeps its reading when its title starts or ends with a state word, in every Markdown form and
+        joined by every label mark, or the census reports the reading as ambiguous."""
+        forms = [f.format(w=w) for w in ("closed", "Closed", "open", "new", "reopened")
+                 for f in ("{w}", "`{w}`", "_{w}_", "*{w}*", "`{w}: false`")]
+        changed = []
+        for line in self.RECORDED_SHAPES:
+            bold = line.find("**")
+            if bold < 0 or line.find("**", bold + 2) < 0:
+                continue  # a title edit needs a bold lead to place it after the label
+            before = census.finding_severity(line)
+            cut = line.find("**", bold + 2)
+            severity = census.SEVERITY.search(line)
+            edits = [f"{line[:cut]} that the reviewer marked {form}{line[cut:]}" for form in forms]
+            if severity and severity.end() <= cut:
+                edits += [f"{line[:severity.end()]}{mark}{form}: tickets lose receipts{line[severity.end():]}"
+                          for form in forms for mark in (", ", " | ", " / ", " · ")]
+            for edited in edits:
+                now, ambiguous = census.read_finding(edited)
+                if now != before and not ambiguous:
+                    changed.append(edited)
+        self.assertEqual(changed[:40], [])
+
+    def test_completion_gap_list_is_counted_once(self):
         for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):
             with self.subTest(heading=heading):
                 body = "\n\n".join(["## Part 1", "1. **missing-in-scope, P2**. A.", "2. **missing-in-scope, P1**. B.",
