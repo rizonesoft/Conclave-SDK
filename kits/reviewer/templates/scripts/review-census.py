@@ -125,13 +125,21 @@ def blocking_levels(repo):
 
 # git that only reads: no optional index locks, and no fetch into a partial clone for an object it lacks.
 READ_ONLY_GIT = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+# The variables that choose which repository and objects git reads (git's repository-local set, without its
+# configuration ones).
+REPOSITORY_SELECTION = {"GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE",
+                        "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+                        "GIT_INTERNAL_SUPER_PREFIX", "GIT_NAMESPACE", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+                        "GIT_CEILING_DIRECTORIES"}
 
 
 def read_only_git_env(repo):
-    """The environment git runs in for a scan of repo: the caller's, minus every `GIT_*` variable (a hook or a git
-    alias exports `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or `GIT_OBJECT_DIRECTORY`, which would pick another
-    repository than repo), plus `READ_ONLY_GIT` and a ceiling at repo's parent."""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    """The environment git runs in for a scan of repo: the caller's, minus the variables that pick a repository or
+    its objects (`REPOSITORY_SELECTION`: a hook or an alias exports `GIT_DIR` or `GIT_WORK_TREE`, which would read
+    another repository than repo), plus `READ_ONLY_GIT` and a ceiling at repo's parent. Configuration the caller
+    passes (`GIT_CONFIG_COUNT` with a `safe.directory` entry, say) is kept."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in REPOSITORY_SELECTION}
     return {**env, **READ_ONLY_GIT, "GIT_CEILING_DIRECTORIES": str(Path(repo).parent)}
 
 

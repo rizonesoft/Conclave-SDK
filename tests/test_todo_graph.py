@@ -494,6 +494,21 @@ class Graph(Tree):
                     self.assertIn("todo/plan.json: " + expected, str(ctx.exception))
                 self.assertEqual(str(graph.exception), str(reviewer.exception), "the two kits say it alike")
 
+    def test_a_dangling_plan_json_is_refused_alike_by_the_graph_and_the_reviewer_kit(self):
+        self.write(todo_file([(1, "A", 0, "none", "--")]))
+        (self.root / "todo/plan.json").unlink(missing_ok=True)
+        try:
+            os.symlink(self.root / "gone.json", self.root / "todo/plan.json")
+        except OSError as exc:
+            self.skipTest(f"no symlink here: {exc}")
+        layout = self.review_layout()
+        with self.assertRaises(tg.Refused) as graph:
+            tg.graph(self.root)
+        with self.assertRaises(layout.LayoutError) as reviewer:
+            layout.receipts_folder(self.root)
+        self.assertEqual(str(graph.exception), str(reviewer.exception))
+        self.assertIn("todo/plan.json is not a readable file", str(graph.exception))
+
     # D03 T01 §11: `layout.root_index` "domains" lets the root index list each domain's INDEX.md instead of every file.
     def domains_tree(self):
         self.write(todo_file([(1, "A", 0, "none", "--")]), index=False)

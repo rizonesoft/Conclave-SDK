@@ -535,6 +535,25 @@ class CensusTests(unittest.TestCase):
             text = run.stdout.decode("utf-8")
             self.assertIn("D00 T05 §1", json.loads(text)["repos"][0]["chains"][0]["ref"] if extra else text)
 
+    def test_a_plan_json_that_cannot_be_inspected_is_refused(self):
+        real = os.stat
+
+        def denied(path, *args, **kwargs):
+            if str(path).replace("\\", "/").endswith("todo/plan.json"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(census.review_layout.os, "stat", denied):
+            with self.assertRaisesRegex(census.review_layout.LayoutError, "cannot be inspected: Permission denied"):
+                census.review_layout.receipts_folder(self.root)
+
+    def test_git_keeps_the_callers_configuration(self):
+        with unittest.mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
+                                                   "GIT_CONFIG_VALUE_0": "*", "GIT_DIR": "elsewhere"}):
+            env = census.read_only_git_env(self.root)
+        self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_VALUE_0"]), ("1", "*"))
+        self.assertNotIn("GIT_DIR", env)
+
     def test_a_fenced_gap_list_heading_is_no_boundary(self):
         body = "## Part 1\n1. **P2.** A.\n```\n## Gap list\n```\nHIGHEST: P2"
         self.assertTrue(census.gap_list_unknown(body, "completion"))

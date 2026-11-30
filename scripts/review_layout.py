@@ -53,12 +53,27 @@ def linked(root, relative):
     return False
 
 
+def plan_config_present(path, error):
+    """Whether todo/plan.json is there to read: False only when nothing is at its path (or its folder is not there);
+    a dangling link, a folder in its place, or a path that cannot be inspected (no permission) raises `error`, so a
+    layout gone wrong is never read as no layout. The todo kit's graph keeps the same rule (`todo_graph.py`)."""
+    try:
+        mode = os.stat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        if os.path.islink(path):
+            raise error(f"{PLAN_CONFIG} is not a readable file") from None
+        return False
+    except OSError as exc:
+        raise error(f"{PLAN_CONFIG} cannot be inspected: {exc.strerror or exc}") from None
+    if not stat.S_ISREG(mode):
+        raise error(f"{PLAN_CONFIG} is not a readable file")
+    return True
+
+
 def receipts_folder(root):
     """The findings folder under root, repository-relative, from todo/plan.json's `layout.receipts`."""
     path = Path(root) / PLAN_CONFIG
-    if not path.is_file():
-        if path.is_symlink() or path.exists():  # a dangling link or a folder there is a layout gone wrong, not none
-            raise LayoutError(f"{PLAN_CONFIG} is not a readable file")
+    if not plan_config_present(path, LayoutError):
         return RECEIPTS
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

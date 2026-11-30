@@ -1858,11 +1858,29 @@ def plan_config(root=ROOT, text=None):
     return _plan_config(root, text)
 
 
+def plan_config_present(path):
+    """Whether todo/plan.json is there to read: False only when nothing is at its path; a dangling link, a folder in
+    its place, or a path that cannot be inspected refuses, so a layout gone wrong is never read as no layout (the
+    reviewer kit's `review_layout.plan_config_present` keeps the same rule)."""
+    try:
+        mode = os.stat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        if os.path.islink(path):
+            raise Refused(f"{PLAN_CONFIG} is not a readable file") from None
+        return False
+    except OSError as exc:
+        raise Refused(f"{PLAN_CONFIG} cannot be inspected: {exc.strerror or exc}") from None
+    if not stat.S_ISREG(mode):
+        raise Refused(f"{PLAN_CONFIG} is not a readable file")
+    return True
+
+
 def _plan_config(root=ROOT, text=None):
     path = Path(root) / PLAN_CONFIG
+    present = text is not None or plan_config_present(path)  # refuses a layout gone wrong in its own words
     try:
         if text is None:
-            text = read_text(path) if path.is_file() else "{}"  # no file: every default
+            text = read_text(path) if present else "{}"  # no file: every default
         data = json.loads(text)
     except ValueError as exc:
         raise Refused(f"unreadable {PLAN_CONFIG}: {exc}") from None
