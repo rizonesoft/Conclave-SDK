@@ -124,7 +124,10 @@ def blocking_levels(repo):
 
 
 # git that only reads: no optional index locks, and no fetch into a partial clone for an object it lacks.
-READ_ONLY_GIT = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+# Trace2 is switched off here because the environment outranks any `trace2.*Target` in the user's or system's git
+# configuration, which could name a file inside the scanned repository.
+READ_ONLY_GIT = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0",
+                 "GIT_TRACE2_PERF": "0"}
 # The variables that choose which repository and objects git reads (git's repository-local set, without its
 # configuration ones).
 REPOSITORY_SELECTION = {"GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",

@@ -522,6 +522,31 @@ class CensusTests(unittest.TestCase):
         with self.assertRaisesRegex(census.review_layout.LayoutError, "is not a readable file"):
             census.review_layout.receipts_folder(self.root)
 
+    def test_a_live_todo_link_with_no_plan_json_is_the_default_and_a_file_in_its_place_refuses(self):
+        shared = Path(self.tmp.name) / "shared-todo"
+        shared.mkdir()
+        try:
+            os.symlink(shared, self.root / "todo", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"no symlink here: {exc}")
+        self.assertEqual(census.review_layout.receipts_folder(self.root), "docs/reviews")
+        (self.root / "todo").unlink()
+        (self.root / "todo").write_text("a file", encoding="utf-8")
+        with self.assertRaisesRegex(census.review_layout.LayoutError, "is not a readable file"):
+            census.review_layout.receipts_folder(self.root)
+
+    @unittest.skipUnless(os.name == "nt", "junctions are a Windows link")
+    def test_a_dangling_todo_junction_is_refused(self):
+        target = Path(self.tmp.name) / "moved-todo"
+        target.mkdir()
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(self.root / "todo"), str(target)], capture_output=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if made.returncode:
+            self.skipTest("mklink /J is not available")
+        target.rmdir()
+        with self.assertRaisesRegex(census.review_layout.LayoutError, "is not a readable file"):
+            census.review_layout.receipts_folder(self.root)
+
     def test_a_dangling_plan_json_link_is_refused(self):
         (self.root / "todo").mkdir()
         try:
@@ -564,7 +589,22 @@ class CensusTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(self.root / "trace.json"), "GIT_TRACE": "1",
                                                    "GIT_REDIRECT_STDERR": str(self.root / "err.txt")}):
             env = census.read_only_git_env(self.root)
-        self.assertFalse([k for k in env if k.startswith(("GIT_TRACE", "GIT_REDIRECT_"))])
+        self.assertFalse([k for k in env if k.startswith(("GIT_TRACE", "GIT_REDIRECT_")) and env[k] != "0"])
+
+    def test_git_writes_no_trace_even_when_its_configuration_asks(self):
+        git(self.root, "init", "-q")
+        sha = commit_pin(self.root, PIN, "pin")
+        trace = self.root / "trace.json"
+        config = Path(self.tmp.name) / "global.gitconfig"
+        config.write_text(f"[trace2]\n\teventTarget = {trace.as_posix()}\n\tnormalTarget = {trace.as_posix()}\n",
+                          encoding="utf-8")
+        with unittest.mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+            subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"], capture_output=True)
+            if not trace.exists():
+                self.skipTest("this git does not honour GIT_CONFIG_GLOBAL trace2 targets")
+            trace.unlink()
+            self.assertEqual(census.committed_levels(self.root, [sha]), {sha: ["P1", "P2"]})
+        self.assertFalse(trace.exists())
 
     def test_a_fenced_gap_list_heading_is_no_boundary(self):
         body = "## Part 1\n1. **P2.** A.\n```\n## Gap list\n```\nHIGHEST: P2"
