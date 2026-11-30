@@ -633,9 +633,10 @@ def repo_identity(repo: Path) -> str | None:
                              capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if out.returncode != 0:
+    if out.returncode != 0 or not out.stdout.strip():
         return None
-    return out.stdout.strip() or None
+    # Git prints `C:/...` on Windows: resolve it to the platform's own spelling, so one clone has one identity.
+    return str(Path(out.stdout.strip()).resolve())
 
 
 def _still_allowed(job: dict, roots) -> bool:
