@@ -8,26 +8,42 @@ Format and rules: `todo/README.md`. Run sections with the `process-plan`, `proce
 
 ### Phase 0: Three-pass review
 
-Sections: 16 | Checklist items: 150
+Sections: 32 | Checklist items: 233
 
-| Status | Reference  | Deliverable                                             | Needs        | Items |
-| ------ | ---------- | ------------------------------------------------------- | ------------ | ----- |
-| [x]    | D00 T01 §1 | Pin loader module with the three-pass keys              | none         | 14    |
-| [x]    | D00 T01 §2 | Three-pass dispatcher                                   | none         | 23    |
-| [x]    | D00 T01 §3 | Three-pass stamp rules in the todo kit                  | none         | 15    |
-| [x]    | D00 T01 §4 | Template pin, prompts, skills and READMEs on three-pass | none         | 17    |
-| [x]    | D00 T01 §5 | Pin check that reports every fault at once              | none         | 7     |
-| [x]    | D00 T01 §6 | Reviewer process tree ended on Windows by a job object  | windows-host | 8     |
-| [x]    | D00 T01 §7 | Review prompt filler                                    | none         | 8     |
-| [x]    | D00 T01 §8 | Stamp that recovers from a write cut short              | none         | 6     |
-| [ ]    | D00 T05 §1 | Review chain census across repositories                 | none         | 8     |
-| [ ]    | D00 T05 §2 | Finding ledger with a class per blocking finding        | none         | 8     |
-| [ ]    | D00 T05 §3 | Recurrence counted from the ledger and forced redesign  | none         | 7     |
-| [ ]    | D00 T05 §4 | Threat model fixed at plan review                       | none         | 7     |
-| [ ]    | D00 T05 §5 | Convergence caps on in the SDK's own pin                | none         | 5     |
-| [ ]    | D00 T05 §6 | Proof on the SDK: replays, recall set and live sections | none         | 6     |
-| [ ]    | D00 T05 §7 | Kit defaults: template pin, README and section template | none         | 5     |
-| [ ]    | D00 T05 §8 | Rollout to every repository with the reviewer kit       | none         | 6     |
+| Status | Reference   | Deliverable                                             | Needs        | Items |
+| ------ | ----------- | ------------------------------------------------------- | ------------ | ----- |
+| [x]    | D00 T01 §1  | Pin loader module with the three-pass keys              | none         | 14    |
+| [x]    | D00 T01 §2  | Three-pass dispatcher                                   | none         | 23    |
+| [x]    | D00 T01 §3  | Three-pass stamp rules in the todo kit                  | none         | 15    |
+| [x]    | D00 T01 §4  | Template pin, prompts, skills and READMEs on three-pass | none         | 17    |
+| [x]    | D00 T01 §5  | Pin check that reports every fault at once              | none         | 7     |
+| [x]    | D00 T01 §6  | Reviewer process tree ended on Windows by a job object  | windows-host | 8     |
+| [x]    | D00 T01 §7  | Review prompt filler                                    | none         | 8     |
+| [x]    | D00 T01 §8  | Stamp that recovers from a write cut short              | none         | 6     |
+| [ ]    | D00 T05 §1  | Review chain census across repositories                 | none         | 8     |
+| [ ]    | D00 T05 §2  | Finding ledger with a class per blocking finding        | none         | 8     |
+| [ ]    | D00 T05 §3  | Recurrence counted from the ledger and forced redesign  | none         | 7     |
+| [ ]    | D00 T05 §4  | Threat model fixed at plan review                       | none         | 7     |
+| [ ]    | D00 T05 §5  | Convergence caps on in the SDK's own pin                | none         | 5     |
+| [ ]    | D00 T05 §6  | Proof on the SDK: replays, recall set and live sections | none         | 6     |
+| [ ]    | D00 T05 §7  | Kit defaults: template pin, README and section template | none         | 5     |
+| [ ]    | D00 T05 §8  | Rollout to every repository with the reviewer kit       | none         | 6     |
+| [ ]    | D00 T06 §1  | Writer scorecard over receipts and findings             | none         | 9     |
+| [ ]    | D00 T06 §2  | Exact writer model on every receipt                     | none         | 7     |
+| [ ]    | D00 T06 §3  | Plan self-check before the plan review                  | none         | 5     |
+| [ ]    | D00 T06 §4  | Done-when check before the completion review            | none         | 5     |
+| [ ]    | D00 T06 §5  | In-scope findings fixed, not filed                      | none         | 5     |
+| [ ]    | D00 T06 §6  | Evidence on every fix note                              | none         | 5     |
+| [ ]    | D00 T06 §7  | Hook checks rerun in CI on every pushed commit          | none         | 5     |
+| [ ]    | D00 T06 §8  | One writer model per campaign                           | none         | 4     |
+| [ ]    | D00 T06 §9  | Equal audit sampling for both writers                   | none         | 6     |
+| [ ]    | D00 T06 §10 | Stall nudge for a live Gemini session                   | none         | 5     |
+| [ ]    | D00 T06 §11 | Writer standard in the SDK's entrypoints and pin        | none         | 3     |
+| [ ]    | D00 T06 §12 | Proof on the SDK: both writers against the standard     | none         | 5     |
+| [ ]    | D00 T06 §13 | Kit defaults: entrypoints, template pin and README      | none         | 5     |
+| [ ]    | D00 T06 §14 | Rollout to every Windows repository                     | windows-host | 5     |
+| [ ]    | D00 T06 §15 | Rollout to every WSL repository                         | none         | 5     |
+| [ ]    | D00 T06 §16 | Fleet scorecard two weeks after rollout                 | none         | 4     |
 
 ### Phase 1: Install record, diff and update
 
@@ -263,6 +279,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 140/173 verified sections, 4 ready to run now.
+Progress: 140/189 verified sections, 10 ready to run now.
 
-Checklist: 1088/1290 items completed (includes Commit items).
+Checklist: 1088/1373 items completed (includes Commit items).

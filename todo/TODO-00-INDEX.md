@@ -8,6 +8,7 @@ Governing plans: [docs/plans/2026-11-11-sdk-audit-and-roadmap.md](../docs/plans/
 | ------ | ---- | ----- |
 | 00 | 00-reviewer/TODO-01-three-pass-review.md | Three-pass review (§9 reopened it: the re-plan route) |
 | 00 | 00-reviewer/TODO-03-design-and-safety-lenses.md | Design and safety lenses by path, in every project |
+| 00 | 00-reviewer/TODO-06-writer-standard.md | One standard for both writers, SDK first then fleet |
 | 00 | 00-reviewer/TODO-05-review-convergence.md | Review chains that converge, at the source and in every repository |
 | 02 | 02-unattended/TODO-02-unattended-kit.md | Unattended kit (§12 reopened it: the run's windows and links) |
 | 07 | 07-launchers/TODO-02-wordpress-dashboard-login.md | One-use ticket login: plugin, opener, install, removal |

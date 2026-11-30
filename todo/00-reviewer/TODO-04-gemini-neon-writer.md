@@ -17,6 +17,7 @@ title: "TODO-04 -- Gemini 4 Neon replaces Orchestrator (Carbon)"
 - The owner's decision of 2026-11-21: Gemini 4 Neon replaces Orchestrator (Carbon) as the Antigravity writer. Bosun made the same switch in its launcher on 2026-11-19 (`gemini-4-neon-medium`, `--effort` passed).
 - `AGENTS.md` (kits as the only source, `python forge.py self-sync`, `python forge.py skill-copies`, the test cadence).
 - -> XREF: D00 T02 §3 -- that section brought in Orchestrator (Carbon) as the Antigravity writer; this file replaces it with Gemini 4 Neon
+- -> XREF: D00 T06 §8 -- pins one writer model per campaign and records it on every receipt
 
 ## Outcome
 

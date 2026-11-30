@@ -22,6 +22,7 @@ title: "TODO-05 -- Review chains that converge"
 - -> XREF: D00 T01 §11 -- the likelihood rubric this file's threat-model rule extends without replacing
 - -> XREF: D06 T05 §2 -- the judge-based spiral detector, which reads this file's finding ledger instead of re-deriving classes
 - -> XREF: D06 T05 §3 -- prompt scoping, whose rejected-class list is read from this file's ledger
+- -> XREF: D00 T06 §1 -- the writer scorecard built on §1's census parser
 
 ## Outcome
 
