@@ -124,10 +124,12 @@ Upgrading an existing pin when `design-plan` became a built-in lens: if a projec
 | `scripts/review_pin.py` | Loads and checks the pin; the one copy of its rules, copyable on its own |
 | `scripts/review_layout.py` | The findings folder, `layout.receipts` in `todo/plan.json` (`docs/reviews` by default) |
 | `scripts/review-prompt.py` | Fills a prompt template in `docs/` and writes the prompt to send |
+| `scripts/review-census.py` | Read-only census of every review chain: passes, blocking findings, kept chains |
 | `scripts/tests/test_review_dispatch.py` | Routing, rotation schedule, failed-review and record tests |
 | `scripts/tests/test_three_pass.py` | Three-pass order, pin, caps, blocking, lens verdict and path tests |
 | `scripts/tests/test_review_pin.py` | Pin key, schedule, cap and lens verdict tests |
 | `scripts/tests/test_review_prompt.py` | Prompt filling, its refusals and a dispatcher round trip |
+| `scripts/tests/test_review_census.py` | Census counts, kept chains, plan-candidate pin, refusals, read-only run |
 | `docs/plan-review-prompt.md` | The plan review before the build |
 | `docs/review-round-prompt.md` | The round prompt: candidate, lenses, severities, reply format |
 | `docs/completion-review-prompt.md` | The completion and excellence review |

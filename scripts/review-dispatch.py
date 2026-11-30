@@ -814,6 +814,7 @@ def _read_findings(text):
             entry = {"number": int(heading.group(1)), "reviewer": heading.group(3), "model": heading.group(4),
                      "cli": heading.group(5), "writer": None, "run": None, "candidate": None, "effort": None,
                      "lenses": None, "skipped": []}
+        entry["line"] = head + 1  # the heading's line, so a reader can put every kind of pass back in file order
         count = sealed = None
         i += 2
         while i < len(lines) and lines[i] != "":

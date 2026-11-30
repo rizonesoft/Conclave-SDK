@@ -1,0 +1,294 @@
+"""scripts/review-census.py: every chain a repository keeps, read with the dispatcher's own reader, counted by the
+pin's blocking levels, kept chains folded into a section total, and nothing written inside a scanned repository."""
+import contextlib
+import hashlib
+import os
+import shutil
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("review_census_under_test", SCRIPTS / "review-census.py")
+census = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(census)
+dispatch = census.dispatch
+
+SHA = ["1" * 40, "2" * 40, "3" * 40, "4" * 40, "5" * 40]
+PIN = '[schedule]\npolicy = "three-pass"\nblocking = ["P1", "P2"]\n'
+
+
+def reply(kind, body, highest, verdict):
+    lenses = {"plan": ["plan"], "round": ["adversarial"], "completion": ["plan-delivery"],
+              "reconciliation": ["adversarial"]}[kind]
+    lines = [body, ""] + [f"LENS {name}: findings" for name in lenses] + [f"HIGHEST: {highest}"]
+    lines += {"plan": [f"PLAN: {verdict}", "OVERALL: approve"], "round": [f"OVERALL: {verdict}"],
+              "completion": [f"COMPLETION: {verdict}"], "reconciliation": [f"RECONCILIATION: {verdict}"]}[kind]
+    return {"reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex", "writer": "claude", "effort": "medium",
+            "lenses": lenses, "failover": [], "review": "\n".join(lines)}
+
+
+def outage(kind):
+    return {"reviewer": None, "model": None, "cli": None, "writer": "claude", "effort": "medium", "lenses": [],
+            "failover": [], "review": None}
+
+
+def write_chain(path, reconciliations=2, plan_sha=SHA[0], blocking=("1. **P2 · adversarial · A.**", "2. **P2 · adversarial · B.**",
+                                                       "3. **P3 · quality · C.**")):
+    """A three-pass chain recorded by the dispatcher itself: plan, round, completion with gaps, then reconciliations,
+    the last complete."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    dispatch.record_completion(path, reply("plan", "Plan holds.", "none", "complete"), "2026-11-30T00:00:00Z", plan_sha,
+                               kind="plan")
+    dispatch.record(path, reply("round", "Round is clean.", "none", "approve"), "2026-11-30T00:01:00Z", SHA[1])
+    dispatch.record_completion(path, reply("completion", "\n\n".join(blocking), "P2", "gaps"),
+                               "2026-11-30T00:02:00Z", SHA[2])
+    for n in range(reconciliations):
+        last = n == reconciliations - 1
+        body = "1. **Gap 1, closed.** Fixed." if last else "1. **Gap 1, open, P2.** Still there.\n\n2. **closed, P2:** ok"
+        dispatch.record_completion(path, reply("reconciliation", body, "none" if last else "P2",
+                                               "complete" if last else "gaps"),
+                                   f"2026-11-30T00:0{3 + n}:00Z", SHA[3], kind="reconciliation")
+
+
+def tree_digest(root):
+    """Every path under root and every file's bytes, so a file or folder added, removed or changed shows."""
+    h = hashlib.sha256()
+    for p in sorted(Path(root).rglob("*")):
+        h.update(p.relative_to(root).as_posix().encode())
+        if p.is_file():
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def git(root, *args):
+    """Run git in root and return its output: commits name a throwaway author."""
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.com"] if args[0] == "commit" else []
+    return subprocess.run(["git", "-C", str(root), *who, *args], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def commit_pin(root, text, message):
+    (root / ".conclave" / "reviewers.toml").write_text(text, encoding="utf-8")
+    git(root, "add", ".conclave")
+    git(root, "commit", "-q", "-m", message)
+    return git(root, "rev-parse", "HEAD")
+
+
+class CensusTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        (self.root / ".conclave").mkdir(parents=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text(PIN, encoding="utf-8")
+        self.live = self.root / "docs" / "reviews" / "00-reviewer" / "D00-T05-s1.md"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_pass_list_is_the_dispatchers_own_in_file_order(self):
+        write_chain(self.live)
+        row = census.census(self.root)["chains"][0]
+        found = dispatch.read_findings(self.live.read_text(encoding="utf-8"))
+        self.assertEqual(row["pass_kinds"], ["plan", "round", "completion", "reconciliation", "reconciliation"])
+        self.assertEqual(row["passes"], len(found["plans"]) + len(found["rounds"]) + len(found["completions"])
+                         + len(found["reconciliations"]))
+        self.assertEqual((row["ref"], row["chain"]), ("D00 T05 §1", "live"))
+
+    def test_reconciliations_are_counted_exactly(self):
+        write_chain(self.live, reconciliations=3)
+        self.assertEqual(census.census(self.root)["chains"][0]["reconciliations"], 3)
+
+    def test_blocking_findings_follow_the_pins_levels(self):
+        write_chain(self.live)
+        row = census.census(self.root)["chains"][0]
+        self.assertEqual(row["blocking_per_pass"], [0, 0, 2, 1, 0])
+        (self.root / ".conclave" / "reviewers.toml").unlink()  # no pin: every level holds the stamp
+        self.assertEqual(census.census(self.root)["chains"][0]["blocking_per_pass"][2], 3)
+
+    def test_finding_shapes_reviewers_write(self):
+        cases = {"1. **P2 · plan · Fix.**": "P2", "**P1 | Adversarial. Loss.**": "P1", "- P3: tidy": "P3",
+                 "3. **Gap 3, open, P1.** **Path:** x": "P1", "4. **open, P2, repeated gap 4.**": "P2",
+                 "7. **missing-in-scope, P2**. Detail": "P2", "| P2 | Integration | detail |": "P2",
+                 "1. **closed, P2:** done": None, "1. **Gap 1, closed.** P2 fixed": None,
+                 "2. **closed (original P2):** done": None, "1. **Live input: closed in code. P2 regression gap.**": "P2",
+                 "HIGHEST: P2": None, "LENS adversarial: findings": None, "The P2 from before is gone.": None,
+                 "**Path:** P1 user": None, "| Severity | Lens |": None}
+        for line, want in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(census.finding_severity(line), want)
+
+    def test_kept_chains_fold_into_a_section_total(self):
+        write_chain(self.live, reconciliations=1)
+        write_chain(self.live.with_name("D00-T05-s1-chain1.md"), reconciliations=2)
+        result = census.census(self.root)
+        self.assertEqual(sorted(r["chain"] for r in result["chains"]), ["chain1", "live"])
+        total = result["sections"][0]
+        self.assertEqual((total["ref"], total["reconciliations"], total["passes"]), ("D00 T05 §1", 3, 9))
+        self.assertEqual(result["summary"]["reconciliations"], 3)
+
+    def test_revoked_and_superseded_files_are_kept_chains(self):
+        write_chain(self.live.with_name("D00-T05-s1.revoked-2026-11-14.md"), reconciliations=1)
+        write_chain(self.live.with_name("D00-T05-s1.superseded-2026-11-12.md"), reconciliations=1)
+        self.assertEqual(sorted(r["chain"] for r in census.census(self.root)["chains"]),
+                         ["revoked-2026-11-14", "superseded-2026-11-12"])
+
+    def test_custom_layout_is_read(self):
+        (self.root / "todo").mkdir()
+        (self.root / "todo" / "plan.json").write_text(json.dumps({"layout": {"receipts": "records/reviews"}}),
+                                                     encoding="utf-8")
+        write_chain(self.root / "records" / "reviews" / "01-forge" / "D01-T02-s3.md")
+        write_chain(self.live)  # outside the layout's folder: not read
+        result = census.census(self.root)
+        self.assertEqual(result["receipts"], "records/reviews")
+        self.assertEqual([r["ref"] for r in result["chains"]], ["D01 T02 §3"])
+
+    def test_unreadable_file_is_a_row_not_a_crash(self):
+        self.live.parent.mkdir(parents=True)
+        self.live.write_text("## Round 1: astra\n\nnot a record\n", encoding="utf-8")
+        row = census.census(self.root)["chains"][0]
+        self.assertIn("unreadable", row)
+        self.assertEqual(census.census(self.root)["summary"]["unreadable"], 1)
+
+    def test_two_repositories_json_and_nothing_written(self):
+        other = Path(self.tmp.name) / "other"
+        write_chain(self.live)
+        write_chain(other / "docs" / "reviews" / "02-unattended" / "D02-T01-s1.md", reconciliations=1)
+        before = (tree_digest(self.root), tree_digest(other))
+        run = subprocess.run([sys.executable, str(SCRIPTS / "review-census.py"), "--repo", str(self.root), "--repo",
+                              str(other), "--json"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        data = json.loads(run.stdout)
+        self.assertEqual([r["summary"]["reconciliations"] for r in data["repos"]], [2, 1])
+        self.assertEqual(data["repos"][1]["blocking"], ["P1", "P2", "P3"])
+        self.assertEqual((tree_digest(self.root), tree_digest(other)), before)
+
+    def test_unreadable_pin_refuses_that_repository_only(self):
+        write_chain(self.live)
+        bad = Path(self.tmp.name) / "bad"
+        (bad / ".conclave").mkdir(parents=True)
+        (bad / ".conclave" / "reviewers.toml").write_text("[schedule\n", encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = census.main(["--repo", str(self.root), "--repo", str(bad)])
+        self.assertEqual(code, 2)
+        self.assertIn("D00 T05 §1", out.getvalue())
+        self.assertIn("unreadable .conclave/reviewers.toml", err.getvalue())
+
+    def test_outage_attempt_is_an_attempt_not_a_pass(self):
+        write_chain(self.live, reconciliations=1)
+        dispatch.record_completion(self.live, outage("reconciliation"), "2026-11-30T01:00:00Z", SHA[4],
+                                   kind="reconciliation")
+        dispatch.record_completion(self.live, reply("reconciliation", "1. **Gap 1, closed.**", "none", "complete"),
+                                   "2026-11-30T01:01:00Z", SHA[4], kind="reconciliation")
+        row = census.census(self.root)["chains"][0]
+        self.assertEqual((row["reconciliations"], row["attempts"] - row["passes"]), (2, 1))
+
+    def test_exact_counts_in_mixed_shapes_and_negative_controls(self):
+        body = "\n\n".join(["1. **P1 · adversarial · Loss.**", "**Gap 2, open, P1.** Still lost.",
+                            "3. **closed, P1:** fixed", "| P3 | Quality | tidy |"])
+        write_chain(self.live, reconciliations=1, blocking=(body,))
+        with self.live.open("a", encoding="utf-8") as f:  # a writer note under the completion is not a finding
+            f.write("\n- Implemented: P1 gap 1, fixed in abc1234\n- Filed: D00 T05 §2 (P2 thing)\n")
+        row = census.census(self.root)["chains"][0]
+        self.assertEqual(row["blocking_per_pass"], [0, 0, 2, 0])
+
+    def test_blocking_levels_come_from_the_pin_at_the_plan_candidate(self):
+        git(self.root, "init", "-q")
+        strict = commit_pin(self.root, '[schedule]\nblocking = ["P1"]\n', "p1")
+        wide = commit_pin(self.root, PIN, "p1 and p2")
+        one = ("1. **P2 · adversarial · A.**",)
+        write_chain(self.live.with_name("D00-T05-s1.md"), reconciliations=1, plan_sha=strict, blocking=one)
+        write_chain(self.live.with_name("D00-T05-s2.md"), reconciliations=1, plan_sha=wide, blocking=one)
+        rows = {r["ref"]: r for r in census.census(self.root)["chains"]}
+        self.assertEqual(rows["D00 T05 §1"]["blocking_per_pass"][2], 0)
+        self.assertEqual(rows["D00 T05 §2"]["blocking_per_pass"][2], 1)
+        self.assertEqual({r["blocking_source"] for r in rows.values()}, {"plan-candidate"})
+
+    def test_unknown_plan_candidate_falls_back_to_the_working_pin(self):
+        write_chain(self.live)
+        row = census.census(self.root)["chains"][0]
+        self.assertEqual((row["blocking"], row["blocking_source"]), (["P1", "P2"], "current"))
+
+    def test_incomplete_scan_is_reported_and_readable_rows_kept(self):
+        empty, missing, malformed = (Path(self.tmp.name) / n for n in ("empty", "missing", "malformed"))
+        empty.mkdir()
+        (malformed / "todo").mkdir(parents=True)
+        (malformed / "todo" / "plan.json").write_text('{"layout": {"receipts": "../out"}}', encoding="utf-8")
+        write_chain(self.live)
+        broken = self.live.with_name("D00-T05-s2.md")
+        broken.write_text("## Round 1: astra\n\nnot a record\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = census.main(["--json", "--repo", str(empty), "--repo", str(missing), "--repo", str(malformed),
+                                "--repo", str(self.root)])
+        data = json.loads(out.getvalue())
+        self.assertEqual(code, 2)
+        self.assertEqual([r["summary"]["chains"] for r in data["repos"]], [0, 2])
+        reasons = {r["repo"]: r["refused"] for r in data["refused"]}
+        self.assertEqual(reasons[str(missing)], "not a folder")
+        self.assertIn("layout receipts", reasons[str(malformed)])
+        self.assertIn("unreadable findings file 00-reviewer/D00-T05-s2.md", reasons[str(self.root)])
+        self.assertEqual(data["repos"][1]["chains"][0]["reconciliations"], 2)
+
+    def test_empty_repository_is_zero_chains_and_exit_0(self):
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(census.main(["--json", "--repo", str(empty)]), 0)
+
+    def test_rows_are_kept_per_repository(self):
+        other = Path(self.tmp.name) / "other"
+        write_chain(self.live, reconciliations=1)
+        write_chain(self.live.with_name("D00-T05-s1-chain1.md"), reconciliations=1)
+        same = other / "docs" / "reviews" / "00-reviewer"
+        write_chain(same / "D00-T05-s1.md", reconciliations=3)
+        write_chain(same / "D00-T05-s1-chain1.md", reconciliations=4)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            census.main(["--json", "--repo", str(self.root), "--repo", str(other)])
+        data = json.loads(out.getvalue())
+        self.assertEqual([[r["reconciliations"] for r in repo["chains"]] for repo in data["repos"]], [[1, 1], [4, 3]])
+        self.assertEqual([repo["sections"][0]["reconciliations"] for repo in data["repos"]], [2, 7])
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            census.main(["--repo", str(self.root), "--repo", str(other)])
+        self.assertIn("D00 T05 §1    section total (chain1, live): passes 8, reconciliations 2", text.getvalue())
+        self.assertIn("D00 T05 §1    section total (chain1, live): passes 13, reconciliations 7", text.getvalue())
+
+    def test_summary_threshold_and_a_stable_cut_at_the_tenth_place(self):
+        folder = self.live.parent
+        write_chain(folder / "D01-T01-s1.md", reconciliations=4)
+        for n in range(1, 12):
+            write_chain(folder / f"D02-T01-s{n}.md", reconciliations=5)
+        result = census.census(self.root)
+        self.assertEqual(result["summary"]["chains_with_5_or_more_reconciliations"], 11)
+        top = census.longest(result, 10)
+        self.assertEqual([r["ref"] for r in top][-2:], ["D02 T01 §9", "D02 T01 §10"])
+        self.assertNotIn("D01 T01 §1", [r["ref"] for r in top])
+
+    def test_installed_command_writes_nothing_in_its_own_repository(self):
+        installed = Path(self.tmp.name) / "installed"
+        (installed / "scripts").mkdir(parents=True)
+        for name in ("review-census.py", "review-dispatch.py", "review_pin.py", "review_layout.py"):
+            shutil.copy2(SCRIPTS / name, installed / "scripts" / name)
+        write_chain(installed / "docs" / "reviews" / "00-reviewer" / "D00-T05-s1.md", reconciliations=1)
+        write_chain(self.live)
+        before = (tree_digest(installed), tree_digest(self.root))
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+        run = subprocess.run([sys.executable, "scripts/review-census.py", "--json", "--repo", str(self.root)],
+                             cwd=installed, env=env, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        run = subprocess.run([sys.executable, "scripts/review-census.py"], cwd=installed, env=env,
+                             capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("reconciliations 1", run.stdout)
+        self.assertEqual((tree_digest(installed), tree_digest(self.root)), before)
+
+if __name__ == "__main__":
+    unittest.main()
