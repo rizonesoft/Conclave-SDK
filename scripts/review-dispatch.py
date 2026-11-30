@@ -941,11 +941,8 @@ LABEL_SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
 LABEL_CLOSED = re.compile(r"\bclosed\b", re.IGNORECASE)
 
 
-def finding_items(review, kind):
-    """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
-    `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
-    `Class:` value in the item. An item runs from a numbered line at the margin to the next one or a heading; a fenced
-    block is skipped. In a completion review only the items under its last `## Gap list` heading count."""
+def unfenced(review):
+    """A reply's lines outside fenced blocks: a fenced block quotes an example, never a finding or a heading."""
     lines, fence = [], None
     for line in (review or "").splitlines():
         opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
@@ -955,6 +952,15 @@ def finding_items(review, kind):
             fence = None
         elif fence is None:
             lines.append(line)
+    return lines
+
+
+def finding_items(review, kind):
+    """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
+    `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
+    `Class:` value in the item. An item runs from a numbered line at the margin to the next one or a heading; a fenced
+    block is skipped. In a completion review only the items under its last `## Gap list` heading count."""
+    lines = unfenced(review)
     if kind == "completion":
         # Only the gap list counts: from its heading to the next heading of its level or above, and nothing when
         # the reply has none (class_problems refuses that under finding classes).
@@ -1046,12 +1052,12 @@ def ledger_from_findings(found, levels):
 
 def class_problems(review, kind, levels, ledger):
     """Why a completion or reconciliation reply cannot be followed by the ledger, as reasons (empty when it can): a
-    completion with blocking findings and no `## Gap list`, an
-    open item at a blocking level with no single valid class, a reconciliation that leaves a class the ledger holds
-    open unaccounted for, or a closed item naming a class the ledger does not hold. A classless closed item is a gap
-    from before classes and is accepted."""
+    completion with blocking findings and no `## Gap list` (a fenced one is an example), a blocking HIGHEST with no
+    tracked open item at a blocking level, an open item at a blocking level with no single valid class, a
+    reconciliation that leaves a class the ledger holds open unaccounted for, or a closed item naming a class the
+    ledger does not hold. A classless closed item is a gap from before classes and is accepted."""
     problems, named = [], set()
-    if kind == "completion" and not any(GAP_LIST_HEADING.match(line.strip()) for line in (review or "").splitlines()) \
+    if kind == "completion" and not any(GAP_LIST_HEADING.match(line.strip()) for line in unfenced(review)) \
             and declared_highest(review) in levels:
         problems.append("no ## Gap list heading for its blocking findings")
     for item in finding_items(review, kind):
@@ -1065,6 +1071,13 @@ def class_problems(review, kind, levels, ledger):
             problems.append(f"item {item['number']} ({item['severity']}) has no Class line")
         if kind == "reconciliation" and item["state"] == "closed" and slug and slug not in ledger["classes"]:
             problems.append(f"item {item['number']} closes class {slug}, which the ledger does not hold")
+    # A blocking HIGHEST needs a tracked item at a blocking level, or the ledger would follow none (a finding left in
+    # part 1 of a completion, or under no label).
+    items = finding_items(review, kind)
+    if declared_highest(review) in levels and not problems \
+            and not any(i["state"] == "open" and i["severity"] in levels for i in items):
+        problems.append(f"no tracked {'gap list' if kind == 'completion' else ''} item at its HIGHEST "
+                        f"{declared_highest(review)}".replace("  ", " "))
     if kind == "reconciliation":
         unaccounted = sorted(s for s, r in ledger["classes"].items() if r["state"] == "open" and s not in named)
         if unaccounted:
@@ -3330,14 +3343,19 @@ def print_ledger(record, pin_path, as_json):
         plan = next((e for e in (found or {}).get("plans", []) if returned_one_pass(e, "plan")), None)
         schedule = (committed_pin(plan["candidate"]) if plan else None) or load_pin(pin_path)
         schedule = schedule.get("schedule", {})
+        classified = review_pin.finding_classes(schedule)
     except (OSError, UnicodeDecodeError, Refused) as exc:
         print(f"review-dispatch refused: {record}: {exc}", file=sys.stderr)
         return 2
     if found is None:
         print(f"review-dispatch refused: {record} cannot be read back{unreadable_heading(text)}", file=sys.stderr)
         return 2
+    if not classified:  # the chain runs under a pin without finding classes: it has no ledger to show
+        print(json.dumps({"classified": False}, indent=2) if as_json
+              else "unclassified: this chain's pin does not set finding_classes")
+        return 0
     ledger = ledger_from_findings(found, schedule.get("blocking", list(review_pin.SEVERITIES)))
-    print(json.dumps(ledger, indent=2) if as_json else "\n".join(ledger_lines(ledger)))
+    print(json.dumps({"classified": True, **ledger}, indent=2) if as_json else "\n".join(ledger_lines(ledger)))
     return 0
 
 

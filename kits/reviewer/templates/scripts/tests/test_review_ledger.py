@@ -83,6 +83,18 @@ class Pure(unittest.TestCase):
                                                       self.dispatch.empty_ledger()),
                          ["no ## Gap list heading for its blocking findings"])
 
+    def test_a_blocking_highest_needs_a_tracked_item(self):
+        levels, empty = ["P1", "P2"], self.dispatch.empty_ledger()
+        fenced = "1. **P2.** a.\n```\n## Gap list\n```\nHIGHEST: P2"
+        self.assertEqual(self.dispatch.class_problems(fenced, "completion", levels, empty),
+                         ["no ## Gap list heading for its blocking findings"])  # the fenced heading is an example
+        self.assertEqual(self.dispatch.class_problems("## Gap list\nHIGHEST: P2", "completion", levels, empty),
+                         ["no tracked gap list item at its HIGHEST P2"])
+        self.assertEqual(self.dispatch.class_problems("No label here.\nHIGHEST: P1", "reconciliation", levels, empty),
+                         ["no tracked item at its HIGHEST P1"])
+        self.assertEqual(self.dispatch.class_problems("## Gap list\n1. **P2.** a.\n   Class: a\nHIGHEST: P2",
+                                                      "completion", levels, empty), [])
+
     def test_one_open_item_keeps_its_class_open_in_either_order(self):
         for body in ("1. **closed.** a.\n   Class: x\n2. **open, P2.** b.\n   Class: x",
                      "1. **open, P2.** b.\n   Class: x\n2. **closed.** a.\n   Class: x"):
@@ -185,6 +197,31 @@ class Dispatched(ThreePass):
                                             cwd=str(self.repo), timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(tree(self.repo), before)
+
+    def test_a_closure_of_an_unknown_class_is_incomplete_and_a_legacy_one_is_accepted(self):
+        built = self.chain_to_completion()
+        repaired = self.commit("repair", {"src/app/a.py": "x = 2\n"})
+        self.resolve(repaired)
+        unknown = ("1. **closed.** a.\n   Class: ghost\n2. **open, P2.** b.\n   Class: report-refusal\n"
+                   "3. **closed.** c.\n   Class: ignore-matcher")
+        result, summary = self.run_pass("reconciliation", repaired, say=say("reconciliation", unknown, "P2"))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("item 1 closes class ghost, which the ledger does not hold", summary["failover"][0]["reason"])
+        self.assertIn("Class: ghost", self.record.read_text(encoding="utf-8"))  # the reply is kept as an attempt
+        legacy = ("1. **closed.** an old gap from before classes.\n2. **open, P2.** b.\n   Class: report-refusal\n"
+                  "3. **closed.** c.\n   Class: ignore-matcher")
+        result, summary = self.run_pass("reconciliation", repaired, say=say("reconciliation", legacy, "P2"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ledger = self.module().build_ledger(self.record.read_text(encoding="utf-8"), ["P1", "P2"])
+        self.assertEqual([p["pass"] for p in ledger["passes"]], ["completion", "reconciliation 1"])
+        self.assertEqual(sorted(ledger["classes"]), ["ignore-matcher", "report-refusal"])
+
+    def test_ledger_of_a_chain_without_classes_is_unclassified(self):
+        self.base = self.commit("plain pin", {".conclave/reviewers.toml": PIN.replace("pass_cap = 5", "pass_cap = 9")})
+        self.chain_to_completion(body="## Gap list\n1. **P2.** a.\n   Class: x")
+        self.commit("classes on later", {".conclave/reviewers.toml": CLASSES_PIN})
+        result, _ = self.dispatch("--ledger", str(self.record))
+        self.assertEqual(result.stdout.strip(), "unclassified: this chain's pin does not set finding_classes")
 
     def test_ledger_command_prints_and_writes_nothing(self):
         self.chain_to_completion()
