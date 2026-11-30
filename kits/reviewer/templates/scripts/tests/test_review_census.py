@@ -327,7 +327,57 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(rows["D00 T05 §2"]["gap_list_unknown_passes"], [3])
         self.assertEqual(result["summary"]["completions_without_a_gap_list"], 1)
 
+    def test_git_never_fetches_into_a_partial_clone(self):
+        calls = []
+
+        def run(*args, **kwargs):
+            calls.append(kwargs.get("env", {}))
+            raise OSError("no git here")
+
+        with unittest.mock.patch.object(census.subprocess, "run", run):
+            self.assertEqual(census.committed_levels(self.root, ["1" * 40]), {"1" * 40: None})
+        self.assertEqual((calls[0]["GIT_NO_LAZY_FETCH"], calls[0]["GIT_OPTIONAL_LOCKS"]), ("1", "0"))
+
+    def test_standalone_review_records_are_chains_and_documents_are_not(self):
+        folder = self.live.parent
+        write_chain(folder / "2026-11-12-dispatch-dead-lock.md", reconciliations=1)
+        (folder / "notes.md").write_text("# Notes\n\nNo review here.\n", encoding="utf-8")
+        (folder / "audit-d00-t05-s1.md").write_text("## Round 1: astra\n\nbroken\n", encoding="utf-8")
+        result = census.census(self.root)
+        rows = {r["ref"]: r for r in result["chains"]}
+        self.assertEqual((rows["2026-11-12-dispatch-dead-lock"]["chain"], rows["2026-11-12-dispatch-dead-lock"]["passes"]),
+                         ("standalone", 4))
+        self.assertNotIn("notes", rows)
+        self.assertIn("unreadable", rows["audit-d00-t05-s1"])
+
+    def test_fenced_examples_and_evidence_prose_are_not_findings(self):
+        body = "\n".join(["1. **P2.** Duplicated reply.", "", "```", "1. **P2.** Example.", "```", "",
+                          "- Evidence: the P2 label is duplicated."])
+        self.assertEqual(census.finding_severities(body + "\nHIGHEST: P2"), ["P2"])
+        self.assertEqual(census.read_finding("- Evidence: the P2 label is duplicated."), (None, False))
+        self.assertEqual(census.read_finding("P2: The fix is incomplete."), ("P2", False))
+
+    def test_every_completion_without_a_gap_list_is_flagged_and_prose_is_no_boundary(self):
+        self.assertTrue(census.gap_list_unknown("HIGHEST: none\nCOMPLETION: complete", "completion"))
+        self.assertFalse(census.gap_list_unknown("## Gap list\n\nGap list: empty.\nHIGHEST: none", "completion"))
+        body = "\n".join(["## Gap list", "1. **P2.** A.", "Gaps remain in the next two cases.", "2. **P2.** B.",
+                          "HIGHEST: P2"])
+        self.assertEqual(census.finding_severities(body, "completion"), ["P2", "P2"])
+
+    def test_a_linked_receipts_folder_is_refused_not_empty(self):
+        real = Path(self.tmp.name) / "real-reviews"
+        write_chain(real / "00-reviewer" / "D00-T05-s1.md")
+        (self.root / "docs").mkdir()
+        try:
+            os.symlink(real, self.root / "docs" / "reviews", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"no symlink here: {exc}")
+        result = census.census(self.root)
+        self.assertEqual(result["chains"], [])
+        self.assertEqual(result["problems"], ["the receipts folder docs/reviews is reached through a link and was not read"])
+
     def test_completion_gap_list_is_counted_once(self):
+
         for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):
             with self.subTest(heading=heading):
                 body = "\n\n".join(["## Part 1", "1. **missing-in-scope, P2**. A.", "2. **missing-in-scope, P1**. B.",

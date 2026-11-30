@@ -59,10 +59,15 @@ NOT_FINDING = re.compile(r"^(?:HIGHEST|RECURRING|LENS|OVERALL|COMPLETION|RECONCI
 LEAD_CHARS = 48
 # A completion review lists every item in parts 1 and 2, then repeats each gap in one closing list
 # (`docs/completion-review-prompt.md`, Reply format): `## Gap list`, `Gap list:`, `**Gap list**`,
-# `## Consolidated gaps`, `## Gaps`. Only that list is counted, so a gap is not counted twice.
-GAP_LIST = re.compile(r"^[ ]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*|__)?[ \t]*(?:consolidated[ \t]+)?gap(?:s|[ \t]+list)\b",
-                      re.IGNORECASE)
+# `## Consolidated gaps`, `## Gaps`, `Gap list: empty.`; a sentence that starts with the word (`Gaps remain ...`)
+# is not one.
+# Only that list is counted, so a gap is not counted twice.
+# A heading or label, never a sentence.
+GAP_LIST = re.compile(r"^[ ]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*|__)?[ \t]*(?:consolidated[ \t]+)?gap(?:s|[ \t]+list)"
+                      r"[ \t]*(?:\*\*|__)?[ \t]*(?::.*)?$", re.IGNORECASE)
 KINDS = ("plan", "round", "completion", "reconciliation")
+FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+BARE_LABEL = re.compile(r"\[?P[123]\]?[ \t]*[:.|]")
 
 
 def _load_beside(name):
@@ -78,6 +83,14 @@ def _load_beside(name):
 sys.dont_write_bytecode = True
 dispatch = _load_beside("review-dispatch")
 review_layout = dispatch.review_layout
+# What may stand before a severity inside its own segment: label words only, a state (`new P2`), `original`, a lens
+# (`record P3`), a scope tag (`missing-in-scope P1`, `[missing-in-scope] [P2]`) or a reference (`Reconciliation 21
+# P2`). A severity inside a sentence (`Evidence: the P2 label is duplicated`) labels nothing.
+LABEL_WORDS = "|".join(sorted({"closed", "open", "reopened", "new", "regression", "original",
+                                *dispatch.review_pin.LENSES}, key=len, reverse=True))
+SEVERITY_LEAD = re.compile(rf"[ \t]*(?:\[?(?:{LABEL_WORDS}|[\w-]*scope)\]?[ \t]+|"
+                           r"(?:original[ \t]+)?(?:gap|round|reconciliation|finding)[ \t]*\d{1,3}[ \t]+)*\[?",
+                           re.IGNORECASE)
 
 
 def pin_levels(text):
@@ -109,11 +122,15 @@ def blocking_levels(repo):
         raise ValueError(f"unreadable {PIN.as_posix()}: {exc}") from None
 
 
+# git that only reads: no optional index locks, and no fetch into a partial clone for an object it lacks.
+READ_ONLY_GIT = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+
+
 def committed_levels(repo, shas):
     """{sha: blocking levels of the pin committed at sha in repo, or None when git cannot show a readable one}. A
     three-pass chain runs under the pin committed at its plan review's candidate, so that pin, not today's, says which
-    of its findings held the stamp. One `git cat-file --batch` reads every candidate's pin; it only reads, with
-    optional locks off."""
+    of its findings held the stamp. One `git cat-file --batch` reads every candidate's pin; it only reads
+    (`READ_ONLY_GIT`), and a pin a partial clone lacks reads as unavailable."""
     shas = sorted(set(shas))
     found = dict.fromkeys(shas)
     if not shas:
@@ -121,7 +138,7 @@ def committed_levels(repo, shas):
     try:
         run = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], capture_output=True, timeout=60,
                              input="".join(f"{sha}:{PIN.as_posix()}\n" for sha in shas).encode("ascii"),
-                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+                             env={**os.environ, **READ_ONLY_GIT})
     except (OSError, subprocess.SubprocessError):
         return found
     if run.returncode != 0:
@@ -157,7 +174,10 @@ def read_finding(line):
     word that would flip it (`P2: Closed, revoked and superseded chains disappear`): the census counts it as its label
     says and reports it, so a count that rests on a reviewer's free wording is never silent."""
     item = ITEM.match(line)
-    if not item or not (item.group("heading") or item.group("marker") or item.group("bold")):
+    # A finding opens a list item, heading, table row or bold run, or is a paragraph that opens with a bare severity
+    # label (`P2: The fix is incomplete.`).
+    if not item or not (item.group("heading") or item.group("marker") or item.group("bold")
+                        or BARE_LABEL.match(item.group("rest"))):
         return None, False
     rest = item.group("rest")
     if NOT_FINDING.match(rest.strip()):
@@ -194,6 +214,9 @@ def read_finding(line):
     seps = [s for s in seps[:-1]] if seps and seps[-1] is None else seps
     at = next(i for i, s in enumerate(segments) if SEVERITY.search(s))  # the first severity's segment
     own = SEVERITY.search(segments[at])
+    # The severity opens its own segment or follows only label words (`SEVERITY_LEAD`).
+    if not SEVERITY_LEAD.fullmatch(segments[at][:own.start()]):
+        return None, False
     word_before = re.findall(r"[\w-]+", segments[at][:own.start()])[-1:]
     word_after = re.findall(r"[\w-]+", segments[at][own.end():])[:1]
     before = segments[at - 1].strip().lower() if at > 0 else ""
@@ -242,14 +265,22 @@ def finding_severity(line):
     return read_finding(line)[0]
 
 
-def ambiguous_findings(review, kind=None):
+def ambiguous_findings(review, kind=None, read=None):
     """How many finding lines of one review were read with a state word outside their label."""
-    return sum(1 for line in counted_lines(review, kind) if read_finding(line)[1])
+    return sum(1 for _, ambiguous in (readings(review, kind) if read is None else read) if ambiguous)
 
 def counted_lines(review, kind=None):
     """The lines of one review its findings are counted from: in a completion review with a closing gap list, only
     that list."""
-    lines = (review or "").splitlines()
+    lines, fence = [], None
+    for line in (review or "").splitlines():  # a fenced block quotes an example, never reports a finding
+        opened = FENCE.match(line)
+        if fence is None and opened:
+            fence = opened.group(1)
+        elif fence is not None and line.strip().startswith(fence[0] * len(fence)) and not line.strip().strip(fence[0]):
+            fence = None
+        elif fence is None:
+            lines.append(line)
     if kind == "completion":
         start = max((i for i, line in enumerate(lines) if GAP_LIST.match(line)), default=None)
         if start is not None:
@@ -258,33 +289,38 @@ def counted_lines(review, kind=None):
 
 
 def gap_list_unknown(review, kind):
-    """Whether a completion review reports findings but no closing gap list the census can find (`## Gap list`, which
-    the prompt asks for, or a heading `GAP_LIST` recognises): its parts 1 and 2 are then counted, and a gap listed in
-    both is counted twice, so the pass is reported rather than trusted."""
+    """Whether a completion review has no closing gap list the census can find (`## Gap list`, which the prompt asks
+    for, or a heading `GAP_LIST` recognises): its parts 1 and 2 are then counted, and a gap listed in both is counted
+    twice, so the pass is reported rather than trusted, whatever it holds."""
     if kind != "completion":
         return False
-    lines = (review or "").splitlines()
-    return not any(GAP_LIST.match(line) for line in lines) and any(finding_severity(line) for line in lines)
+    return not any(GAP_LIST.match(line) for line in (review or "").splitlines())
 
 
-def finding_severities(review, kind=None):
+def readings(review, kind=None):
+    """(severity, ambiguous) of every finding line of one review, read once, in order (severity None for a closed
+    gap)."""
+    return [r for r in map(read_finding, counted_lines(review, kind)) if r[0] or r[1]]
+
+
+def finding_severities(review, kind=None, read=None):
     """The severity of every finding one review reports open, in order."""
-    return [s for s in map(finding_severity, counted_lines(review, kind)) if s]
+    return [s for s, _ in (readings(review, kind) if read is None else read) if s]
 
 
-def findings_count(review, levels, kind=None):
+def findings_count(review, levels, kind=None, read=None):
     """How many findings in one review carry a severity in `levels`."""
-    return sum(1 for s in finding_severities(review, kind) if s in levels)
+    return sum(1 for s in finding_severities(review, kind, read) if s in levels)
 
 
-def agrees(review, kind):
+def agrees(review, kind, read=None):
     """Whether the worst finding counted in a review is the one its own `HIGHEST:` line declares (`none` when it
     counts none). A pass where they differ is one the census misread or the reviewer misgraded, so the census reports
     it rather than trusting either."""
     declared = dispatch.declared_highest(review)
     if declared is None:  # a reply from before HIGHEST lines were asked for declares nothing to agree with
         return True
-    found = finding_severities(review, kind)
+    found = finding_severities(review, kind, read)
     return (min(found) if found else "none") == declared
 
 
@@ -303,11 +339,13 @@ def passes(found, levels):
     for kind in KINDS:
         for entry in found[keyed[kind]]:
             back = returned(kind, entry)
+            review = entry.get("review")
+            read = readings(review, kind) if back else []  # each line read once for every measure below
             rows.append({"kind": kind, "line": entry["line"], "returned": back, "candidate": entry.get("candidate"),
-                         "highest": dispatch.declared_highest(entry.get("review")) if back else None,
-                         "blocking": findings_count(entry.get("review"), levels, kind) if back else 0,
-                         "agrees": agrees(entry.get("review"), kind) if back else True,
-                         "ambiguous": ambiguous_findings(entry.get("review"), kind) if back else 0,
+                         "highest": dispatch.declared_highest(review) if back else None,
+                         "blocking": findings_count(review, levels, kind, read),
+                         "agrees": agrees(review, kind, read) if back else True,
+                         "ambiguous": ambiguous_findings(review, kind, read),
                          "gap_list_unknown": back and gap_list_unknown(entry.get("review"), kind),
                          "run": entry.get("run")})
     rows.sort(key=lambda row: row["line"])
@@ -315,18 +353,27 @@ def passes(found, levels):
 
 
 def read_chain(path, receipts_root):
-    """One findings file as a census row and its parsed passes (None when it cannot be read, named in the row)."""
+    """One findings file as a census row and its parsed passes (None when it cannot be read, named in the row), or
+    (None, None) for a Markdown file in the folder that is no review record. A section's file is always a record. Any
+    other file (`2026-11-12-dispatch-dead-lock.md`, `audit-d00-t02-s2.md`) is one when it holds a pass heading the
+    dispatcher records, and is a chain of its own named by its file (`standalone`)."""
     match = FINDINGS_NAME.match(path.name)
-    ref = f"D{match.group(1)} T{match.group(2)} §{int(match.group(3))}"
-    if match.group(4):
-        chain = f"chain{match.group(4)}"
+    if match:
+        ref = f"D{match.group(1)} T{match.group(2)} §{int(match.group(3))}"
+        if match.group(4):
+            chain = f"chain{match.group(4)}"
+        else:
+            chain = f"{match.group(5).lower()}-{match.group(6)}" if match.group(5) else "live"
     else:
-        chain = f"{match.group(5).lower()}-{match.group(6)}" if match.group(5) else "live"
+        ref, chain = path.stem, "standalone"
     row = {"ref": ref, "chain": chain, "file": path.relative_to(receipts_root).as_posix()}
     try:
-        found = dispatch.read_findings(path.read_bytes().decode("utf-8"))
+        text = path.read_bytes().decode("utf-8")
+        found = dispatch.read_findings(text)
     except (OSError, UnicodeDecodeError, ValueError, RuntimeError) as exc:
-        found, row["unreadable"] = None, str(exc)
+        text, found, row["unreadable"] = None, None, str(exc)
+    if not match and (text is None or not any(line.startswith(dispatch.RESERVED) for line in text.splitlines())):
+        return (row, None) if text is None else (None, None)  # a document beside the records, not a record
     if found is None:
         row.setdefault("unreadable", "not as review-dispatch.py records it")
     elif not any(found.values()):
@@ -380,7 +427,7 @@ def findings_files(folder):
                 dirs.remove(name)
                 problems.append(f"linked folder {(here / name).relative_to(folder).as_posix()} was not read")
         for name in names:
-            if not FINDINGS_NAME.match(name):
+            if not name.lower().endswith(".md"):
                 continue
             path = here / name
             if path.is_symlink():
@@ -403,11 +450,13 @@ def census(repo):
     except ValueError as exc:
         levels, pin_problem = None, str(exc)
     folder = repo / receipts
-    files, problems = findings_files(folder) if folder.is_dir() and not review_layout.linked(repo, receipts) \
-        else ([], [])
+    if folder.is_dir() and review_layout.linked(repo, receipts):  # never read through a link, never silently empty
+        files, problems = [], [f"the receipts folder {receipts} is reached through a link and was not read"]
+    else:
+        files, problems = findings_files(folder) if folder.is_dir() else ([], [])
     if pin_problem:
         problems.append(pin_problem)
-    read = [read_chain(p, folder) for p in files]
+    read = [pair for pair in (read_chain(p, folder) for p in files) if pair[0] is not None]
     held = committed_levels(repo, [plan_candidate(found) for _, found in read if found and plan_candidate(found)])
     chains = []
     for row, found in read:
