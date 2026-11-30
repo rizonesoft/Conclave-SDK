@@ -453,11 +453,12 @@ def read_chain(path, receipts_root):
     return row, found
 
 
-def count_chain(row, found, levels, held, working_classes=False):
+def count_chain(row, found, levels, held, working_classes=False, planned=False):
     """Fill a readable row: its findings counted under the pin committed at its plan review's candidate
     (`blocking_source: plan-candidate`), or under the working pin's `levels` when there is no such review or git
     cannot show that pin (`current`). With neither (the working pin cannot be read) the chain cannot be counted."""
-    held, classes_on = held if held else (None, working_classes)
+    # A chain planned under a pin git cannot show here (a shallow checkout) has unknown classes, never today's.
+    held, classes_on = held if held else (None, "unknown" if planned else working_classes)
     if not held and levels is None:
         raise WorkingPinUnreadable("it needs the working pin, which cannot be read")
     row["blocking"], row["blocking_source"] = (held, "plan-candidate") if held else (levels, "current")
@@ -470,7 +471,8 @@ def count_chain(row, found, levels, held, working_classes=False):
                 "pass_kinds": [r["kind"] for r in back],
                 "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]],
                 "ambiguous_per_pass": [r["ambiguous"] for r in back],
-                "classes": class_counts(found, row["blocking"]) if classes_on else "unclassified",
+                "classes": "unknown" if classes_on == "unknown" else
+                class_counts(found, row["blocking"]) if classes_on else "unclassified",
                 "gap_list_unknown_passes": [n for n, r in enumerate(back, 1) if r["gap_list_unknown"]],
                 "unlabelled_passes": [n for n, r in enumerate(back, 1) if r["unlabelled"]],
                 "runs_per_pass": [r["run"] for r in back]})
@@ -550,7 +552,8 @@ def census(repo):
     for row, found in read:
         if found is not None:
             try:
-                count_chain(row, found, levels, held.get(plan_candidate(found)), working_classes)
+                count_chain(row, found, levels, held.get(plan_candidate(found)), working_classes,
+                            planned=plan_candidate(found) is not None)
             except WorkingPinUnreadable as exc:
                 found, row["unreadable"] = None, str(exc)
             except Exception as exc:  # one file the census cannot count is that file's refusal, never the repository's
@@ -618,7 +621,7 @@ def table(result, top=None):
            f"{s['completions_without_a_gap_list']}, passes with no finding label {s['passes_with_no_finding_label']}"]
     for r in longest(result, top):
         per = " ".join(pass_mark(r, n) for n in range(1, r["passes"] + 1))
-        classes = r["classes"] if r["classes"] == "unclassified" else \
+        classes = f"classes {r['classes']}" if isinstance(r["classes"], str) else \
             "classes opened {opened} reopened {reopened} closed {closed}".format(**r["classes"])
         out.append(f"  {r['ref']:<13} {r['chain']:<20} passes {r['passes']:>3}  reconciliations "
                    f"{r['reconciliations']:>3}  pin {r['blocking_source']}  {classes}  blocking per pass: {per}")

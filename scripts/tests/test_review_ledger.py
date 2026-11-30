@@ -93,6 +93,10 @@ class Pure(unittest.TestCase):
         self.assertEqual(self.dispatch.class_problems("No label here.\nHIGHEST: P1", "reconciliation", levels, empty),
                          ["no tracked item at its HIGHEST P1"])
         # reconciliation 1: a lesser gap in the list does not stand for a worse finding left out of it
+        # reconciliation 2: a blocking item in the list under a lesser HIGHEST would close the section with it open
+        listed = "## Gap list\n1. **P1.** open.\n   Class: x\nHIGHEST: none"
+        self.assertEqual(self.dispatch.class_problems(listed, "completion", levels, empty),
+                         ["the gap list items' worst is P1, not its HIGHEST none"])
         hidden = "## Part 1\n1. **P1.** worse.\n## Gap list\n1. **P2.** lesser.\n   Class: stale-display\nHIGHEST: P1"
         self.assertEqual(self.dispatch.class_problems(hidden, "completion", levels, empty),
                          ["the gap list items' worst is P2, not its HIGHEST P1"])

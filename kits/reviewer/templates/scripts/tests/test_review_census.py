@@ -415,9 +415,9 @@ class CensusTests(unittest.TestCase):
                     blocking=("1. **P2: Closed, revoked and superseded chains disappear**",))
         write_chain(self.live.with_name("D00-T05-s2.md"), reconciliations=1, blocking=("1. **closed, P2:** done",))
         text = census.table(census.census(self.root))
-        self.assertIn("D00 T05 §1    live                 passes   4  reconciliations   1  pin current  unclassified  "
+        self.assertIn("D00 T05 §1    live                 passes   4  reconciliations   1  pin current  classes unknown  "
                       "blocking per pass: 0 0 1~g 0", text)
-        self.assertIn("D00 T05 §2    live                 passes   4  reconciliations   1  pin current  unclassified  "
+        self.assertIn("D00 T05 §2    live                 passes   4  reconciliations   1  pin current  classes unknown  "
                       "blocking per pass: 0 0 0!g 0", text)
 
     def test_a_linked_repository_and_a_receipts_file_are_refused(self):
@@ -635,6 +635,11 @@ class CensusTests(unittest.TestCase):
         rows = {r["ref"]: r for r in census.census(self.root)["chains"]}
         self.assertEqual(rows["D00 T05 §2"]["classes"], {"opened": 2, "reopened": 1, "closed": 1})
         self.assertEqual(rows["D00 T05 §3"]["classes"], "unclassified")
+        # reconciliation 2: a chain whose plan candidate git cannot show has unknown classes, never today's pin's
+        write_chain(self.live.with_name("D00-T05-s4.md"), reconciliations=1, plan_sha="f" * 40)
+        (self.root / ".conclave" / "reviewers.toml").write_text(PIN.replace("blocking", "finding_classes = true\nblocking"),
+                                                               encoding="utf-8")
+        self.assertEqual({r["ref"]: r for r in census.census(self.root)["chains"]}["D00 T05 §4"]["classes"], "unknown")
         self.assertEqual(rows["D00 T05 §1"]["classes"]["opened"], 2)
         self.assertIn("classes opened 2 reopened 1 closed 1", census.table(census.census(self.root)))
 

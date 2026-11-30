@@ -1072,11 +1072,12 @@ def class_problems(review, kind, levels, ledger):
             problems.append(f"item {item['number']} ({item['severity']}) has no Class line")
         if kind == "reconciliation" and item["state"] == "closed" and slug and slug not in ledger["classes"]:
             problems.append(f"item {item['number']} closes class {slug}, which the ledger does not hold")
-    # The tracked list must hold the reply's worst finding: its worst open item is the HIGHEST it declares, or the
-    # ledger would miss that finding (one left in part 1 of a completion, hidden behind a lesser gap, or unlabelled).
+    # The tracked list and the HIGHEST line must agree whenever either names a blocking level: a blocking finding left
+    # out of the list (in part 1, behind a lesser gap, unlabelled) escapes the ledger, and a blocking item under a
+    # lesser HIGHEST (`HIGHEST: none`, `COMPLETION: complete`) would close the section with it open.
     declared = declared_highest(review)
     worst = min((i["severity"] for i in items if i["state"] == "open" and i["severity"]), default="none")
-    if declared in levels and not problems and worst != declared:
+    if (declared in levels or worst in levels) and not problems and worst != declared:  # either way round
         where = "gap list" if kind == "completion" else "tracked"
         problems.append(f"no {where} item at its HIGHEST {declared}" if worst == "none"
                         else f"the {where} items' worst is {worst}, not its HIGHEST {declared}")
