@@ -250,7 +250,7 @@ class CensusTests(unittest.TestCase):
                  "1. `[P3]` The audit table drops a row.": ("P3", False), "1. **`[P2]` Retries lose receipts**": ("P2", False),
                  # reconciliation 8 gaps 5 and 11: a state after the severity with title text after it is ambiguous
                  "1. **P2 | Closed: false is treated as true**": (None, True), "1. **P2, `closed`: issue resolved**": (None, True),
-                 "1. **P2, closed.**": (None, False), "1. **P2 gap: closed.** `forge.py:3581` checks": (None, False)}
+                 "1. **P2, closed.**": (None, False), "1. P2 data (closed): save failure fixed.": (None, True), "1. **P2 gap: closed.** `forge.py:3581` checks": (None, False)}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.read_finding(line), want)

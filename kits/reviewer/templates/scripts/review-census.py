@@ -182,8 +182,16 @@ def read_finding(line):
     # the first of: the word just before the severity in its own segment (`Closed P2`, `new P2`), the segment
     # before it when that is a state word (`open, P2`, `closed (original P2)`, `Closed | Reconciliation 21 P2`), a
     # reopening word just after the severity in its own segment (`P2 regression gap`), a state word in the run after.
-    segments = SEGMENT_SPLIT.split(lead)
-    seps = [s.strip() for s in SEGMENT_SPLIT.findall(lead)]
+    # Two marks in a row (`P2 data (closed):`) leave an empty segment between them: the marks merge, the last one
+    # deciding, so `(closed):` closes on its colon.
+    segments, seps = [], []
+    for piece, mark in zip(SEGMENT_SPLIT.split(lead), SEGMENT_SPLIT.findall(lead) + [None]):
+        if segments and not piece.strip() and seps and seps[-1] is not None:
+            seps[-1] = mark.strip() if mark else None
+            continue
+        segments.append(piece)
+        seps.append(mark.strip() if mark else None)
+    seps = [s for s in seps[:-1]] if seps and seps[-1] is None else seps
     at = next(i for i, s in enumerate(segments) if SEVERITY.search(s))  # the first severity's segment
     own = SEVERITY.search(segments[at])
     word_before = re.findall(r"[\w-]+", segments[at][:own.start()])[-1:]
