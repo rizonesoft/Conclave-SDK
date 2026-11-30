@@ -124,7 +124,7 @@ Upgrading an existing pin when `design-plan` became a built-in lens: if a projec
 | `scripts/review_pin.py` | Loads and checks the pin; the one copy of its rules, copyable on its own |
 | `scripts/review_layout.py` | The findings folder, `layout.receipts` in `todo/plan.json` (`docs/reviews` by default) |
 | `scripts/review-prompt.py` | Fills a prompt template in `docs/` and writes the prompt to send |
-| `scripts/review-census.py` | Read-only census of every review chain: passes, blocking findings, kept chains |
+| `scripts/review-census.py` | Read-only census of review chains: passes, blocking findings, self-checks |
 | `scripts/tests/test_review_dispatch.py` | Routing, rotation schedule, failed-review and record tests |
 | `scripts/tests/test_three_pass.py` | Three-pass order, pin, caps, blocking, lens verdict and path tests |
 | `scripts/tests/test_review_pin.py` | Pin key, schedule, cap and lens verdict tests |

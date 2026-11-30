@@ -45,6 +45,7 @@ ITEM = re.compile(r"^[ ]{0,3}(?P<heading>#{1,6}[ \t]+)?(?P<marker>(?:\d{1,3}[.)]
 SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
 REOPENING = ("open", "reopened", "new", "regression")
 STATES = ("closed", *REOPENING)
+STATE_WORD = re.compile(r"\b(?:closed|open|reopened|new|regression)\b", re.IGNORECASE)
 # Label punctuation: a finding's label is written in segments these separate (`Gap 3, open, P1`, `closed (P2)`). A
 # slash between two words (`Closed/open`) is part of a title, not a separator.
 SEGMENT_SPLIT = re.compile(r"[,|·();:]|(?<!\w)/|/(?!\w)|\.(?=\s|$)")
@@ -136,14 +137,17 @@ def committed_levels(repo, shas):
     return found
 
 
-def finding_severity(line):
-    """The severity a line opens a finding with (`P1`, `P2`, `P3`), or None when it opens none."""
+def read_finding(line):
+    """(the severity a line opens a finding with, `P1`, `P2` or `P3`, or None when it opens none or reports a gap
+    closed; whether the reading is ambiguous). A reading is ambiguous when the lead holds, outside its label, a state
+    word that would flip it (`P2: Closed, revoked and superseded chains disappear`): the census counts it as its label says and
+    reports it, so a count that rests on a reviewer's free wording is never silent."""
     item = ITEM.match(line)
     if not item or not (item.group("heading") or item.group("marker") or item.group("bold")):
-        return None
+        return None, False
     rest = item.group("rest")
     if NOT_FINDING.match(rest.strip()):
-        return None
+        return None, False
     if item.group("bold"):
         end = rest.find(item.group("bold"))
         lead = rest[:end] if end >= 0 else rest[:LEAD_CHARS]
@@ -151,37 +155,61 @@ def finding_severity(line):
         lead = rest[:LEAD_CHARS]
     found = SEVERITY.search(lead)
     if not found:
-        return None
+        return None, False
     # A finding's state is part of its label. The lead splits into segments at label punctuation, and the state is
     # the first of, in order: the word just before the severity in its own segment (`Closed P2`, `new P2`); the
     # segment just before it when that segment is nothing but a state word (`open, P2`, `closed (original P2)`,
     # `Closed | Reconciliation 21 P2`); a reopening word just after the severity in its own segment (`P2 regression
-    # gap`); the segment just after it when that is nothing but a state word (`P2, closed:`, `P2 gap: closed.`). A
-    # segment with any other word in it is title text (`P2: Closed tickets lose receipts`, `P2: Closed/open filter`)
-    # and never decides the state.
+    # gap`); the segment just after it when that is nothing but a state word and ends the label (`P2, closed:`,
+    # `P2 gap: closed.`, never `P2: Closed, revoked ...`). Any other state word is title text: it never decides the
+    # state, and it makes the reading ambiguous.
     segments = SEGMENT_SPLIT.split(lead)
+    seps = SEGMENT_SPLIT.findall(lead)
     at = next(i for i, s in enumerate(segments) if SEVERITY.search(s))  # the first severity's segment
     own = SEVERITY.search(segments[at])
     word_before = re.findall(r"[\w-]+", segments[at][:own.start()])[-1:]
     word_after = re.findall(r"[\w-]+", segments[at][own.end():])[:1]
-    whole = [segments[i].strip(" \t*_`").lower() if 0 <= i < len(segments) else "" for i in (at - 1, at + 1)]
-    for found_state in (word_before[0].lower() if word_before else "", whole[0],
-                        word_after[0].lower() if word_after and word_after[0].lower() in REOPENING else "", whole[1]):
-        if found_state in STATES:
-            if found_state == "closed":
-                return None
-            break
-    return f"P{found.group(1)}"
+    before = segments[at - 1].strip(" \t*_`").lower() if at > 0 else ""
+    after = segments[at + 1].strip(" \t*_`").lower() if at + 1 < len(segments) else ""
+    ends_label = at + 1 < len(segments) and (at + 1 == len(seps) or seps[at + 1].strip() in (":", "."))
+    candidates = [word_before[0].lower() if word_before else "", before,
+                  word_after[0].lower() if word_after and word_after[0].lower() in REOPENING else "",
+                  after if ends_label else ""]
+    state = next((s for s in candidates if s in STATES), None)
+    words = [w.lower() for w in STATE_WORD.findall(lead)]
+    if state:
+        words.remove(state)
+    # Ambiguous only when a word outside the label would flip the count: `closed` beside an open reading, or a
+    # reopening word beside a closed one.
+    ambiguous = any(w in REOPENING for w in words) if state == "closed" else "closed" in words
+    if state == "closed":
+        return None, ambiguous
+    return f"P{found.group(1)}", ambiguous
 
-def finding_severities(review, kind=None):
-    """The severity of every finding one review reports open, in order. In a completion review with a closing gap
-    list, only that list counts."""
+
+def finding_severity(line):
+    """The severity a line opens a finding with (`P1`, `P2`, `P3`), or None when it opens none (see read_finding)."""
+    return read_finding(line)[0]
+
+
+def ambiguous_findings(review, kind=None):
+    """How many finding lines of one review were read with a state word outside their label."""
+    return sum(1 for line in counted_lines(review, kind) if read_finding(line)[1])
+
+def counted_lines(review, kind=None):
+    """The lines of one review its findings are counted from: in a completion review with a closing gap list, only
+    that list."""
     lines = (review or "").splitlines()
     if kind == "completion":
         start = max((i for i, line in enumerate(lines) if GAP_LIST.match(line)), default=None)
         if start is not None:
             lines = lines[start + 1:]
-    return [s for s in map(finding_severity, lines) if s]
+    return lines
+
+
+def finding_severities(review, kind=None):
+    """The severity of every finding one review reports open, in order."""
+    return [s for s in map(finding_severity, counted_lines(review, kind)) if s]
 
 
 def findings_count(review, levels, kind=None):
@@ -218,7 +246,8 @@ def passes(found, levels):
             rows.append({"kind": kind, "line": entry["line"], "returned": back, "candidate": entry.get("candidate"),
                          "highest": dispatch.declared_highest(entry.get("review")) if back else None,
                          "blocking": findings_count(entry.get("review"), levels, kind) if back else 0,
-                         "agrees": agrees(entry.get("review"), kind) if back else True})
+                         "agrees": agrees(entry.get("review"), kind) if back else True,
+                         "ambiguous": ambiguous_findings(entry.get("review"), kind) if back else 0})
     rows.sort(key=lambda row: row["line"])
     return rows
 
@@ -256,7 +285,8 @@ def count_chain(row, found, levels, held):
                 "blocking_per_pass": [r["blocking"] for r in back],
                 "highest_per_pass": [r["highest"] for r in back],
                 "pass_kinds": [r["kind"] for r in back],
-                "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]]})
+                "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]],
+                "ambiguous_per_pass": [r["ambiguous"] for r in back]})
 
 
 def plan_candidate(found):
@@ -324,7 +354,8 @@ def census(repo):
                "passes": sum(r["passes"] for r in readable),
                "reconciliations": sum(r["reconciliations"] for r in readable),
                "chains_with_5_or_more_reconciliations": sum(1 for r in readable if r["reconciliations"] >= 5),
-               "passes_disagreeing_with_highest": sum(len(r["disagreeing_passes"]) for r in readable)}
+               "passes_disagreeing_with_highest": sum(len(r["disagreeing_passes"]) for r in readable),
+               "findings_read_with_a_state_word_outside_the_label": sum(sum(r["ambiguous_per_pass"]) for r in readable)}
     return {"repo": str(repo), "receipts": receipts, "blocking": levels, "summary": summary, "chains": chains,
             "sections": totals, "problems": problems}
 
@@ -350,7 +381,8 @@ def table(result, top=None):
            f"  chains {s['chains']}, passes {s['passes']}, reconciliations {s['reconciliations']}, "
            f"chains with 5 or more reconciliations {s['chains_with_5_or_more_reconciliations']}, "
            f"unreadable {s['unreadable']}, passes whose count disagrees with their HIGHEST line "
-           f"{s['passes_disagreeing_with_highest']}"]
+           f"{s['passes_disagreeing_with_highest']}, findings read with a state word outside their label "
+           f"{s['findings_read_with_a_state_word_outside_the_label']}"]
     for r in longest(result, top):
         per = " ".join(str(n) for n in r["blocking_per_pass"])
         out.append(f"  {r['ref']:<13} {r['chain']:<20} passes {r['passes']:>3}  reconciliations "

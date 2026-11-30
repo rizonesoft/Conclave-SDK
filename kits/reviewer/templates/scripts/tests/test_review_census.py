@@ -233,6 +233,24 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(rows["D00 T05 §2"]["disagreeing_passes"], [3])  # the completion declares P2, counts P3
         self.assertIn("disagrees with their HIGHEST line 1", census.table(census.census(self.root)))
 
+    def test_a_state_word_outside_the_label_is_counted_by_the_label_and_reported(self):
+        cases = {"1. **P2: Closed, revoked and superseded chains disappear from the report**": ("P2", True),
+                 "1. **open, P2: Closed/open filter drops pending tickets**": ("P2", True),
+                 "2. **closed, P2: Working-directory proof, including the earlier open gap.**": (None, True),
+                 "1. **P2 · plan · Fix the guard.**": ("P2", False), "1. **closed, P2:** done": (None, False),
+                 "1. **P2 regression: new links slip past**": ("P2", False)}
+        for line, want in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(census.read_finding(line), want)
+        body = "\n\n".join(["1. **P2: Closed, revoked and superseded chains disappear from the report**",
+                            "2. **P2: retries lose the receipt**"])
+        write_chain(self.live, reconciliations=1, blocking=(body,))
+        result = census.census(self.root)
+        self.assertEqual(result["chains"][0]["blocking_per_pass"][2], 2)  # reconciliation 5 gap 5: both count
+        self.assertEqual(result["chains"][0]["ambiguous_per_pass"], [0, 0, 1, 0])
+        self.assertEqual(result["summary"]["findings_read_with_a_state_word_outside_the_label"], 1)
+        self.assertIn("state word outside their label 1", census.table(result))
+
     def test_completion_gap_list_is_counted_once(self):
         for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):
             with self.subTest(heading=heading):
