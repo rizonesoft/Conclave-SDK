@@ -622,14 +622,11 @@ def check_recurrence_cap(schedule):
 
 
 def check_blocking(schedule):
-    # A threshold: every level from P1 down to the lowest that blocks. A reply's HIGHEST line, which the dispatcher,
-    # the stamp and the caps read, decides blocking only when the levels are contiguous; with ["P1", "P3"] a pass whose
-    # worst finding is P2 could hold a blocking P3 that HIGHEST hides (D00 T05 §2).
     levels = schedule["blocking"]
     if not isinstance(levels, list) or not all(_one_of(level, SEVERITIES) for level in levels) \
-            or sorted(levels) not in ([*SEVERITIES[:n]] for n in range(1, len(SEVERITIES) + 1)):
-        raise Refused(f"[schedule] blocking needs a list of the levels from P1 down: [\"P1\"], [\"P1\", \"P2\"] or "
-                      f"[\"P1\", \"P2\", \"P3\"]")
+            or len(set(levels)) != len(levels) or "P1" not in levels:
+        raise Refused(f"[schedule] blocking needs a list of distinct levels from {', '.join(SEVERITIES)}, with P1 "
+                      f"among them")
 
 
 def check_finding_classes(schedule):

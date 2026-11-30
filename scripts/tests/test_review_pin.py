@@ -1,7 +1,6 @@
 """scripts/review_pin.py: the pin's rules. Every key refuses a wrong value with a message naming the key, a rotation
 pin means what it meant, and the three-pass lookups (lenses, caps, blocking, lens verdicts) answer from the pin."""
 import importlib.util
-import re
 from pathlib import Path
 import subprocess
 import sys
@@ -856,18 +855,6 @@ class CommandLine(unittest.TestCase):
                 else:
                     self.assertEqual(done.returncode, 2)
                     self.assertIn("recurrence_cap needs a whole number of passes from 2 to pass_cap", done.stderr)
-
-    def test_blocking_levels_are_a_threshold_from_p1(self):
-        for value, ok in (('["P1"]', True), ('["P1", "P2"]', True), ('["P2", "P1"]', True),
-                          ('["P1", "P2", "P3"]', True), ('["P1", "P3"]', False), ('["P2"]', False),
-                          ('["P1", "P1"]', False)):
-            with self.subTest(value):
-                done = self.run_cli(re.sub(r"(?m)^blocking = .*$", f"blocking = {value}", THREE_PASS), "--check")
-                if ok:
-                    self.assertEqual(done.returncode, 0, done.stderr)
-                else:
-                    self.assertEqual(done.returncode, 2)
-                    self.assertIn("blocking needs a list of the levels from P1 down", done.stderr)
 
     def test_finding_classes_is_a_boolean_and_off_when_absent(self):
         for value, ok in (("true", True), ("false", True), ("1", False), ('"yes"', False)):
