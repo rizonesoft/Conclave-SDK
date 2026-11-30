@@ -127,6 +127,14 @@ def blocking_levels(repo):
 READ_ONLY_GIT = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
 
 
+def read_only_git_env(repo):
+    """The environment git runs in for a scan of repo: the caller's, minus every `GIT_*` variable (a hook or a git
+    alias exports `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or `GIT_OBJECT_DIRECTORY`, which would pick another
+    repository than repo), plus `READ_ONLY_GIT` and a ceiling at repo's parent."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    return {**env, **READ_ONLY_GIT, "GIT_CEILING_DIRECTORIES": str(Path(repo).parent)}
+
+
 def committed_levels(repo, shas):
     """{sha: blocking levels of the pin committed at sha in repo, or None when git cannot show a readable one}. A
     three-pass chain runs under the pin committed at its plan review's candidate, so that pin, not today's, says which
@@ -141,7 +149,7 @@ def committed_levels(repo, shas):
         # its own, and must not borrow that checkout's pins.
         run = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], capture_output=True, timeout=60,
                              input="".join(f"{sha}:{PIN.as_posix()}\n" for sha in shas).encode("ascii"),
-                             env={**os.environ, **READ_ONLY_GIT, "GIT_CEILING_DIRECTORIES": str(Path(repo).parent)})
+                             env=read_only_git_env(repo))
         if not (Path(repo) / ".git").exists():
             return found
     except (OSError, subprocess.SubprocessError):
@@ -599,8 +607,12 @@ def main(argv=None):
         results.append(result)
         # A path the census could not read leaves it incomplete: every readable row stays, and the run says so.
         refused += [{"repo": repo, "refused": problem} for problem in result["problems"]]
+    # The report is UTF-8 whatever the console's code page (`§` in every reference); JSON is ASCII-escaped as well, so
+    # a consumer that reads it in any encoding gets the same document.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if args.json:
-        print(json.dumps({"repos": results, "refused": refused}, indent=2, ensure_ascii=False))
+        print(json.dumps({"repos": results, "refused": refused}, indent=2))
     else:
         print("\n\n".join(table(r, args.top) for r in results))
     for r in refused:

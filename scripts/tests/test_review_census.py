@@ -505,6 +505,36 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(census.committed_levels(export, [sha]), {sha: None})
         self.assertEqual(census.committed_levels(self.root, [sha]), {sha: ["P1", "P2"]})
 
+    def test_inherited_git_variables_never_pick_the_repository(self):
+        git(self.root, "init", "-q")
+        sha = commit_pin(self.root, PIN, "pin")
+        other = Path(self.tmp.name) / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        with unittest.mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+            self.assertEqual(census.committed_levels(self.root, [sha]), {sha: ["P1", "P2"]})
+
+    def test_a_dangling_plan_json_link_is_refused(self):
+        (self.root / "todo").mkdir()
+        try:
+            os.symlink(Path(self.tmp.name) / "gone.json", self.root / "todo" / "plan.json")
+        except OSError as exc:
+            self.skipTest(f"no symlink here: {exc}")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(census.main(["--json", "--repo", str(self.root)]), 2)
+        self.assertIn("todo/plan.json is not a readable file", err.getvalue())
+
+    def test_output_is_utf8_whatever_the_console_code_page(self):
+        write_chain(self.live)
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+        for extra in ([], ["--json"]):
+            run = subprocess.run([sys.executable, str(SCRIPTS / "review-census.py"), "--repo", str(self.root), *extra],
+                                 capture_output=True, env=env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            text = run.stdout.decode("utf-8")
+            self.assertIn("D00 T05 §1", json.loads(text)["repos"][0]["chains"][0]["ref"] if extra else text)
+
     def test_a_fenced_gap_list_heading_is_no_boundary(self):
         body = "## Part 1\n1. **P2.** A.\n```\n## Gap list\n```\nHIGHEST: P2"
         self.assertTrue(census.gap_list_unknown(body, "completion"))

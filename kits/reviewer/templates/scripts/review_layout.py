@@ -57,6 +57,8 @@ def receipts_folder(root):
     """The findings folder under root, repository-relative, from todo/plan.json's `layout.receipts`."""
     path = Path(root) / PLAN_CONFIG
     if not path.is_file():
+        if path.is_symlink() or path.exists():  # a dangling link or a folder there is a layout gone wrong, not none
+            raise LayoutError(f"{PLAN_CONFIG} is not a readable file")
         return RECEIPTS
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
