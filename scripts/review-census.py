@@ -102,6 +102,11 @@ def pin_levels(text):
     schedule = data.get("schedule", {})
     if not isinstance(schedule, dict):
         raise ValueError(f"{PIN.as_posix()}: [schedule] must be a table")
+    if "finding_classes" in schedule:  # the pin's own rule, so a value the dispatcher refuses is refused here too
+        try:
+            dispatch.review_pin.check_finding_classes(schedule)
+        except dispatch.review_pin.Refused as exc:
+            raise ValueError(f"{PIN.as_posix()}: {exc}") from None
     if "blocking" not in schedule:
         return list(SEVERITIES)
     try:
@@ -436,8 +441,6 @@ def read_chain(path, receipts_root):
     try:
         text = path.read_bytes().decode("utf-8")
         found = dispatch.read_findings(text)
-        if found is not None:
-            found["text"] = text  # the ledger is derived from the file itself (dispatch.build_ledger)
     except (OSError, UnicodeDecodeError, ValueError, RuntimeError) as exc:
         text, found, row["unreadable"] = None, None, str(exc)
     if not match and (text is None or not any(line.startswith(dispatch.RESERVED) for line in text.splitlines())):
@@ -476,7 +479,7 @@ def count_chain(row, found, levels, held, working_classes=False):
 def class_counts(found, levels):
     """A classified chain's classes from its ledger (`dispatch.build_ledger`, derived from the findings file, never
     stored): how many it opened, how many reopened after being closed, how many stand closed."""
-    ledger = dispatch.build_ledger(found["text"], levels)["classes"]
+    ledger = dispatch.ledger_from_findings(found, levels)["classes"]
     return {"opened": sum(1 for r in ledger.values() if r["open_in"]),
             "reopened": sum(1 for r in ledger.values() if r["reopened"]),
             "closed": sum(1 for r in ledger.values() if r["state"] == "closed")}
@@ -615,8 +618,10 @@ def table(result, top=None):
            f"{s['completions_without_a_gap_list']}, passes with no finding label {s['passes_with_no_finding_label']}"]
     for r in longest(result, top):
         per = " ".join(pass_mark(r, n) for n in range(1, r["passes"] + 1))
+        classes = r["classes"] if r["classes"] == "unclassified" else \
+            "classes opened {opened} reopened {reopened} closed {closed}".format(**r["classes"])
         out.append(f"  {r['ref']:<13} {r['chain']:<20} passes {r['passes']:>3}  reconciliations "
-                   f"{r['reconciliations']:>3}  pin {r['blocking_source']}  blocking per pass: {per}")
+                   f"{r['reconciliations']:>3}  pin {r['blocking_source']}  {classes}  blocking per pass: {per}")
     for r in result["chains"]:
         if "unreadable" in r:
             out.append(f"  {r['ref']:<13} {r['chain']:<20} unreadable: {r['unreadable']}")

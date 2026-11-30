@@ -89,6 +89,8 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# The dispatcher writes only the findings file it is asked to record into, never a bytecode cache in the checkout.
+sys.dont_write_bytecode = True
 
 
 def _load_beside(name):
@@ -929,7 +931,9 @@ def read_plans(text):
 # section's chain belongs to, and where each class stands. It is derived from the findings file every time it is read
 # and never stored, so it cannot go stale; the findings file stays the record.
 CLASS_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
-CLASS_LINE = re.compile(r"(?:^|[\s(*_>-])Class:[ \t]*`?([^\s`]*)`?", re.IGNORECASE)
+# A class is declared on a line of its own inside the item (`   Class: ignore-matcher`), never read from prose or
+# quoted output that happens to hold the word.
+CLASS_LINE = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?Class:[ \t]*`?([^\s`]*)`?[ \t]*$", re.IGNORECASE)
 ITEM_START = re.compile(r"^(\d{1,3})[.)][ \t]+(.*)$")
 HEADING_LINE = re.compile(r"^#{1,6}[ \t]")
 GAP_LIST_HEADING = re.compile(r"^##[ \t]+gap[ \t]+list[ \t]*$", re.IGNORECASE)
@@ -952,8 +956,13 @@ def finding_items(review, kind):
         elif fence is None:
             lines.append(line)
     if kind == "completion":
+        # Only the gap list counts: from its heading to the next heading of its level or above, and nothing when
+        # the reply has none (class_problems refuses that under finding classes).
         start = max((i for i, line in enumerate(lines) if GAP_LIST_HEADING.match(line.strip())), default=None)
-        lines = lines[start + 1:] if start is not None else lines
+        if start is None:
+            return []
+        end = next((i for i in range(start + 1, len(lines)) if re.match(r"^#{1,2}[ \t]", lines[i])), len(lines))
+        lines = lines[start + 1:end]
     items, current = [], None
     for line in lines:
         started = ITEM_START.match(line)
@@ -991,12 +1000,16 @@ def empty_ledger():
 
 
 def build_ledger(text, levels):
+    """`ledger_from_findings` of a findings file's text."""
+    return ledger_from_findings(read_findings(text or ""), levels)
+
+
+def ledger_from_findings(found, levels):
     """The section's ledger from its findings file: the returned completion review, then each returned
     reconciliation (an incomplete attempt or an outage counts for nothing), read item by item. A class is `open` in a
     pass when any of its items is open at one of `levels`, `below` when its open items are all below them, `closed`
     when its items are all closed; a class a pass does not name keeps its state. Each class records the passes it was
     open in, how often it reopened after being closed, and the pass and candidate that closed it."""
-    found = read_findings(text or "")
     ledger = empty_ledger()
     if not found:
         return ledger
@@ -1032,11 +1045,15 @@ def build_ledger(text, levels):
 
 
 def class_problems(review, kind, levels, ledger):
-    """Why a completion or reconciliation reply cannot be followed by the ledger, as reasons (empty when it can): an
+    """Why a completion or reconciliation reply cannot be followed by the ledger, as reasons (empty when it can): a
+    completion with blocking findings and no `## Gap list`, an
     open item at a blocking level with no single valid class, a reconciliation that leaves a class the ledger holds
     open unaccounted for, or a closed item naming a class the ledger does not hold. A classless closed item is a gap
     from before classes and is accepted."""
     problems, named = [], set()
+    if kind == "completion" and not any(GAP_LIST_HEADING.match(line.strip()) for line in (review or "").splitlines()) \
+            and declared_highest(review) in levels:
+        problems.append("no ## Gap list heading for its blocking findings")
     for item in finding_items(review, kind):
         slug, problem = item_class(item)
         if problem:
@@ -3308,16 +3325,18 @@ def print_ledger(record, pin_path, as_json):
     committed at its plan review's candidate, else the working pin). It writes nothing."""
     try:
         text = Path(record).read_bytes().decode("utf-8")
-        plan = returned_plan(record) if section_record(record) else None
+        found = read_findings(text)
+        # The chain's own plan review, a kept chain's included, so a replan never moves its history.
+        plan = next((e for e in (found or {}).get("plans", []) if returned_one_pass(e, "plan")), None)
         schedule = (committed_pin(plan["candidate"]) if plan else None) or load_pin(pin_path)
         schedule = schedule.get("schedule", {})
     except (OSError, UnicodeDecodeError, Refused) as exc:
         print(f"review-dispatch refused: {record}: {exc}", file=sys.stderr)
         return 2
-    if read_findings(text) is None:
+    if found is None:
         print(f"review-dispatch refused: {record} cannot be read back{unreadable_heading(text)}", file=sys.stderr)
         return 2
-    ledger = build_ledger(text, schedule.get("blocking", list(review_pin.SEVERITIES)))
+    ledger = ledger_from_findings(found, schedule.get("blocking", list(review_pin.SEVERITIES)))
     print(json.dumps(ledger, indent=2) if as_json else "\n".join(ledger_lines(ledger)))
     return 0
 

@@ -132,6 +132,18 @@ class FillEachKind(Filler):
                 else:
                     self.assertNotIn(closing, written)
 
+    def test_completion_and_reconciliation_prompts_ask_for_the_class_and_its_same_cause_rule(self):
+        # D00 T05 §2: the field and the rule that one cause keeps one slug.
+        for kind in ("completion", "reconciliation"):
+            with self.subTest(kind):
+                extra = ["--ref", REF] + (["--todo", TODO] if kind == "completion" else [])
+                self.ok(kind, *extra)
+                written = self.out.read_text(encoding="utf-8")
+                self.assertIn("one `Class: <slug>` line", written)
+                self.assertIn("the same slug for the same cause even when its line or wording moved"
+                              if kind == "completion" else "the same slug for the same cause, even when its line or "
+                              "wording moved", written)
+
     def test_saved_file_is_the_prompt_and_values_appear(self):
         text = self.ok("completion", "--ref", REF, "--todo", TODO, "--fidelity", "design/main-window.png")
         self.assertEqual(self.out.read_text(encoding="utf-8"), text)

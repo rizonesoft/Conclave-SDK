@@ -415,9 +415,9 @@ class CensusTests(unittest.TestCase):
                     blocking=("1. **P2: Closed, revoked and superseded chains disappear**",))
         write_chain(self.live.with_name("D00-T05-s2.md"), reconciliations=1, blocking=("1. **closed, P2:** done",))
         text = census.table(census.census(self.root))
-        self.assertIn("D00 T05 §1    live                 passes   4  reconciliations   1  pin current  "
+        self.assertIn("D00 T05 §1    live                 passes   4  reconciliations   1  pin current  unclassified  "
                       "blocking per pass: 0 0 1~g 0", text)
-        self.assertIn("D00 T05 §2    live                 passes   4  reconciliations   1  pin current  "
+        self.assertIn("D00 T05 §2    live                 passes   4  reconciliations   1  pin current  unclassified  "
                       "blocking per pass: 0 0 0!g 0", text)
 
     def test_a_linked_repository_and_a_receipts_file_are_refused(self):
@@ -620,15 +620,15 @@ class CensusTests(unittest.TestCase):
         git(self.root, "init", "-q")
         on = commit_pin(self.root, PIN.replace("blocking", "finding_classes = true\nblocking"), "classes on")
         off = commit_pin(self.root, PIN, "classes off")
-        body = "## Gap list\n1. **P2.** A. Class: alpha\n2. **P2.** B. Class: beta"
+        body = "## Gap list\n1. **P2.** A.\n   Class: alpha\n2. **P2.** B.\n   Class: beta"
         write_chain(self.live, reconciliations=1, plan_sha=on, blocking=(body,))
         with self.live.open("a", encoding="utf-8") as f:
             f.write("\n")
         # reconciliation 1 closes alpha; a second chain reopens it, under the same pin
         reopen = self.live.with_name("D00-T05-s2.md")
         write_chain(reopen, reconciliations=0, plan_sha=on, blocking=(body,))
-        for text, top, verdict in (("1. **closed.** a. Class: alpha\n2. **open, P2.** b. Class: beta", "P2", "gaps"),
-                                   ("1. **open, P2.** a. Class: alpha\n2. **closed.** b. Class: beta", "P2", "gaps")):
+        for text, top, verdict in (("1. **closed.** a.\n   Class: alpha\n2. **open, P2.** b.\n   Class: beta", "P2", "gaps"),
+                                   ("1. **open, P2.** a.\n   Class: alpha\n2. **closed.** b.\n   Class: beta", "P2", "gaps")):
             census.dispatch.record_completion(reopen, reply("reconciliation", text, top, verdict),
                                               "2026-11-30T01:00:00Z", SHA[3], kind="reconciliation")
         write_chain(self.live.with_name("D00-T05-s3.md"), reconciliations=1, plan_sha=off)
@@ -636,6 +636,13 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(rows["D00 T05 §2"]["classes"], {"opened": 2, "reopened": 1, "closed": 1})
         self.assertEqual(rows["D00 T05 §3"]["classes"], "unclassified")
         self.assertEqual(rows["D00 T05 §1"]["classes"]["opened"], 2)
+        self.assertIn("classes opened 2 reopened 1 closed 1", census.table(census.census(self.root)))
+
+    def test_an_invalid_finding_classes_value_is_refused_not_read_as_off(self):
+        (self.root / ".conclave" / "reviewers.toml").write_text(PIN + 'finding_classes = "true"\n', encoding="utf-8")
+        write_chain(self.live)
+        self.assertIn(".conclave/reviewers.toml: [schedule] finding_classes needs true or false",
+                      census.census(self.root)["problems"])
 
     def test_a_fenced_gap_list_heading_is_no_boundary(self):
         body = "## Part 1\n1. **P2.** A.\n```\n## Gap list\n```\nHIGHEST: P2"

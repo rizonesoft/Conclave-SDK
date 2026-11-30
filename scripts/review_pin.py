@@ -645,8 +645,9 @@ def class_rule(schedule):
     pin's own blocking levels."""
     levels = " or ".join(schedule.get("blocking", list(SEVERITIES)))
     return "\n".join(["", "", "## Finding classes (asked for by scripts/review-dispatch.py)", "",
-                      f"Give every numbered gap or finding you report at {levels} one line `Class: <slug>` inside its "
-                      "item, after its label: a short lowercase name for its cause (letters, digits and hyphens, "
+                      f"Give every numbered gap or finding you report at {levels} one line `Class: <slug>` on a line "
+                      "of its own inside its item, after its label (a `Class:` inside a sentence or quoted output is "
+                      "not read): a short lowercase name for its cause (letters, digits and hyphens, "
                       "at most 63 characters, starting with a letter or digit), such as `Class: ignore-matcher`. Use "
                       "the same slug for the same cause, even when its line moved or its wording changed, and a new "
                       "slug only for a new cause. A gap you report closed carries the class it was reported under. "

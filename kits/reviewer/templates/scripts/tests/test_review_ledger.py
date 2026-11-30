@@ -52,7 +52,7 @@ class Pure(unittest.TestCase):
     def test_an_item_with_two_classes_or_a_malformed_one_is_a_problem(self):
         two = self.dispatch.finding_items("1. **P2.** A.\n   Class: a\n   Class: b", "round")[0]
         bad = self.dispatch.finding_items("1. **P2.** A.\n   Class: Not_A_Slug", "round")[0]
-        same = self.dispatch.finding_items("1. **P2.** A. Class: a\n   Class: a", "round")[0]
+        same = self.dispatch.finding_items("1. **P2.** A.\n   Class: a\n   Class: a", "round")[0]
         self.assertIn("names 2 classes", self.dispatch.item_class(two)[1])
         self.assertIn("no valid class", self.dispatch.item_class(bad)[1])
         self.assertEqual(self.dispatch.item_class(same), ("a", None))
@@ -61,13 +61,43 @@ class Pure(unittest.TestCase):
         levels = ["P1", "P2"]
         ledger = {"passes": [], "classes": {"held": {"state": "open", "open_in": ["completion"], "reopened": 0,
                                                      "closed_at": None}}}
-        problems = self.dispatch.class_problems("1. **open, P2.** A.\n2. **closed.** B. Class: ghost", "reconciliation",
+        problems = self.dispatch.class_problems("1. **open, P2.** A.\n2. **closed.** B.\n   Class: ghost", "reconciliation",
                                                 levels, ledger)
         self.assertEqual(problems, ["item 1 (P2) has no Class line", "item 2 closes class ghost, which the ledger "
                                     "does not hold", "the ledger's open class held not reported closed or open"])
         # a P3 and a classless closure of a gap from before classes are accepted
         self.assertEqual(self.dispatch.class_problems("1. **P3.** A.\n2. **closed.** B.", "reconciliation", levels,
                                                       self.dispatch.empty_ledger()), [])
+
+
+    def test_a_class_in_prose_or_quoted_output_is_not_read(self):
+        quoted = "## Gap list\n1. **P2.** Example\n   Evidence: the output contains Class: example only"
+        self.assertEqual(self.dispatch.class_problems(quoted, "completion", ["P2"], self.dispatch.empty_ledger()),
+                         ["item 1 (P2) has no Class line"])
+
+    def test_a_completion_counts_its_gap_list_section_only(self):
+        reply = "## Gap list\n1. **P2.** A.\n   Class: a\n## Notes\n1. **P1.** Example evidence."
+        self.assertEqual([i["number"] for i in self.dispatch.finding_items(reply, "completion")], [1])
+        self.assertEqual(self.dispatch.finding_items("1. **P1.** Outside.", "completion"), [])
+        self.assertEqual(self.dispatch.class_problems("1. **P1.** Outside.\nHIGHEST: P1", "completion", ["P1"],
+                                                      self.dispatch.empty_ledger()),
+                         ["no ## Gap list heading for its blocking findings"])
+
+    def test_one_open_item_keeps_its_class_open_in_either_order(self):
+        for body in ("1. **closed.** a.\n   Class: x\n2. **open, P2.** b.\n   Class: x",
+                     "1. **open, P2.** b.\n   Class: x\n2. **closed.** a.\n   Class: x"):
+            with self.subTest(body=body):
+                found = {"plans": [], "rounds": [], "completions": [], "reconciliations": []}
+                entry = {"reviewer": "sol", "model": "m", "cli": "codex", "writer": "claude", "candidate": "1" * 40,
+                         "review": body + "\nLENS a: findings\nHIGHEST: P2\nRECONCILIATION: gaps"}
+                original = self.dispatch.returned_one_pass
+                self.dispatch.returned_one_pass = lambda e, k: True
+                try:
+                    found["reconciliations"].append(entry)
+                    ledger = self.dispatch.ledger_from_findings(found, ["P1", "P2"])
+                finally:
+                    self.dispatch.returned_one_pass = original
+                self.assertEqual(ledger["classes"]["x"]["state"], "open")
 
 
 class Dispatched(ThreePass):
@@ -95,7 +125,7 @@ class Dispatched(ThreePass):
         self.assertNotIn("## Finding ledger", completion_prompt)
         repaired = self.commit("repair", {"src/app/a.py": "x = 2\n"})
         self.resolve(repaired)
-        body = "1. **closed.** Fixed. Class: ignore-matcher\n2. **open, P2.** Still there. Class: report-refusal"
+        body = "1. **closed.** Fixed.\n   Class: ignore-matcher\n2. **open, P2.** Still there.\n   Class: report-refusal"
         result, summary = self.run_pass("reconciliation", repaired, say=say("reconciliation", body, "P2"))
         self.assertEqual(result.returncode, 0, result.stderr)
         sent = self.prompt_of_last_call()
@@ -111,7 +141,7 @@ class Dispatched(ThreePass):
         built = self.chain_to_completion()
         repaired = self.commit("repair", {"src/app/a.py": "x = 2\n"})
         self.resolve(repaired)
-        missing = "1. **closed.** Fixed. Class: ignore-matcher\n2. **open, P2.** New gap."
+        missing = "1. **closed.** Fixed.\n   Class: ignore-matcher\n2. **open, P2.** New gap."
         result, summary = self.run_pass("reconciliation", repaired, say=say("reconciliation", missing, "P2"))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("item 2 (P2) has no Class line", summary["failover"][0]["reason"])
@@ -122,9 +152,9 @@ class Dispatched(ThreePass):
 
     def test_reopen_and_downgrade_are_recorded(self):
         self.chain_to_completion()
-        for n, body in enumerate(["1. **closed.** a. Class: ignore-matcher\n2. **open, P2.** b. Class: report-refusal",
-                                  "1. **open, P2.** back. Class: ignore-matcher\n2. **open, P3.** minor. "
-                                  "Class: report-refusal"], 1):
+        for n, body in enumerate(["1. **closed.** a.\n   Class: ignore-matcher\n2. **open, P2.** b.\n   Class: report-refusal",
+                                  "1. **open, P2.** back.\n   Class: ignore-matcher\n2. **open, P3.** minor.\n"
+                                  "   Class: report-refusal"], 1):
             repaired = self.commit(f"repair {n}", {"src/app/a.py": f"x = {n + 2}\n"})
             self.resolve(repaired)
             result, _ = self.run_pass("reconciliation", repaired, say=say("reconciliation", body, "P2"))
@@ -132,6 +162,29 @@ class Dispatched(ThreePass):
         classes = self.module().build_ledger(self.record.read_text(encoding="utf-8"), ["P1", "P2"])["classes"]
         self.assertEqual((classes["ignore-matcher"]["state"], classes["ignore-matcher"]["reopened"]), ("open", 1))
         self.assertEqual(classes["report-refusal"]["state"], "below")
+
+    def test_ledger_of_a_kept_chain_reads_its_own_plan_candidates_pin(self):
+        self.chain_to_completion()
+        kept = self.record.with_name(self.record.stem + "-chain1.md")
+        self.record.rename(kept)
+        self.commit("working pin narrows", {".conclave/reviewers.toml": CLASSES_PIN.replace('["P1", "P2"]', '["P1"]')})
+        result, _ = self.dispatch("--ledger", str(kept))
+        self.assertIn("- `ignore-matcher`: open; open in completion", result.stdout)
+
+    def test_a_first_ledger_call_in_a_fresh_install_writes_nothing(self):
+        self.chain_to_completion()
+        for cache in self.repo.rglob("__pycache__"):
+            for f in cache.iterdir():
+                f.unlink()
+            cache.rmdir()
+        before = tree(self.repo)
+        env = {k: v for k, v in self.dispatch_env().items()}
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        done = __import__("subprocess").run([__import__("sys").executable, str(self.repo / "scripts/review-dispatch.py"),
+                                             "--ledger", str(self.record)], capture_output=True, text=True, env=env,
+                                            cwd=str(self.repo), timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(tree(self.repo), before)
 
     def test_ledger_command_prints_and_writes_nothing(self):
         self.chain_to_completion()
