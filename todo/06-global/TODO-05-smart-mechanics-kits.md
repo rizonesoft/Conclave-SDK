@@ -20,6 +20,8 @@ title: "TODO-05 -- Oliver Grant (the smart mechanics) in the kits"
 - The rules that bind every use (handover Part 2): the judge advises and a script decides; it never writes a review receipt, counts toward `pass_cap` or ranks a reviewer's findings by merit; deterministic first; each use runs report-only until its replay passes.
 - Impossible OS's proven implementations (its automation-hardening TODO, Part 2 section) are the source each port copies, with that repository's replay sets as the shape for each kit replay.
 - `kits/reviewer/templates/scripts/review-dispatch.py`, `review-prompt.py`; `kits/todo/templates/scripts/todo-graph.py`; `kits/unattended/templates/scripts/unattended-run.py`; `kits/base/templates/.conclave/local.example.toml`.
+- -> XREF: D00 T05 §2 -- the finding ledger §2 and §3 read their classes and rejected classes from
+- -> XREF: D00 T05 §3 -- owns the deterministic `git blame` attribution; §2 keeps only the judge's class question
 
 ## Outcome
 
@@ -68,6 +70,8 @@ Every use needs the same three things: where the judge is, whether this use may 
 ## 2. Spiral detector in the reviewer kit's dispatcher
 
 A repair chain spirals when a defect class keeps returning in the lines the previous fix added. The script finds where each new blocking finding lives with `git blame`; only a model can tell that two differently worded findings are one class. Port Impossible OS's proven detector into the reviewer kit's dispatcher.
+
+**Corrected 2026-11-30:** the reviewer kit now owns convergence at the source (`D00 T05`): the ledger of classes (`D00 T05 §2`) and the `git blame` attribution with the forced redesign (`D00 T05 §3`) are built there. This section's first item reads that attribution instead of building its own, and the judge only matches a new slug to an existing class where the reviewer and blame did not.
 
 **Phase:** 10
 **Needs:** third-party

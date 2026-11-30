@@ -8,11 +8,12 @@ Governing plans: [docs/plans/2026-11-11-sdk-audit-and-roadmap.md](../docs/plans/
 | ------ | ---- | ----- |
 | 00 | 00-reviewer/TODO-01-three-pass-review.md | Three-pass review (§9 reopened it: the re-plan route) |
 | 00 | 00-reviewer/TODO-03-design-and-safety-lenses.md | Design and safety lenses by path, in every project |
+| 00 | 00-reviewer/TODO-05-review-convergence.md | Review chains that converge, at the source and in every repository |
 | 02 | 02-unattended/TODO-02-unattended-kit.md | Unattended kit (§12 reopened it: the run's windows and links) |
 | 07 | 07-launchers/TODO-02-wordpress-dashboard-login.md | One-use ticket login: plugin, opener, install, removal |
 | 06 | 06-global/TODO-03-private-overlay.md | Public core, private overlay, and the owner material moved into it |
 | 06 | 06-global/TODO-04-findings-triage.md | Every open finding scheduled, fixed or closed with its reason |
-| 06 | 06-global/TODO-05-smart-mechanics-kits.md | Oliver Grant (smart-mechanics judge uses) ported into the kits and rolled out |
+| 06 | 06-global/TODO-05-smart-mechanics-kits.md | Oliver Grant (smart-mechanics judge uses) in the kits, rolled out |
 
 ## Completed TODOs
 

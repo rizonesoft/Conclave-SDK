@@ -18,6 +18,7 @@ title: "TODO-01 -- Three-pass review"
 - `kits/reviewer/templates/scripts/review-dispatch.py` and its tests in `kits/reviewer/templates/scripts/tests/test_review_dispatch.py`: the dispatcher every section changes or reads.
 - `kits/todo/templates/scripts/lib/todo_graph.py` and `tests/test_todo_graph.py`: the stamp rules §3 changes.
 - `tests/test_check_pin_contract.py` and `tests/fixtures/check-pin/`: the `--check-pin --json` contract §2 extends.
+- -> XREF: D00 T05 §4 -- extends §11's rubric with the section's threat model; D00 T05 makes this file's chains converge
 
 ## Outcome
 

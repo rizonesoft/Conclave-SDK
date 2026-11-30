@@ -1,0 +1,234 @@
+---
+schema_version: 1
+id: review-convergence
+domain: 00-reviewer
+status: active
+title: "TODO-05 -- Review chains that converge"
+---
+
+# TODO-05 -- Review chains that converge
+
+> **Goal:** A section's review chain converges by construction: every blocking finding carries an identity the dispatcher tracks across passes, a class that comes back forces a redesign of the mechanism instead of another patch, a finding outside the threat model the plan review fixed is filed and never holds the stamp, the convergence caps are on by default, and every repository with the reviewer kit runs the same rules. The order is fixed (owner, 2026-11-30): correct the SDK first (§1 to §5: the code is written in the kit sources and reaches the SDK's installed copy through `self-sync`, but only the SDK's own pin turns it on), test it on the SDK (§6), then correct the kits' shipped defaults (§7), then roll out (§8). No other repository receives any of it before §6 passes. The smart mechanics (`D06 T05 §2`, `§3`) then watch a system that converges rather than catch one that does not.
+
+> **Current state:** Measured 2026-11-30. The SDK's own record (`docs/reviews/**/D*-T*-s*.md`) holds 161 chains with 480 reconciliations; 23 chains ran 5 or more. The worst: `D00 T01 §12` chain 1 (59 reconciliations, 32 passes with `HIGHEST: P1`), `D06 T03 §1` (31), `D00 T04 §1` (22), `D04 T04 §1` and `D02 T02 §12` (20 each), `D00 T03 §4` (19), `D07 T01 §7` chain 1 (18). Two failure shapes repeat. (a) The same class returns reworded: `D06 T03 §1` reported an ineffective or blocking ignore rule open in about 12 reconciliations ("Forge accepts an indented ignore rule", "a CR-only ignore file", "a root-anchored rule", "an unrelated recursive exception", "an ineffective `local.toml` rule"), because each repair patched the named case of a hand-written ignore matcher. (b) Each repair widens the attack surface and the adversarial pass grades the new edge `P2`: the same chain moved on to concurrent editor saves, FIFOs, dangling junctions, hard links and Python 3.11, none of which the section planned for. The brakes exist but are off: `kits/reviewer/templates/scripts/review_pin.py` has `recurrence_cap` (`recurrence_stalled`, `declared_recurring`) and `no_progress_cap`, and `kits/reviewer/templates/.conclave/reviewers.toml` shows both only as commented examples; the SDK's `.conclave/reviewers.toml` sets neither (only `pass_cap = 33`), and 3 of 21 repositories sampled under `D:/GitHub` set `recurrence_cap`. Recurrence rests on the reviewer's own `RECURRING:` marks, so a reworded class counts as new; zero `RECURRING:` lines appear in either of the two worst chains. The "gap reopened twice" rule (`kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` step 3) is prose that nothing enforces. `D00 T01 §11` fixed the grade by likelihood but has no notion of a section's declared scope, and `D00 T01 §9`'s `replan` resets the chain, so `pass_cap` never stops a section that re-plans.
+
+## Inputs
+
+- `kits/reviewer/templates/scripts/review-dispatch.py`, `review_pin.py`, `review-prompt.py` and their tests in `kits/reviewer/templates/scripts/tests/`.
+- `kits/reviewer/templates/docs/plan-review-prompt.md`, `completion-review-prompt.md`, `reconciliation-review-prompt.md` and `kits/reviewer/templates/.conclave/reviewers.toml`.
+- `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md`, `process-todo-section/SKILL.md` and `kits/todo/templates/scripts/lib/todo_graph.py` (`stamp`, `query rounds`).
+- The chains named in Current state are the replay set; `D00 T01 §11`'s 12-finding recall table is the set that must stay blocking.
+- The owner's rules this file holds to: the reviewer still hunts every lens and reports every finding (`D00 T01 §11` Aim); the repair-diff trial stays retired (`D00 T01 §10`), so no pass narrows the files it reads; a cap ships `capped` unless `at_cap = "hold"`.
+- -> XREF: D00 T01 §11 -- the likelihood rubric this file's threat-model rule extends without replacing
+- -> XREF: D06 T05 §2 -- the judge-based spiral detector, which reads this file's finding ledger instead of re-deriving classes
+- -> XREF: D06 T05 §3 -- prompt scoping, whose rejected-class list is read from this file's ledger
+
+## Outcome
+
+- `python scripts/review-census.py` prints, per chain, passes, blocking findings per pass, classes opened, reopened and closed, and the pass a cap would have stopped it at, for this repository or every repository it is given.
+- A reconciliation that reopens a class a second time is refused until a `## Redesign:` writer note names the replaced mechanism and a class regression test; a third reopen stops the chain under `recurrence_cap`.
+- A finding whose `Path:` lies outside the section's `**Threat model:**` grades `P3` and is filed, and the replays show the SDK's long chains stopping early while all 12 recall findings stay blocking.
+- Every repository with the reviewer kit runs these rules with the caps on, and its census before and after is recorded.
+
+**Adjacency:** list=not-applicable (developer tooling with no records a user finds); document=not-applicable (no user-carried output); settings=applicable @ D00 T05 §7; reporting=applicable @ D00 T05 §1; notifications=not-applicable (refusals print through the dispatcher's existing output); permissions=not-applicable (no access control); audit=applicable @ D00 T05 §2; exchange=not-applicable (no import or export); reverse=applicable @ D00 T05 §7
+
+**Adjacency rationale:** The settings are the pin's caps, consumed by the dispatcher and `stamp`, turned on in the SDK's pin in §5 and in the template pin in §7. The census in §1 is the report. The ledger in §2 is the audit trail of every finding's identity and fate. The reverse is a pin edit that comments a cap out, which §7 documents.
+
+## Implementation Order
+
+| Order | Section | Deliverable | Depends On | Status |
+| ----- | ------- | ----------- | ---------- | ------ |
+| 1 | §1 | Review chain census across repositories | -- | [ ] |
+| 2 | §2 | Finding ledger with a class per blocking finding | §1 | [ ] |
+| 3 | §3 | Recurrence counted from the ledger and forced redesign | §2 | [ ] |
+| 4 | §4 | Threat model fixed at plan review | §2 | [ ] |
+| 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [ ] |
+| 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [ ] |
+| 7 | §7 | Kit defaults: template pin, README and section template | §6 | [ ] |
+| 8 | §8 | Rollout to every repository with the reviewer kit | §7 | [ ] |
+
+## 1. Review chain census across repositories
+
+Nobody can see the spiral until it has cost a day. A read-only census turns the findings files every repository already keeps into numbers, so each later section is measured against a baseline and the rollout can prove it worked.
+
+**Phase:** 0
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Write `kits/reviewer/templates/scripts/review-census.py` reading every findings file under the receipts folder. Done when: it prints one row per chain with passes, blocking findings per pass and kept chains.
+2. Accept `--repo <path>` repeated and `--json`. Done when: a run over two fixture repositories prints both and exits 0.
+
+- [ ] Parse each `## Plan review`, `## Round`, `## Completion review` and `## Reconciliation` block and its `HIGHEST:` line in `review-census.py`, reusing `_read_findings` from `review-dispatch.py` rather than a second parser. Done when: a fixture findings file yields the pass list the dispatcher itself reads.
+- [ ] Count blocking findings per pass against the pin's `blocking` levels. Done when: a fixture with two `P2` and one `P3` reports 2 under `blocking = ["P1", "P2"]`.
+- [ ] Fold kept `-chain<k>.md` files into one section total beside the live chain. Done when: a section with one kept chain reports both chains and their sum.
+- [ ] Read the receipts folder from `todo/plan.json` `layout.receipts` with `docs/reviews` as the default. Done when: a fixture with a custom layout is read.
+- [ ] Add `--repo` (repeatable) and `--json`, never writing inside a scanned repository. Done when: a test proves the scanned trees are byte-identical after a run.
+- [ ] Test in `kits/reviewer/templates/scripts/tests/test_review_census.py`. Done when: the tests pass and fail when the reconciliation count is off by one.
+- [ ] Run `python forge.py self-sync` and record the SDK's baseline (chains, reconciliations, chains of 5 or more, top 10) in this section. Done when: the numbers match Current state or the difference is explained.
+- [ ] Commit: `reviewer: review-census.py reports every chain's passes and blocking findings`
+
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_census.py"` passes, and `python scripts/review-census.py --json` lists `D00 T01 §12` with 59 reconciliations in its first kept chain.
+
+## 2. Finding ledger with a class per blocking finding
+
+Recurrence today is whatever the reviewer chooses to mark. Each blocking finding gets a `Class:` slug, the reconciliation prompt shows the open and closed classes so the reviewer reuses a slug for the same cause, and the dispatcher keeps the ledger. The ledger is what every later rule reads.
+
+**Phase:** 0
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Ask for `Class: <slug>` on every `P1` and `P2` in the completion and reconciliation prompts, and append the section's ledger to each reconciliation prompt. Done when: a filled prompt holds the ledger and the instruction to reuse a slug for the same cause.
+2. Parse classes in `review-dispatch.py` and write `<findings file stem>.ledger.json` atomically after each returned pass. Done when: the ledger lists each class with the passes that reported it open and the commit that closed it.
+
+- [ ] Add the `Class:` field and the "same cause, same slug, even when the line or wording moved" rule to `kits/reviewer/templates/docs/completion-review-prompt.md` and `reconciliation-review-prompt.md`. Done when: `test_review_prompt.py` finds both in the filled prompts.
+- [ ] Append `## Finding ledger (from scripts/review-dispatch.py)` with each class, its state and its passes to the reconciliation prompt in `review()`. Done when: a stub reviewer receives the ledger of a fixture chain.
+- [ ] Treat a blocking finding without a `Class:` line as an incomplete reply, the way a missing `RECURRING:` line is today. Done when: the dispatcher records the attempt as incomplete and the test proves it. Cheaper substitute: inventing a slug from the title.
+- [ ] Write the ledger beside the findings file through a temporary file and `os.replace`. Done when: a test interrupting the write leaves the earlier ledger intact.
+- [ ] Rebuild a missing ledger from the findings file. Done when: deleting the ledger and dispatching again recreates it byte for byte.
+- [ ] Read the ledger in `review-census.py` to report classes opened, reopened and closed. Done when: the census fixture reports one reopened class.
+- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `skill-copies --check` exits 0 and the self-sync test passes.
+- [ ] Commit: `reviewer: every blocking finding carries a class the dispatcher tracks`
+
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_*ledger*.py"` and `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_prompt.py"` pass.
+
+## 3. Recurrence counted from the ledger and forced redesign
+
+The "gap reopened twice" rule becomes a gate. Recurrence is counted from the ledger and from `git blame`: a finding whose cited lines were added by the repair of an earlier class counts as that class, whatever slug it carries. The second reopen refuses the next reconciliation until the writer records a redesign; `recurrence_cap` stops the chain after that.
+
+**Phase:** 0
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Count recurrence from the ledger plus blame in `review_pin.recurrence_stalled`. Done when: a reworded finding in lines an earlier class's repair added counts as that class.
+2. Refuse a reconciliation after a class's second reopen until a `## Redesign:` note exists. Done when: the refusal names the class, its passes and what the note must hold.
+
+- [ ] Blame each blocking finding's cited `file:line` on the candidate with `git blame --porcelain` in `review-dispatch.py` and map the adding commit to the class whose repair it was (source: `D06 T05 §2` step 1, moved here as the deterministic half). Done when: a fixture finding in a prior repair's lines is attributed to that class.
+- [ ] Count a class's open reports from the ledger and blame in `recurrence_stalled` in `review_pin.py`, keeping the reviewer's `RECURRING:` marks as a lower bound. Done when: a chain whose reviewer marked nothing still stalls on the third report of one class.
+- [ ] Refuse the next reconciliation when a class has been reopened twice and no `## Redesign:` writer note names it, the mechanism replaced and a regression test covering the class. Done when: the refusal fires on the fixture and clears once the note is present. Cheaper substitute: lowering the finding's severity.
+- [ ] Teach `stamp` in `kits/todo/templates/scripts/lib/todo_graph.py` to refuse a receipt with a reconciliation dispatched past that refusal. Done when: a stamp test refuses the hand-built chain.
+- [ ] Rewrite the "A gap reopened twice" rule in `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` to describe the gate and the note's three parts. Done when: a `tests/test_forge.py` check finds them in all three agent copies.
+- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `skill-copies --check` exits 0 and the self-sync test passes.
+- [ ] Commit: `reviewer: a class reopened twice forces a redesign before another pass`
+
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes, and removing the blame attribution makes the reworded-class test fail.
+
+## 4. Threat model fixed at plan review
+
+The second spiral shape is drift: each repair invites a new environment the section never claimed to support. The plan names its threat model once, the plan review accepts or widens it, and a later finding whose `Path:` falls outside it grades `P3` and is filed for its own section. The reviewer still reports it; only its grade changes, the way `D00 T01 §11` grades by likelihood.
+
+**Phase:** 0
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Require `**Threat model:**` on a section before its plan review: platforms and interpreter versions, concurrent writers, hostile or special filesystem objects, and input origin. Done when: the dispatcher refuses a plan review of a section without it.
+2. Add the out-of-model rule to `SEVERITY_RUBRIC`. Done when: a stub replay of an out-of-model `P2` returns `P3` with a `Filed:` route and an in-model one stays `P2`.
+
+- [ ] Add the `**Threat model:**` line and its four parts to `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md` step 2 and to the section template in `todo/templates/`. Done when: a `tests/test_forge.py` check finds it in all three agent copies and the template.
+- [ ] Refuse `--kind plan` in `review-dispatch.py` when the section has no `**Threat model:**`. Done when: the dispatcher test refuses it before any reviewer starts.
+- [ ] Ask the plan review in `plan-review-prompt.md` to accept the threat model or name what it must add, as a gap. Done when: the filled prompt asks it.
+- [ ] Add to `SEVERITY_RUBRIC` in `review_pin.py`: a finding whose `Path:` needs a condition outside the section's threat model is `P3`, reported in full and filed as its own section; hostile input from outside the project stays in every model. Done when: `test_review_pin.py` reads the rule and the exception.
+- [ ] Pass the section's threat model to every completion and reconciliation prompt through `review-prompt.py`. Done when: a filled reconciliation prompt holds it verbatim.
+- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `skill-copies --check` exits 0 and the self-sync test passes.
+- [ ] Commit: `reviewer: a section's threat model is fixed at plan review`
+
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests` and `python -m unittest tests.test_forge -k skill -k markdown_table` pass.
+
+## 5. Convergence caps on in the SDK's own pin
+
+The caps exist and nobody turned them on. The SDK turns on `recurrence_cap = 3` and a new replan limit in its own pin first, so a section cannot escape the cap by re-planning forever. The template pin stays unchanged until §7, after the SDK has proven the rules.
+
+**Phase:** 0
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Add `replan_cap` counted from kept chains. Done when: a third `replan` of one section is refused with the route to `capped`.
+2. Set `recurrence_cap = 3` and `replan_cap = 2` in the SDK's `.conclave/reviewers.toml` only. Done when: `python scripts/review_pin.py --caps` prints both and the template pin is byte-identical.
+
+- [ ] Add `replan_cap` (absent reads as no limit) to `THREE_PASS_OPTIONAL` and a `check_replan_cap` in `kits/reviewer/templates/scripts/review_pin.py`. Done when: a pin test refuses 0 and a non-number and accepts an absent key.
+- [ ] Refuse `replan` in `kits/todo/templates/scripts/lib/todo_graph.py` once the section's kept chains reach `replan_cap`, naming the `capped` route. Done when: a graph test refuses the third replan and leaves the findings file byte-identical.
+- [ ] Set `recurrence_cap = 3` and `replan_cap = 2` in the SDK's `.conclave/reviewers.toml` in a commit of its own between sections, with a comment naming this section. Done when: `python scripts/review_pin.py --check --all` prints `ok`. Cheaper substitute: setting them in the template pin first.
+- [ ] Run `python forge.py self-sync`. Done when: the self-sync test passes and `kits/reviewer/templates/.conclave/reviewers.toml` is unchanged.
+- [ ] Commit: `reviewer: the SDK's pin turns the convergence caps on, replans counted`
+
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_pin.py"` and `python -m unittest tests.test_todo_graph -k replan` pass.
+
+## 6. Proof on the SDK: replays, recall set and live sections
+
+The rules leave the SDK only if they stop the spirals and keep the real defects. Replay the ledger, blame and threat-model rules over the SDK's worst chains and the `D00 T01 §11` recall set, then run the SDK's next real sections under them, before the kits' defaults change or any repository gets them.
+
+**Phase:** 0
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Replay `D06 T03 §1`, `D00 T01 §12` chain 1, `D02 T02 §12` and `D07 T01 §7` chain 1. Done when: a table here gives each chain's actual passes and the pass the new rules stop or force a redesign at.
+2. Replay the 12 recall findings. Done when: all 12 stay `P1` or `P2`.
+
+- [ ] Rebuild each replay chain's ledger with `review-census.py --rebuild-ledger` against the reviewer, assigning classes from the recorded findings. Done when: the ledger for `D06 T03 §1` groups the ignore-rule findings into one class.
+- [ ] Record in this section each chain's actual reconciliations and the pass at which §3 forces a redesign or §5 stops it. Done when: the table names both for all four chains.
+- [ ] Re-grade the `D06 T03 §1` junction, FIFO, hard-link and concurrent-save findings against a threat model written from that section's plan. Done when: each out-of-model finding grades `P3` and each in-model one keeps its grade.
+- [ ] Re-grade the `D00 T01 §11` recall set R1 to R12 under the new rubric with each section's threat model. Done when: all 12 stay blocking; a loss stops the rollout until the rule is fixed.
+- [ ] Run the next three SDK sections that reach review under the new rules and record each chain's passes, classes and any redesign in this section. Done when: the census shows each, and none passed `recurrence_cap` without a `## Redesign:` note.
+- [ ] Commit: `reviewer: convergence proven on the SDK's record and live sections`
+
+**Test checkpoint:** `python scripts/review-census.py --json` shows the replay columns, the recall table here shows 12 of 12 blocking, and the live-section table holds three rows.
+
+## 7. Kit defaults: template pin, README and section template
+
+Only after the SDK has proven the rules do the kits ship them as defaults, so a new install and the rollout start from the same proven settings.
+
+**Phase:** 0
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Set the proven caps in `kits/reviewer/templates/.conclave/reviewers.toml`. Done when: `review_pin.py --caps` on the template prints the values §6 proved.
+2. Document the caps, the ledger, the redesign gate and the threat model in the kit's README. Done when: `markdown_table` passes.
+
+- [ ] Uncomment and set `recurrence_cap` and add `replan_cap` in the template pin with the values §6 proved and comments describing the ledger-based count. Done when: `python scripts/review_pin.py --check` prints `ok` on the template.
+- [ ] Document both caps, how to switch one off, the `Class:` field, the `## Redesign:` note and the `**Threat model:**` line in `kits/reviewer/README.md`. Done when: the README names each cap's reverse and `markdown_table` passes.
+- [ ] Add `**Threat model:**` to the section template in `kits/todo/templates/todo/templates/` if §4 did not already ship it there. Done when: a new TODO file from the template carries the line.
+- [ ] Run `python forge.py self-sync` and `python forge.py skill-copies --check`. Done when: both pass.
+- [ ] Commit: `reviewer: the kits ship the convergence caps by default`
+
+**Test checkpoint:** `python forge.py check-all --only kit-reviewer` and `python -m unittest tests.test_forge -k markdown_table` pass.
+
+## 8. Rollout to every repository with the reviewer kit
+
+The fix is done when every repository runs it. Each repository takes the kit update in its own pipeline, keeps its own pin choices, and gets the caps unless its `AGENTS.md` says otherwise.
+
+**Phase:** 0
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Census every repository with the reviewer kit before the update. Done when: the before table is recorded here.
+2. Update the kits and turn on the caps in each. Done when: `review_pin.py --caps` prints `recurrence_cap` and `replan_cap` in each.
+
+- [ ] List the repositories with `.conclave/reviewers.toml` from `.conclave/local.toml` `[[projects]]` (and the WSL project from its own side). Done when: the list is recorded here by name, with no machine path in this file.
+- [ ] Run `python scripts/review-census.py --json` over the list and record the before table. Done when: each repository has a row.
+- [ ] Run `python forge.py update` for the reviewer and todo kits in each repository under its own `AGENTS.md`, skipping a tree another session holds and reporting it. Done when: each updated repository's `review-dispatch.py` and `review_pin.py` match the kit.
+- [ ] Set `recurrence_cap = 3` and `replan_cap = 2` in each pin as its own commit between sections. Done when: `python scripts/review_pin.py --check --all` prints `ok` in each.
+- [ ] Re-run the census a week after the update and record the after table. Done when: the share of chains past 5 reconciliations is recorded for each repository.
+- [ ] Commit: `todo: review convergence rules run in every repository`
+
+**Test checkpoint:** `python scripts/review-census.py --json` over the list shows every repository with the caps on and no chain started after the update past `recurrence_cap` without a `## Redesign:` note.
+
+## Verification
+
+- `python forge.py check-all --only kit-reviewer` and `python forge.py check-all --only tests` pass, and `python forge.py self-sync` leaves the SDK's installed copies equal to the kits.
+- `python scripts/review-census.py` on the SDK shows no chain started after §5 past three reports of one class without a `## Redesign:` note.
+- `python scripts/todo-graph.py validate` and `python scripts/todo-graph.py plan --check` pass.
