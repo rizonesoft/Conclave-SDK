@@ -238,7 +238,11 @@ class CensusTests(unittest.TestCase):
                  "1. **open, P2: Closed/open filter drops pending tickets**": ("P2", True),
                  "2. **closed, P2: Working-directory proof, including the earlier open gap.**": (None, True),
                  "1. **P2 · plan · Fix the guard.**": ("P2", False), "1. **closed, P2:** done": (None, False),
-                 "1. **P2 regression: new links slip past**": ("P2", False)}
+                 "1. **P2 regression: new links slip past**": ("P2", False),
+                 # reconciliation 6 gaps 5, 8 and 9
+                 "1. **P2: `closed: false` still removes active tickets**": ("P2", False),
+                 "1. **P2, closed, original gap 1.** The regression passes.": (None, False),
+                 "1. P2, _closed_: issue resolved": (None, False)}
         for line, want in cases.items():
             with self.subTest(line=line):
                 self.assertEqual(census.read_finding(line), want)
@@ -250,6 +254,23 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["chains"][0]["ambiguous_per_pass"], [0, 0, 1, 0])
         self.assertEqual(result["summary"]["findings_read_with_a_state_word_outside_the_label"], 1)
         self.assertIn("state word outside their label 1", census.table(result))
+
+    def test_a_file_the_census_cannot_count_is_refused_alone(self):
+        write_chain(self.live)
+        write_chain(self.live.with_name("D00-T05-s2.md"), blocking=("1. **P2 · boom · A.**",))
+        real = census.read_finding
+
+        def read(line):
+            if "boom" in line:
+                raise ValueError("list.remove(x): x not in list")
+            return real(line)
+
+        with unittest.mock.patch.object(census, "read_finding", read):
+            result = census.census(self.root)
+        rows = {r["ref"]: r for r in result["chains"]}
+        self.assertEqual(rows["D00 T05 §1"]["reconciliations"], 2)
+        self.assertIn("could not count it: ValueError", rows["D00 T05 §2"]["unreadable"])
+        self.assertEqual(len(result["problems"]), 1)
 
     def test_completion_gap_list_is_counted_once(self):
         for heading in ("## Gap list", "Gap list:", "**Gap list**", "## Consolidated gaps", "## Gaps"):

@@ -46,6 +46,12 @@ SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
 REOPENING = ("open", "reopened", "new", "regression")
 STATES = ("closed", *REOPENING)
 STATE_WORD = re.compile(r"\b(?:closed|open|reopened|new|regression)\b", re.IGNORECASE)
+# A reference inside a label: `gap 3`, `original gap 1`, `Reconciliation 21`.
+LABEL_REFERENCE = re.compile(r"(?:original[ \t]+)?(?:gap|round|reconciliation|finding)?[ \t]*\d{1,3}"
+                             r"|original(?:[ \t]+gap)?", re.IGNORECASE)
+CODE_SPAN = re.compile(r"`+([^`]*)`+")
+ONE_WORD = re.compile(r"[\w-]+")
+EMPHASIS = re.compile(r"(?<!\w)[*_]+|[*_]+(?!\w)")
 # Label punctuation: a finding's label is written in segments these separate (`Gap 3, open, P1`, `closed (P2)`). A
 # slash between two words (`Closed/open`) is part of a title, not a separator.
 SEGMENT_SPLIT = re.compile(r"[,|·();:]|(?<!\w)/|/(?!\w)|\.(?=\s|$)")
@@ -137,11 +143,19 @@ def committed_levels(repo, shas):
     return found
 
 
+def label_token(segment):
+    """Whether one segment of a lead can be part of a finding's label: a state word, a single word (a lens or a
+    scope: `Adversarial`, `plan-delivery`, `missing-in-scope`), or a reference (`gap 3`, `original gap 1`,
+    `Reconciliation 21`)."""
+    words = re.findall(r"[\w-]+", segment)
+    return len(words) == 1 or bool(LABEL_REFERENCE.fullmatch(segment.strip()))
+
+
 def read_finding(line):
     """(the severity a line opens a finding with, `P1`, `P2` or `P3`, or None when it opens none or reports a gap
     closed; whether the reading is ambiguous). A reading is ambiguous when the lead holds, outside its label, a state
-    word that would flip it (`P2: Closed, revoked and superseded chains disappear`): the census counts it as its label says and
-    reports it, so a count that rests on a reviewer's free wording is never silent."""
+    word that would flip it (`P2: Closed, revoked and superseded chains disappear`): the census counts it as its label
+    says and reports it, so a count that rests on a reviewer's free wording is never silent."""
     item = ITEM.match(line)
     if not item or not (item.group("heading") or item.group("marker") or item.group("bold")):
         return None, False
@@ -153,31 +167,42 @@ def read_finding(line):
         lead = rest[:end] if end >= 0 else rest[:LEAD_CHARS]
     else:
         lead = rest[:LEAD_CHARS]
+    # A code span around one word is a label token (`` `missing-in-scope` `P2` ``); any other is quoted text, never a
+    # label (`closed: false`). Emphasis only decorates a word (`_closed_`).
+    unquote = lambda m: m.group(1) if ONE_WORD.fullmatch(m.group(1).strip()) else " code "  # noqa: E731
+    lead = EMPHASIS.sub("", CODE_SPAN.sub(unquote, lead))
     found = SEVERITY.search(lead)
     if not found:
         return None, False
-    # A finding's state is part of its label. The lead splits into segments at label punctuation, and the state is
-    # the first of, in order: the word just before the severity in its own segment (`Closed P2`, `new P2`); the
-    # segment just before it when that segment is nothing but a state word (`open, P2`, `closed (original P2)`,
-    # `Closed | Reconciliation 21 P2`); a reopening word just after the severity in its own segment (`P2 regression
-    # gap`); the segment just after it when that is nothing but a state word and ends the label (`P2, closed:`,
-    # `P2 gap: closed.`, never `P2: Closed, revoked ...`). Any other state word is title text: it never decides the
-    # state, and it makes the reading ambiguous.
+    # The label: the severity's own segment, the segment before it, and the run of label tokens after it, which is
+    # label only when a `:`, a `.` or the lead's end closes it (`P2, closed, original gap 1.`, `P2 gap: closed.`);
+    # a run that runs into title text (`P2: Closed, revoked and superseded chains disappear`) is title. The state is
+    # the first of: the word just before the severity in its own segment (`Closed P2`, `new P2`), the segment
+    # before it when that is a state word (`open, P2`, `closed (original P2)`, `Closed | Reconciliation 21 P2`), a
+    # reopening word just after the severity in its own segment (`P2 regression gap`), a state word in the run after.
     segments = SEGMENT_SPLIT.split(lead)
-    seps = SEGMENT_SPLIT.findall(lead)
+    seps = [s.strip() for s in SEGMENT_SPLIT.findall(lead)]
     at = next(i for i, s in enumerate(segments) if SEVERITY.search(s))  # the first severity's segment
     own = SEVERITY.search(segments[at])
     word_before = re.findall(r"[\w-]+", segments[at][:own.start()])[-1:]
     word_after = re.findall(r"[\w-]+", segments[at][own.end():])[:1]
-    before = segments[at - 1].strip(" \t*_`").lower() if at > 0 else ""
-    after = segments[at + 1].strip(" \t*_`").lower() if at + 1 < len(segments) else ""
-    ends_label = at + 1 < len(segments) and (at + 1 == len(seps) or seps[at + 1].strip() in (":", "."))
+    before = segments[at - 1].strip().lower() if at > 0 else ""
+    run, i = [], at + 1
+    while i < len(segments) and label_token(segments[i]):
+        run.append(segments[i].strip().lower())
+        i += 1
+    closes = i == len(segments) or (i - 1 < len(seps) and seps[i - 1] in (":", "."))
+    # After a `:` straight after the severity only a lone state word closed by `.` or the end is label (`P2 gap:
+    # closed.`); anything else after that colon is the title.
+    if at < len(seps) and seps[at] == ":" and not (len(run) == 1 and run[0] in STATES):
+        closes = False
+    after = [w for w in run if w in STATES] if closes and run else []
     candidates = [word_before[0].lower() if word_before else "", before,
                   word_after[0].lower() if word_after and word_after[0].lower() in REOPENING else "",
-                  after if ends_label else ""]
+                  after[0] if after else ""]
     state = next((s for s in candidates if s in STATES), None)
     words = [w.lower() for w in STATE_WORD.findall(lead)]
-    if state:
+    if state in words:
         words.remove(state)
     # Ambiguous only when a word outside the label would flip the count: `closed` beside an open reading, or a
     # reopening word beside a closed one.
@@ -185,7 +210,6 @@ def read_finding(line):
     if state == "closed":
         return None, ambiguous
     return f"P{found.group(1)}", ambiguous
-
 
 def finding_severity(line):
     """The severity a line opens a finding with (`P1`, `P2`, `P3`), or None when it opens none (see read_finding)."""
@@ -335,8 +359,11 @@ def census(repo):
     chains = []
     for row, found in read:
         if found is not None:
-            count_chain(row, found, levels, held.get(plan_candidate(found)))
-        else:
+            try:
+                count_chain(row, found, levels, held.get(plan_candidate(found)))
+            except Exception as exc:  # one file the census cannot count is that file's refusal, never the repository's
+                found, row["unreadable"] = None, f"the census could not count it: {type(exc).__name__}: {exc}"
+        if found is None:
             problems.append(f"unreadable findings file {row['file']}: {row['unreadable']}")
         chains.append(row)
     sections = {}
