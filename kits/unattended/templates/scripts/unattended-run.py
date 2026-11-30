@@ -502,7 +502,79 @@ def _launch(root: Path, run_session: str, argv: list[str], session: str) -> int:
         raise
 
 
-def start(root: Path, out=None, supervise: bool = True, ships: int | None = None, agent: str | None = None) -> int:
+# Set once a start has brought the project's kits up to date, so the start it re-runs on the new code does not again.
+KITS_CHECKED = "CONCLAVE_KITS_CHECKED"
+# Where the SDK's global/deploy.py records its checkout on this machine (read with SDK_POINTER_ENV, for tests).
+SDK_POINTER = Path.home() / ".conclave" / "config" / "sdk.json"
+SDK_POINTER_ENV = "CONCLAVE_SDK_POINTER"
+
+
+def update_kits(root: Path, out) -> bool:
+    """Bring every kit this project has up to date before a fresh start, through the SDK's `forge.py fleet-update`:
+    each kit whose files are still standard is updated, tested and committed; one the project fine-tuned, or whose
+    tests fail, is left as it was and named. It never blocks a start: whatever goes wrong is said and the run starts
+    on the kits it has. True when a kit was committed, so the start runs again on the new code. A marked run (a resume)
+    keeps the kits it ran with."""
+    if os.environ.get(KITS_CHECKED):
+        return False
+    if (root / MARKER).exists():
+        print("kits: not updated: a run is marked, and a resume keeps the kits it ran with", file=out, flush=True)
+        return False
+    pointer = Path(os.environ.get(SDK_POINTER_ENV) or SDK_POINTER)
+    try:
+        forge = Path(json.loads(pointer.read_text(encoding="utf-8"))["path"]) / "forge.py"
+    except (OSError, ValueError, KeyError, TypeError):
+        print(f"kits: not updated: no Conclave-SDK pointer at {pointer} (the SDK's global/deploy.py writes it)",
+              file=out, flush=True)
+        return False
+    if not forge.is_file():
+        print(f"kits: not updated: {forge} is not there (run the SDK's global/deploy.py again)", file=out, flush=True)
+        return False
+    print("kits: bringing this project's kits up to date (forge.py fleet-update); a kit with updates is tested first",
+          file=out, flush=True)
+    committed = False
+    try:
+        # A session of its own: a window closed mid-update must not cut it off between its write and its commit or undo.
+        proc = subprocess.Popen([sys.executable, str(forge), "fleet-update", str(root)], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True,
+                                creationflags=lib.windowless())
+        def said(line: str) -> None:
+            nonlocal committed
+            try:
+                found = json.loads(line)
+            except ValueError:
+                if line.strip():
+                    print(f"kits: {line.rstrip()}", file=out, flush=True)
+                return
+            committed |= found.get("outcome") == "committed"
+            print(f"kits: {found.get('kit')}: {found.get('outcome')}"
+                  + (f" ({found['detail']})" if found.get("detail") else ""), file=out, flush=True)
+
+        # Read until the updater exits, not until its pipe closes: a process it left behind may hold the pipe.
+        pending = b""
+        with proc.stdout as pipe:
+            while True:
+                ended = proc.poll() is not None
+                if select.select([pipe], [], [], 0.5)[0]:
+                    chunk = os.read(pipe.fileno(), 65536)
+                    if chunk:
+                        *lines, pending = (pending + chunk).split(b"\n")
+                        for line in lines:
+                            said(line.decode("utf-8", "replace"))
+                        continue
+                    break  # the pipe closed
+                if ended:
+                    break
+        if pending:
+            said(pending.decode("utf-8", "replace"))
+        proc.wait()
+    except OSError as exc:
+        print(f"kits: not updated: fleet-update could not run ({exc})", file=out, flush=True)
+    return committed
+
+
+def start(root: Path, out=None, supervise: bool = True, ships: int | None = None, agent: str | None = None,
+          argv: list[str] | None = None) -> int:
     """Start the run, as the operator asked. `supervise` launches the heartbeat in its own tmux session when it is not
     running. `ships` bounds a fresh run to that many sections shipped; a resume keeps the run's own bound. Nothing
     calls this but the operator: no heartbeat, unit or task restarts a run."""
@@ -513,6 +585,12 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         # run starts only when its operator starts it (owner decision 2026-11-12, D02 T02 §9).
         raise UsageError(f"start refused: it came from the scheduled task {task} ({AUTOMATION} is set), and a run "
                          "starts only when its operator starts it")
+    if update_kits(root, out) and argv is not None:
+        # The launcher itself may be new: the start goes on in a fresh process on the code just committed. `argv`
+        # is this start's own command line (main passes it; a start called in process has none and goes on here).
+        print("kits: updated; starting again on the new code", file=out, flush=True)
+        os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), *argv],
+                  {**os.environ, KITS_CHECKED: "1"})
     base = lib.load_profile(root)
     try:
         profile = lib.runner(base, agent)  # `--agent`: one of the profile's runners, with its model and effort
@@ -1419,7 +1497,8 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.root).resolve()
     try:
         if args.command == "start":
-            return start(root, supervise=not args.no_heartbeat, ships=args.ships, agent=args.agent)
+            return start(root, supervise=not args.no_heartbeat, ships=args.ships, agent=args.agent,
+                         argv=sys.argv[1:] if argv is None else list(argv))
         if args.command == "status":
             return status(root)
         if args.command == "attach":

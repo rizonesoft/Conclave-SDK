@@ -2708,6 +2708,199 @@ class DiffTests(KitFixture, unittest.TestCase):
             self.assertIn(f"| `{state}` |", section, state)
 
 
+class FleetUpdateTests(KitFixture, unittest.TestCase):
+    """`forge.py fleet-update`: a kit brought up to date only where the project's copies are still standard, tested,
+    and committed, or the project left exactly as it was. A project's fine-tuned mechanics take precedence (owner
+    rule, 2026-12-01)."""
+
+    STANDARD = ".claude/skills/process-phase/SKILL.md"  # a todo file the SDK has shipped many versions of
+
+    def setUp(self):
+        super().setUp()
+        forge.apply_kit(self.target, "todo", agent="claude")
+        (self.target / ".gitignore").write_text("build/\n", encoding="utf-8")  # where a run's marker lives
+        for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                     ["config", "commit.gpgsign", "false"], ["add", "-A"], ["commit", "-qm", "install"]):
+            subprocess.run(["git", *args], cwd=self.target, check=True, capture_output=True)
+        source = forge._diff_kits(self.target, "todo", patch=False)[1]["todo"]["plan"][self.STANDARD]
+        rel = pathlib.Path(source).resolve().relative_to(FORGE_ROOT).as_posix()
+        oldest = subprocess.run(["git", "log", "--format=%H", "--", rel], cwd=FORGE_ROOT, capture_output=True,
+                                text=True).stdout.split()[-1]
+        self.old_standard = subprocess.run(["git", "show", f"{oldest}:{rel}"], cwd=FORGE_ROOT,
+                                           capture_output=True).stdout
+
+    def commit_bytes(self, rel, data, recorded):
+        (self.target / rel).write_bytes(data)
+        self.set_recorded(rel, recorded)
+        subprocess.run(["git", "commit", "-qam", "older install"], cwd=self.target, check=True, capture_output=True)
+
+    def head(self):
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.target, capture_output=True, text=True).stdout
+
+    def tree(self):
+        """The work tree's files and digests, without git's own folder (a status refreshes its index)."""
+        return {rel: digest for rel, digest in self.snapshot(self.target).items() if not rel.startswith(".git/")}
+
+    def update(self, code=0):
+        done = subprocess.CompletedProcess([], code, stdout="Ran 1 test\nOK\n" if code == 0 else "FAILED\n",
+                                           stderr="")
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["scripts.tests.test_x"]):
+            return forge.fleet_update_project(self.target, "todo", run=lambda *a, **k: done)
+
+    def test_a_standard_copy_an_older_kit_left_is_brought_up_to_date_tested_and_committed(self):
+        # Both sides changed, but the project's copy is a version the SDK shipped: nothing of its own to keep.
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        kit = forge._diff_kits(self.target, "todo", patch=False)[1]["todo"]["plan"][self.STANDARD]
+        self.assertEqual((self.target / self.STANDARD).read_bytes(), pathlib.Path(kit).read_bytes())
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.target, capture_output=True,
+                                        text=True).stdout, "")
+        self.assertFalse(list(self.target.rglob("*" + forge.KIT_NEW)))
+
+    def test_a_fine_tuned_copy_is_never_written_and_the_kit_is_left_for_a_hand_merge(self):
+        tuned = self.old_standard + b"\nThe project's own tuning.\n"
+        self.commit_bytes(self.STANDARD, tuned, b"an older recorded install\n")
+        before, files = self.head(), self.tree()
+        result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn(self.STANDARD, result["detail"])
+        self.assertIn("merge it by hand", result["detail"])
+        self.assertEqual((self.target / self.STANDARD).read_bytes(), tuned)
+        self.assertEqual((self.head(), self.tree()), (before, files))
+
+    def test_a_kit_whose_tests_fail_is_undone(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before, files = self.head(), self.tree()
+        result = self.update(code=1)
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertEqual((self.head(), self.tree()), (before, files))
+
+    def test_a_run_marker_skips_the_project_untouched(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        (self.target / "build").mkdir(exist_ok=True)
+        (self.target / forge.RUN_MARKER).write_text("{}")
+        before = self.head()
+        result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertTrue(result["detail"].startswith("a live or unended unattended run"), result)
+        self.assertEqual((self.target / self.STANDARD).read_bytes(), self.old_standard)
+        self.assertEqual(self.head(), before)
+
+    def test_work_in_progress_is_never_touched(self):
+        # The update happens in a worktree of HEAD, and main moves only by a fast-forward git refuses over a local edit.
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        (self.target / "notes.txt").write_text("my own work\n")  # untracked, before the update
+        edits = {}
+
+        def during_tests(*a, **k):  # an edit made while the kit's tests run, to the very file being updated
+            (self.target / self.STANDARD).write_bytes(b"edited while the tests ran\n")
+            edits["made"] = True
+            return subprocess.CompletedProcess([], 0, stdout="OK\n", stderr="")
+        before = self.head()
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["scripts.tests.test_x"]):
+            result = forge.fleet_update_project(self.target, "todo", run=during_tests)
+        self.assertTrue(edits["made"])
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn("main could not take the update", result["detail"])
+        self.assertEqual(self.head(), before)
+        self.assertEqual((self.target / self.STANDARD).read_bytes(), b"edited while the tests ran\n")
+        self.assertEqual((self.target / "notes.txt").read_text(), "my own work\n")
+        (self.target / self.STANDARD).write_bytes(self.old_standard)  # the edit put away: the next run goes through
+        result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertEqual((self.target / "notes.txt").read_text(), "my own work\n")
+        self.assertFalse(subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=self.target,
+                                        capture_output=True, text=True).stdout.count("worktree ") > 1)
+
+    def test_uncommitted_sdk_changes_to_the_kit_skip_it(self):
+        real = forge._git
+
+        def git(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain"):
+                return subprocess.CompletedProcess([], 0, stdout=" M kits/todo/x\n", stderr="")
+            return real(target, *args, **kw)
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        with unittest.mock.patch.object(forge, "_git", side_effect=git):
+            result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("uncommitted changes to the todo kit", result["detail"])
+        self.assertEqual((self.target / self.STANDARD).read_bytes(), self.old_standard)
+
+    def test_a_file_update_holds_back_skips_the_kit(self):
+        real = forge.update_project
+
+        def holding(target, kit, **kw):
+            done = real(target, kit, **kw)
+            return {**done, "left": [*done["left"], {"path": "scripts/lsp-client.py", "state": "kit-newer"}]}
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head()
+        with unittest.mock.patch.object(forge, "update_project", side_effect=holding):
+            result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("holds scripts/lsp-client.py back", result["detail"])
+        self.assertEqual(self.head(), before)
+
+    def test_only_readable_shipped_versions_count(self):
+        real = forge._git
+        source = pathlib.Path(forge._diff_kits(self.target, "todo", patch=False)[1]["todo"]["plan"][self.STANDARD])
+
+        def git(target, *args, **kw):
+            done = real(target, *args, **kw)
+            if args[:1] == ("log",):  # a commit whose blob cannot be read, as one that deleted the file
+                return subprocess.CompletedProcess([], 0, stdout=done.stdout + "0" * 40 + "\n", stderr="")
+            return done
+        with unittest.mock.patch.object(forge, "_git", side_effect=git):
+            digests = forge._kit_history_digests(source, {})
+        self.assertNotIn(forge.file_digest(b""), digests)
+        self.assertIn(forge.file_digest(self.old_standard), digests)
+
+    @unittest.skipUnless(os.name == "posix", "process groups: Linux and WSL")
+    def test_tests_that_overrun_are_ended_with_every_process_they_started(self):
+        pid_file = pathlib.Path(self.tmp.name) / "helper.pid"
+        code = ("import subprocess, sys, time; "
+                f"h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"open({str(pid_file)!r}, 'w').write(str(h.pid)); time.sleep(60)")
+        with unittest.mock.patch.object(forge, "FLEET_TEST_SECONDS", 2):
+            exit_code, said = forge._run_tests([sys.executable, "-c", code], self.target)
+        self.assertEqual(exit_code, 1)
+        self.assertIn("timed out", said)
+        helper = int(pid_file.read_text())
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(helper, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(helper, 0)
+
+    def test_an_up_to_date_project_is_current(self):
+        self.assertEqual(self.update()["outcome"], "current")
+
+    def test_every_kit_is_tried_and_only_a_project_wide_reason_stops_the_rest(self):
+        record = self.loaded()
+        record["kits"]["reviewer"] = record["kits"]["todo"]
+        forge.write_record(self.target, record)
+        answers = {"todo": {"outcome": "skipped", "detail": "x holds the project's own edits: merge it by hand"},
+                   "reviewer": {"outcome": "committed", "detail": "abc kits: reviewer"}}
+        with unittest.mock.patch.object(forge, "fleet_update_project",
+                                        side_effect=lambda t, k, **_: {"project": "p", **answers[k]}):
+            self.assertEqual([(r["kit"], r["outcome"]) for r in forge.fleet_update_kits(self.target)],
+                             [("todo", "skipped"), ("reviewer", "committed")])
+        with unittest.mock.patch.object(forge, "fleet_update_project",
+                                        side_effect=lambda t, k, **_: {"project": "p", "outcome": "skipped",
+                                                                       "detail": "not on main"}) as one:
+            self.assertEqual(len(forge.fleet_update_kits(self.target)), 1)
+            self.assertEqual(one.call_count, 1)
+
+    def test_targets_are_found_by_their_record(self):
+        found = forge.fleet_targets(["todo"], scan=[self.target.parent])
+        self.assertEqual(found, [self.target])
+        self.assertEqual(forge.fleet_targets(["wordpress"], scan=[self.target.parent]), [])
+
+
 class UpdateTests(KitFixture, unittest.TestCase):
     """`forge.py update`: only `missing` and `kit-newer` files are written; every other file stays the project's."""
 

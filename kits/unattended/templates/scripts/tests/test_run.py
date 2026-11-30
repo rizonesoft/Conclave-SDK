@@ -240,7 +240,9 @@ class RunTest(unittest.TestCase):
         tmux_dir.mkdir()
         self.env = {**host_env(),
                     "PATH": f"{self.bin}{os.pathsep}{host_path_without_runners()}", "TMUX_TMPDIR": str(tmux_dir),
-                    "STUB_LOG": str(self.log), "STUB_CHILD": str(self.child_file), "CONCLAVE_STARTUP_GRACE": "2"}
+                    "STUB_LOG": str(self.log), "STUB_CHILD": str(self.child_file), "CONCLAVE_STARTUP_GRACE": "2",
+                    # Never this machine's real SDK: the kit update at start has tests of its own below.
+                    "CONCLAVE_KITS_CHECKED": "1", "CONCLAVE_SDK_POINTER": str(base / "no-sdk.json")}
         patch = unittest.mock.patch.dict(os.environ, self.env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
@@ -1161,6 +1163,59 @@ class RunTest(unittest.TestCase):
                 self.assertEqual(codes, [run.FINISHED] * 20)
                 self.assertFalse(self.tmux_has("demo-run"))
                 self.assertFalse((self.root / "build" / "unattended-run.json").exists())
+
+    def fake_sdk(self, outcome):
+        """A Conclave-SDK pointer to a forge.py that logs its call and reports `outcome` for one kit. A committed
+        outcome really changes the project's launcher (it then says so as it starts) and commits it, as an update
+        of the unattended kit would."""
+        sdk = Path(self._tmp.name) / "sdk"
+        sdk.mkdir(exist_ok=True)
+        calls = sdk / "calls.log"
+        (sdk / "forge.py").write_text(
+            "import json, pathlib, subprocess, sys\n"
+            f"open({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "root = pathlib.Path(sys.argv[-1])\n"
+            f"if {outcome!r} == 'committed':\n"
+            "    launcher = root / 'scripts' / 'unattended-run.py'\n"
+            "    head = 'def main(argv: list[str] | None = None) -> int:\\n'\n"
+            "    launcher.write_text(launcher.read_text().replace(head, head + '    print(\"new launcher code\", "
+            "flush=True)\\n'))\n"
+            "    subprocess.run(['git', 'commit', '-qam', 'kits: unattended'], cwd=root, check=True)\n"
+            f"print(json.dumps({{'project': sys.argv[-1], 'kit': 'unattended', 'outcome': {outcome!r}, "
+            "'detail': 'abc kits: unattended'}))\n", encoding="utf-8")
+        pointer = sdk / "sdk.json"
+        pointer.write_text(json.dumps({"path": str(sdk)}), encoding="utf-8")
+        env = {k: v for k, v in self.env.items() if k != "CONCLAVE_KITS_CHECKED"}
+        return {**env, "CONCLAVE_SDK_POINTER": str(pointer)}, calls
+
+    def test_a_start_brings_the_kits_up_to_date_and_starts_again_on_the_new_code(self):
+        env, calls = self.fake_sdk("committed")
+        done = self.launcher("start", env=env)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("kits: unattended: committed (abc kits: unattended)", done.stdout)
+        self.assertIn("kits: updated; starting again on the new code", done.stdout)
+        self.assertIn("new launcher code", done.stdout)  # the start went on in the updated launcher
+        self.assertEqual(calls.read_text().splitlines(), [f"fleet-update {self.root}"])  # once: the new start skips it
+        self.assertTrue(self.tmux_has("demo-run"))
+        self.assertEqual(len(self.calls(1)), 1)
+
+    def test_a_kit_that_cannot_update_never_blocks_a_start(self):
+        for outcome in ("skipped", "failed"):
+            with self.subTest(outcome):
+                self.end_everything()
+                (self.root / "build" / "unattended-run.json").unlink(missing_ok=True)
+                env, calls = self.fake_sdk(outcome)
+                done = self.launcher("start", env=env)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn(f"kits: unattended: {outcome}", done.stdout)
+                self.assertNotIn("starting again", done.stdout)
+                self.assertTrue(self.tmux_has("demo-run"))
+        done_env = {k: v for k, v in self.env.items() if k != "CONCLAVE_KITS_CHECKED"}
+        self.end_everything()
+        (self.root / "build" / "unattended-run.json").unlink(missing_ok=True)
+        done = self.launcher("start", env=done_env)  # no SDK pointer on this machine
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("kits: not updated: no Conclave-SDK pointer", done.stdout)
 
     def test_a_live_run_whose_tmux_socket_file_was_removed_is_not_ended(self):
         # 2026-11-30: another project's test deleted the operator's default tmux socket file under a live server;

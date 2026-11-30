@@ -89,6 +89,7 @@ Then open the project in Claude Code, Codex or Antigravity. Each agent finds its
 | `python forge.py diff <project> [kit]` | Report each kit file's state against the kit, writing nothing |
 | `python forge.py update <project> [kit]` | Write only the kit files the project lacks or never changed |
 | `python forge.py record <project> [kit]` | Adopt an older install: record the files still identical to the kit |
+| `python forge.py fleet-update [project...]` | Update, test and commit kits; never over fine-tuned files |
 | `python forge.py drift` | Report which projects in `.conclave/local.toml` drifted (exit 3 if any) |
 | `python forge.py doctor <project> [kit]` | Read-only checks of a kit's files and the tools it needs |
 | `python forge.py check <project>` | List the kits and skills a project has |
@@ -196,6 +197,15 @@ A file both sides changed (`both-changed`, or `differs` with no record entry) is
 ```powershell
 python forge.py update ..\ExistingRepo --kit-new
 python forge.py record ..\ExistingRepo --merged .claude/skills/process-plan/SKILL.md
+```
+
+### `fleet-update`: bring kits up to date across projects
+
+`python forge.py fleet-update` brings every kit of each named project (or only `--kit` ones) up to date, and finds more projects with `--scan <folder>` (any project with a `.conclave/kits.json` up to two folders below it). A project's fine-tuned mechanics take precedence over the kit: a file is replaced only while the project's copy is still standard, byte for byte a version the SDK once shipped; a copy with the project's own edits is never written, and that kit is skipped and named for a hand merge (`update --kit-new`, then `record --merged`). A project with uncommitted changes, off `main`, or with a live unattended run (`build/unattended-run.json`) is skipped. Each updated kit's own tests run (through `bosun` when installed) and the kit is committed on its own; a kit whose tests fail is undone, so the project is left as it was. One JSON line per project and kit says what happened; the exit is 1 when any failed. An unattended run calls it for its own project at every fresh start, through the SDK path `global/deploy.py` records in `~/.conclave/config/sdk.json`, so a project picks up kit fixes when its next run starts.
+
+```powershell
+python forge.py fleet-update ..\ExistingRepo
+python forge.py fleet-update --kit unattended --scan D:\GitHub --jobs 2
 ```
 
 ### `drift`: which projects need an update

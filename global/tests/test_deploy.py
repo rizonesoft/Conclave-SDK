@@ -173,7 +173,9 @@ class DeployTest(unittest.TestCase):
         self.assertTrue((self.home / ".gemini" / "config" / "plugins" / "craft" / "plugin.json").is_file())
         self.assertFalse((self.home / ".claude" / "settings.json").exists())
         self.assertIn("skipped: ~/.claude/settings.json", out)
-        self.assertFalse((self.home / ".conclave").exists())
+        self.assertFalse((self.home / ".conclave" / "global-backups").exists())  # a fresh home backs nothing up
+        self.assertEqual([p.relative_to(self.home).as_posix() for p in (self.home / ".conclave").rglob("*")
+                          if p.is_file()], [".conclave/config/sdk.json"])
 
     def test_generated_hooks_json_has_no_placeholder(self):
         run("--home", str(self.home), "--agent", "codex")
@@ -205,6 +207,16 @@ class DeployTest(unittest.TestCase):
         backups = list((self.home / ".conclave" / "global-backups").glob("*/.claude/CLAUDE.md"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), b"old rules\r\n")
+
+    def test_a_deploy_records_where_this_checkout_lives(self):
+        # An unattended run's start reads it to bring its project's kits up to date (forge.py fleet-update).
+        code, out, _ = run("--home", str(self.home), "--agent", "codex")
+        self.assertEqual(code, 0)
+        pointer = self.home / ".conclave" / "config" / "sdk.json"
+        self.assertEqual(json.loads(pointer.read_text(encoding="utf-8")), {"path": deploy.GLOBAL.parent.as_posix()})
+        self.assertTrue((Path(json.loads(pointer.read_text(encoding="utf-8"))["path"]) / "forge.py").is_file())
+        self.assertIn("created: ~/.conclave/config/sdk.json", out)
+        self.assertIn("unchanged: ~/.conclave/config/sdk.json", run("--home", str(self.home), "--agent", "codex")[1])
 
     def test_dry_run_writes_nothing(self):
         settings = self.write_settings(OLD_SETTINGS)

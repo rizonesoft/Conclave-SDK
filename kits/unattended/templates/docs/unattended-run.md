@@ -22,6 +22,8 @@ python3 scripts/unattended-run.py start --ships 3
 
 `--agent` starts the run on one of the profile's runners, with that runner's model and effort; the preflight then checks that agent's own CLI, version and Stop hook. `--ships N` ends the run once it has shipped N sections; the heartbeat enforces it, so a bounded run needs its heartbeat, and a resume keeps the run's own bound.
 
+Before a fresh start, `start` brings the project's kits up to date through the Conclave SDK (`forge.py fleet-update`, found through `~/.conclave/config/sdk.json`, which the SDK's `global/deploy.py` writes). Each kit whose files are still standard is updated, tested and committed, and the start goes on in a fresh process on the new code; a kit you fine-tuned is never written (its `kits:` line names the file to merge by hand), and one whose tests fail is undone. A `kits:` line says what happened to each. It never stops a start: with no SDK on the machine, or a kit that cannot update, the run starts on the kits it has. A resume keeps the kits its run started with.
+
 `start` runs the preflight first (one PASS or FAIL line per precondition, shown as it comes) and starts nothing on a FAIL. A `RUN` line says a profile check, such as a build, has started and how long it may take: wait for its PASS or FAIL, and the agent's screen follows about ten seconds after the last one. When the run's tmux session is gone but its marker is still there (a crash), `start` resumes that agent session; after a `stop` it starts a fresh one.
 
 ### Shortcuts

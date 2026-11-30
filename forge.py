@@ -6,6 +6,7 @@
     python forge.py diff <target> [kit] [--patch]
     python forge.py update <target> [kit] [--only <path>]... [--no-scripts] [--kit-new] [--dry-run]
     python forge.py record <target> [kit] [--merged <path>]... [--dry-run]
+    python forge.py fleet-update [<target>...] [--kit <kit>]... [--scan <folder>]... [--jobs N] [--no-test]
     python forge.py drift [--projects <file>]
     python forge.py doctor <target> [base|todo|reviewer|automations|launchers|unattended|desktop-tests|lsp|toolchain-cpp|toolchain-web|laravel|wordpress] [--strict]
         (no kit named: the Laravel or WordPress kit when the project is one, else base, plus lsp when installed;
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import ctypes
 import difflib
 import fnmatch
@@ -36,6 +38,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1685,6 +1688,207 @@ def record_project(target_root: Path, kit_name: str | None = None, *, dry_run: b
     if recorded and not dry_run:
         write_record(target, record)
     return {"target": target.as_posix(), "dry_run": dry_run, "recorded": recorded, "skipped": skipped}
+
+
+# Where a project marks a live unattended run: a project with one is never updated under it.
+RUN_MARKER = "build/unattended-run.json"
+FLEET_TEST_SECONDS = 3600
+
+
+def _git(target: Path, *args: str, timeout: int = 600) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=target, capture_output=True, text=True, timeout=timeout)
+
+
+def _kit_history_digests(source: Path, cache: dict) -> set[str]:
+    """The digest of every committed version of the SDK file `source` that git could read, so a project copy holding
+    one of them is known to carry no edit of its own. A commit whose blob cannot be read (one that deleted the file)
+    adds nothing."""
+    if source not in cache:
+        rel = source.resolve().relative_to(FORGE_ROOT).as_posix()
+        commits = _git(FORGE_ROOT, "log", "--format=%H", "--", rel).stdout.split()
+        digests = set()
+        for commit in commits:
+            shown = subprocess.run(["git", "show", f"{commit}:{rel}"], cwd=FORGE_ROOT, capture_output=True, timeout=60)
+            if shown.returncode == 0:
+                digests.add(file_digest(shown.stdout))
+        cache[source] = digests
+    return cache[source]
+
+
+def _kit_tests(target: Path, kit_name: str) -> list[str]:
+    """The unittest modules of `kit_name` the project's record lists under scripts/tests/."""
+    record = load_record(target) or {"files": {}}
+    return sorted(rel[:-3].replace("/", ".") for rel, entry in record["files"].items()
+                  if entry.get("kit") == kit_name and rel.startswith("scripts/tests/test_") and rel.endswith(".py")
+                  and (target / rel).is_file())
+
+
+def _run_tests(argv: list[str], cwd: Path, run=None) -> tuple[int, str]:
+    """Run a kit's tests in a process group of their own, ended whole when they overrun FLEET_TEST_SECONDS: a helper
+    a test starts never outlives it or keeps writing. (exit code, the output's last line)."""
+    if run is not None:
+        done = run(argv, cwd=cwd, capture_output=True, text=True, timeout=FLEET_TEST_SECONDS)
+        output = (done.stdout or "") + (done.stderr or "")
+        return done.returncode, (output.strip().splitlines() or ["no output"])[-1]
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+        try:
+            code = proc.wait(timeout=FLEET_TEST_SECONDS)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.wait()
+            return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
+        if os.name != "nt":
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)  # a helper left behind by a test that passed
+        log.seek(0)
+        return code, (log.read().strip().splitlines() or ["no output"])[-1]
+
+
+def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
+                         run=None) -> dict:
+    """`fleet-update` for one project and kit: bring the kit up to date, test it and commit it, or leave the project
+    exactly as it was.
+
+    The work happens in a throwaway git worktree of the project's HEAD: the update, its merges, the kit's tests (in a
+    process group of their own, through `bosun` when it is installed) and the commit. Only then does the project's
+    `main` move, by a fast-forward that git refuses when `main` moved meanwhile or would overwrite a local edit. So the
+    project's own tree is never half updated: a crash, a failed test or an edit made while the tests ran leaves it as
+    it was. A project off main, or with a live unattended run, is skipped, and so is a kit whose SDK sources have
+    uncommitted changes (a project commit names the SDK commit its bytes came from).
+
+    A project's fine-tuned mechanics take precedence over the kit (owner rule, 2026-12-01): a file both sides changed
+    is replaced only when the project's copy is still standard, byte for byte a version the SDK once shipped. A copy
+    carrying the project's own edits is never written; the kit is skipped and named for a hand merge. Files the
+    project changed and the kit did not are left as they are, and a kit whose `update` holds a file back (a caller
+    that still needs the old one) is skipped. Returns {"project", "outcome", "detail"}: committed, current, skipped or
+    failed."""
+    target = Path(target_root).resolve()
+    cache = {} if history_cache is None else history_cache
+
+    def result(outcome: str, detail: str = "") -> dict:
+        return {"project": target.as_posix(), "outcome": outcome, "detail": detail}
+
+    if not (target / ".git").exists():
+        return result("skipped", "not a git repository")
+    if _git(target, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "main":
+        return result("skipped", "not on main")
+    if (target / RUN_MARKER).exists():
+        return result("skipped", f"a live or unended unattended run ({RUN_MARKER}); update it after the run ends")
+    base = _git(target, "rev-parse", "HEAD").stdout.strip()
+    _git(target, "worktree", "prune")  # a worktree an earlier update lost in a crash
+    scratch = Path(tempfile.mkdtemp(prefix="fleet-update-"))
+    tree = scratch / "tree"
+    try:
+        added = _git(target, "worktree", "add", "--detach", str(tree), base)
+        if added.returncode != 0:
+            return result("failed", f"no worktree to update in ({(added.stderr or added.stdout).strip()[-200:]})")
+        try:
+            report, sources = _diff_kits(tree, kit_name, patch=False)
+        except ValueError as exc:
+            return result("skipped", str(exc))
+        plan = sources[kit_name]["plan"]
+        dirty = _git(FORGE_ROOT, "status", "--porcelain", "--", *[str(s) for s in plan.values() if s]).stdout.strip()
+        if dirty:
+            return result("skipped", f"the SDK has uncommitted changes to the {kit_name} kit; commit them first")
+        merge = []
+        for item in report["kits"][kit_name]["files"]:
+            if item["state"] in ("both-changed", "differs"):
+                source = plan.get(item["path"])
+                digest = file_digest((tree / item["path"]).read_bytes())
+                if source is None or digest not in _kit_history_digests(Path(source), cache):
+                    return result("skipped", f"{item['path']} holds the project's own edits: merge it by hand "
+                                             f"(forge.py update --kit-new, then record --merged)")
+                merge.append(item["path"])
+        try:
+            updated = update_project(tree, kit_name, kit_new=bool(merge))
+        except (ValueError, OSError) as exc:
+            return result("failed", f"the update did not apply ({exc}); the project is as it was")
+        held = [item["path"] for item in updated["left"] if item.get("state") == "kit-newer"]
+        if held:
+            return result("skipped", f"update holds {', '.join(held)} back for a caller that still needs it: "
+                                     "update by hand")
+        if merge:
+            for rel in merge:
+                (tree / rel).write_bytes((tree / (rel + KIT_NEW)).read_bytes())
+            record_project(tree, kit_name, merged=merge)
+        if not _git(tree, "status", "--porcelain").stdout.strip():
+            return result("current", "already up to date")
+        tests = _kit_tests(tree, kit_name) if test else []
+        summary = "not run"
+        if tests:
+            argv = [sys.executable, "-m", "unittest", *tests]
+            if shutil.which("bosun"):
+                argv = ["bosun", "run", "--", *argv]
+            code, summary = _run_tests(argv, tree, run)
+            if code != 0:
+                return result("failed", f"{kit_name} tests failed ({summary}); the project is as it was")
+        _git(tree, "add", "-A")
+        message = (f"kits: {kit_name} from Conclave-SDK {(sdk_commit() or 'unknown')[:8]}\n\n"
+                   f"Written by forge.py fleet-update. {kit_name} tests: {summary}.")
+        committed = _git(tree, "commit", "-q", "-m", message)
+        if committed.returncode != 0:
+            return result("failed", f"the commit was refused ({(committed.stderr or committed.stdout).strip()[-200:]})"
+                                    "; the project is as it was")
+        new = _git(tree, "rev-parse", "HEAD").stdout.strip()
+        moved = _git(target, "merge", "--ff-only", "-q", new)
+        if moved.returncode != 0:
+            return result("failed", f"main could not take the update ({(moved.stderr or moved.stdout).strip()[-200:]})"
+                                    "; the project is as it was: run fleet-update again")
+        return result("committed", _git(target, "log", "--oneline", "-1").stdout.strip())
+    finally:
+        _git(target, "worktree", "remove", "--force", str(tree))
+        _git(target, "worktree", "prune")
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def fleet_update_kits(target_root: Path, kits=None, *, test: bool = True, history_cache: dict | None = None,
+                      report=None) -> list[dict]:
+    """`fleet_update_project` for each kit in `kits`, or every kit the project's record names, in install order: one
+    commit per kit, so a kit that cannot be updated (its tests fail, or the project fine-tuned one of its files) is
+    left as it was while the others go ahead. `report` is called with each result as it comes, so a commit is told
+    even when a later kit goes wrong; a kit that raises is a failed result, never the end of the others."""
+    target = Path(target_root).resolve()
+    record = load_record(target) or {"kits": {}}
+    names = list(kits) if kits else [k for k in KIT_ORDER if k in record["kits"]] + \
+        sorted(set(record["kits"]) - set(KIT_ORDER))
+    cache = {} if history_cache is None else history_cache
+    results = []
+    for name in names:
+        try:
+            outcome = fleet_update_project(target, name, test=test, history_cache=cache)
+        except Exception as exc:  # one kit's surprise is its own failure, reported like any other
+            outcome = {"project": target.as_posix(), "outcome": "failed",
+                       "detail": f"{type(exc).__name__}: {exc}; the project is as it was"}
+        outcome = {**outcome, "kit": name}
+        results.append(outcome)
+        if report is not None:
+            report(outcome)
+        if outcome["outcome"] == "skipped" and (outcome["detail"] in ("not a git repository", "not on main")
+                                                or outcome["detail"].startswith("a live or unended unattended run")):
+            break  # a reason that holds for every kit of the project
+    return results
+
+
+def fleet_targets(kits=(), targets=(), scan=()) -> list[Path]:
+    """The projects `fleet-update` covers: those named, and every git project found up to two folders below each
+    `scan` folder whose record names one of `kits` (any kit when none is given), each once, in order."""
+    wanted = set(kits)
+    found = [Path(t).expanduser().resolve() for t in targets]
+    for folder in scan:
+        root = Path(folder).expanduser()
+        for record in sorted([*root.glob(f"*/{RECORD}"), *root.glob(f"*/*/{RECORD}")]):
+            project = record.parent.parent
+            try:
+                kits = json.loads(record.read_text(encoding="utf-8")).get("kits", {})
+            except (OSError, ValueError):
+                continue
+            if (not wanted or wanted & set(kits)) and (project / ".git").exists():
+                found.append(project.resolve())
+    return list(dict.fromkeys(found))
 
 
 LOCAL = ".conclave/local.toml"  # per-machine settings override, ignored by git
@@ -4761,6 +4965,16 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--merged", action="append", default=[], metavar="PATH",
                        help="Record a hand merge from PATH.kit-new (relative to the project; repeatable), then remove the copy")
 
+    p_fleet = sub.add_parser("fleet-update", help="Bring one kit up to date across projects: update, test and commit "
+                                                  "each idle one, skip the rest with the reason")
+    p_fleet.add_argument("targets", nargs="*", help="Project paths")
+    p_fleet.add_argument("--kit", action="append", default=[], metavar="KIT",
+                         help="Only this kit (repeatable; default: every kit each project has)")
+    p_fleet.add_argument("--scan", action="append", default=[], metavar="FOLDER",
+                         help="Also every project with the kit up to two folders below FOLDER (repeatable)")
+    p_fleet.add_argument("--jobs", type=int, default=1, help="Projects updated at once (default 1)")
+    p_fleet.add_argument("--no-test", action="store_true", help="Commit without running the kit's tests")
+
     p_drift = sub.add_parser("drift", help="Report which listed projects have kit files to update or merge (exit 3 if any)")
     p_drift.add_argument("--projects", default=None, help=f"The project list (default: the SDK's {LOCAL} and {OVERLAY})")
 
@@ -4832,6 +5046,28 @@ def _run(args: argparse.Namespace) -> int:
         print(f"\ncheck-all: {ran - len(failed)} of {ran} suites passed"
               + (f", {len(skipped)} not run on this host" if skipped else ""))
         return 1 if failed else 0
+
+    if args.command == "fleet-update":
+        unknown = [k for k in args.kit if k not in list_kits()]
+        if unknown:
+            raise ValueError(f"Unknown kit '{unknown[0]}'. Available kits: {', '.join(list_kits())}")
+        projects = fleet_targets(args.kit, args.targets, args.scan)
+        if not projects:
+            raise ValueError("fleet-update: no projects; name them or pass --scan")
+        cache: dict = {}
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        outcomes: list[dict] = []
+        said = threading.Lock()
+
+        def tell(outcome: dict) -> None:
+            with said:
+                print(json.dumps(outcome), flush=True)
+                outcomes.append(outcome)
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            list(pool.map(lambda p: fleet_update_kits(p, args.kit or None, test=not args.no_test, history_cache=cache,
+                                                      report=tell), projects))
+        return 1 if any(o["outcome"] == "failed" for o in outcomes) else 0
 
     if args.command == "drift":
         projects = load_projects(Path(args.projects)) if args.projects else load_projects(root=FORGE_ROOT)

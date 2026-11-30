@@ -20,6 +20,9 @@ Targets (home is the running user's home directory, or --home):
   agy/rules/agy.md                -> <home>/.gemini/GEMINI.md
   ../plugins/agy/<name>/          -> <home>/.gemini/config/plugins/<name>/ (mirrored; hooks.json and DEPLOYED_FROM rendered)
 
+  this checkout's path            -> <home>/.conclave/config/sdk.json {"path": ...}, how an unattended run finds
+                                     forge.py to bring its project's kits up to date before it starts
+
 Not deployed, called by path from this checkout like the hooks (see README.md):
   mechanics/judge.py              -> python3 <SDK>/global/mechanics/judge.py <use> < request.json
   secrets/secrets-sync.py         -> python3 <SDK>/global/secrets/secrets-sync.py [--check | --backup]
@@ -497,6 +500,16 @@ def deploy_agy(dep):
         dep.record("%s (%d files)" % (dep.shown(dest_dir), len(expected)), status)
 
 
+SDK_POINTER = Path(".conclave") / "config" / "sdk.json"
+
+
+def deploy_sdk_pointer(dep):
+    """Write where this checkout lives, as this system sees it, for tools outside it (an unattended run's start)."""
+    data = (json.dumps({"path": GLOBAL.parent.as_posix()}, indent=2) + "\n").encode("utf-8")
+    dest = dep.home / SDK_POINTER
+    dep.record(dep.shown(dest), dep.put(dest, data))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--agent", choices=("claude", "codex", "agy", "all"), default="all")
@@ -514,6 +527,7 @@ def main(argv=None):
             deploy_codex(dep)
         if args.agent in ("agy", "all"):
             deploy_agy(dep)
+        deploy_sdk_pointer(dep)  # last: only a deploy no agent refused points tools at this checkout
     except Refusal as exc:
         print("refused: %s" % exc, file=sys.stderr)
         return 2
