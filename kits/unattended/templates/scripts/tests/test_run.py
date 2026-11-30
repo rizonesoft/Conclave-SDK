@@ -6,6 +6,7 @@ real preflight against a seeded project, and a stub `claude` that records its ar
 from __future__ import annotations
 
 import importlib.util
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -82,6 +83,14 @@ def git(cwd, *args):
                           creationflags=windowless())
 
 
+def kill_pidfd(handle):
+    """SIGKILL the process a pidfd holds, if it still runs."""
+    try:
+        signal.pidfd_send_signal(handle, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # already gone
+
+
 def gone(pid):
     try:
         os.kill(pid, 0)
@@ -101,8 +110,8 @@ def load_run_module():
 class AttachCommandTest(unittest.TestCase):
     def test_each_form(self):
         run = load_run_module()
-        self.assertEqual(run.attach_command("demo-run", False), ["tmux", "attach-session", "-t", "=demo-run"])
-        self.assertEqual(run.attach_command("demo-run", True), ["tmux", "attach-session", "-r", "-t", "=demo-run"])
+        self.assertEqual(run.attach_command("demo-run", False), [*TMUX, "attach-session", "-t", "=demo-run"])
+        self.assertEqual(run.attach_command("demo-run", True), [*TMUX, "attach-session", "-r", "-t", "=demo-run"])
 
 
 class CommandTest(unittest.TestCase):
@@ -185,6 +194,10 @@ class CommandTest(unittest.TestCase):
                     run.agent_command(self.root, bad, "tag-1", None)
 
 
+# The runs' own tmux server (lib TMUX_SOCKET), inside each test's private TMUX_TMPDIR.
+TMUX = ["tmux", "-L", "conclave-unattended"]
+
+
 RUNNER_CLIS = ("claude", "codex", "agy")
 
 
@@ -256,7 +269,8 @@ class RunTest(unittest.TestCase):
                                                                  encoding="utf-8")
 
     def end_everything(self):
-        subprocess.run(["tmux", "kill-server"], capture_output=True, timeout=30, creationflags=windowless())
+        for server in (TMUX, ["tmux"]):  # the runs' own server and the private default one a test may start
+            subprocess.run([*server, "kill-server"], capture_output=True, timeout=30, creationflags=windowless())
         for path in (self.child_file, Path(str(self.child_file) + ".detached")):
             if path.exists():
                 try:
@@ -273,7 +287,7 @@ class RunTest(unittest.TestCase):
                               creationflags=windowless())
 
     def tmux_has(self, name):
-        return subprocess.run(["tmux", "has-session", "-t", f"={name}"], capture_output=True,
+        return subprocess.run([*TMUX, "has-session", "-t", f"={name}"], capture_output=True,
                               timeout=30, creationflags=windowless()).returncode == 0
 
     def calls(self, at_least=1):
@@ -343,10 +357,10 @@ class RunTest(unittest.TestCase):
         self.assertEqual(call["argv"][call["argv"].index("--session-id") + 1], marker["session"])
         self.assertEqual(call["argv"][-1], PROMPT)
         self.assertEqual(call["inside"], "1")
-        limit = subprocess.run(["tmux", "show-options", "-v", "-t", "=demo-run:", "history-limit"],
+        limit = subprocess.run([*TMUX, "show-options", "-v", "-t", "=demo-run:", "history-limit"],
                                capture_output=True, text=True, timeout=30, creationflags=windowless()).stdout.strip()
         self.assertEqual(limit, "50000")
-        mouse = subprocess.run(["tmux", "show-options", "-v", "-t", "=demo-run:", "mouse"],
+        mouse = subprocess.run([*TMUX, "show-options", "-v", "-t", "=demo-run:", "mouse"],
                                capture_output=True, text=True, timeout=30, creationflags=windowless()).stdout.strip()
         self.assertEqual(mouse, "on", "an attached window could not scroll with the wheel")
         again = self.launcher("start")
@@ -377,13 +391,13 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.launcher("start").returncode, 0)
         first = self.marker()["session"]
         self.calls(1)  # the agent has started before its session is killed
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         done = self.launcher("start")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual((self.marker()["session"], self.marker()["resumed"]), (first, True))
         resumed = self.calls(2)[-1]["argv"]
         self.assertEqual(resumed[resumed.index("--resume") + 1], first)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         env = {**self.env, "STUB_RESUME_FAILS": "1"}
         done = self.launcher("start", env=env)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -414,7 +428,7 @@ class RunTest(unittest.TestCase):
         # the marker and the heartbeat. Here its output goes nowhere from the start and it is hung up mid-stop.
         self.assertEqual(self.launcher("start").returncode, 0)
         self.acquire(self.marker()["session"])
-        subprocess.run(["tmux", "new-session", "-d", "-s", "demo-heartbeat", "sleep 300"], check=True, timeout=30,
+        subprocess.run([*TMUX, "new-session", "-d", "-s", "demo-heartbeat", "sleep 300"], check=True, timeout=30,
                        creationflags=windowless())
         stopping = subprocess.Popen([sys.executable, str(self.root / "scripts" / "unattended-run.py"), "stop"],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env,
@@ -439,7 +453,7 @@ class RunTest(unittest.TestCase):
         child = self.wait_child()
         detached = self.wait_child(detached=True)
         self.acquire(session)
-        subprocess.run(["tmux", "new-session", "-d", "-s", "demo-heartbeat", "sleep 300"], check=True, timeout=30,
+        subprocess.run([*TMUX, "new-session", "-d", "-s", "demo-heartbeat", "sleep 300"], check=True, timeout=30,
                        creationflags=windowless())
         done = self.launcher("stop")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -458,7 +472,7 @@ class RunTest(unittest.TestCase):
         # Round 1 of D02 T02 §5: the old processes survived a lost tmux session and ran beside the resumed agent.
         self.assertEqual(self.launcher("start").returncode, 0)
         old_child, old_detached = self.wait_child(), self.wait_child(detached=True)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         time.sleep(0.5)
         self.assertFalse(gone(old_child), "the stub's child should outlive the tmux session (it ignores SIGHUP)")
         self.child_file.unlink()
@@ -606,7 +620,7 @@ class RunTest(unittest.TestCase):
         first = self.marker()["session"]
         self.calls(1)
         self.acquire(first)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         run = self.run_module()
         refused = subprocess.CompletedProcess([], 2, stdout="", stderr="campaign-guard: the guard lock timed out")
         with unittest.mock.patch.dict(os.environ, {"STUB_RESUME_FAILS": "1"}), \
@@ -644,7 +658,7 @@ class RunTest(unittest.TestCase):
         pid, fd = pty.fork()
         if pid == 0:
             os.environ.update(TERM="xterm-256color")
-            os.execvp("tmux", ["tmux", "attach-session", "-t", "=demo-run"])
+            os.execvp("tmux", [*TMUX, "attach-session", "-t", "=demo-run"])
         shown = b""
 
         def read(seconds):
@@ -741,13 +755,13 @@ class RunTest(unittest.TestCase):
         first = self.marker()["session"]
         self.calls(1)
         self.acquire(first)  # the crashed run held its guard
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         done = self.launcher("start")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("PASS campaign-guard", done.stdout)
         self.assertEqual(self.guard()["session_id"], first, "the resumed run keeps its guard")
         self.calls(2)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         done = self.launcher("start", env={**self.env, "STUB_RESUME_FAILS": "1"})
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("the crashed run's guard ended", done.stdout)
@@ -842,7 +856,7 @@ class RunTest(unittest.TestCase):
         first = self.calls(1)[0]
         self.assertEqual((first["cli"], first["tag"]), ("codex", marker["session"]))
         self.acquire("codex-thread-1", tag=marker["session"])  # the hook inside the run, with Codex's own id
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         done = self.launcher("start")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         resumed = self.calls(2)[-1]["argv"]
@@ -860,7 +874,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.launcher("start").returncode, 0)
         tag = self.marker()["session"]
         self.calls(1)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         done = self.launcher("start")  # the agent died before it took a guard: nothing to resume
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         fresh = self.calls(2)[-1]["argv"]
@@ -892,7 +906,7 @@ class RunTest(unittest.TestCase):
         first = self.marker()["session"]
         self.calls(1)
         self.acquire(first)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         done = self.launcher("start", env={**self.env, "STUB_RESUME_FAILS": "1", "STUB_EXIT": "1"})
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)  # the resume and the fresh start both fail
         self.assertIn("the crashed run's guard ended", done.stdout)
@@ -906,7 +920,7 @@ class RunTest(unittest.TestCase):
         first = self.marker()["session"]
         self.calls(1)
         self.acquire(first)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         self.use_codex()
         done = self.launcher("start")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -1016,7 +1030,7 @@ class RunTest(unittest.TestCase):
 
         first_tag = self.marker()["session"]
         self.acquire("conv-orch-1", tag=first_tag)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         resumed = self.launcher("start")
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self.assertTrue(self.marker()["resumed"])
@@ -1049,7 +1063,7 @@ class RunTest(unittest.TestCase):
         self.calls(1)
         edited = self.root / "docs" / "unattended-prompt.md"
         edited.write_text(PROMPT + "An edit the run had not committed.\n", encoding="utf-8")
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         done = self.launcher("start")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("kept for the resumed run", done.stdout)
@@ -1093,7 +1107,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("heartbeat running in tmux session demo-heartbeat", done.stdout)
         self.assertEqual(self.launcher("start", heartbeat=True).returncode, 1)  # already running: no second one
-        sessions = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True,
+        sessions = subprocess.run([*TMUX, "ls", "-F", "#{session_name}"], capture_output=True, text=True,
                                   timeout=30, creationflags=windowless()).stdout.split()
         self.assertEqual(sorted(sessions), ["demo-heartbeat", "demo-run"])
         self.assert_stopped()
@@ -1107,7 +1121,7 @@ class RunTest(unittest.TestCase):
         marker = self.marker()
         child, detached = self.wait_child(), self.wait_child(detached=True)
         self.acquire(marker["session"], tag=marker["session"])
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         self.assertTrue(self.wait_session_gone("demo-heartbeat"), "the heartbeat did not end with its dead run")
         time.sleep(3)
         self.assertEqual(len(self.calls(1)), 1, "the dead run was started again")
@@ -1135,7 +1149,7 @@ class RunTest(unittest.TestCase):
                 if how == "its agent crashes":
                     os.killpg(marker["pgid"], signal.SIGKILL)  # the pane closes with it, and so does the session
                 else:
-                    subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+                    subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
                 self.assertTrue(self.wait_session_gone("demo-run"))
                 run = self.run_module()
                 codes = []
@@ -1148,10 +1162,113 @@ class RunTest(unittest.TestCase):
                 self.assertFalse(self.tmux_has("demo-run"))
                 self.assertFalse((self.root / "build" / "unattended-run.json").exists())
 
+    def test_a_live_run_whose_tmux_socket_file_was_removed_is_not_ended(self):
+        # 2026-11-30: another project's test deleted the operator's default tmux socket file under a live server;
+        # the heartbeat read "no server" as the run gone and SIGKILLed a healthy agent.
+        self.assertEqual(self.launcher("start").returncode, 0)
+        marker = self.marker()
+        child = self.wait_child()
+        socket = Path(os.environ["TMUX_TMPDIR"]) / f"tmux-{os.getuid()}" / TMUX[-1]
+        self.assertTrue(socket.exists(), socket)
+        server = os.pidfd_open(int(subprocess.run([*TMUX, "display-message", "-p", "#{pid}"], capture_output=True,
+                                                  text=True, timeout=30, creationflags=windowless()).stdout))
+        self.addCleanup(os.close, server)
+        # A failure below may leave the socket missing, where teardown's kill-server cannot reach the server; the
+        # pidfd names that server even if its pid is reused.
+        self.addCleanup(kill_pidfd, server)
+        socket.unlink()
+        run = self.run_module()
+        state = run.read_state(self.root, marker["session"])
+        self.assertEqual(run.tick(self.root, 1_000_000.0, state, __import__("io").StringIO()), 0)
+        self.assertTrue(state["alive"])
+        self.assertTrue(socket.exists(), "the server was not told to recreate its socket")
+        self.assertTrue(self.tmux_has("demo-run"))
+        self.assertFalse(gone(child), "the live run's agent was killed")
+        self.assertTrue((self.root / "build" / "unattended-run.json").exists())
+
+    def test_the_default_tmux_server_and_its_socket_cannot_reach_a_run(self):
+        # The class behind 2026-11-30: whatever happens to the operator's default tmux server (its socket file
+        # removed, `tmux kill-server`, a new server on the vacated path), the run on its own server lives on.
+        subprocess.run(["tmux", "new-session", "-d", "-s", "operator", "sleep 300"], check=True, timeout=30,
+                       creationflags=windowless())
+        self.assertEqual(self.launcher("start").returncode, 0)
+        marker = self.marker()
+        child = self.wait_child()
+        default = Path(os.environ["TMUX_TMPDIR"]) / f"tmux-{os.getuid()}" / "default"
+        operator = os.pidfd_open(int(subprocess.run(["tmux", "display-message", "-p", "#{pid}"], capture_output=True,
+                                                    text=True, timeout=30, creationflags=windowless()).stdout))
+        self.addCleanup(os.close, operator)
+        self.addCleanup(kill_pidfd, operator)  # unlinked below, so no kill-server reaches it
+        default.unlink()
+        subprocess.run(["tmux", "new-session", "-d", "-s", "demo-run", "sleep 300"], check=True, timeout=30,
+                       creationflags=windowless())  # a stranger's server on the vacated path, a same-named session
+        subprocess.run(["tmux", "kill-server"], capture_output=True, timeout=30, creationflags=windowless())
+        run = self.run_module()
+        state = run.read_state(self.root, marker["session"])
+        self.assertEqual(run.tick(self.root, 1_000_000.0, state, __import__("io").StringIO()), 0)
+        self.assertTrue(state["alive"])
+        self.assertTrue(self.tmux_has("demo-run"))
+        self.assertFalse(gone(child), "the run was killed")
+
+    def test_a_run_whose_processes_are_gone_ends_while_tmux_cannot_say(self):
+        # The other side of the 2026-11-30 fix: a tmux that answers only "unknown" never holds a dead run open.
+        self.assertEqual(self.launcher("start").returncode, 0)
+        marker = self.marker()
+        self.calls(1)
+        os.killpg(marker["pgid"], signal.SIGKILL)
+        self.assertTrue(self.wait_session_gone("demo-run"))
+        for pid in (self.wait_child(), self.wait_child(detached=True)):
+            gone(pid) or os.kill(pid, signal.SIGKILL)
+            self.assertTrue(self.wait_gone(pid))
+        run = self.run_module()
+        state = run.read_state(self.root, marker["session"])
+        # This host's own unreadable processes (op, ssh-agent) are read as older than the run, so the assertion does
+        # not hang on what else runs here; a newer one is test_an_unreadable_newer_process_keeps_a_run_open.
+        with unittest.mock.patch.object(run, "_alive", return_value=None), \
+                unittest.mock.patch.object(run, "_started_at", return_value=0.0):
+            self.assertEqual(run.tick(self.root, 1_000_000.0, state, __import__("io").StringIO()), run.FINISHED)
+        self.assertEqual(state["ended"]["reason"], "its processes are gone")
+        self.assertFalse((self.root / "build" / "unattended-run.json").exists())
+
+    def test_an_unreadable_newer_process_keeps_a_run_open(self):
+        run = self.run_module()
+        started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        code = ("import ctypes, sys, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); print('ready', flush=True); "
+                "time.sleep(60)")  # PR_SET_DUMPABLE 0: its environment can no longer be read, as with op or ssh-agent
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
+                                 env={**os.environ, run.TAG: "someone-else"}, creationflags=windowless())
+        self.addCleanup(lambda: (child.kill(), child.wait(), child.stdout.close()))
+        self.assertEqual(child.stdout.readline().strip(), "ready")
+        with self.assertRaises(PermissionError):
+            Path(f"/proc/{child.pid}/environ").read_bytes()
+        self.assertFalse(run.processes_gone("demo-session", None, started), "a process that may be the run's was "
+                         "ignored")
+        old = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertTrue(run.processes_gone("demo-session", None, old), "a process older than the run held it open")
+
+    def test_a_run_on_another_tmux_server_is_never_ended_on_this_ones_word(self):
+        # A marker an older kit wrote (its run on the default server) or one from another TMUX_TMPDIR.
+        self.assertEqual(self.launcher("start").returncode, 0)
+        marker = self.marker()
+        child = self.wait_child()
+        for socket in (None, "/elsewhere/tmux-1000/conclave-unattended"):
+            with self.subTest(socket=socket):
+                legacy = {k: v for k, v in marker.items() if k != "tmux_socket"} if socket is None else \
+                    {**marker, "tmux_socket": socket}
+                (self.root / "build" / "unattended-run.json").write_text(json.dumps(legacy), encoding="utf-8")
+                run = self.run_module()
+                self.assertIsNone(run.run_alive(run.read_marker(self.root)[0]))
+                done = self.launcher("start")
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("lives on another tmux server", done.stdout + done.stderr)
+                state = run.read_state(self.root, marker["session"])
+                self.assertEqual(run.tick(self.root, 1_000_000.0, state, __import__("io").StringIO()), 0)
+                self.assertFalse(gone(child), "a run on another server was killed")
+
     def test_heartbeat_once_on_a_killed_run_records_it_ended_with_10(self):
         self.assertEqual(self.launcher("start").returncode, 0)
         self.calls(1)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         once = self.heartbeat_cli("--once")
         self.assertEqual(once.returncode, 10, once.stdout + once.stderr)
         self.assertIn("ended (its session is gone); nothing restarts it", once.stdout)
@@ -1210,7 +1327,7 @@ class RunTest(unittest.TestCase):
         # Round 1 of D02 T02 §7: a resume keeps the run's tag, so the tag alone named the resumed run as the dead one.
         self.assertEqual(self.launcher("start").returncode, 0)
         self.calls(1)
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30,
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30,
                        creationflags=windowless())  # the agent crashes
         dead = self.marker()  # what the heartbeat saw before the operator's start
         done = self.launcher("start")
@@ -1379,8 +1496,8 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.launcher("start", "--ships", "2", heartbeat=True).returncode, 0)
         self.calls(1)
         before = self.marker()
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-heartbeat"], timeout=30, creationflags=windowless())
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-heartbeat"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         self.stamp_row()  # HEAD moves: the resume still counts from the run's own start
         done = self.launcher("start")
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
@@ -1401,7 +1518,7 @@ class RunTest(unittest.TestCase):
         self.calls(1)
         notice = self.root / "build" / "unattended-needs-operator.md"
         notice.write_text(f"# Nothing has shipped\n\nRun: {self.marker()['session']}\n", encoding="utf-8")
-        subprocess.run(["tmux", "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         done = self.launcher("start")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(self.marker()["resumed"])

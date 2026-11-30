@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -414,18 +415,128 @@ def write_claim(root, session: str, pid: int, agent: str, tmux_session: str, sta
     return claim
 
 
-def tmux_session_exists(name: str) -> bool | None:
-    """True when tmux has a session called exactly `name`, False when tmux says it has none, and None when tmux
-    could not be asked (not installed, timed out, a server it cannot reach): an unknown is never an absence."""
+# Every run lives on this named tmux server (`tmux -L`), never the operator's default one: another project's test
+# removed the default socket file under a live server on 2026-11-30, and a default server is also what any stray
+# `tmux kill-server` or a server started on a vacated path reaches. A label of its own keeps the run out of all three.
+TMUX_SOCKET = "conclave-unattended"
+
+
+def tmux_command(*args: str) -> list[str]:
+    """The argv of a tmux command on the runs' own server."""
+    return ["tmux", "-L", TMUX_SOCKET, *args]
+
+
+def _has_session(name: str) -> bool | None:
     try:
-        done = subprocess.run(["tmux", "has-session", "-t", f"={name}"], capture_output=True, text=True, timeout=30,
-                              creationflags=windowless())
+        done = subprocess.run(tmux_command("has-session", "-t", f"={name}"), capture_output=True, text=True,
+                              timeout=30, creationflags=windowless())
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode == 0:
         return True
     said = (done.stderr or "").lower()
     return False if any(phrase in said for phrase in TMUX_ABSENT) else None
+
+
+def tmux_socket_path(environ=None) -> str:
+    """The socket `tmux -L TMUX_SOCKET` uses, resolved as tmux resolves it: the real path of $TMUX_TMPDIR (or /tmp),
+    then tmux-<uid>/<label>. $TMUX does not apply to a server named with -L."""
+    environ = os.environ if environ is None else environ
+    return os.path.join(os.path.realpath(environ.get("TMUX_TMPDIR") or "/tmp"), f"tmux-{os.getuid()}", TMUX_SOCKET)
+
+
+def tmux_session_exists(name: str) -> bool | None:
+    """True when tmux has a session called exactly `name`, False when tmux says it has none, and None when tmux
+    could not be asked (not installed, timed out, a server it cannot reach): an unknown is never an absence.
+
+    The session is looked up on the runs' own server (TMUX_SOCKET). An absence is believed only when at most one
+    server of this user listens on its socket path. A socket file removed under a live server (a /tmp cleaner, or a
+    test, as on 2026-11-30, when a heartbeat then killed a healthy agent) is recreated by telling that server
+    (SIGUSR1) and asked again; a path two servers claim, or a /proc that cannot say, is an unknown."""
+    live = _has_session(name)
+    if live is not False or os.name == "nt":
+        return live
+    socket = tmux_socket_path()
+    servers = _listening_servers(socket)
+    if servers is None or len(servers) > 1:
+        return None
+    if servers:
+        # The one server on the path; its socket restored if it was gone (or by another caller meanwhile). The first
+        # answer may predate that repair, so the session is asked again.
+        if not os.path.exists(socket) and not restore_tmux_socket(socket, servers):
+            return None
+        live = _has_session(name)
+    return live
+
+
+def _listening_servers(socket: str) -> list[int] | None:
+    """The pids of this user's tmux servers listening on `socket`, found even after its file was removed: the kernel
+    keeps a bound path in /proc/net/unix while a server holds the socket open. None when /proc cannot say: the
+    socket table cannot be read, or a listener on that path cannot be matched to a process."""
+    try:
+        rows = Path("/proc/net/unix").read_bytes().splitlines()[1:]
+    except OSError:
+        return None
+    wanted = os.fsencode(socket)
+    inodes = set()
+    for row in rows:
+        fields = row.split(None, 7)  # the path is the last field and may hold spaces
+        if len(fields) == 8 and fields[7] == wanted and fields[3] == b"00010000":  # __SO_ACCEPTCON: listening
+            inodes.add(f"socket:[{int(fields[6])}]")
+    found: dict[str, int] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for entry in entries:
+        if not inodes - set(found):
+            break
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != os.getuid():
+                continue
+            if not Path(f"/proc/{entry}/comm").read_bytes().startswith(b"tmux"):
+                continue
+            fds = os.listdir(f"/proc/{entry}/fd")
+        except OSError:
+            continue  # ended while being read: not a server that listens now
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{entry}/fd/{fd}")
+            except OSError:
+                continue  # that descriptor closed meanwhile; the others are still read
+            if target in inodes:
+                found[target] = int(entry)
+    if inodes - set(found):
+        return None  # a listener on this path whose process could not be found
+    return sorted(set(found.values()))
+
+
+def restore_tmux_socket(socket: str, servers: list[int], wait: float = 3.0) -> bool:
+    """Tell the one tmux server listening on `socket`, whose file is gone, to recreate it (SIGUSR1), and wait up to
+    `wait` seconds for the file. The server is held by a pidfd and checked to be that listener again before the
+    signal, so a pid reused meanwhile is never signalled. True when the socket is back."""
+    if len(servers) != 1:
+        return False
+    try:
+        handle = os.pidfd_open(servers[0])
+    except OSError:
+        return False
+    try:
+        if _listening_servers(socket) != servers:
+            return False
+        signal.pidfd_send_signal(handle, signal.SIGUSR1)
+    except OSError:
+        return False
+    finally:
+        os.close(handle)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if os.path.exists(socket):
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def read_claim(root, session_exists=tmux_session_exists) -> tuple[dict | None, bool | None, str]:
@@ -476,7 +587,7 @@ def clear_claim(root, session: str, session_exists=tmux_session_exists, lock_hel
         raise LaunchError(f"{CLAIM} is left in place: it cannot be read ({exc.strerror or exc})") from None
     claim, live, reason = read_claim(root, session_exists)
     owner = claim.get("session") if isinstance(claim, dict) else None
-    if live is None:
+    if live is None and owner != session:  # the stopping run's own claim is its to clear, whatever tmux can say
         raise LaunchError(f"{CLAIM} is left in place: {reason}")
     if live and owner != session:
         raise LaunchError(f"{CLAIM} belongs to live session {owner} (tmux session {claim.get('tmux_session')}); "

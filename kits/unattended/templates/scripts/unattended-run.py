@@ -52,10 +52,11 @@ MARKER = "build/unattended-run.json"
 # `start_commit` and `run_started` are the run's baseline (HEAD and the time of its fresh start, both kept by a resume,
 # where `started` is the resume's own time) and `ship_limit` its bound (`start --ships N`, None when unbounded).
 MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "pgid", "started", "resumed",
-               "start_commit", "run_started", "ship_limit")
+               "start_commit", "run_started", "ship_limit", "tmux_socket")
 # Keys a marker written before them lacks, read as unknown: the agent session before D02 T02 §6, the baseline and the
 # bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline).
-LEGACY_KEYS = ("agent_session", "start_commit", "run_started", "ship_limit")
+# The socket before 2026-11-30 (None: the operator's default tmux server, where the kit then ran its runs).
+LEGACY_KEYS = ("agent_session", "start_commit", "run_started", "ship_limit", "tmux_socket")
 GUARD = "build/claude-campaign-guard.json"
 HEALTH = "build/unattended-health.json"  # written by the heartbeat on every tick
 # What unattended-shortcut.ps1 last wrote (D02 T02 §12): its arguments, for -Refresh, and each link's command, which
@@ -130,12 +131,12 @@ lib = _load("unattended_lib", HERE / "lib" / "unattended.py")
 
 def tmux(*args: str, check: bool = False) -> subprocess.CompletedProcess:
     try:
-        done = subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=30,
+        done = subprocess.run(lib.tmux_command(*args), capture_output=True, text=True, timeout=30,
                               creationflags=lib.windowless())
     except (OSError, subprocess.SubprocessError) as exc:
         if check:
             raise RunError(f"tmux {args[0]} could not run: {exc}") from None
-        return subprocess.CompletedProcess(["tmux", *args], -1, stdout="", stderr=str(exc))
+        return subprocess.CompletedProcess(lib.tmux_command(*args), -1, stdout="", stderr=str(exc))
     if check and done.returncode != 0:
         raise RunError(f"tmux {args[0]} failed: {(done.stderr or done.stdout).strip()[-300:]}")
     return done
@@ -316,6 +317,16 @@ def _alive(name: str) -> bool | None:
     return lib.tmux_session_exists(name)
 
 
+def run_alive(marker: dict, name: str | None = None) -> bool | None:
+    """Whether the marked run's tmux session `name` (its run session by default) is live, asked only of the server
+    the run was started on. A run on another server (one an older kit started on the default server, or a start
+    under another TMUX_TMPDIR) is an unknown here, never an absence: tmux's word from the wrong server must not end
+    it."""
+    if marker.get("tmux_socket") != lib.tmux_socket_path():
+        return None
+    return _alive(name or marker["tmux_session"])
+
+
 def _group_alive(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -344,6 +355,49 @@ def tagged(session: str) -> list[int]:
         except OSError:
             continue  # it ended while being read, or is not this user's
     return found
+
+
+def _started_at(pid: str) -> float | None:
+    """When process `pid` started, in seconds since the epoch, read from /proc; None where /proc cannot say."""
+    try:
+        ticks = int(Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace").rpartition(")")[2]
+                    .split()[19])
+        boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def processes_gone(session: str, pgid: int | None, started: str) -> bool:
+    """True only when /proc proves the run over: its process group is gone and no process of this user carries its
+    tag. A process of this user whose environment cannot be read (one that is not dumpable, such as `op` or
+    ssh-agent) could carry the tag only if it started after the run did; such a process, or a /proc that cannot be
+    listed, leaves the answer False, so the run is never ended on a guess."""
+    if pgid and _group_alive(pgid):
+        return False
+    try:
+        since = datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() - 1
+        entries = os.listdir("/proc")
+    except (OSError, ValueError, TypeError):
+        return False
+    needle = f"{TAG}={session}".encode()
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != os.getuid():
+                continue  # another user's process cannot carry this run's tag
+            with open(f"/proc/{entry}/environ", "rb") as handle:
+                if needle in handle.read().split(b"\0"):
+                    return False
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended while being read
+        except OSError:
+            began = _started_at(entry)
+            if began is None or began >= since:
+                return False  # unreadable, and it may be one of the run's own
+    return True
 
 
 def describe(pids: list[int]) -> str:
@@ -471,7 +525,11 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
             raise RunError(f"{problem}: stop the run (or remove {MARKER}) before starting another")
         if marker:
             run_session, heartbeat = marker["tmux_session"], marker["heartbeat_session"]
-        live = _alive(run_session)
+        live = run_alive(marker) if marker else _alive(run_session)
+        if live is None and marker and marker.get("tmux_socket") != lib.tmux_socket_path():
+            raise RunError(f"run {marker['session']} lives on another tmux server "
+                           f"({marker.get('tmux_socket') or 'the default one, from an older kit'}); nothing was "
+                           f"ended: stop it with 'python3 scripts/unattended-run.py stop', which ends it by its process group")
         if live is None:
             raise RunError(f"whether tmux session {run_session} is running cannot be told: tmux could not be asked")
         if live:
@@ -530,7 +588,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         resumed = session == (old["session"] if old else None)
         marker = {"session": session, "agent_session": agent_session, "tmux_session": run_session,
                   "heartbeat_session": heartbeat, "agent": profile["agent"], "pgid": pid, "started": started,
-                  "resumed": resumed,
+                  "resumed": resumed, "tmux_socket": lib.tmux_socket_path(),
                   # A resume keeps the run's baseline (a run marked before D02 T02 §8 keeps having none); a fresh
                   # session, a fallback included, starts its own.
                   "start_commit": old["start_commit"] if resumed else head,
@@ -770,7 +828,7 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
                 print(f"heartbeat: run {observed['session']} (process group {observed['pgid']}) is no longer the "
                       "marked run; the operator's current run is not touched", file=out)
                 return REPLACED
-            if gone and _alive(marker["tmux_session"]) is not False:
+            if gone and run_alive(marker) is not False:
                 state["last_error"] = (f"tmux session {marker['tmux_session']} is not confirmed gone under the launch "
                                        "lock; nothing ended, looked at again next tick")
                 print(f"heartbeat: {state['last_error']}", file=out)
@@ -833,8 +891,12 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
         print(f"heartbeat: run {marker['session']} shipped {state['ships']} of its {marker['ship_limit']} section(s)",
               file=out)
         return _ended(root, marker, "the ship limit was reached", state, now, out)
-    live = _alive(marker["tmux_session"])
+    live = run_alive(marker)
     if live is None:
+        # tmux cannot say (a socket it cannot reach or restore), but the run's own processes can: with its process
+        # group and every process tagged with it gone, the run is over whatever tmux would answer.
+        if processes_gone(marker["session"], marker["pgid"], marker["started"]):
+            return _ended(root, marker, "its processes are gone", state, now, out)
         state["last_error"] = "tmux could not be asked whether the run is alive"
         return 0
     if not live:
@@ -1004,7 +1066,7 @@ def status(root: Path, out=None) -> int:
     run_session, heartbeat = (marker["tmux_session"], marker["heartbeat_session"]) if marker else names(profile)
 
     def state(name):
-        live = _alive(name)
+        live = run_alive(marker, name) if marker else _alive(name)
         return "unknown (tmux could not be asked)" if live is None else "live" if live else "stopped"
     print(f"run: {state(run_session)} (tmux session {run_session})", file=out)
     print(f"marker: {problem}" if problem else f"marker: {'present' if marker else 'none'}", file=out)
@@ -1166,14 +1228,14 @@ class Unfailing:
 
 
 def attach_command(run_session: str, watch: bool) -> list[str]:
-    return ["tmux", "attach-session", *(["-r"] if watch else []), "-t", f"={run_session}"]
+    return lib.tmux_command("attach-session", *(["-r"] if watch else []), "-t", f"={run_session}")
 
 
 def attach(root: Path, watch: bool) -> int:
     marker, _ = read_marker(root)
     run_session = marker["tmux_session"] if marker else names(lib.load_profile(root))[0]
-    if _alive(run_session) is not True:
-        raise RunError(f"tmux session {run_session} is not running")
+    if (run_alive(marker) if marker else _alive(run_session)) is not True:
+        raise RunError(f"tmux session {run_session} is not running on this kit's tmux server")
     argv = attach_command(run_session, watch)
     os.execvp(argv[0], argv)
     return 0  # not reached: the launcher becomes the tmux client
