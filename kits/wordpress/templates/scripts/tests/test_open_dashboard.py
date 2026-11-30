@@ -889,33 +889,35 @@ class BrowserTest(unittest.TestCase):
                 ok = accepted_cond.wait_for(lambda: accepted_count[0] >= target, timeout=2.0)
             self.assertTrue(ok, f"timed out waiting for server to accept connection #{target}")
 
-        # Use a 2.0s idle timeout so single-threaded serial handling cannot meet the 0.8s second-request deadline.
-        server, port, hits, done_event = self._start_loopback_server(socket_timeout=2.0, on_accept=_on_accept)
+        # A 4.0s idle timeout: serial handling would hold the second request until idle1 expires, so a 2.0s deadline
+        # tells the two apart with room on both sides (a 1.0s bound against a 2.0s timeout failed a loaded CI runner
+        # at 1.03s, run 46452131601).
+        server, port, hits, done_event = self._start_loopback_server(socket_timeout=4.0, on_accept=_on_accept)
         idle1 = socket.create_connection(("127.0.0.1", port), timeout=3)
         self.addCleanup(idle1.close)
         _wait_accepted(1)
         # 1. While idle1 is accepted and held open, a second connection must be served concurrently before idle1 expires.
         t0 = time.monotonic()
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/?conclave_ticket=concurrent", timeout=0.8) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/?conclave_ticket=concurrent", timeout=2.0) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.read(), b"ok")
-        self.assertLess(time.monotonic() - t0, 1.0, "second request waited on idle socket instead of running concurrently")
+        self.assertLess(time.monotonic() - t0, 2.0, "second request waited on idle socket instead of running concurrently")
         self.assertTrue(done_event.wait(timeout=1.0))
         self.assertEqual(hits, ["/?conclave_ticket=concurrent"])
         self.assertEqual(select.select([idle1], [], [], 0)[0], [], "idle1 already closed before concurrency check ended")
         # 2. idle1 must time out and receive EOF via Handler.timeout.
-        idle1.settimeout(3.5)
+        idle1.settimeout(5.5)
         self.assertEqual(idle1.recv(1), b"")
-        # 3. With a fresh accepted idle socket still open, server.shutdown() must return before its 2.0s timeout.
+        # 3. With a fresh accepted idle socket still open, server.shutdown() must return well before its 4.0s timeout.
         idle2 = socket.create_connection(("127.0.0.1", port), timeout=3)
         self.addCleanup(idle2.close)
         _wait_accepted(3)
         t_shut = time.monotonic()
         stop_thread = threading.Thread(target=server.shutdown, daemon=True)
         stop_thread.start()
-        stop_thread.join(timeout=0.8)
+        stop_thread.join(timeout=2.0)
         self.assertFalse(stop_thread.is_alive(), "server.shutdown() blocked on an active idle loopback connection")
-        self.assertLess(time.monotonic() - t_shut, 1.0)
+        self.assertLess(time.monotonic() - t_shut, 2.0)
 
     def _kill_windows_profile(self, pwsh, win_profile, cim_class="Win32_Process",
                               kill_action="taskkill.exe /F /T /PID $_.ProcessId 2>$null | Out-Null"):
