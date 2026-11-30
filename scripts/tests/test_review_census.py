@@ -382,6 +382,12 @@ class CensusTests(unittest.TestCase):
                           "- **Not a finding.** z", "Two P2 gaps are closed:", "- **A.** done", "HIGHEST: P2"])
         self.assertEqual(census.finding_severities(body), ["P2", "P2"])
         self.assertTrue(census.agrees(body, "round"))
+        # reconciliation 1 of the re-planned chain, gaps 3 to 5
+        self.assertEqual(census.finding_severities("P2 findings considered:\n1. **closed, P2.** Old issue.\nHIGHEST: none"), [])
+        two = "Two P2 findings remain:\n- **A.** x\n  - Evidence: ran it\n  continued here\n- **B.** y\nHIGHEST: P2"
+        self.assertEqual(census.finding_severities(two), ["P2", "P2"])
+        self.assertEqual(census.finding_severities("No P2 findings remain. Verification steps:\n- Ran the suite"), [])
+        self.assertEqual(census.finding_severities("Two P2 findings remain:\n- **closed.** A\n- **B.** y"), ["P2"])
 
     def test_completion_gap_list_is_counted_once(self):
 

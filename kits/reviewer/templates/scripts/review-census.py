@@ -68,10 +68,14 @@ GAP_LIST = re.compile(r"^[ ]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*|__)?[ \t]*(?:consolida
 KINDS = ("plan", "round", "completion", "reconciliation")
 FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 BARE_LABEL = re.compile(r"\[?P[123]\]?[ \t]*[:.|]")
-LIST_ITEM = re.compile(r"^[ ]{0,3}(?:\d{1,3}[.)]|[-*+])[ \t]+")
-# A lead-in naming the severity of the list under it; never one that reports gaps closed.
-LEAD_IN = re.compile(r"^[ ]{0,3}(?:\w+[ \t]+)?(P[123])[ \t]+(?:findings?|gaps?|defects?|issues?)\b(?![^:]*\bclosed\b)"
-                     r"[^:]*:[ \t]*$", re.IGNORECASE)
+TOP_LIST_ITEM = re.compile(r"^(?:\d{1,3}[.)]|[-*+])[ \t]+")  # at the margin: a nested bullet is not one
+NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+           "ten": 10, **{str(n): n for n in range(1, 100)}}
+# A lead-in naming how many findings of one severity the list under it holds; never one that reports them closed.
+LEAD_IN = re.compile(r"^(" + "|".join(sorted(NUMBERS, key=len, reverse=True)) + r")[ \t]+(P[123])[ \t]+"
+                     r"(?:findings?|gaps?|defects?|issues?)[ \t]+(?:remain|are[ \t]+open|open|found)\b[^:]*:[ \t]*$",
+                     re.IGNORECASE)
+CLOSED_LABEL = re.compile(r"^[^.:]*\bclosed\b", re.IGNORECASE)  # an item whose label says it is closed
 
 
 def _load_beside(name):
@@ -303,23 +307,28 @@ def gap_list_unknown(review, kind):
 
 def readings(review, kind=None):
     """(severity, ambiguous) of every finding line of one review, read once, in order (severity None for a closed
-    gap). A lead-in that names a severity (`Two P2 findings remain in --rerun:`) labels the list items under it that
-    carry no label of their own, until the next paragraph."""
-    found, introduced = [], None
+    gap). A numbered lead-in (`Two P2 findings remain in --rerun:`) labels exactly that many top-level list items
+    under it: an item with a label of its own keeps it (a closed one counts toward the number and reports nothing),
+    a nested bullet or a continuation line is part of the item above it, and the lead-in ends at its number or at
+    the next paragraph."""
+    found, introduced, left = [], None, 0
     for line in counted_lines(review, kind):
         reading = read_finding(line)
-        item = LIST_ITEM.match(line)
         lead_in = LEAD_IN.match(line)
+        top_item = TOP_LIST_ITEM.match(line)
         if lead_in and not reading[0]:
-            introduced = lead_in.group(1).upper()
-        elif item and introduced and not reading[0] and not reading[1]:
-            reading = (introduced, False)
-        elif line.strip() and not item:
-            introduced = None
+            introduced, left = lead_in.group(2).upper(), NUMBERS[lead_in.group(1).lower()]
+        elif introduced and top_item:
+            if not reading[0] and not reading[1] and not CLOSED_LABEL.search(line):
+                reading = (introduced, False)
+            left -= 1
+            if left == 0:
+                introduced = None
+        elif introduced and line.strip() and not line[:1].isspace():
+            introduced = None  # a new paragraph ends the lead-in
         if reading[0] or reading[1]:
             found.append(reading)
     return found
-
 
 def finding_severities(review, kind=None, read=None):
     """The severity of every finding one review reports open, in order."""
