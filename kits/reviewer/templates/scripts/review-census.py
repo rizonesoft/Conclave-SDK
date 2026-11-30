@@ -171,10 +171,10 @@ def label_token(segment):
 def read_label(line):
     """(the severity a line opens a finding with, `P1`, `P2` or `P3`, or None when it opens none or reports a gap
     closed; whether the reading is ambiguous; the label the line carries: None, `"severity"`, `"closed"`, or `"open"`
-    for a state with no severity (`**open.**`), so a lead-in labels an open item and never a closed one). A reading
-    is ambiguous when the lead holds, outside its label, a state word that would flip it (`P2: Closed, revoked and
-    superseded chains disappear`): the census counts it as its label says and reports it, so a count that rests on a
-    reviewer's free wording is never silent."""
+    for a state with no severity (`**open.**`), so a labelled line with no open severity is told from no label).
+    A reading is ambiguous when the lead holds, outside its label, a state word that would flip it (`P2: Closed,
+    revoked and superseded chains disappear`): the census counts it as its label says and reports it, so a count
+    that rests on a reviewer's free wording is never silent."""
     item = ITEM.match(line)
     # A finding opens a list item, heading, table row or bold run, or is a paragraph that opens with a bare severity
     # label (`P2: The fix is incomplete.`).
@@ -308,18 +308,18 @@ def gap_list_unknown(review, kind):
 
 
 def readings(review, kind=None):
-    """(severity, ambiguous) of every finding line of one review, read once, in order (severity None for a closed
-    gap). Only a line's own label counts: a lead-in sentence that names a severity for a list below it (`Two P2
-    findings remain in --rerun:`) labels nothing, so such a pass has no finding to count and is reported as
+    """(severity, ambiguous) of every labelled finding line of one review, read once, in order (severity None for a
+    closed gap). Only a line's own label counts: a lead-in sentence that names a severity for a list below it (`Two
+    P2 findings remain in --rerun:`) labels nothing, so such a pass has no finding to count and is reported as
     unlabelled (see `unlabelled`)."""
-    return [r[:2] for r in map(read_label, counted_lines(review, kind)) if r[0] or r[1]]
+    return [r[:2] for r in map(read_label, counted_lines(review, kind)) if r[0] or r[1] or r[2]]
 
 
 def unlabelled(review, kind, read=None):
-    """Whether a review declares a blocking-capable `HIGHEST:` (`P1`, `P2` or `P3`) but labels none of its findings:
-    its count is unknown, not zero, and the census reports it instead of counting it or calling it a disagreement."""
-    declared = dispatch.declared_highest(review)
-    return declared in SEVERITIES and not finding_severities(review, kind, read)
+    """Whether a review declares a severity (`P1`, `P2` or `P3`) on its `HIGHEST:` line but labels no finding at all,
+    open or closed: its count is unknown, not zero, and the census reports it instead of counting it or calling it a
+    disagreement."""
+    return dispatch.declared_highest(review) in SEVERITIES and not (readings(review, kind) if read is None else read)
 
 def finding_severities(review, kind=None, read=None):
     """The severity of every finding one review reports open, in order."""
@@ -337,9 +337,9 @@ def agrees(review, kind, read=None):
     it rather than trusting either."""
     declared = dispatch.declared_highest(review)
     found = finding_severities(review, kind, read)
-    # A reply from before HIGHEST lines declares nothing to agree with, and one with no labelled finding has nothing
-    # readable to disagree with (`unlabelled`).
-    if declared is None or (declared in SEVERITIES and not found):
+    # A reply from before HIGHEST lines declares nothing to agree with, and one that labels no finding at all has
+    # nothing readable to disagree with (`unlabelled`). One whose labels are all closed under a severity does disagree.
+    if declared is None or unlabelled(review, kind, read):
         return True
     return (min(found) if found else "none") == declared
 

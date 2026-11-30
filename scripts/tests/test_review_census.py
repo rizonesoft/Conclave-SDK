@@ -395,6 +395,10 @@ class CensusTests(unittest.TestCase):
         self.assertEqual((result["chains"][0]["unlabelled_passes"], result["summary"]["passes_with_no_finding_label"]),
                          ([3], 1))
         self.assertIn("passes with no finding label 1", census.table(result))
+        # reconciliation 5 gap 12: labels that are all closed under a blocking HIGHEST disagree, never unlabelled
+        closed_only = "1. **closed, P2.** A\nHIGHEST: P2"
+        self.assertEqual((census.agrees(closed_only, "reconciliation"), census.unlabelled(closed_only, "reconciliation")),
+                         (False, False))
 
     def test_completion_gap_list_is_counted_once(self):
 
