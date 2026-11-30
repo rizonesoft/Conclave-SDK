@@ -56,6 +56,10 @@ pass_cap = 33
 # P1 and P2 hold the stamp (owner, 2026-11-19: P1 alone would ship real P2 defects); likelihood-weighted
 # SEVERITY_RUBRIC (D00 T01 §11) keeps synthetic edge cases at P3 without dropping reconciliation lenses.
 blocking = ["P1", "P2"]
+# Every blocking finding of a completion or reconciliation names its class, and the dispatcher's finding ledger
+# follows each class through the chain (D00 T05 §2). The SDK turns it on first; the kit's template pin follows in
+# D00 T05 §7. Remove the line to switch it off.
+finding_classes = true
 
 # Plan-review lens kept after the D00 T01 §10 trial: an oversized design is what feeds long repair chains.
 # Repair-diff lenses were retired after 5/5 trial sections failed shadow audits with missed P1/P2 defects.
