@@ -1060,7 +1060,8 @@ def class_problems(review, kind, levels, ledger):
     if kind == "completion" and not any(GAP_LIST_HEADING.match(line.strip()) for line in unfenced(review)) \
             and declared_highest(review) in levels:
         problems.append("no ## Gap list heading for its blocking findings")
-    for item in finding_items(review, kind):
+    items = finding_items(review, kind)  # read once for every check below
+    for item in items:
         slug, problem = item_class(item)
         if problem:
             problems.append(problem)
@@ -1071,13 +1072,14 @@ def class_problems(review, kind, levels, ledger):
             problems.append(f"item {item['number']} ({item['severity']}) has no Class line")
         if kind == "reconciliation" and item["state"] == "closed" and slug and slug not in ledger["classes"]:
             problems.append(f"item {item['number']} closes class {slug}, which the ledger does not hold")
-    # A blocking HIGHEST needs a tracked item at a blocking level, or the ledger would follow none (a finding left in
-    # part 1 of a completion, or under no label).
-    items = finding_items(review, kind)
-    if declared_highest(review) in levels and not problems \
-            and not any(i["state"] == "open" and i["severity"] in levels for i in items):
-        problems.append(f"no tracked {'gap list' if kind == 'completion' else ''} item at its HIGHEST "
-                        f"{declared_highest(review)}".replace("  ", " "))
+    # The tracked list must hold the reply's worst finding: its worst open item is the HIGHEST it declares, or the
+    # ledger would miss that finding (one left in part 1 of a completion, hidden behind a lesser gap, or unlabelled).
+    declared = declared_highest(review)
+    worst = min((i["severity"] for i in items if i["state"] == "open" and i["severity"]), default="none")
+    if declared in levels and not problems and worst != declared:
+        where = "gap list" if kind == "completion" else "tracked"
+        problems.append(f"no {where} item at its HIGHEST {declared}" if worst == "none"
+                        else f"the {where} items' worst is {worst}, not its HIGHEST {declared}")
     if kind == "reconciliation":
         unaccounted = sorted(s for s, r in ledger["classes"].items() if r["state"] == "open" and s not in named)
         if unaccounted:
@@ -3341,8 +3343,10 @@ def print_ledger(record, pin_path, as_json):
         found = read_findings(text)
         # The chain's own plan review, a kept chain's included, so a replan never moves its history.
         plan = next((e for e in (found or {}).get("plans", []) if returned_one_pass(e, "plan")), None)
-        schedule = (committed_pin(plan["candidate"]) if plan else None) or load_pin(pin_path)
-        schedule = schedule.get("schedule", {})
+        held = committed_pin(plan["candidate"]) if plan else None
+        if plan and held is None:  # never today's pin for a chain planned under another (a shallow checkout)
+            raise Refused(f"the pin this chain was planned under, at {plan['candidate']}, cannot be read here")
+        schedule = (held or load_pin(pin_path)).get("schedule", {})
         classified = review_pin.finding_classes(schedule)
     except (OSError, UnicodeDecodeError, Refused) as exc:
         print(f"review-dispatch refused: {record}: {exc}", file=sys.stderr)

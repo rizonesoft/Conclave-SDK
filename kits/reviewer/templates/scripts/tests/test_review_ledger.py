@@ -89,9 +89,13 @@ class Pure(unittest.TestCase):
         self.assertEqual(self.dispatch.class_problems(fenced, "completion", levels, empty),
                          ["no ## Gap list heading for its blocking findings"])  # the fenced heading is an example
         self.assertEqual(self.dispatch.class_problems("## Gap list\nHIGHEST: P2", "completion", levels, empty),
-                         ["no tracked gap list item at its HIGHEST P2"])
+                         ["no gap list item at its HIGHEST P2"])
         self.assertEqual(self.dispatch.class_problems("No label here.\nHIGHEST: P1", "reconciliation", levels, empty),
                          ["no tracked item at its HIGHEST P1"])
+        # reconciliation 1: a lesser gap in the list does not stand for a worse finding left out of it
+        hidden = "## Part 1\n1. **P1.** worse.\n## Gap list\n1. **P2.** lesser.\n   Class: stale-display\nHIGHEST: P1"
+        self.assertEqual(self.dispatch.class_problems(hidden, "completion", levels, empty),
+                         ["the gap list items' worst is P2, not its HIGHEST P1"])
         self.assertEqual(self.dispatch.class_problems("## Gap list\n1. **P2.** a.\n   Class: a\nHIGHEST: P2",
                                                       "completion", levels, empty), [])
 
@@ -222,6 +226,15 @@ class Dispatched(ThreePass):
         self.commit("classes on later", {".conclave/reviewers.toml": CLASSES_PIN})
         result, _ = self.dispatch("--ledger", str(self.record))
         self.assertEqual(result.stdout.strip(), "unclassified: this chain's pin does not set finding_classes")
+
+    def test_ledger_refuses_when_the_chains_own_pin_cannot_be_read(self):
+        self.chain_to_completion()
+        text = self.record.read_text(encoding="utf-8")
+        plan = self.module().read_findings(text)["plans"][0]["candidate"]
+        self.record.write_text(text.replace(plan, "f" * 40), encoding="utf-8")  # a plan commit this history lacks
+        result, _ = self.dispatch("--ledger", str(self.record))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot be read here", result.stderr)
 
     def test_ledger_command_prints_and_writes_nothing(self):
         self.chain_to_completion()
