@@ -60,7 +60,7 @@ def plan_config_present(path, error):
     try:
         mode = os.stat(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
-        if os.path.islink(path):
+        if any(os.path.islink(p) for p in (path, path.parent)):  # a dangling link on the way, `todo` included
             raise error(f"{PLAN_CONFIG} is not a readable file") from None
         return False
     except OSError as exc:

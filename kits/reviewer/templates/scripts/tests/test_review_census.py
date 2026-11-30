@@ -514,6 +514,14 @@ class CensusTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
             self.assertEqual(census.committed_levels(self.root, [sha]), {sha: ["P1", "P2"]})
 
+    def test_a_dangling_todo_link_is_refused(self):
+        try:
+            os.symlink(Path(self.tmp.name) / "moved-todo", self.root / "todo", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"no symlink here: {exc}")
+        with self.assertRaisesRegex(census.review_layout.LayoutError, "is not a readable file"):
+            census.review_layout.receipts_folder(self.root)
+
     def test_a_dangling_plan_json_link_is_refused(self):
         (self.root / "todo").mkdir()
         try:
@@ -553,6 +561,10 @@ class CensusTests(unittest.TestCase):
             env = census.read_only_git_env(self.root)
         self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_VALUE_0"]), ("1", "*"))
         self.assertNotIn("GIT_DIR", env)
+        with unittest.mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(self.root / "trace.json"), "GIT_TRACE": "1",
+                                                   "GIT_REDIRECT_STDERR": str(self.root / "err.txt")}):
+            env = census.read_only_git_env(self.root)
+        self.assertFalse([k for k in env if k.startswith(("GIT_TRACE", "GIT_REDIRECT_"))])
 
     def test_a_fenced_gap_list_heading_is_no_boundary(self):
         body = "## Part 1\n1. **P2.** A.\n```\n## Gap list\n```\nHIGHEST: P2"

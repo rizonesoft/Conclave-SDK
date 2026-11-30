@@ -132,14 +132,17 @@ REPOSITORY_SELECTION = {"GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "G
                         "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
                         "GIT_INTERNAL_SUPER_PREFIX", "GIT_NAMESPACE", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
                         "GIT_CEILING_DIRECTORIES"}
+WRITES_FILES = ("GIT_TRACE", "GIT_REDIRECT_")  # trace output and redirected streams are files git writes
 
 
 def read_only_git_env(repo):
     """The environment git runs in for a scan of repo: the caller's, minus the variables that pick a repository or
     its objects (`REPOSITORY_SELECTION`: a hook or an alias exports `GIT_DIR` or `GIT_WORK_TREE`, which would read
-    another repository than repo), plus `READ_ONLY_GIT` and a ceiling at repo's parent. Configuration the caller
-    passes (`GIT_CONFIG_COUNT` with a `safe.directory` entry, say) is kept."""
-    env = {k: v for k, v in os.environ.items() if k.upper() not in REPOSITORY_SELECTION}
+    another repository than repo) and those that make git write a file (`WRITES_FILES`: `GIT_TRACE2_EVENT` names a
+    file, maybe inside repo), plus `READ_ONLY_GIT` and a ceiling at repo's parent. Configuration the caller passes
+    (`GIT_CONFIG_COUNT` with a `safe.directory` entry, say) is kept."""
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in REPOSITORY_SELECTION and not k.upper().startswith(WRITES_FILES)}
     return {**env, **READ_ONLY_GIT, "GIT_CEILING_DIRECTORIES": str(Path(repo).parent)}
 
 
