@@ -398,6 +398,15 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(census.finding_severities("Two P2 findings remain closed. Verification steps:\n- a\n- b"), [])
         self.assertEqual(census.finding_severities("Two P2 findings remain:\n- A closed file handle is reused.\n- B."),
                          ["P2", "P2"])
+        # reconciliation 3 of the re-planned chain, gaps 4, 5, 7 and 8
+        last = "Two P2 findings remain:\n- **A.** x\n- **B.** y\n  - **P2.** Earlier finding quoted as evidence.\nHIGHEST: P2"
+        self.assertEqual(census.finding_severities(last), ["P2", "P2"])
+        self.assertEqual(census.finding_severities("Two P2 findings remain resolved after retesting:\n- a\n- b"), [])
+        self.assertEqual(census.finding_severities("Two P2 findings remain:\n1. **open.** First defect.\n2. B."),
+                         ["P2", "P2"])
+        self.assertEqual(census.finding_severities("Two P2 findings remain:\n\n  - **A.** x\n  - **B.** y\nHIGHEST: P2"),
+                         ["P2", "P2"])
+        self.assertEqual(census.finding_severities("Two P2 findings remain in `--rerun`:\n- a\n- b\n- c\n"), ["P2", "P2"])
 
     def test_completion_gap_list_is_counted_once(self):
 
