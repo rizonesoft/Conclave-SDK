@@ -547,6 +547,16 @@ class CensusTests(unittest.TestCase):
         with self.assertRaisesRegex(census.review_layout.LayoutError, "is not a readable file"):
             census.review_layout.receipts_folder(self.root)
 
+    def test_anything_but_a_folder_at_todo_is_refused(self):
+        real_lexists, real_is_dir = os.path.lexists, Path.is_dir
+        todo = self.root / "todo"
+        # a FIFO at todo/: something is there, and it is not a folder (simulated, so the test runs on Windows too)
+        with unittest.mock.patch.object(census.review_layout.os.path, "lexists",
+                                        lambda p: True if Path(p) == todo else real_lexists(p)), \
+                unittest.mock.patch.object(Path, "is_dir", lambda p: False if p == todo else real_is_dir(p)):
+            with self.assertRaisesRegex(census.review_layout.LayoutError, "is not a readable file"):
+                census.review_layout.receipts_folder(self.root)
+
     def test_a_dangling_plan_json_link_is_refused(self):
         (self.root / "todo").mkdir()
         try:

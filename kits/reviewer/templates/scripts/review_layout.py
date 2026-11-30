@@ -60,9 +60,10 @@ def plan_config_present(path, error):
     try:
         mode = os.stat(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
-        # Absent only when nothing stands in the way: a dangling link (a symlink or a junction) at the file or its
-        # folder, or a file where the folder should be, is a layout gone wrong. A live link to a folder is fine.
-        if is_link(path) or path.parent.is_file() or (is_link(path.parent) and not path.parent.is_dir()):
+        # Absent only when nothing stands in the way: a link at the file (dangling), or anything at its folder's
+        # place that is not a folder (a file, a FIFO, a dangling symlink or junction), is a layout gone wrong. A live
+        # link to a folder is a folder.
+        if is_link(path) or (os.path.lexists(path.parent) and not path.parent.is_dir()):
             raise error(f"{PLAN_CONFIG} is not a readable file") from None
         return False
     except OSError as exc:
