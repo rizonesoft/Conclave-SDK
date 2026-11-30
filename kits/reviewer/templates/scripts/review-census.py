@@ -96,7 +96,7 @@ SEVERITY_LEAD = re.compile(rf"[ \t]*(?:\[?(?:{LABEL_WORDS}|[\w-]*scope)\]?[ \t]+
 
 def pin_levels(text):
     """The severities that hold a stamp in a pin's text: `[schedule] blocking`, or every level when it sets none. The
-    list is checked by the pin's own rule (`review_pin.check_blocking`: distinct levels, P1 among them), and a
+    list is checked by the pin's own rule (`review_pin.check_blocking`: the levels from P1 down), and a
     `schedule` that is not a table is refused as the dispatcher refuses it, never read as "every level"."""
     data = tomllib.loads(text)
     schedule = data.get("schedule", {})
