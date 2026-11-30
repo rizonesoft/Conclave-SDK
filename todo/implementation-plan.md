@@ -8,7 +8,7 @@ Format and rules: `todo/README.md`. Run sections with the `process-plan`, `proce
 
 ### Phase 0: Three-pass review
 
-Sections: 32 | Checklist items: 245
+Sections: 32 | Checklist items: 248
 
 | Status | Reference   | Deliverable                                             | Needs        | Items |
 | ------ | ----------- | ------------------------------------------------------- | ------------ | ----- |
@@ -21,7 +21,7 @@ Sections: 32 | Checklist items: 245
 | [x]    | D00 T01 §7  | Review prompt filler                                    | none         | 8     |
 | [x]    | D00 T01 §8  | Stamp that recovers from a write cut short              | none         | 6     |
 | [x]    | D00 T05 §1  | Review chain census across repositories                 | none         | 19    |
-| [ ]    | D00 T05 §2  | Finding ledger with a class per blocking finding        | none         | 9     |
+| [ ]    | D00 T05 §2  | Finding ledger with a class per blocking finding        | none         | 12    |
 | [ ]    | D00 T05 §3  | Recurrence counted from the ledger and forced redesign  | none         | 7     |
 | [ ]    | D00 T05 §4  | Threat model fixed at plan review                       | none         | 7     |
 | [ ]    | D00 T05 §5  | Convergence caps on in the SDK's own pin                | none         | 5     |
@@ -281,4 +281,4 @@ Sections: 4 | Checklist items: 33
 
 Progress: 141/189 verified sections, 11 ready to run now.
 
-Checklist: 1107/1385 items completed (includes Commit items).
+Checklist: 1107/1388 items completed (includes Commit items).
