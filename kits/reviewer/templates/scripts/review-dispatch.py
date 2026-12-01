@@ -1436,18 +1436,60 @@ def _record_repair_commits(found, entry, next_entry, pass_items, repo_root, comm
                 commit_classes.setdefault(full, set()).update(matched_classes)
 
 
-def _blame_commit_at(repo_root, candidate, rel_path, line_no, blame_cache):
-    key = (candidate, rel_path, line_no)
-    if key in blame_cache:
-        return blame_cache[key]
-    done = _git_in(repo_root, "blame", "--porcelain", "-L", f"{line_no},{line_no}", candidate, "--", rel_path)
-    sha = None
+def _blame_file_lines(repo_root, candidate, rel_path):
+    done = _git_in(repo_root, "blame", "--porcelain", candidate, "--", rel_path)
+    lines_map = {}
     if done and done.returncode == 0 and done.stdout:
-        first = done.stdout.splitlines()[0].split()
-        if first and len(first[0]) == 40 and first[0] != "0" * 40:
-            sha = first[0].lower()
-    blame_cache[key] = sha
-    return sha
+        expect_header = True
+        for raw in done.stdout.split("\n"):
+            if expect_header:
+                parts = raw.split()
+                if len(parts) >= 3 and len(parts[0]) == 40 and parts[0] != "0" * 40 and parts[2].isdigit():
+                    lines_map[int(parts[2])] = parts[0].lower()
+                expect_header = False
+            elif raw.startswith("\t"):
+                expect_header = True
+    return lines_map
+
+
+def _blame_commit_at(repo_root, candidate, rel_path, line_no, blame_cache):
+    file_key = (candidate, rel_path)
+    if file_key not in blame_cache:
+        blame_cache[file_key] = _blame_file_lines(repo_root, candidate, rel_path)
+    return blame_cache[file_key].get(line_no)
+
+
+def _prefetch_blames(chain, levels, repo_root, blames):
+    """Populate `blames` in parallel for every `(candidate, rel_path)` pair cited by blocking open items in passes
+    after the completion review, so long chains do not serialize dozens of `git blame` subprocesses."""
+    if not repo_root or len(chain) < 2:
+        return
+    if not any(IMPLEMENTED_LINE.search(entry.get("tail") or "") for _name, entry in chain[:-1]):
+        return
+    needed = []
+    seen = set()
+    for name, entry in chain[1:]:
+        cand = entry.get("candidate")
+        if not cand:
+            continue
+        for item in finding_items(entry.get("review"), "reconciliation"):
+            if item["state"] != "open" or item["severity"] not in levels:
+                continue
+            citations, has_invalid = _parse_item_citations(item, repo_root=repo_root)
+            if has_invalid or not citations:
+                continue
+            for rel_path, _line_no in citations:
+                key = (cand, rel_path)
+                if key not in blames and key not in seen:
+                    seen.add(key)
+                    needed.append(key)
+    if len(needed) <= 1:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(8, len(needed))) as pool:
+        futures = {pool.submit(_blame_file_lines, repo_root, cand, rel): (cand, rel) for cand, rel in needed}
+        for fut, key in futures.items():
+            blames[key] = fut.result()
 
 
 def _blame_item_class(item, candidate, commit_classes, repo_root, blame_cache):
@@ -1506,6 +1548,7 @@ def ledger_from_findings(found, levels, *, repo_root=None, max_passes=None, sha_
     commit_classes = {}
     shas = {} if sha_cache is None else sha_cache
     blames = {} if blame_cache is None else blame_cache
+    _prefetch_blames(chain, levels, repo_root, blames)
     alias_to_effective = {}
     for idx, (name, entry) in enumerate(chain):
         kind = "completion" if name == "completion" else "reconciliation"
@@ -1567,6 +1610,9 @@ def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None, sha_cac
         return [], empty_ledger(), set()
     n = len(chain) if prefix_len is None else min(prefix_len, len(chain))
     levels = schedule.get("blocking", list(review_pin.SEVERITIES))
+    if blame_cache is not None and repo_root and len(chain) > 1:
+        named = [("completion", chain[0])] + [(f"reconciliation {i}", e) for i, e in enumerate(chain[1:], 1)]
+        _prefetch_blames(named, levels, repo_root, blame_cache)
     ledger = ledger_from_findings(found, levels, repo_root=repo_root, max_passes=n,
                                   sha_cache=sha_cache, blame_cache=blame_cache)
     stop_before = chain[n] if n < len(chain) else None

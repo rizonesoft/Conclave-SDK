@@ -860,8 +860,11 @@ def schedule_ok(root, data, ref, surface):
     three_pass = schedule.get("policy") == dispatch.THREE_PASS
     base = data["plan"]["candidate"]
 
-    def changed(entry):
-        return changed_paths(root, base, entry["candidate"], ref) if three_pass and entry.get("candidate") else []
+    conditional_passes = {p for c in schedule.get("conditional", []) for p in c["passes"]} if three_pass else set()
+
+    def changed(entry, kind):
+        return changed_paths(root, base, entry["candidate"], ref) \
+            if kind in conditional_passes and entry.get("candidate") else []
 
     def check(where, recorded, expected, optional=()):
         lenses = list(recorded["lenses"] or [])
@@ -906,11 +909,11 @@ def schedule_ok(root, data, ref, surface):
             f"{completion} must end with one returned {final_kind} review of the receipt's candidate: {ref}")
     for entry in found["completions"]:
         check(f"the completion review in {completion}", entry,
-              dispatch.scheduled(schedule, "completion", [], surface, changed(entry)))
+              dispatch.scheduled(schedule, "completion", [], surface, changed(entry, "completion")))
     if three_pass:
         for entry in found["reconciliations"]:
             check(f"the reconciliation review in {completion}", entry,
-                  dispatch.scheduled(schedule, "reconciliation", [], surface, changed(entry)))
+                  dispatch.scheduled(schedule, "reconciliation", [], surface, changed(entry, "reconciliation")))
     else:
         require(data["completion"]["verdict"] != "capped",
                 f"completion verdict capped is only for the three-pass policy: {ref}")
@@ -920,7 +923,7 @@ def schedule_ok(root, data, ref, surface):
         recorded = dispatch.read_rounds((Path(root) / report).read_bytes().decode("utf-8"))
         for i, entry in enumerate(recorded):
             check(f"{report} round {entry['number']}", entry,
-                  dispatch.scheduled(schedule, "round", recorded[:i], surface, changed(entry)))
+                  dispatch.scheduled(schedule, "round", recorded[:i], surface, changed(entry, "round")))
     if three_pass:
         three_pass_ok(root, data, ref, found)
 
