@@ -1013,6 +1013,7 @@ CODE_SPAN_INCLUDE_PREFIX_RE = re.compile(r"^In file included from\s+")
 CODE_SPAN_LOG_PREFIX_RE = re.compile(
     rf"^{_LOG_TS}(?:"
     rf"from\s+"
+    rf"|(?:(?:-\s+)?[A-Za-z0-9_.-]+\s+-\s+)?{_SEV_WORD}\s+-\s+"
     rf"|(?:"
     rf"[\[(]\s*(?i:{_SEV_WORD})\s*[\])]\s+"
     rf"|{_SEV_WORD}:[A-Za-z0-9_.-]+:\s*"
@@ -1074,8 +1075,6 @@ def _split_code_span_list(text):
     for i, ch in enumerate(text):
         if ch not in (",", ";"):
             continue
-        if ch == "," and i + 1 < len(text) and text[i + 1].isdigit():
-            continue
         j = i - 1
         while j >= start and text[j].isspace():
             j -= 1
@@ -1083,6 +1082,11 @@ def _split_code_span_list(text):
         while j >= start and text[j].isdigit():
             j -= 1
         if j < digit_end and j >= start and text[j] == ":":
+            # Do not split millisecond commas inside `HH:MM:SS,mmm` timestamps.
+            if (ch == "," and digit_end - j == 2
+                    and re.match(r"\d{3}(?:\s|$)", text[i + 1:i + 5])
+                    and re.search(r"\d{2}:\d{2}$", text[max(start, j - 5):j])):
+                continue
             parts.append(text[start:i])
             start = i + 1
     parts.append(text[start:])
