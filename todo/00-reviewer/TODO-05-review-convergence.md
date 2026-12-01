@@ -222,24 +222,29 @@ The second spiral shape is drift: each repair invites a new environment the sect
 
 ## 5. Convergence caps on in the SDK's own pin
 
+> **Started:** 2026-12-01T17:55Z
+
 The caps exist and nobody turned them on. The SDK turns on `recurrence_cap = 3` and a new replan limit in its own pin first, so a section cannot escape the cap by re-planning forever. The template pin stays unchanged until §7, after the SDK has proven the rules.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in a git repository; single writer per section under `review-dispatch` section lock and `todo_graph` TODO file lock with atomic temp-file-then-replace writes; common OS, disk, and git failures including unreadable or malformed `.conclave/reviewers.toml` pins (refused closed rather than silently treated as unbounded), full disks, interrupted replans (retried idempotently without double-counting the already-moved chain), and Windows sharing violations (findings file and TODO left byte-identical on refusal); no hostile symlinks, FIFOs, or junctions beyond normal repository files and contained paths (`_contained_path`); inputs are `.conclave/reviewers.toml`, repository TODO files, kept `-chain<k>.md` findings files, and CLI arguments.
 
 **Build order:**
 
 1. Add `replan_cap` counted from kept chains. Done when: a third `replan` of one section is refused with the route to `capped`.
 2. Set `recurrence_cap = 3` and `replan_cap = 2` in the SDK's `.conclave/reviewers.toml` only. Done when: `python scripts/review_pin.py --caps` prints both and the template pin is byte-identical.
 
-- [ ] Add `replan_cap` (absent reads as no limit) to `THREE_PASS_OPTIONAL` and a `check_replan_cap` in `kits/reviewer/templates/scripts/review_pin.py`. Done when: a pin test refuses 0 and a non-number and accepts an absent key.
-- [ ] Refuse `replan` in `kits/todo/templates/scripts/lib/todo_graph.py` once the section's kept chains reach `replan_cap`, naming the `capped` route. Done when: a graph test refuses the third replan and leaves the findings file byte-identical.
+- [ ] Add `replan_cap` (absent reads as no limit; whole number `>= 1` and `<= MAX_PASS_CAP`, rejecting `bool`, `0`, negatives, and non-integers) to `THREE_PASS_OPTIONAL`, `check_replan_cap`, `replan_cap(schedule)`, `check_three_pass`, `faults`, and `--caps` output in `kits/reviewer/templates/scripts/review_pin.py`. Done when: a pin test refuses 0, negative, bool, and non-number, checks `--check --all` and `--caps`, and accepts an absent key.
+- [ ] Refuse `replan` in `kits/todo/templates/scripts/lib/todo_graph.py` once the section's kept chains reach `replan_cap` (reading the pin fail-closed while allowing an interrupted replan whose findings file already moved to finish its TODO note), naming the `capped` route (`--completion <findings>:capped`). Done when: a graph test refuses the third replan, leaves the findings file and TODO byte-identical, refuses malformed pins fail-closed, and allows interrupted retry completion.
 - [ ] Set `recurrence_cap = 3` and `replan_cap = 2` in the SDK's `.conclave/reviewers.toml` in a commit of its own between sections, with a comment naming this section. Done when: `python scripts/review_pin.py --check --all` prints `ok`. Cheaper substitute: setting them in the template pin first.
 - [ ] Run `python forge.py self-sync`. Done when: the self-sync test passes and `kits/reviewer/templates/.conclave/reviewers.toml` is unchanged.
 - [ ] Commit: `reviewer: the SDK's pin turns the convergence caps on, replans counted`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_pin.py"` and `python -m unittest tests.test_todo_graph -k replan` pass.
+
+**Corrected 2026-12-01:** before the plan review, added `> **Started:**` and `**Threat model:**`, specified `replan_cap` bounds (`1..MAX_PASS_CAP`, rejecting `bool`) and `faults`/`--caps` wiring in `kits/reviewer/templates/scripts/review_pin.py`, and specified fail-closed pin reads plus interrupted-replan retry handling in `kits/todo/templates/scripts/lib/todo_graph.py`.
 
 ## 6. Proof on the SDK: replays, recall set and live sections
 
