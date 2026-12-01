@@ -183,26 +183,31 @@ The "gap reopened twice" rule becomes a gate. Recurrence is counted from the led
 
 ## 4. Threat model fixed at plan review
 
+> **Started:** 2026-12-01T11:39:00Z
+
 The second spiral shape is drift: each repair invites a new environment the section never claimed to support. The plan names its threat model once, the plan review accepts or widens it, and a later finding whose `Path:` falls outside it grades `P3` and is filed for its own section. The reviewer still reports it; only its grade changes, the way `D00 T01 §11` grades by likelihood.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in a git repository; single writer per prompt, findings, and TODO file (atomic temp-file-then-replace writes in `review-prompt.py` and `review-dispatch.py`); no hostile symlinks, FIFOs, or junctions beyond normal repository files and committed git objects (`git ls-tree` and `git show` read-only on committed candidate revisions); inputs are repository TODO files, prompt templates, CLI arguments, and untrusted Markdown reviewer replies.
 
 **Build order:**
 
 1. Require `**Threat model:**` on a section before its plan review: platforms and interpreter versions, concurrent writers, hostile or special filesystem objects, and input origin. Done when: the dispatcher refuses a plan review of a section without it.
-2. Add the out-of-model rule to `SEVERITY_RUBRIC`. Done when: a stub replay of an out-of-model `P2` returns `P3` with a `Filed:` route and an in-model one stays `P2`.
+2. Add the out-of-model rule to `SEVERITY_RUBRIC` and pass the section's threat model through `review-prompt.py`. Done when: a stub replay of an out-of-model `P2` returns `P3` with a `Filed:` route and an in-model one stays `P2`, and a filled reconciliation prompt carries the threat model verbatim.
 
-- [ ] Add the `**Threat model:**` line and its four parts to `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md` step 2 and to the section template in `todo/templates/`. Done when: a `tests/test_forge.py` check finds it in all three agent copies and the template.
-- [ ] Refuse `--kind plan` in `review-dispatch.py` when the section has no `**Threat model:**`. Done when: the dispatcher test refuses it before any reviewer starts.
-- [ ] Ask the plan review in `plan-review-prompt.md` to accept the threat model or name what it must add, as a gap. Done when: the filled prompt asks it.
-- [ ] Add to `SEVERITY_RUBRIC` in `review_pin.py`: a finding whose `Path:` needs a condition outside the section's threat model is `P3`, reported in full and filed as its own section; hostile input from outside the project stays in every model. Done when: `test_review_pin.py` reads the rule and the exception.
-- [ ] Pass the section's threat model to every completion and reconciliation prompt through `review-prompt.py`. Done when: a filled reconciliation prompt holds it verbatim.
+- [ ] Add the `**Threat model:**` line and its four parts (platforms and interpreter versions, concurrent writers, hostile or special filesystem objects, input origin) to `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md` step 2 and to `kits/todo/templates/todo/templates/TODO-template.md` (synced to `todo/templates/TODO-template.md`). Done when: a `tests/test_forge.py` check finds it in all three agent copies and the template.
+- [ ] Refuse `--kind plan` in `kits/reviewer/templates/scripts/review-dispatch.py` when a section findings file (`section_record`) targets a candidate whose `todo/` tree has no single non-empty `**Threat model:**` line on that section (missing, blank, or duplicated). Done when: a dispatcher test in `kits/reviewer/templates/scripts/tests/test_three_pass.py` refuses it before any reviewer CLI starts. Cheaper substitute: checking only the working tree instead of the committed `--candidate` revision.
+- [ ] Ask the plan review in `kits/reviewer/templates/docs/plan-review-prompt.md` to accept the threat model or name what it must add, as a gap (and include the `- Threat model:` candidate line). Done when: a filled plan prompt from `review-prompt.py` asks it and carries the threat model.
+- [ ] Add to `SEVERITY_RUBRIC` in `kits/reviewer/templates/scripts/review_pin.py`: a finding whose `Path:` needs a condition outside the section's threat model is `P3`, reported in full and filed as its own section; hostile input from outside the project stays in every model. Done when: `kits/reviewer/templates/scripts/tests/test_review_pin.py` reads the rule and the exception, and a stub replay test verifies an out-of-model `P3` does not block under `blocking = ["P1", "P2"]` (routed via `Filed:`) while an in-model `P2` stays blocking.
+- [ ] Pass the section's threat model to every plan, completion, and reconciliation prompt through `kits/reviewer/templates/scripts/review-prompt.py` (`--threat-model` override, or resolved from the section's `**Threat model:**` at `--candidate` when `--ref` is given, refusing missing/blank/duplicate values when `todo-graph.py` is beside `review-prompt.py` and dropping the line on standalone reviews without `--ref` or `--threat-model`), updating `kits/reviewer/templates/docs/plan-review-prompt.md`, `completion-review-prompt.md`, and `reconciliation-review-prompt.md`. Done when: `kits/reviewer/templates/scripts/tests/test_review_prompt.py` proves a filled reconciliation and completion prompt hold the threat model verbatim and refuse a section missing it.
 - [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `skill-copies --check` exits 0 and the self-sync test passes.
 - [ ] Commit: `reviewer: a section's threat model is fixed at plan review`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests` and `python -m unittest tests.test_forge -k skill -k markdown_table` pass.
+
+**Corrected 2026-12-01:** before the plan review, added `> **Started:**` and `**Threat model:**`, named the exact kit source paths (`kits/todo/templates/todo/templates/TODO-template.md`, `kits/reviewer/templates/scripts/review-dispatch.py`, `kits/reviewer/templates/docs/*-review-prompt.md`, `kits/reviewer/templates/scripts/review_pin.py`, `kits/reviewer/templates/scripts/review-prompt.py`), specified committed-`--candidate` lookup for `--kind plan` and `--ref` resolution in `review-prompt.py`, and wired the stub replay proof into the fourth item.
 
 ## 5. Convergence caps on in the SDK's own pin
 
