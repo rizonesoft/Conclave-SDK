@@ -204,7 +204,8 @@ class FreshInstall(unittest.TestCase):
         tagged = {"CONCLAVE_CHECK_ALL_TAG": tag, **({"CONCLAVE_CHECK_ALL_OUTER": ",".join(outer)} if outer else {})} \
             if tag else {}
         return {"PATH": os.pathsep.join([str(self.bin), str(pathlib.Path(sys.executable).parent), git_dir]),
-                "FAKE_LOG": str(self.log), "FAKE_SAY": say or "", **({"FAKE_GATE": gate} if gate else {}), **tagged,
+                "FAKE_LOG": str(self.log), "FAKE_SAY": say or "", "CONCLAVE_WRITER_MODEL": "claude-opus-4-6",
+                **({"FAKE_GATE": gate} if gate else {}), **tagged,
                 **({"SYSTEMROOT": os.environ["SYSTEMROOT"], "PATHEXT": ".CMD;.EXE"} if os.name == "nt" else {}),
                 **{var: str(self.scratch) for var in ("TMP", "TEMP", "TMPDIR")}}
 

@@ -574,6 +574,34 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertEqual(len(d_cwd["repos"]), 1)
             self.assertEqual(d_cwd["repos"][0]["repo"], str(fm_repo))
 
+            # 6. Archived kept-chain passes without Writer model must NOT inherit live receipt writer_model.
+            kc = Path(td) / "kept_chain"
+            _write(kc / "docs" / "reviews" / "d00-t01-s1.json", json.dumps({
+                "ref": "D00 T01 §1", "date": "2026-11-15", "writer": "claude", "writer_model": "claude-opus-4-6",
+            }))
+            _write(
+                kc / "docs" / "reviews" / "00-core" / "D00-T01-s1-chain1.md",
+                "# Review findings\n\n"
+                + _pass_block(
+                    "Plan review", writer="claude", run="2026-11-15T09:00:00Z",
+                    body="No issues.\nLENS plan: clean\nHIGHEST: none\nPLAN: complete\nOVERALL: approve",
+                ),
+            )
+            _write(
+                kc / "docs" / "reviews" / "00-core" / "D00-T01-s1.md",
+                "# Review findings\n\n"
+                + _pass_block(
+                    "Completion review", writer="claude", writer_model="claude-opus-4-6", run="2026-11-15T10:00:00Z",
+                    body="Clean.\nLENS plan-delivery: clean\nHIGHEST: none\nCOMPLETION: complete",
+                ),
+            )
+            rc_kc, out_kc, err_kc = self._run_cli("--repo", str(kc), "--json")
+            self.assertEqual(rc_kc, 0, err_kc)
+            d_kc = json.loads(out_kc)
+            self.assertEqual(d_kc["writers"]["claude"]["passes"], 2)
+            self.assertEqual(d_kc["writers"]["claude"]["writer_model_known_share"], 0.5)
+            self.assertEqual(d_kc["writer_models"]["claude:claude-opus-4-6"]["passes"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

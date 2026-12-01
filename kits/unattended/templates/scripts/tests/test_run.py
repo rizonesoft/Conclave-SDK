@@ -2864,5 +2864,130 @@ class HostEnvTest(unittest.TestCase):
         self.assertEqual(env, {"PATH": "/bin"})
 
 
+class WriterModelLaunchAndResumeTest(unittest.TestCase):
+    def _make_root(self, tmp, model="claude-opus-4-6"):
+        root = Path(tmp)
+        (root / ".conclave").mkdir(parents=True, exist_ok=True)
+        (root / "build").mkdir(parents=True, exist_ok=True)
+        (root / "prompt.md").write_text("go\n", encoding="utf-8")
+        profile = {
+            "schema_version": 1, "name": "demo", "agent": "claude", "model": model, "effort": "medium",
+            "prompt_file": "prompt.md", "branch": "main", "skip_permissions": True, "tools": [],
+            "min_disk_gb": 1, "min_ram_gb": 1, "idle_minutes": 10, "stall_hours": 6,
+            "tick_seconds": 300, "preflight": [],
+        }
+        (root / ".conclave" / "unattended.json").write_text(json.dumps(profile), encoding="utf-8")
+        return root
+
+    def test_launch_exports_conclave_writer_model_in_tmux_argv(self):
+        run = load_run_module()
+        tmux_calls = []
+
+        def fake_tmux(*args, check=False):
+            tmux_calls.append(args)
+            if args[:2] == ("list-keys", "-T"):
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[:2] == ("display-message", "-p") and "#{pane_pid}" in args:
+                return subprocess.CompletedProcess(args, 0, "4242\n", "")
+            if args[:2] == ("display-message", "-p") and "#{pane_dead}" in args[3]:
+                return subprocess.CompletedProcess(args, 0, "0 0\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(run, "tmux", side_effect=fake_tmux), \
+                unittest.mock.patch.object(run, "STARTUP_SECONDS", 0):
+            pid = run._launch(Path(tmp), "demo-run", ["claude", "--model", "claude-opus-4-6"], "sess-1",
+                              writer_model="claude-opus-4-6")
+        self.assertEqual(pid, 4242)
+        respawn = next(c for c in tmux_calls if c and c[0] == "respawn-pane")
+        self.assertIn("CONCLAVE_WRITER_MODEL=claude-opus-4-6", respawn)
+
+    def test_fresh_resume_mismatch_refusal_legacy_marker_and_fallback(self):
+        import contextlib
+        import io
+        run = load_run_module()
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_root(tmp, model="claude-opus-4-6")
+            launched = []
+            cleaned = []
+
+            def fake_launch(_root, _sess, argv, tag, writer_model=None):
+                launched.append((argv, tag, writer_model))
+                return 2000 + len(launched)
+
+            base_patches = [
+                unittest.mock.patch.object(run, "_alive", return_value=False),
+                unittest.mock.patch.object(run, "run_alive", return_value=False),
+                unittest.mock.patch.object(run, "end_run_processes", side_effect=lambda *a, **kw: cleaned.append(a) or []),
+                unittest.mock.patch.object(run, "run_preflight", return_value=0),
+                unittest.mock.patch.object(run, "update_kits", return_value=False),
+                unittest.mock.patch.object(run.lib, "head_commit", return_value=sha),
+                unittest.mock.patch.object(run.lib, "write_claim", return_value=None),
+                unittest.mock.patch.object(run.lib, "launch_lock", return_value=contextlib.nullcontext()),
+                unittest.mock.patch.object(run, "_end_old_guard", return_value=None),
+                unittest.mock.patch.object(run, "_launch", side_effect=fake_launch),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in base_patches:
+                    stack.enter_context(p)
+                # 1. Fresh start records model and exports it.
+                out = io.StringIO()
+                self.assertEqual(run.start(root, supervise=False, out=out), 0)
+                m1 = run.read_marker(root)[0]
+                self.assertEqual(m1["model"], "claude-opus-4-6")
+                self.assertEqual(launched[-1][2], "claude-opus-4-6")
+
+                # 2. Matching resume keeps session and exports model.
+                self.assertEqual(run.start(root, supervise=False, out=io.StringIO()), 0)
+                m2 = run.read_marker(root)[0]
+                self.assertTrue(m2["resumed"])
+                self.assertEqual(m2["session"], m1["session"])
+                self.assertEqual(m2["model"], "claude-opus-4-6")
+
+                # 3. Mismatched profile model refuses BEFORE cleanup and BEFORE launch, leaving marker untouched.
+                before_bytes = (root / run.MARKER).read_bytes()
+                cleaned.clear()
+                launched.clear()
+                self._make_root(tmp, model="claude-sonnet-4-6")
+                with self.assertRaisesRegex(run.RunError, "used model 'claude-opus-4-6'.*'claude-sonnet-4-6'"):
+                    run.start(root, supervise=False, out=io.StringIO())
+                self.assertEqual(cleaned, [])
+                self.assertEqual(launched, [])
+                self.assertEqual((root / run.MARKER).read_bytes(), before_bytes)
+
+                # 4. Legacy marker without `model` transitions cleanly to a fresh session (never resuming old).
+                self._make_root(tmp, model="claude-opus-4-6")
+                legacy = {k: v for k, v in m1.items() if k != "model"}
+                (root / run.MARKER).write_text(json.dumps(legacy), encoding="utf-8")
+                out_leg = io.StringIO()
+                self.assertEqual(run.start(root, supervise=False, out=out_leg), 0)
+                m_leg = run.read_marker(root)[0]
+                self.assertFalse(m_leg["resumed"])
+                self.assertNotEqual(m_leg["session"], m1["session"])
+                self.assertEqual(m_leg["model"], "claude-opus-4-6")
+                self.assertIn("marker recorded no model", out_leg.getvalue())
+
+            # 5. Resume failure fallback starts a fresh session with model recorded and exported.
+            calls = [0]
+
+            def fail_once(_root, _sess, argv, tag, writer_model=None):
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise run.RunError("died on resume")
+                return 3000
+
+            with contextlib.ExitStack() as stack:
+                for p in base_patches[:-1]:
+                    stack.enter_context(p)
+                stack.enter_context(unittest.mock.patch.object(run, "_launch", side_effect=fail_once))
+                out_fb = io.StringIO()
+                self.assertEqual(run.start(root, supervise=False, out=out_fb), 0)
+                m_fb = run.read_marker(root)[0]
+                self.assertFalse(m_fb["resumed"])
+                self.assertEqual(m_fb["model"], "claude-opus-4-6")
+                self.assertEqual(calls[0], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

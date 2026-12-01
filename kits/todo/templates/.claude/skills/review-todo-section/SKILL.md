@@ -63,7 +63,7 @@ The passes run in this order for the section's findings file (`<receipts>/<NN-do
 
 ```bash
 python3 scripts/review-prompt.py --kind round --candidate <full tip SHA> --ref "D<NN> T<NN> §<N>" --fidelity <design source> --purpose "<one or two sentences>" --governing <the spec or plan> --out <scratch-round-prompt.md>
-python3 scripts/review-dispatch.py --kind round --candidate <full tip SHA> --writer <claude|codex|agy> [--surface] --prompt <scratch-round-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
+python3 scripts/review-dispatch.py --kind round --candidate <full tip SHA> --writer <claude|codex|agy> --writer-model <exact model id> [--surface] --prompt <scratch-round-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
 ```
 
    The dispatcher appends a `## Round 1` section and the pin's lenses (the lens table below is the vocabulary). Verify every finding against the code, fix what is real and within the section's accepted threat model in new commits appended to the candidate, file any out-of-model `P3` finding as its own resolving section via `add-todo` with a `- Filed: DNN TNN §N (<finding>)` line under the round instead of widening this section, record why anything else is not real under a `## Writer note:` heading, and re-run the gates (step 5). Contesting a grade: if a `P1` or `P2` finding lacks a real `Path:` or `Evidence:`, never rewrite the reviewer's grade; record the dispute under `## Writer note:` in the findings file. For three-pass completion or reconciliation gaps, the next reconciliation reads the findings file and reassesses the grade under `SEVERITY_RUBRIC`; for three-pass Round 1 or rotation rounds (whose prompts do not read the findings file), include the dispute context in the next pass's prompt if you want it reassessed. There is no second round: the dispatcher refuses one.
@@ -71,7 +71,7 @@ python3 scripts/review-dispatch.py --kind round --candidate <full tip SHA> --wri
 
 ```bash
 python3 scripts/review-prompt.py --kind completion --candidate <full tip SHA> --ref "D<NN> T<NN> §<N>" --fidelity <design source> --purpose "<one or two sentences>" --governing <the spec or plan> --out <scratch-completion-prompt.md>
-python3 scripts/review-dispatch.py --kind completion --candidate <full tip SHA> --writer <claude|codex|agy> --prompt <scratch-completion-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
+python3 scripts/review-dispatch.py --kind completion --candidate <full tip SHA> --writer <claude|codex|agy> --writer-model <exact model id> --prompt <scratch-completion-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
 ```
 
    It judges the built feature as a user meets it and against the strongest competitor or alternative: part 1 lists every control, state, error path and read-back the feature needs, each `present`, `missing-in-scope` or `missing-out-of-scope`, and part 2 lists where it falls short of beating the alternative, each `in-scope` or `out-of-scope`. It ends `COMPLETION: complete` or `COMPLETION: gaps`. A findings file takes one returned completion review.
@@ -79,7 +79,7 @@ python3 scripts/review-dispatch.py --kind completion --candidate <full tip SHA> 
 
 ```bash
 python3 scripts/review-prompt.py --kind reconciliation --candidate <full new tip SHA> --ref "D<NN> T<NN> §<N>" --fidelity <design source> --failed <the failed completion's SHA> --findings <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md --gates <scratch-gates.txt> --governing <the spec or plan> --out <scratch-reconciliation-prompt.md>
-python3 scripts/review-dispatch.py --kind reconciliation --candidate <full new tip SHA> --writer <claude|codex|agy> --prompt <scratch-reconciliation-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
+python3 scripts/review-dispatch.py --kind reconciliation --candidate <full new tip SHA> --writer <claude|codex|agy> --writer-model <exact model id> --prompt <scratch-reconciliation-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
 ```
 
    It ends `RECONCILIATION: complete` or `RECONCILIATION: gaps`. After gaps, repair and run another. File each out-of-scope gap through `add-todo` as a new section and add a `- Filed: DNN TNN §N (<gap>)` line under the review that raised it. Under a last pass that ended complete write no `- Filed:` line: the stamp reads those lines under the last returned pass and takes them only with the `filed` verdict.
@@ -106,7 +106,7 @@ Before the regular rounds, once per section, the pinned reviewer reviews the bui
 
 ```bash
 python3 scripts/review-prompt.py --kind completion --candidate <full candidate SHA> --ref "D<NN> T<NN> §<N>" [--fidelity <design source>] --purpose "<one or two sentences>" --governing <the spec or plan> --out <scratch-completion-prompt.md>
-python3 scripts/review-dispatch.py --kind completion --candidate <full candidate SHA> --writer <claude|codex|agy> --prompt <scratch-completion-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
+python3 scripts/review-dispatch.py --kind completion --candidate <full candidate SHA> --writer <claude|codex|agy> --writer-model <exact model id> --prompt <scratch-completion-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
 ```
 
 The dispatcher appends a `## Completion review` section (reviewer, model, candidate SHA), not a round: it is not counted against the cap, and a findings file takes one returned completion review. Part 1 lists every control, menu item, command, dialog, state, setting consumer, error and refusal path, undo or reverse path and persistence read-back the feature needs, each `present`, `missing-in-scope` or `missing-out-of-scope`. Part 2 names how the strongest competitor or alternative does the job and lists where the feature falls short of beating it (speed, steps, defaults, error recovery, accessibility, polish), each `in-scope` or `out-of-scope`. The review ends `COMPLETION: complete` or `COMPLETION: gaps`.
@@ -119,7 +119,7 @@ The dispatcher picks each round's lenses and effort from the pin's schedule (the
 
 ```bash
 python3 scripts/review-prompt.py --kind round --candidate <full SHA under review> --ref "D<NN> T<NN> §<N>" [--fidelity <design source>] --purpose "<one or two sentences>" --governing <the spec or plan> --out <scratch-review-prompt.md>
-python3 scripts/review-dispatch.py --writer <claude|codex|agy> --prompt <scratch-review-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
+python3 scripts/review-dispatch.py --writer <claude|codex|agy> --writer-model <exact model id> --prompt <scratch-review-prompt.md> --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
 ```
 
 The dispatcher appends a `## Round N` section naming the reviewer, its model, effort and lenses, or `none` with the reason when the reviewer returned no review. A round with no review counts for nothing: fix the cause (a CLI not signed in, a sandbox that cannot read the repository, so the diff goes in the prompt) and run the round again. Pass `--surface` on every round of a `Surface: yes` section so the rotation includes the `design` lens. Headings that start `## Round`, `## Completion review` or `## Plan review` are reserved for what `--record` writes: a writer's own note in a findings file uses another heading (for example `## Writer note: ...`), or the file stops being readable and the next review is refused with the offending line named. Complete that round with the candidate SHA, per-lens verdicts (`approve`, `needs-attention` with numbered findings naming `file:line`, or `advisory`), and the quoted gate outputs (the Live proof). On Windows run `python` instead of `python3`. A repository without `scripts/review-dispatch.py` gets it with `forge.py kit . reviewer`.

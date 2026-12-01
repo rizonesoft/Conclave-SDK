@@ -548,17 +548,22 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
             if not found:
                 problems.append(f"unreadable findings file {fpath}: malformed or truncated review record")
                 continue
+            is_kept = bool(dispatch.KEPT_CHAIN.search(fpath.name))
             for e in found.get("plans", []):
                 if dispatch.returned_one_pass(e, "plan"):
+                    e["_from_kept_chain"] = is_kept
                     plans.append(e)
             for e in found.get("rounds", []):
                 if dispatch.returned_review(e):
+                    e["_from_kept_chain"] = is_kept
                     rounds.append(e)
             for e in found.get("completions", []):
                 if dispatch.returned_one_pass(e, "completion"):
+                    e["_from_kept_chain"] = is_kept
                     comps.append(e)
             for e in found.get("reconciliations", []):
                 if dispatch.returned_one_pass(e, "reconciliation"):
+                    e["_from_kept_chain"] = is_kept
                     recons.append(e)
 
         # Sort chronologically by Run timestamp (preserving file order on ties).
@@ -603,7 +608,7 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
             w_fam = normalize_writer(entry.get("writer")) or receipt_writer
             if not w_fam:
                 continue
-            w_mod = _pass_writer_model(entry, receipt, w_fam)
+            w_mod = _pass_writer_model(entry, None if entry.get("_from_kept_chain") else receipt, w_fam)
             wb, mb = get_buckets(w_fam, w_mod)
             targets = [b for b in (wb, mb) if b is not None]
             counted_any_for_ref = True
@@ -669,7 +674,9 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
             matched_comps[-1] if matched_comps else (matched_passes[-1] if matched_passes else None)
         )
         owner_fam = (normalize_writer(owner_entry.get("writer")) if owner_entry else None) or receipt_writer
-        owner_mod = _pass_writer_model(owner_entry, receipt, owner_fam) if owner_entry else (
+        owner_mod = _pass_writer_model(
+            owner_entry, None if owner_entry.get("_from_kept_chain") else receipt, owner_fam
+        ) if owner_entry else (
             receipt.get("writer_model") if receipt and isinstance(receipt.get("writer_model"), str) else None
         )
         if counted_any_for_ref and owner_fam:
@@ -741,7 +748,7 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
                 w_fam = normalize_writer(entry.get("writer")) or receipt_writer
                 if not w_fam:
                     continue
-                w_mod = _pass_writer_model(entry, receipt, w_fam)
+                w_mod = _pass_writer_model(entry, None if entry.get("_from_kept_chain") else receipt, w_fam)
                 wb, mb = get_buckets(w_fam, w_mod)
                 _tot, open_p1, _blk = _pass_counts(entry, "round", blocking_levels)
                 for b in (x for x in (wb, mb) if x is not None):

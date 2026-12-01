@@ -339,7 +339,7 @@ class RendererPathTest(unittest.TestCase):
 class ShortcutFixture(unittest.TestCase):
     """The scratch project, the stand-in for wsl.exe and the helpers every shortcut test uses; it holds no test."""
 
-    PROFILE = {"schema_version": 1, "name": "demo", "agent": "claude", "model": "opus", "effort": "medium",
+    PROFILE = {"schema_version": 1, "name": "demo", "agent": "claude", "model": "claude-opus-4-6", "effort": "medium",
                "prompt_file": "docs/unattended-prompt.md", "branch": "main", "skip_permissions": True, "tools": [],
                "min_disk_gb": 1, "min_ram_gb": 1, "tick_seconds": 300, "idle_minutes": 45, "stall_hours": 6,
                "preflight": [], "runners": {"agy": {"model": "gemini-4-neon-medium", "effort": "medium"}}}

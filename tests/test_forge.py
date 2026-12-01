@@ -3095,7 +3095,9 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         )
         for folder, title, agent in ((detached, "Published Title", "claude"), (live, "Switched Title", "codex")):
             prof = json.loads((folder / ".conclave/unattended.json").read_text(encoding="utf-8"))
-            prof.update(name="demo-run", agent=agent, model="m", effort="high", idle_minutes=30, tick_seconds=120,
+            prof.update(name="demo-run", agent=agent,
+                        model="claude-opus-4-6" if agent == "claude" else "gpt-6.2-astra",
+                        effort="high", idle_minutes=30, tick_seconds=120,
                         prompt_file="docs/unattended-prompt.md", runners={})
             (folder / ".conclave/unattended.json").write_text(json.dumps(prof), encoding="utf-8")
             (folder / "brand.png").write_bytes(png_bytes)
@@ -8119,3 +8121,24 @@ class DocsMatchTheTreeTests(unittest.TestCase):
         self.assertIn('src="assets/brand/conclave-sdk-banner.png"', readme)
         for name in ("conclave-sdk-banner.svg", "conclave-sdk-banner.png"):
             self.assertTrue((FORGE_ROOT / "assets" / "brand" / name).is_file(), name)
+
+    def test_writer_model_flag_in_all_authored_dispatch_commands(self):
+        targets = (
+            "kits/todo/templates/.claude/skills/review-todo-section/SKILL.md",
+            "kits/todo/templates/.claude/skills/process-todo-section/SKILL.md",
+            "kits/reviewer/templates/.claude/skills/independent-review/SKILL.md",
+            "kits/reviewer/templates/docs/plan-review-prompt.md",
+            "kits/reviewer/templates/docs/completion-review-prompt.md",
+            "kits/reviewer/templates/docs/reconciliation-review-prompt.md",
+            "kits/reviewer/README.md",
+        )
+        cmd_re = re.compile(r"scripts/review-dispatch\.py[^\n`]+")
+        ro_flags = ("--check-pin", "--list-rounds", "--ledger")
+        for rel in targets:
+            text = (FORGE_ROOT / rel).read_text(encoding="utf-8")
+            cmds = [m.group(0) for m in cmd_re.finditer(text) if "--writer " in m.group(0)]
+            self.assertTrue(cmds, f"{rel} has no dispatch command with --writer")
+            for cmd in cmds:
+                if any(flag in cmd for flag in ro_flags):
+                    continue
+                self.assertIn("--writer-model", cmd, f"{rel} dispatch command omits --writer-model: {cmd}")

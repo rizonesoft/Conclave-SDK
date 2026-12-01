@@ -689,14 +689,64 @@ def atomic_write(path, text):
 # past Python's digit limit raises). A review is at most MAX_OUTPUT_BYTES, so it has at most MAX_OUTPUT_BYTES + 1 lines,
 # and the count's width follows from that: whatever `record` writes, the reader reads.
 ROUND_HEADING = re.compile(r"^## Round ([0-9]{1,6}): (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
-ROUND_LINE = re.compile(r"^- (Writer|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
+ROUND_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
 # The one-pass completion review, recorded beside the rounds and never counted as one. It always carries Lines, Digest
 # and the Candidate commit it reviewed; the writer's notes after it (its `- Filed:` lines) run to the next `## ` line.
 COMPLETION_HEADING = re.compile(r"^## Completion review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
 PLAN_HEADING = re.compile(r"^## Plan review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
 RECONCILIATION_HEADING = re.compile(
     r"^## Reconciliation review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
-COMPLETION_LINE = re.compile(r"^- (Writer|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
+COMPLETION_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
+WRITER_MODEL_ENV = "CONCLAVE_WRITER_MODEL"
+WRITER_MODEL = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}\Z")
+WRITER_MODEL_ALIASES = frozenset({
+    "opus", "sonnet", "haiku", "claude", "gemini", "agy", "codex",
+    "gpt", "o1", "o3", "o4", "default", "auto", "latest",
+})
+WRITER_MODEL_MOVING_SUFFIXES = ("-latest", ":latest", "/latest", "-current", "-default", "-auto")
+
+
+def valid_writer_model(value):
+    """True when `value` is an exact, non-moving model identifier (raw string, no surrounding whitespace)."""
+    if not isinstance(value, str) or not WRITER_MODEL.fullmatch(value):
+        return False
+    low = value.lower()
+    if low in WRITER_MODEL_ALIASES:
+        return False
+    if any(low.endswith(sfx) for sfx in WRITER_MODEL_MOVING_SUFFIXES):
+        return False
+    return "-" in value or any(ch.isdigit() for ch in value)
+
+
+def resolve_writer_model(flag_value, env=None):
+    """Resolve the exact writer model from `--writer-model` and `CONCLAVE_WRITER_MODEL`.
+    Refuses missing, explicit-empty, malformed, alias, or conflicting values before any reviewer runs."""
+    environ = os.environ if env is None else env
+    env_raw = environ.get(WRITER_MODEL_ENV)
+    env_present = env_raw is not None and env_raw != ""
+    if flag_value is not None:
+        if not valid_writer_model(flag_value):
+            raise Refused(
+                f"--writer-model must be an exact non-moving model id (got {flag_value!r}; "
+                f"no surrounding whitespace, bare aliases, or moving selectors)"
+            )
+        if env_present:
+            if not valid_writer_model(env_raw):
+                raise Refused(f"{WRITER_MODEL_ENV} must be an exact non-moving model id (got {env_raw!r})")
+            if flag_value != env_raw:
+                raise Refused(f"--writer-model {flag_value!r} conflicts with {WRITER_MODEL_ENV}={env_raw!r}")
+        return flag_value
+    if not env_present:
+        raise Refused(
+            f"--writer-model or {WRITER_MODEL_ENV} is required (name the exact writer model id, "
+            f"for example claude-opus-4-6 or gemini-4-neon-medium)"
+        )
+    if not valid_writer_model(env_raw):
+        raise Refused(
+            f"{WRITER_MODEL_ENV} must be an exact non-moving model id (got {env_raw!r}; "
+            f"no surrounding whitespace, bare aliases, or moving selectors)"
+        )
+    return env_raw
 # The one-pass reviews, by --kind: the heading each is recorded under and the key read_findings lists them under.
 PASSES = {"completion": ("## Completion review", COMPLETION_HEADING, "completions"),
           "plan": ("## Plan review", PLAN_HEADING, "plans"),
@@ -827,11 +877,11 @@ def _read_findings(text):
             return None, head
         if completion:
             entry = {"reviewer": heading.group(2), "model": heading.group(3), "cli": heading.group(4), "writer": None,
-                     "run": None, "candidate": None, "effort": None, "lenses": None, "skipped": []}
+                     "writer_model": None, "run": None, "candidate": None, "effort": None, "lenses": None, "skipped": []}
         else:
             entry = {"number": int(heading.group(1)), "reviewer": heading.group(3), "model": heading.group(4),
-                     "cli": heading.group(5), "writer": None, "run": None, "candidate": None, "effort": None,
-                     "lenses": None, "skipped": []}
+                     "cli": heading.group(5), "writer": None, "writer_model": None, "run": None, "candidate": None,
+                     "effort": None, "lenses": None, "skipped": []}
         entry["line"] = head + 1  # the heading's line, so a reader can put every kind of pass back in file order
         count = sealed = None
         i += 2
@@ -839,7 +889,7 @@ def _read_findings(text):
             field = (COMPLETION_LINE if completion else ROUND_LINE).match(lines[i])
             if not field:
                 return None, head
-            key, value = field.group(1).lower(), field.group(2)
+            key, value = field.group(1).lower().replace(" ", "_"), field.group(2)
             if key == "skipped":
                 skipped = SKIPPED.match(value)
                 if not skipped:
@@ -856,6 +906,10 @@ def _read_findings(text):
                 sealed = value
             elif entry[key] is not None or (key == "candidate" and not CANDIDATE.fullmatch(value)):
                 return None, head
+            elif key == "writer_model":
+                if not valid_writer_model(value):
+                    return None, head
+                entry[key] = value
             elif key == "lenses":
                 names = value.split(", ")
                 # Any well-formed name: a pin may declare lenses of its own, and the reader has no pin. Whether
@@ -2097,7 +2151,10 @@ def record(path, result, when, candidate=None):
     if not COUNT.fullmatch(str(len(review))) or not ROUND_HEADING.match(f"## Round {number}: none"):
         raise Unrecorded(f"the review or the round number is past what {path} can be read back with, "
                          f"so the round was not recorded")
-    lines = [f"## Round {number}: {who}", "", f"- Writer: {result['writer']}", f"- Run: {when}"]
+    lines = [f"## Round {number}: {who}", "", f"- Writer: {result['writer']}"]
+    if result.get("writer_model"):
+        lines.append(f"- Writer model: {result['writer_model']}")
+    lines.append(f"- Run: {when}")
     lines += [f"- Candidate: {candidate}"] if candidate else []
     lines += metadata(result)
     lines += [f"- Lines: {len(review)}", f"- Digest: {digest(review)}", "", *review, ""]
@@ -2129,7 +2186,10 @@ def record_completion(path, result, when, candidate, kind="completion"):
     review = raw_lines(result["review"] or f"No reviewer returned a {what}. This pass is not an approval.")
     if not COUNT.fullmatch(str(len(review))):
         raise Unrecorded(f"the review is past what {path} can be read back with, so it was not recorded")
-    lines = [f"{prefix}: {who}", "", f"- Writer: {result['writer']}", f"- Run: {when}", f"- Candidate: {candidate}"]
+    lines = [f"{prefix}: {who}", "", f"- Writer: {result['writer']}"]
+    if result.get("writer_model"):
+        lines.append(f"- Writer model: {result['writer_model']}")
+    lines += [f"- Run: {when}", f"- Candidate: {candidate}"]
     lines += metadata(result)
     lines += [f"- Lines: {len(review)}", f"- Digest: {digest(review)}", "", *review, ""]
     append_findings(path, existing, lines)
@@ -4389,6 +4449,9 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--writer", choices=WRITERS, help="The agent whose work is under review")
+    parser.add_argument("--writer-model", default=None,
+                        help=f"Exact writer model id (defaults from {WRITER_MODEL_ENV} when absent; required for "
+                             f"every dispatched review)")
     parser.add_argument("--prompt", help="File holding the review prompt")
     parser.add_argument("--record", help="Findings file to append this round (or completion review) to")
     parser.add_argument("--kind", choices=("round", "completion", "plan", "reconciliation"), default="round",
@@ -4471,6 +4534,7 @@ def main(argv=None):
     if args.kind == "round" and args.candidate and not CANDIDATE.fullmatch(args.candidate):
         parser.error("--candidate must be the full 40-character commit under review")
     try:
+        writer_model = resolve_writer_model(args.writer_model)
         # A section's earlier chain, kept by the todo kit's `replan` (D00 T01 §9), is closed: nothing is appended to
         # it, and no reviewer runs for a pass that could not be recorded.
         if args.record and KEPT_CHAIN.search(Path(args.record).name):
@@ -4516,6 +4580,7 @@ def main(argv=None):
         threat_model_text = check_section_threat_model(args.kind, args.record, args.candidate, schedule) if three_pass else None
         result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger,
                         threat_model_text=threat_model_text)
+        result["writer_model"] = writer_model
     except (Refused, Unrecorded, OSError) as exc:
         print("review-dispatch refused: " + str(exc), file=sys.stderr)
         return 2

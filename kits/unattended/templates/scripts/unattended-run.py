@@ -51,12 +51,13 @@ MARKER = "build/unattended-run.json"
 # their own, the id the run's guard records (None until then).
 # `start_commit` and `run_started` are the run's baseline (HEAD and the time of its fresh start, both kept by a resume,
 # where `started` is the resume's own time) and `ship_limit` its bound (`start --ships N`, None when unbounded).
-MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "pgid", "started", "resumed",
-               "start_commit", "run_started", "ship_limit", "tmux_socket")
+MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "model", "pgid", "started",
+               "resumed", "start_commit", "run_started", "ship_limit", "tmux_socket")
 # Keys a marker written before them lacks, read as unknown: the agent session before D02 T02 §6, the baseline and the
-# bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline).
+# bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline), and the writer
+# model before D00 T06 §2.
 # The socket before 2026-11-30 (None: the operator's default tmux server, where the kit then ran its runs).
-LEGACY_KEYS = ("agent_session", "start_commit", "run_started", "ship_limit", "tmux_socket")
+LEGACY_KEYS = ("agent_session", "model", "start_commit", "run_started", "ship_limit", "tmux_socket")
 GUARD = "build/claude-campaign-guard.json"
 HEALTH = "build/unattended-health.json"  # written by the heartbeat on every tick
 # What unattended-shortcut.ps1 last wrote (D02 T02 §12): its arguments, for -Refresh, and each link's command, which
@@ -85,6 +86,7 @@ AUTOMATION = "CONCLAVE_AUTOMATION"  # set by the automations kit for a scheduled
 # Every process of a run carries this in its environment (inherited even by one that starts its own session, such as
 # a reviewer the dispatcher detaches), so a stop or a resume finds and ends the whole run, not only its group.
 TAG = "CONCLAVE_UNATTENDED_TAG"
+WRITER_MODEL_ENV = "CONCLAVE_WRITER_MODEL"
 # The preflight's own checks (git, the guard self-test, Codex trust), on top of the profile's checks' own timeouts.
 PREFLIGHT_SLACK_SECONDS = 900
 STOP_GRACE_SECONDS = 10
@@ -186,6 +188,8 @@ def read_marker(root: Path) -> tuple[dict | None, str | None]:
         return None, f"{MARKER} holds no process group"
     if data["agent_session"] is not None and not (isinstance(data["agent_session"], str) and data["agent_session"]):
         return None, f"{MARKER} holds an agent session that is not a session id"
+    if data["model"] is not None and not (isinstance(data["model"], str) and data["model"] and not any(c.isspace() for c in data["model"])):
+        return None, f"{MARKER} holds a model that is not a model id"
     return data, None
 
 
@@ -457,7 +461,7 @@ def _without_menus(run_session: str) -> None:
     tmux("set-option", "-t", f"={run_session}:", "key-table", table, check=True)
 
 
-def _launch(root: Path, run_session: str, argv: list[str], session: str) -> int:
+def _launch(root: Path, run_session: str, argv: list[str], session: str, writer_model: str | None = None) -> int:
     """Start `argv` as the only window of the detached tmux session `run_session`, with a 50,000-line history (tmux
     applies history-limit to new windows only, so a placeholder window is replaced), inside the repository and with
     the inside-the-run variable set, and see that it stays up for the startup check. Returns the agent's pid, which
@@ -476,7 +480,10 @@ def _launch(root: Path, run_session: str, argv: list[str], session: str) -> int:
         tmux("new-window", "-d", "-t", f"={run_session}:", "-n", "agent", "-c", str(root), "sleep 30", check=True)
         target = f"={run_session}:agent"
         tmux("set-option", "-w", "-t", target, "remain-on-exit", "on", check=True)  # for the startup check only
-        tmux("respawn-pane", "-k", "-t", target, "-c", str(root), "-e", f"{INSIDE}=1", "-e", f"{TAG}={session}",
+        env_args = ["-e", f"{INSIDE}=1", "-e", f"{TAG}={session}"]
+        if writer_model:
+            env_args += ["-e", f"{WRITER_MODEL_ENV}={writer_model}"]
+        tmux("respawn-pane", "-k", "-t", target, "-c", str(root), *env_args,
              "exec " + shlex.join(argv), check=True)
         tmux("kill-window", "-t", f"={run_session}:boot", check=True)
         pid = int(tmux("display-message", "-p", "-t", target, "#{pane_pid}", check=True).stdout.strip())
@@ -623,6 +630,11 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if limit is not None and not supervise:
             raise UsageError(f"a run bounded to {limit} section(s) needs its heartbeat, which enforces the bound: "
                              "start it without --no-heartbeat")
+        if old and old["agent"] == profile["agent"] and old.get("model") is not None and old["model"] != profile["model"]:
+            raise RunError(
+                f"run {old['session']} used model {old['model']!r}, but the profile now names {profile['model']!r}; "
+                "stop the run to start a new campaign with another model"
+            )
         if marker:
             # The tmux session is gone, but that does not prove its processes are: a crashed run's leftovers are
             # ended before anything starts in its place.
@@ -638,6 +650,11 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
             print(f"start: the crashed run was {old['agent']}, the profile now names {profile['agent']}; its "
                   f"session is not resumed, and a fresh {profile['agent']} session starts", file=out)
             resume = None
+        elif old and old.get("model") is None and resume:
+            # Pre-D00-T06-s2 marker recorded no model: do not attribute an unknown-model session to the current profile.
+            print(f"start: the crashed run's marker recorded no model; its session is not resumed under "
+                  f"{profile['model']}, and a fresh session starts", file=out)
+            resume = None
         code = run_preflight(root, old["session"] if old else None, profile, out)
         if code != 0:
             print("start: the preflight refused the run (FAIL lines above); nothing was started", file=out)
@@ -652,7 +669,8 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
             _end_old_guard(root, old, out)  # nothing to resume: the crashed run's guard is ended before a fresh start
         if resume:
             try:
-                pid = _launch(root, run_session, agent_command(root, profile, old["session"], resume), old["session"])
+                pid = _launch(root, run_session, agent_command(root, profile, old["session"], resume),
+                              old["session"], writer_model=profile["model"])
                 session, agent_session = old["session"], resume
             except RunError as exc:
                 print(f"start: the resume of session {resume} did not stay up ({exc}); starting a fresh session",
@@ -661,10 +679,12 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if session is None:
             session = str(uuid.uuid4())
             agent_session = session if profile["agent"] == "claude" else None
-            pid = _launch(root, run_session, agent_command(root, profile, session, None), session)
+            pid = _launch(root, run_session, agent_command(root, profile, session, None),
+                          session, writer_model=profile["model"])
         resumed = session == (old["session"] if old else None)
         marker = {"session": session, "agent_session": agent_session, "tmux_session": run_session,
-                  "heartbeat_session": heartbeat, "agent": profile["agent"], "pgid": pid, "started": started,
+                  "heartbeat_session": heartbeat, "agent": profile["agent"], "model": profile["model"],
+                  "pgid": pid, "started": started,
                   "resumed": resumed, "tmux_socket": lib.tmux_socket_path(),
                   # A resume keeps the run's baseline (a run marked before D02 T02 §8 keeps having none); a fresh
                   # session, a fallback included, starts its own.

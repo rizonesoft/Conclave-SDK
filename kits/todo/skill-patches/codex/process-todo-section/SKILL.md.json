@@ -14,8 +14,8 @@
       "with": "scripts/todo-graph.py resolve \"<section-ref>\""
     },
     {
-      "find": "commit> --writer claude --prompt <scratch-plan-prompt.md>",
-      "with": "commit> --writer codex --prompt <scratch-plan-prompt.md>"
+      "find": "commit> --writer claude --writer-model <exact model id> --prompt <scratch-plan-prompt.md>",
+      "with": "commit> --writer codex --writer-model <exact model id> --prompt <scratch-plan-prompt.md>"
     }
   ]
 }

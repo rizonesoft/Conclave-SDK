@@ -38,10 +38,11 @@ def section(n, title, phase, needs, extra=""):
             f"**Test checkpoint:** `true` exits 0.{extra}\n")
 
 
-def envelope(n, reviewer="astra (`m` via `codex`)", overall="approve"):
+def envelope(n, reviewer="astra (`m` via `codex`)", overall="approve", writer_model="claude-opus-4-6"):
     """One round as scripts/review-dispatch.py records it (without the optional Lines and Digest fields), at the
     uniform schedule the Stamp fixture pins."""
-    return (f"## Round {n}: {reviewer}\n\n- Writer: claude\n- Run: 2026-10-21T00:00:00Z\n- Effort: low\n"
+    wm = f"- Writer model: {writer_model}\n" if writer_model else ""
+    return (f"## Round {n}: {reviewer}\n\n- Writer: claude\n{wm}- Run: 2026-10-21T00:00:00Z\n- Effort: low\n"
             f"- Lenses: adversarial\n\nReview text.\n\nOVERALL: {overall}\n\n")
 
 
@@ -1336,27 +1337,29 @@ class Stamp(Tree):
 
     def write_plan(self, review="1. Controls: all present.\n\nHIGHEST: none\n\nPLAN: complete\n\nOVERALL: approve",
                    reviewer="astra", cli="codex", writer="claude", effort="medium", lenses=("plan",), candidate=None,
-                   path=None, keep=False):
+                   path=None, keep=False, writer_model="claude-opus-4-6"):
         """A plan review as scripts/review-dispatch.py --kind plan records it (keep: after the attempts already there;
         otherwise the earlier plan reviews are dropped and the file's rounds stay)."""
         target = self.root / (path or self.PLAN)
         target.parent.mkdir(parents=True, exist_ok=True)
         if not keep and target.exists():
             target.write_bytes(self.only(target.read_bytes().decode("utf-8"), plans=False).encode("utf-8"))
-        result = {"writer": writer, "reviewer": reviewer, "model": "m", "cli": cli, "effort": effort,
-                  "lenses": list(lenses), "failover": [] if reviewer else [{"reviewer": "astra", "reason": "exited 3"}],
+        result = {"writer": writer, "writer_model": writer_model, "reviewer": reviewer, "model": "m", "cli": cli,
+                  "effort": effort, "lenses": list(lenses),
+                  "failover": [] if reviewer else [{"reviewer": "astra", "reason": "exited 3"}],
                   "review": review if reviewer else None}
         tg.review_dispatch().record_completion(target, result, "2026-10-22T00:00:00Z", candidate or self.start,
                                                kind="plan")
 
     def write_completion(self, review="1. Open file: present.\n\nCOMPLETION: complete", notes="", reviewer="sol",
-                         candidate=None, path=None, effort="medium", keep=False):
+                         candidate=None, path=None, effort="medium", keep=False, writer_model="claude-opus-4-6"):
         """A completion review as scripts/review-dispatch.py --kind completion records it, then the writer's notes."""
         target = self.root / (path or self.COMPLETION)
         target.parent.mkdir(parents=True, exist_ok=True)
         if not keep:
             target.unlink(missing_ok=True)
-        result = {"writer": "claude", "reviewer": reviewer, "model": "gpt-6.1-sol", "cli": "codex", "effort": effort,
+        result = {"writer": "claude", "writer_model": writer_model, "reviewer": reviewer, "model": "gpt-6.1-sol",
+                  "cli": "codex", "effort": effort,
                   "failover": [] if reviewer else [{"reviewer": "sol", "reason": "exited 3"}],
                   "review": review if reviewer else None}
         tg.review_dispatch().record_completion(target, result, "2026-10-23T00:00:00Z", candidate or self.sha)
@@ -2773,7 +2776,7 @@ class ThreePassStamp(Stamp):
         return self.commit("pin")
 
     def passed(self, kind, candidate, top="none", gaps=False, lenses=None, reviewer="astra", review=None, notes="",
-               effort="medium"):
+               effort="medium", writer_model="claude-opus-4-6"):
         """One returned pass as the dispatcher records it."""
         dispatch = tg.review_dispatch()
         self.clock += 1
@@ -2783,7 +2786,8 @@ class ThreePassStamp(Stamp):
             lines += ["PLAN: gaps" if gaps else "PLAN: complete"]
         lines += [f"OVERALL: {'needs-attention' if gaps else 'approve'}"] if kind in ("plan", "round") else \
             [f"{kind.upper()}: {'gaps' if gaps else 'complete'}"]
-        result = {"writer": "claude", "reviewer": reviewer, "model": self.MODEL, "cli": self.CLI, "effort": effort,
+        result = {"writer": "claude", "writer_model": writer_model, "reviewer": reviewer, "model": self.MODEL,
+                  "cli": self.CLI, "effort": effort,
                   "lenses": names, "failover": [], "review": review or "\n".join(["1. text.", *lines])}
         when = f"2026-10-23T00:00:{self.clock:02d}Z"
         path = self.root / self.FILE
@@ -6566,6 +6570,129 @@ class Repository(unittest.TestCase):
         r = subprocess.run([sys.executable, str(REPO / "scripts/todo-graph.py"), "plan", "--check"],
                            capture_output=True, text=True, cwd=REPO)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class WriterModelStampTests(ThreePassStamp):
+    def _tick_work(self):
+        for p in (self.root / "todo").rglob("TODO-*.md"):
+            p.write_text(p.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+
+    def test_writer_model_three_pass_reconciliations_failed_attempt_mismatch_and_validate(self):
+        self._tick_work()
+        # 1. Missing writer_model on any counted pass is refused by stamp.
+        self.passed("plan", self.start, writer_model=None)
+        b1 = self.build("impl")
+        self.passed("round", b1, writer_model="claude-opus-4-6")
+        self.passed("completion", b1, writer_model="claude-opus-4-6")
+        with self.assertRaisesRegex(tg.Refused, "lacks a valid Writer model"):
+            self.stamp3(b1)
+
+        # 2. Mismatched intermediate reconciliation followed by matching terminal reconciliation is refused.
+        (self.root / self.FILE).unlink()
+        self.passed("plan", self.start, writer_model="claude-opus-4-6")
+        b2 = self.build("impl2")
+        self.passed("round", b2, writer_model="claude-opus-4-6")
+        self.passed("completion", b2, top="P2", gaps=True, writer_model="claude-opus-4-6")
+        b3 = self.build("fix1")
+        self.passed("reconciliation", b3, top="P2", gaps=True, writer_model="claude-sonnet-4-6")
+        b4 = self.build("fix2")
+        self.passed("reconciliation", b4, top="none", gaps=False, writer_model="claude-opus-4-6")
+        with self.assertRaisesRegex(tg.Refused, "different writer models"):
+            self.stamp3(b4, verdict="reconciled")
+
+        # 3. Two same-model reconciliations with a failed attempt between them -> accepted, exact ordered list.
+        (self.root / self.FILE).unlink()
+        self.passed("plan", self.start, writer_model="claude-opus-4-6")
+        b5 = self.build("impl3")
+        self.passed("round", b5, writer_model="claude-opus-4-6")
+        self.passed("completion", b5, top="P2", gaps=True, writer_model="claude-opus-4-6")
+        b6 = self.build("fix3")
+        self.passed("reconciliation", b6, top="P2", gaps=True, writer_model="claude-opus-4-6")
+        # Failed dispatch attempt without writer_model between two returned reconciliations is ignored.
+        failed = {"writer": "claude", "reviewer": None, "model": self.MODEL, "cli": self.CLI, "effort": "medium",
+                  "lenses": self.LENSES["reconciliation"], "failover": [{"reviewer": "astra", "reason": "exited 3"}],
+                  "review": None}
+        tg.review_dispatch().record_completion(self.root / self.FILE, failed, "2026-10-23T00:05:00Z", b6,
+                                               kind="reconciliation")
+        b7 = self.build("fix4")
+        self.passed("reconciliation", b7, top="none", gaps=False, writer_model="claude-opus-4-6")
+        data = self.stamp3(b7, verdict="reconciled")
+        receipt_path = self.root / "docs/reviews/d00-t01-s1.json"
+        self.assertEqual(data["writer_model"], "claude-opus-4-6")
+        self.assertEqual(data["plan"]["writer_model"], "claude-opus-4-6")
+        self.assertEqual(data["completion"]["writer_model"], "claude-opus-4-6")
+        self.assertEqual(data["reviews"][0]["writer_model"], "claude-opus-4-6")
+        self.assertEqual(len(data["reconciliations"]), 2)
+        self.assertEqual([r["candidate"] for r in data["reconciliations"]], [b6, b7])
+        self.assertTrue(all(r["writer_model"] == "claude-opus-4-6" for r in data["reconciliations"]))
+
+        # 4. Standalone validate rejects a receipt with one persisted reconciliation entry removed.
+        trimmed = {**data, "reconciliations": data["reconciliations"][:1]}
+        receipt_path.write_text(json.dumps(trimmed, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(tg.Refused, "reconciliations do not match"):
+            tg.graph(self.root)
+
+        # 5. Standalone validate rejects a receipt whose model fields agree with each other but disagree with findings.
+        faked = json.loads(json.dumps(data))
+        faked["writer_model"] = faked["plan"]["writer_model"] = faked["completion"]["writer_model"] = "claude-sonnet-4-6"
+        faked["reviews"][0]["writer_model"] = "claude-sonnet-4-6"
+        for rec in faked["reconciliations"]:
+            rec["writer_model"] = "claude-sonnet-4-6"
+        receipt_path.write_text(json.dumps(faked, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(tg.Refused, "does not match findings"):
+            tg.graph(self.root)
+
+        # 6. Restore valid receipt, verify identical retry succeeds and differing retry is refused preserving bytes.
+        receipt_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(self.stamp3(b7, verdict="reconciled"), data)
+        before_bytes = receipt_path.read_bytes()
+        self.assertIn("writer model", tg.same_request(before_bytes, faked))
+        self.assertIn("reconciliations", tg.same_request(before_bytes, trimmed))
+        self.assertEqual(receipt_path.read_bytes(), before_bytes)
+
+    def test_writer_model_freeze_legacy_immutable_rev_and_replan_cutover(self):
+        self._tick_work()
+        # Stamp a section cleanly, strip writer_model to simulate a pre-adoption receipt, commit at pre_rev.
+        self.passed("plan", self.start, writer_model="claude-opus-4-6")
+        b1 = self.build("impl")
+        self.passed("round", b1, writer_model="claude-opus-4-6")
+        self.passed("completion", b1, writer_model="claude-opus-4-6")
+        old_data = self.stamp3(b1)
+        receipt_path = self.root / "docs/reviews/d00-t01-s1.json"
+        old_data.pop("writer_model", None)
+        old_data.pop("reconciliations", None)
+        old_data["plan"].pop("writer_model", None)
+        old_data["completion"].pop("writer_model", None)
+        for r in old_data["reviews"]:
+            r.pop("writer_model", None)
+        receipt_path.write_text(json.dumps(old_data, indent=2) + "\n", encoding="utf-8")
+        pre_rev = self.commit("pre-adoption receipt")
+
+        # Unfrozen model-less receipt fails validate.
+        with self.assertRaises(tg.Refused):
+            tg.graph(self.root)
+
+        # freeze_legacy --rev <pre_rev> snapshots pre-adoption receipt and validate passes!
+        res = tg.freeze_legacy(self.root, pre_rev)
+        self.assertEqual(res["added"], 1)
+        tg.graph(self.root)
+
+        # Tampering the frozen receipt fails validate, and rerunning freeze_legacy at pre_rev cannot widen exemption!
+        tampered = {**old_data, "checks": ["tampered"]}
+        receipt_path.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(tg.Refused):
+            tg.graph(self.root)
+        res2 = tg.freeze_legacy(self.root, pre_rev)
+        self.assertEqual(res2["added"], 0)
+        with self.assertRaises(tg.Refused):
+            tg.graph(self.root)
+
+        # Malformed before_writer_model map is refused.
+        legacy_path = self.root / "docs/reviews/legacy-receipts.json"
+        legacy_path.write_text(json.dumps({"schema_version": 1, "receipts": {}, "before_writer_model": {"D00 T01 §1": "not-sha"}}),
+                               encoding="utf-8")
+        with self.assertRaisesRegex(tg.Refused, "before_writer_model"):
+            tg.graph(self.root)
 
 
 if __name__ == "__main__":

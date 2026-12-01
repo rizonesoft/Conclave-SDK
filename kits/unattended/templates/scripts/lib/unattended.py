@@ -44,6 +44,13 @@ class ProfileError(ValueError):
     """A run profile the launcher cannot run, named with the file and the key."""
 
 
+MODEL_ALIASES = frozenset({
+    "opus", "sonnet", "haiku", "claude", "gemini", "agy", "codex",
+    "gpt", "o1", "o3", "o4", "default", "auto", "latest",
+})
+MODEL_MOVING_SUFFIXES = ("-latest", ":latest", "/latest", "-current", "-default", "-auto")
+
+
 def is_agy_orchestrator(model: object) -> bool:
     """Antigravity Orchestrator models manage effort internally across phases and reject `--effort`."""
     return (isinstance(model, str) and not any(c.isspace() for c in model) and "\0" not in model
@@ -68,6 +75,9 @@ def load_profile(root) -> dict:
             raise fault(where, "must not contain whitespace")
         if model == "gemini-pro-orchestrator-":
             raise fault(where, "gemini-pro-orchestrator- needs a non-empty suffix")
+        low = model.lower()
+        if low in MODEL_ALIASES or any(low.endswith(sfx) for sfx in MODEL_MOVING_SUFFIXES) or not ("-" in model or any(c.isdigit() for c in model)):
+            raise fault(where, f"must be an exact non-moving model id, not alias/selector {model!r}")
         return model
 
     def check_effort(where: str, agent: str, model: str, effort: object) -> None:

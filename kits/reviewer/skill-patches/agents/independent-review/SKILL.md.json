@@ -2,8 +2,8 @@
   "schema_version": 1,
   "replace": [
     {
-      "find": "SHA> --writer claude --prompt <scratch>/review-prompt.md",
-      "with": "SHA> --writer agy --prompt <scratch>/review-prompt.md"
+      "find": "SHA> --writer claude --writer-model <exact model id> --prompt <scratch>/review-prompt.md",
+      "with": "SHA> --writer agy --writer-model <exact model id> --prompt <scratch>/review-prompt.md"
     }
   ]
 }

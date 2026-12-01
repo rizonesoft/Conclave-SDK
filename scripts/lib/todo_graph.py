@@ -531,8 +531,8 @@ def receipt_digest(data):
 
 
 def _frozen(root, key):
-    """ref -> digest under `key` in LEGACY_RECEIPTS ("receipts", "before_plan", or "before_strict_redesign");
-    empty when the file or key is absent."""
+    """ref -> digest under `key` in LEGACY_RECEIPTS ("receipts", "before_plan", "before_strict_redesign",
+    or "before_writer_model"); empty when the file or key is absent."""
     shown = f"{receipts_folder(root)}/{LEGACY_RECEIPTS}"
     path = Path(root) / shown
     if not path.is_file():
@@ -542,12 +542,13 @@ def _frozen(root, key):
     except ValueError:
         raise Refused(f"{shown} is not JSON") from None
     ok = isinstance(data, dict) and data.get("schema_version") == 1 and "receipts" in data
-    maps = {name: data.get(name, {}) for name in ("receipts", "before_plan", "before_strict_redesign")} if ok else {}
+    keys = ("receipts", "before_plan", "before_strict_redesign", "before_writer_model")
+    maps = {name: data.get(name, {}) for name in keys} if ok else {}
     require(ok and all(isinstance(m, dict) and all(
         isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for k, v in m.items())
         for m in maps.values()),
-            f"{shown} needs schema_version 1 and receipts (and any before_plan / before_strict_redesign) mapping "
-            f"each ref to a SHA-256 digest")
+            f"{shown} needs schema_version 1 and receipts (and any before_plan / before_strict_redesign / "
+            f"before_writer_model) mapping each ref to a SHA-256 digest")
     return maps[key]
 
 
@@ -608,6 +609,111 @@ def receipts_before_plan(root):
 def receipts_before_strict_redesign(root):
     """ref -> digest of every receipt stamped before strict declined-redesign rejection existed."""
     return _frozen(root, "before_strict_redesign")
+
+
+def receipts_before_writer_model(root):
+    """ref -> digest of every receipt stamped before exact writer_model attribution existed."""
+    return _frozen(root, "before_writer_model")
+
+
+LIVE_RECEIPT_FILE = re.compile(r"^d(\d{2})-t(\d{2})-s([1-9]\d*)\.json$")
+
+
+def freeze_legacy(root, rev, key="before_writer_model"):
+    """Snapshot pre-adoption receipts from an immutable git revision `rev` into `<receipts>/legacy-receipts.json`
+    under `key`, preserving all existing entries and never reading live working-tree receipts."""
+    root = Path(root)
+    valid_keys = ("receipts", "before_plan", "before_strict_redesign", "before_writer_model")
+    require(key in valid_keys, f"freeze-legacy key must be one of {', '.join(valid_keys)}, not {key!r}")
+    sha_run = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    require(sha_run.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha_run.stdout.strip()),
+            f"freeze-legacy --rev {rev!r} is not a valid git commit")
+    commit_sha = sha_run.stdout.strip()
+    rel_dir = receipts_folder(root).rstrip("/")
+    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "--name-only", commit_sha, "--", rel_dir],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    require(listed.returncode == 0, f"could not list {rel_dir} at {commit_sha}")
+    shown = f"{rel_dir}/{LEGACY_RECEIPTS}"
+    legacy_path = root / shown
+    if legacy_path.is_file():
+        # Validate existing file strictly through _frozen before mutating.
+        _frozen(root, "receipts")
+        payload = json.loads(read_text(legacy_path))
+    else:
+        payload = {"schema_version": 1, "receipts": {}}
+    bucket = dict(payload.get(key, {}))
+    added = 0
+    prefix = rel_dir + "/"
+    for line in sorted(listed.stdout.splitlines()):
+        if not line.startswith(prefix):
+            continue
+        sub = line[len(prefix):]
+        if "/" in sub or not LIVE_RECEIPT_FILE.fullmatch(sub):
+            continue
+        blob = subprocess.run(["git", "-C", str(root), "show", f"{commit_sha}:{line}"],
+                              capture_output=True, timeout=30)
+        require(blob.returncode == 0, f"could not read {line} at {commit_sha}")
+        try:
+            obj = json.loads(blob.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise Refused(f"{line} at {commit_sha} is not valid JSON") from None
+        ref = obj.get("ref") if isinstance(obj, dict) else None
+        require(isinstance(ref, str) and bool(ref.strip()), f"{line} at {commit_sha} has no ref")
+        if ref not in bucket:
+            bucket[ref] = receipt_digest(obj)
+            added += 1
+    payload[key] = dict(sorted(bucket.items()))
+    atomic(legacy_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    return {"rev": commit_sha, "key": key, "path": shown, "added": added, "total": len(payload[key])}
+
+
+def extract_writer_model_info(root, data, ref):
+    """Single returned-pass extractor for both `stamp` and `receipt_data_ok`: checks every returned pass across all
+    findings files referenced by `data` carries a valid `writer_model` and agrees on one model, and returns
+    `(writer_model, reconciliations)` where `reconciliations` is the ordered 1-to-1 projection of returned
+    reconciliation passes."""
+    dispatch = review_dispatch()
+    reports = []
+    if isinstance(data.get("plan"), dict) and isinstance(data["plan"].get("report"), str):
+        reports.append(data["plan"]["report"])
+    for r in data.get("reviews") or []:
+        if isinstance(r, dict) and isinstance(r.get("report"), str):
+            reports.append(r["report"])
+    if isinstance(data.get("completion"), dict) and isinstance(data["completion"].get("report"), str):
+        reports.append(data["completion"]["report"])
+    seen_reports = list(dict.fromkeys(reports))
+    require(bool(seen_reports), f"receipt names no findings file to read writer_model from: {ref}")
+    models = set()
+    reconciliations = []
+    comp_report = data["completion"]["report"] if isinstance(data.get("completion"), dict) else None
+    valid_fn = getattr(dispatch, "valid_writer_model", lambda v: isinstance(v, str) and bool(v.strip()))
+    counted = 0
+    for report in seen_reports:
+        path = report_ok(root, report, ref)
+        found = dispatch.read_findings(path.read_bytes().decode("utf-8"))
+        require(found is not None, f"{report} is not a findings file the dispatcher can read: {ref}")
+        for kind, key in (("plan", "plans"), ("completion", "completions"), ("reconciliation", "reconciliations")):
+            for entry in found.get(key, []):
+                if not dispatch.returned_one_pass(entry, kind):
+                    continue
+                counted += 1
+                wm = entry.get("writer_model")
+                require(valid_fn(wm), f"{report} {kind} pass lacks a valid Writer model: {ref}")
+                models.add(wm)
+                if kind == "reconciliation" and (comp_report is None or report == comp_report):
+                    reconciliations.append({"run": entry["run"], "candidate": entry["candidate"], "writer_model": wm})
+        for entry in found.get("rounds", []):
+            if not dispatch.returned_review(entry):
+                continue
+            counted += 1
+            wm = entry.get("writer_model")
+            require(valid_fn(wm), f"{report} round {entry.get('number')} lacks a valid Writer model: {ref}")
+            models.add(wm)
+    require(counted > 0, f"no returned passes found to determine writer_model: {ref}")
+    require(len(models) == 1,
+            f"counted passes name different writer models ({', '.join(sorted(models))}): {ref}")
+    return next(iter(models)), reconciliations
 
 
 def report_ok(root, raw_report, ref):
@@ -1405,25 +1511,27 @@ def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=Non
     # record must be what the findings file still says, so an edit to either refuses.
     if "completion" in data:
         recorded = data["completion"]
-        require(isinstance(recorded, dict) and set(recorded) == {"report", "verdict", "candidate", "reviewer", "model",
-                                                                 "filed"},
+        comp_base = {k: v for k, v in recorded.items() if k != "writer_model"} if isinstance(recorded, dict) else {}
+        require(isinstance(recorded, dict)
+                and set(comp_base) == {"report", "verdict", "candidate", "reviewer", "model", "filed"},
                 f"receipt completion is malformed: {ref}")
         if root is not None:
-            require(completion_record(root, recorded, ref, stamp_sha, commits if commits is not None else set())
-                    == recorded, f"receipt completion does not match its findings file {recorded['report']}: {ref}")
+            require(completion_record(root, comp_base, ref, stamp_sha, commits if commits is not None else set())
+                    == comp_base, f"receipt completion does not match its findings file {recorded['report']}: {ref}")
     # Newer receipts record the plan review and the pin's schedule, and every pass is replayed
     # against that schedule. A receipt without them predates the requirement and must be frozen by digest, so
     # dropping both fields from a new receipt does not dodge the checks.
     require(("plan" in data) == ("schedule" in data), f"receipt records plan and schedule together or neither: {ref}")
     if "plan" in data and not building:
         recorded = data["plan"]
-        require(isinstance(recorded, dict) and set(recorded) == PLAN_KEYS,
+        plan_base = {k: v for k, v in recorded.items() if k != "writer_model"} if isinstance(recorded, dict) else {}
+        require(isinstance(recorded, dict) and set(plan_base) == PLAN_KEYS,
                 f"receipt plan is malformed: {ref}")
         require("completion" in data and "rounds_spent" in data,
                 f"a receipt with a plan review also records its completion review and rounds_spent: {ref}")
         require(isinstance(data["schedule"], dict), f"receipt schedule is malformed: {ref}")
         if root is not None:
-            require(plan_record(root, recorded["report"], ref, commits if commits is not None else set()) == recorded,
+            require(plan_record(root, recorded["report"], ref, commits if commits is not None else set()) == plan_base,
                     f"receipt plan does not match its findings file {recorded['report']}: {ref}")
             # Every receipt is held to the schedule of the commit the section pin rule selects (the stamped commit
             # for a rotation section, as always). A receipt names that commit as `schedule_sha`; one from before the
@@ -1442,6 +1550,21 @@ def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=Non
             require(three_pass == ("passes_spent" in data) and three_pass == ("pass_cap" in data),
                     f"a three-pass receipt records passes_spent and pass_cap, and only a three-pass receipt: {ref}")
             schedule_ok(root, data, ref, surface)
+            before_wm = receipts_before_writer_model(root).get(ref) == receipt_digest(data)
+            if not before_wm:
+                expected_wm, expected_recons = extract_writer_model_info(root, data, ref)
+                require(data.get("writer_model") == expected_wm,
+                        f"receipt writer_model {data.get('writer_model')!r} does not match findings "
+                        f"{expected_wm!r}: {ref}")
+                require(data["plan"].get("writer_model") == expected_wm,
+                        f"receipt plan.writer_model does not match findings {expected_wm!r}: {ref}")
+                require(data["completion"].get("writer_model") == expected_wm,
+                        f"receipt completion.writer_model does not match findings {expected_wm!r}: {ref}")
+                require(all(r.get("writer_model") == expected_wm for r in rounds),
+                        f"receipt reviews[*].writer_model does not match findings {expected_wm!r}: {ref}")
+                if three_pass:
+                    require(data.get("reconciliations") == expected_recons,
+                            f"receipt reconciliations do not match returned reconciliations in findings: {ref}")
     elif not building:
         frozen = root is not None and (legacy_receipts(root).get(ref) == receipt_digest(data)
                                        or receipts_before_plan(root).get(ref) == receipt_digest(data))
@@ -3320,7 +3443,8 @@ def same_request(persisted, data):
         return ["content (it is not readable)"]
     held = held if isinstance(held, dict) else {}
     names = {"implementation_sha": "commit", "reviews": "reviews", "plan": "plan review",
-             "completion": "completion review"}
+             "completion": "completion review", "writer_model": "writer model",
+             "reconciliations": "reconciliations"}
     return [label for key, label in names.items()
             if held.get(key) != json.loads(json.dumps(data.get(key)))]
 
@@ -3401,6 +3525,14 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
                                        if dispatch.returned_one_pass(e, "reconciliation"))
         data["pass_cap"] = section_cap(root, data["schedule"], sha)[0] if data["completion"]["verdict"] == "capped" \
             else dispatch.review_pin.pass_cap(data["schedule"])
+    wm, recons = extract_writer_model_info(root, data, ref)
+    data["writer_model"] = wm
+    data["plan"]["writer_model"] = wm
+    data["completion"]["writer_model"] = wm
+    for r in data["reviews"]:
+        r["writer_model"] = wm
+    if data["schedule"].get("policy") == dispatch.THREE_PASS:
+        data["reconciliations"] = recons
     receipt_data_ok(data, ref, sha, root=root, surface=field(row.body, "Surface") == "yes")
     receipt_path = root / receipt
     plan_path = root / plan_file(root)

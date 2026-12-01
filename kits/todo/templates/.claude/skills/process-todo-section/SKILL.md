@@ -91,7 +91,7 @@ Once the section is corrected, commit it (with `plan --sync`) so the reviewer re
 
 ```powershell
 python scripts/review-prompt.py --kind plan --candidate <full SHA of that commit> --ref "D<NN> T<NN> §<N>" --fidelity <design source> --governing <the spec or plan> --out <scratch-plan-prompt.md>
-python scripts/review-dispatch.py --kind plan --candidate <full SHA of that commit> --writer claude --prompt <scratch-plan-prompt.md> [--paths <file the section will change> ...] --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
+python scripts/review-dispatch.py --kind plan --candidate <full SHA of that commit> --writer claude --writer-model <exact model id> --prompt <scratch-plan-prompt.md> [--paths <file the section will change> ...] --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
 ```
 
 Name your own agent as the writer (`claude`, `codex` or `agy`). `--fidelity` is the design source the section's `**Fidelity:**` field names; on a `Surface: no` section leave it out. Left out with `--ref`, `review-prompt.py` reads it from the section itself and refuses a `Surface: yes` section that names none. When the pin has `[[schedule.conditional]]` entries that name `plan` (the `design-plan` lens on a project's UI paths, for one), pass the files the section will change with `--paths <file> ...` so their lenses join the plan review: `python scripts/review_pin.py --lenses plan --paths <file> ...` shows which.

@@ -161,10 +161,10 @@ python3 scripts/review-prompt.py --kind reconciliation --candidate <repaired SHA
 Then run the pass, naming your own agent as the writer (`claude`, `codex` or `agy`):
 
 ```bash
-python3 scripts/review-dispatch.py --kind plan --candidate <40-char SHA> --writer <writer> --prompt <scratch>/plan.md --record docs/reviews/<NN-domain>/D<NN>-T<NN>-s<N>.md
-python3 scripts/review-dispatch.py --kind round --candidate <40-char SHA> --writer <writer> --prompt <scratch>/round.md --record <the same file>
-python3 scripts/review-dispatch.py --kind completion --candidate <40-char SHA> --writer <writer> --prompt <scratch>/completion.md --record <the same file>
-python3 scripts/review-dispatch.py --kind reconciliation --candidate <40-char SHA> --writer <writer> --prompt <scratch>/reconciliation.md --record <the same file>
+python3 scripts/review-dispatch.py --kind plan --candidate <40-char SHA> --writer <writer> --writer-model <exact model id> --prompt <scratch>/plan.md --record docs/reviews/<NN-domain>/D<NN>-T<NN>-s<N>.md
+python3 scripts/review-dispatch.py --kind round --candidate <40-char SHA> --writer <writer> --writer-model <exact model id> --prompt <scratch>/round.md --record <the same file>
+python3 scripts/review-dispatch.py --kind completion --candidate <40-char SHA> --writer <writer> --writer-model <exact model id> --prompt <scratch>/completion.md --record <the same file>
+python3 scripts/review-dispatch.py --kind reconciliation --candidate <40-char SHA> --writer <writer> --writer-model <exact model id> --prompt <scratch>/reconciliation.md --record <the same file>
 ```
 
 Under a rotation pin a round needs no `--candidate`, the completion review runs before the rounds, and there is no reconciliation. A review outside a TODO section records to any other findings file (`docs/reviews/<topic>.md`) and has no order.

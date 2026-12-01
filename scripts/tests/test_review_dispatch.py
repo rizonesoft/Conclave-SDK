@@ -232,10 +232,15 @@ class Harness(unittest.TestCase):
                 (folder / name).symlink_to(sys.executable)
         return folder
 
-    def dispatch(self, *args, cwd=None, **modes):
+    def dispatch(self, *args, cwd=None, writer_model="claude-opus-4-6", env_writer_model=None, **modes):
         system_root = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}
+        wm_env = {}
+        if env_writer_model is not None:
+            wm_env["CONCLAVE_WRITER_MODEL"] = env_writer_model
+        elif writer_model is not None and "--writer-model" not in args:
+            wm_env["CONCLAVE_WRITER_MODEL"] = writer_model
         env = {"PATH": f"{self.bin}{os.pathsep}{self.python_dir()}", "FAKE_LOG": str(self.log),
-               "FAKE_CHILD_PID": str(Path(self._tmp.name) / "child.pid"), **system_root,
+               "FAKE_CHILD_PID": str(Path(self._tmp.name) / "child.pid"), **system_root, **wm_env,
                **{var: str(self.scratch) for var in ("TMP", "TEMP", "TMPDIR")},
                **{f"FAKE_{k.upper()}": v for k, v in modes.items()}}
         result = subprocess.run([sys.executable, "-B", str(self.repo / "scripts/review-dispatch.py"), *args],
@@ -1701,6 +1706,76 @@ class RepositoryPin(unittest.TestCase):
         with open(REPO_PIN, "rb") as handle:
             pin = tomllib.load(handle)
         self.assertEqual(pin["schedule"]["severity_stop_after"], todo_graph.SEVERITY_CUTOFF_ROUND)
+
+
+class WriterModelTests(Harness):
+    def test_refuses_missing_alias_moving_whitespace_and_conflicts_before_starting_reviewer(self):
+        # Missing flag and env.
+        res, _ = self.dispatch("--writer", "claude", "--prompt", str(self.prompt), writer_model=None)
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("--writer-model", res.stderr)
+
+        # Explicit empty or invalid flag even when CONCLAVE_WRITER_MODEL is valid.
+        for bad in ("", "opus", "gpt-latest", "claude-opus-4-6 ", "claude-opus-4-6\n"):
+            res, _ = self.dispatch("--writer", "claude", "--writer-model", bad, "--prompt", str(self.prompt),
+                                   env_writer_model="claude-opus-4-6")
+            self.assertEqual(res.returncode, 2, f"expected refusal for {bad!r}")
+            self.assertEqual(self.calls(), [], f"reviewer started for {bad!r}")
+
+        # Conflicting flag and env.
+        res, _ = self.dispatch("--writer", "claude", "--writer-model", "claude-opus-4-6",
+                               "--prompt", str(self.prompt), env_writer_model="gemini-4-neon-medium")
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("conflicts", res.stderr)
+
+        # Read-only commands still succeed with no writer model.
+        for ro_args in (("--check-pin",), ("--list-rounds",)):
+            res, _ = self.dispatch(*ro_args, writer_model=None)
+            self.assertEqual(res.returncode, 0, f"{ro_args} failed: {res.stderr}")
+
+    def test_accepts_matching_and_digitless_orchestrator_and_round_trips_findings(self):
+        rec = self.repo / "docs/reviews/wm.md"
+        # Matching flag + env.
+        res, summary = self.dispatch("--writer", "claude", "--writer-model", "claude-opus-4-6",
+                                     "--prompt", str(self.prompt), "--record", str(rec),
+                                     env_writer_model="claude-opus-4-6")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(summary["writer_model"], "claude-opus-4-6")
+
+        # Digitless fixed model id (gemini-pro-orchestrator) accepted via env.
+        res2, summary2 = self.dispatch("--writer", "claude", "--prompt", str(self.prompt),
+                                       "--record", str(rec), env_writer_model="gemini-pro-orchestrator")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(summary2["writer_model"], "gemini-pro-orchestrator")
+
+        mod = self.module()
+        found = mod.read_findings(rec.read_text(encoding="utf-8"))
+        self.assertIsNotNone(found)
+        self.assertEqual([r["writer_model"] for r in found["rounds"]], ["claude-opus-4-6", "gemini-pro-orchestrator"])
+
+        # Round-trip one-pass kinds (plan, completion, reconciliation) and reject duplicate/invalid Writer model lines.
+        one = self.repo / "docs/reviews/one.md"
+        sha = "a" * 40
+        for kind in ("plan", "completion", "reconciliation"):
+            mod.record_completion(one, {"writer": "claude", "writer_model": "claude-opus-4-6", "reviewer": "sol",
+                                        "model": "gpt-6.1-sol", "cli": "codex", "effort": "medium", "failover": [],
+                                        "review": "Clean.\nHIGHEST: none"}, "2026-12-01T10:00:00Z", sha, kind=kind)
+        parsed = mod.read_findings(one.read_text(encoding="utf-8"))
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["plans"][0]["writer_model"], "claude-opus-4-6")
+        self.assertEqual(parsed["completions"][0]["writer_model"], "claude-opus-4-6")
+        self.assertEqual(parsed["reconciliations"][0]["writer_model"], "claude-opus-4-6")
+
+        # Duplicate Writer model line or alias value must fail read_findings.
+        dup = one.read_text(encoding="utf-8").replace(
+            "- Writer model: claude-opus-4-6\n",
+            "- Writer model: claude-opus-4-6\n- Writer model: claude-opus-4-6\n", 1,
+        )
+        self.assertIsNone(mod.read_findings(dup))
+        bad_alias = one.read_text(encoding="utf-8").replace("- Writer model: claude-opus-4-6", "- Writer model: opus", 1)
+        self.assertIsNone(mod.read_findings(bad_alias))
 
 
 if __name__ == "__main__":

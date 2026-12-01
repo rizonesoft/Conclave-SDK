@@ -157,7 +157,8 @@ class ThreePass(Harness):
         # The dispatcher asks git for the section's pin and changed files, so git is on the fake PATH here.
         system_root = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}
         return {"PATH": os.pathsep.join([str(self.bin), str(Path(sys.executable).parent), self.git_dir]),
-                "FAKE_LOG": str(self.log), "FAKE_CHILD_PID": str(Path(self._tmp.name) / "child.pid"), **system_root,
+                "FAKE_LOG": str(self.log), "FAKE_CHILD_PID": str(Path(self._tmp.name) / "child.pid"),
+                "CONCLAVE_WRITER_MODEL": "claude-opus-4-6", **system_root,
                 **{var: str(self.scratch) for var in ("TMP", "TEMP", "TMPDIR")},
                 **{f"FAKE_{k.upper()}": v for k, v in modes.items()}}
 

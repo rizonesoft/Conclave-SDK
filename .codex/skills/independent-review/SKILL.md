@@ -34,7 +34,7 @@ Severity is graded by impact times likelihood under `SEVERITY_RUBRIC` in `script
 3. Run the pass naming the agent that wrote the change as the writer, never another: a writer the pin does not route refuses, which is no review. Pass `--surface` when the change ships a user-facing surface (`Surface: yes`), so the `design` lens joins:
 
    ```bash
-   python3 scripts/review-dispatch.py --kind round --candidate <full SHA> --writer claude --prompt <scratch>/review-prompt.md --record <receipts>/<topic>.md
+   python3 scripts/review-dispatch.py --kind round --candidate <full SHA> --writer claude --writer-model <exact model id> --prompt <scratch>/review-prompt.md --record <receipts>/<topic>.md
    ```
 
    On Windows use `python` instead of `python3`; the command is otherwise the same.
