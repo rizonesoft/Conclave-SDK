@@ -33,6 +33,7 @@ import fnmatch
 import hashlib
 import importlib.util
 import json
+import locale
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -1801,12 +1802,57 @@ def _win_job_object():
     return job, k32
 
 
+def _decode_console(raw: bytes | None) -> str:
+    """Decode subprocess bytes as UTF-8 first, falling back to the machine's preferred code page (with replacement)
+    so non-UTF-8 hook diagnostics on Windows keep their readable text instead of failing or becoming U+FFFD."""
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode(locale.getpreferredencoding(False), errors="replace")
+
+
+def _kill_pid_with_starttime(pid: int, starttime: str, use_pidfd: bool) -> bool:
+    """SIGKILL `pid` only while its `/proc/<pid>/stat` starttime still equals `starttime`, opening `pidfd_open`
+    before re-verifying starttime when available (and falling back to `os.kill` on EMFILE/ENFILE) so PID reuse
+    cannot redirect the signal and descriptor pressure never silently skips a target."""
+    pidfd = None
+    try:
+        if use_pidfd:
+            try:
+                pidfd = os.pidfd_open(pid, 0)
+            except OSError as exc:
+                if exc.errno not in (getattr(os, "EMFILE", 24), getattr(os, "ENFILE", 23)):
+                    return False
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            cur_start = stat_text.rsplit(")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            return False
+        if cur_start != starttime:
+            return False
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                return True
+            return False
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(pid, signal.SIGKILL)
+            return True
+        return False
+    finally:
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+
+
 def _kill_posix_tree(root_pid: int, tag: str) -> None:
-    """SIGKILL every process of this user descended from `root_pid`, in any process group it or a tagged descendant
-    used, or descended from any process whose /proc/<pid>/environ carries `CONCLAVE_FLEET_TEST=<tag>`. Discovered
-    process groups accumulate across passes and are signalled with `os.killpg`, so a grandchild born between scan
-    and parent kill (and reparented after clearing its env) is still killed by its group. On Linux, `pidfd_open` is
-    opened before verifying ownership/metadata so `pidfd_send_signal` pins the verified process identity."""
+    """SIGKILL every process of this user descended from `root_pid`, in any active process group it or a tagged
+    descendant used, or descended from any process whose /proc/<pid>/environ carries `CONCLAVE_FLEET_TEST=<tag>`.
+    Scans `/proc` without holding per-process descriptors (avoiding EMFILE), accumulates discovered process groups
+    across passes only while members remain live, and re-verifies each target's starttime under its `pidfd` before
+    signalling."""
     if os.name == "nt" or not os.path.isdir("/proc"):
         return
     needle = f"CONCLAVE_FLEET_TEST={tag}".encode() if tag else None
@@ -1820,81 +1866,58 @@ def _kill_posix_tree(root_pid: int, tag: str) -> None:
             return
         children: dict[int, list[int]] = {}
         pgrps: dict[int, int] = {}
-        pidfds: dict[int, int] = {}
+        starttimes: dict[int, str] = {}
         seeds: set[int] = {root_pid}
-        try:
-            for entry in entries:
-                if not entry.isdigit():
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == me:
+                continue
+            try:
+                if os.stat(f"/proc/{entry}").st_uid != my_uid:
                     continue
-                pid = int(entry)
-                if pid == me:
-                    continue
-                pidfd = None
+                stat_text = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="replace")
+                rest = stat_text.rsplit(")", 1)[1].split()
+                ppid, pgrp, stime = int(rest[1]), int(rest[2]), rest[19]
+            except (OSError, IndexError, ValueError):
+                continue
+            children.setdefault(ppid, []).append(pid)
+            pgrps[pid] = pgrp
+            starttimes[pid] = stime
+            if needle is not None:
                 try:
-                    if use_pidfd:
-                        pidfd = os.pidfd_open(pid, 0)
-                    if os.stat(f"/proc/{entry}").st_uid != my_uid:
-                        if pidfd is not None:
-                            os.close(pidfd)
-                        continue
-                    stat_text = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="replace")
-                    rest = stat_text.rsplit(")", 1)[1].split()
-                    ppid, pgrp = int(rest[1]), int(rest[2])
-                except (OSError, IndexError, ValueError):
-                    if pidfd is not None:
-                        with contextlib.suppress(OSError):
-                            os.close(pidfd)
-                    continue
-                if pidfd is not None:
-                    pidfds[pid] = pidfd
-                children.setdefault(ppid, []).append(pid)
-                pgrps[pid] = pgrp
-                if needle is not None:
-                    try:
-                        raw = Path(f"/proc/{entry}/environ").read_bytes()
-                        if needle in raw.split(b"\x00"):
-                            seeds.add(pid)
-                    except OSError:
-                        pass
-            for p in list(seeds):
-                if p in pgrps:
-                    seen_groups.add(pgrps[p])
-            for pid, pgrp in pgrps.items():
-                if pgrp in seen_groups:
-                    seeds.add(pid)
-            targets: set[int] = set()
-            stack = list(seeds)
-            while stack:
-                cur = stack.pop()
-                if cur in targets:
-                    continue
-                targets.add(cur)
-                if cur in pgrps:
-                    seen_groups.add(pgrps[cur])
-                stack.extend(children.get(cur, ()))
-            targets.discard(me)
-            targets.discard(root_pid)
-            signalled = False
-            for grp in seen_groups:
-                if grp > 1 and grp != my_pgrp:
-                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                        os.killpg(grp, signal.SIGKILL)
-                        signalled = True
-            for pid in targets:
-                if pid in pidfds:
-                    with contextlib.suppress(OSError):
-                        signal.pidfd_send_signal(pidfds[pid], signal.SIGKILL)
-                        signalled = True
-                else:
-                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                        os.kill(pid, signal.SIGKILL)
-                        signalled = True
-            if not targets and not signalled:
-                break
-        finally:
-            for fd in pidfds.values():
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+                    raw = Path(f"/proc/{entry}/environ").read_bytes()
+                    if needle in raw.split(b"\x00"):
+                        seeds.add(pid)
+                except OSError:
+                    pass
+        for p in list(seeds):
+            if p in pgrps:
+                seen_groups.add(pgrps[p])
+        active_groups = set(pgrps.values())
+        seen_groups &= active_groups  # never retain a group ID once every member has exited (prevents PGID-reuse kill)
+        for pid, pgrp in pgrps.items():
+            if pgrp in seen_groups:
+                seeds.add(pid)
+        targets: set[int] = set()
+        stack = list(seeds)
+        while stack:
+            cur = stack.pop()
+            if cur in targets:
+                continue
+            targets.add(cur)
+            if cur in pgrps:
+                seen_groups.add(pgrps[cur])
+            stack.extend(children.get(cur, ()))
+        targets.discard(me)
+        targets.discard(root_pid)
+        signalled = False
+        for pid in targets:
+            if pid in starttimes and _kill_pid_with_starttime(pid, starttimes[pid], use_pidfd):
+                signalled = True
+        if not targets and not signalled:
+            break
 
 
 def _kill_process_tree(proc: subprocess.Popen, job=None, k32=None, tag: str = "") -> None:
@@ -1973,13 +1996,14 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
                 return 1, "could not create Windows Job Object; refused to run tests unguarded"
             gate = ("import subprocess, sys; "
                     "sys.exit(1) if sys.stdin.buffer.read(1) != b'1' else sys.exit(subprocess.call(sys.argv[1:]))")
-            proc = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-B", "-c", gate, *argv], cwd=cwd, stdin=subprocess.PIPE,
-                stdout=log, stderr=subprocess.STDOUT, env=env,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            proc = None
             cleaned = False
             try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-B", "-c", gate, *argv], cwd=cwd, stdin=subprocess.PIPE,
+                    stdout=log, stderr=subprocess.STDOUT, env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
                 if not k32.AssignProcessToJobObject(job, int(proc._handle)):
                     with contextlib.suppress(OSError):
                         proc.stdin.close()
@@ -2003,10 +2027,11 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
                 cleaned = True
                 return code, _log_last_line(log)
             finally:
-                if not cleaned:
-                    _kill_process_tree(proc, job, k32)
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=10)
+                if proc is not None:
+                    if not cleaned:
+                        _kill_process_tree(proc, job, k32)
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        proc.wait(timeout=10)
                 k32.CloseHandle(job)
         tag = f"{os.getpid()}-{time.monotonic_ns()}"
         posix_env = {**(os.environ if env is None else env), "CONCLAVE_FLEET_TEST": tag}
@@ -2126,11 +2151,11 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                 return result("failed", f"{kit_name} tests failed ({summary}); the project is as it was")
         message = (f"kits: {kit_name} from Conclave-SDK {(sdk_commit() or 'unknown')[:8]}\n\n"
                    f"Written by forge.py fleet-update. {kit_name} tests: {summary[:200]}.")
-        committed = subprocess.run(["git", "commit", "-q", "-F", "-"], cwd=tree, input=message,
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        committed = subprocess.run(["git", "commit", "-q", "-F", "-"], cwd=tree, input=message.encode("utf-8"),
+                                   capture_output=True, timeout=600)
         if committed.returncode != 0:
-            return result("failed", f"the commit was refused ({(committed.stderr or committed.stdout).strip()[-200:]})"
-                                    "; the project is as it was")
+            diag = (_decode_console(committed.stderr) or _decode_console(committed.stdout)).strip()[-200:]
+            return result("failed", f"the commit was refused ({diag}); the project is as it was")
         new = _git(tree, "rev-parse", "HEAD").stdout.strip()
         try:
             with _fleet_publish_lock(target):

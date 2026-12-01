@@ -41,7 +41,10 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 # The project this script is installed in holds the profile; -Project says where the run starts when that differs
 # (a project in WSL given by its \\wsl.localhost\<distro>\ path, or its Linux path).
-$root = if ($ProjectRoot) { $ProjectRoot } else { Split-Path $here }
+# When invoked from a detached worktree with -ProjectRoot, tracked config (.conclave/*.json) is read from $configRoot
+# (pinned at the published commit) while $root points at the live checkout for build/unattended-shortcuts.json.
+$configRoot = Split-Path $here
+$root = if ($ProjectRoot) { $ProjectRoot } else { $configRoot }
 
 function Refuse([string]$why) { "unattended-shortcut: $why; nothing was written"; exit 1 }
 
@@ -693,20 +696,20 @@ spec.loader.exec_module(lib)
 profile = lib.load_profile(sys.argv[2])
 print(json.dumps([profile["agent"], *profile.get("runners", {})]))
 '@
-$read = & $Python -B -c $reader (Join-Path $here 'lib\unattended.py') $root 2>&1
+$read = & $Python -B -c $reader (Join-Path $here 'lib\unattended.py') $configRoot 2>&1
 if ($LASTEXITCODE -ne 0) { Refuse "the run profile cannot be read: $(($read | Out-String).Trim())" }
 $agents = @(($read | Select-Object -Last 1) | ConvertFrom-Json)
 
 # The title, read by the launchers kit's own loader (which this kit brings), so a profile its links would refuse is
 # refused here too; `null` is a profile with no title yet, as that kit installs it.
 $title = $name
-if (Test-Path -LiteralPath (Join-Path $root '.conclave\launchers.json')) {
+if (Test-Path -LiteralPath (Join-Path $configRoot '.conclave\launchers.json')) {
   $loader = Join-Path $here 'lib\launchers.py'
   if (-not (Test-Path -LiteralPath $loader -PathType Leaf)) {
     Refuse ('the launcher profile cannot be read: there is no scripts/lib/launchers.py ' +
       '(python forge.py kit <project> unattended installs it)')
   }
-  $read = & $Python -B $loader title --root $root 2>&1
+  $read = & $Python -B $loader title --root $configRoot 2>&1
   if ($LASTEXITCODE -ne 0) { Refuse "the launcher profile cannot be read: $(($read | Out-String).Trim())" }
   $set = ($read | Select-Object -Last 1) | ConvertFrom-Json
   if ($set) { $title = $set }

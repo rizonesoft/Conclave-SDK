@@ -2992,12 +2992,36 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         hook_dir = self.target / ".git" / "hooks"
         hook_dir.mkdir(parents=True, exist_ok=True)
         hook = hook_dir / "pre-commit"
-        hook.write_bytes(b"#!/usr/bin/env python3\nimport sys\nsys.stderr.buffer.write(b'caf\\xe9 refused\\n')\nsys.exit(1)\n")
+        hook.write_bytes(b"#!/usr/bin/env python3\nimport sys\n"
+                         b"sys.stderr.buffer.write(b'hook-sentinel-\\xe9\\n')\nsys.exit(1)\n")
         if os.name != "nt":
             hook.chmod(0o755)
         result = self.update()
         self.assertEqual(result["outcome"], "failed", result)
-        self.assertIn("refused", result["detail"])
+        self.assertIn("hook-sentinel-", result["detail"])
+        # Legacy code-page diagnostics decode in the machine's preferred encoding instead of becoming U+FFFD.
+        with unittest.mock.patch.object(forge.locale, "getpreferredencoding", return_value="cp1251"):
+            self.assertEqual(forge._decode_console(b"\xce\xf2\xea\xe0\xe7"), "\u041e\u0442\u043a\u0430\u0437")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object handle cleanup")
+    def test_job_handle_closed_when_popen_raises(self):
+        closed = []
+        real_win_job = forge._win_job_object
+
+        def tracked_job():
+            job, k32 = real_win_job()
+            fake = type("FakeK32", (), {
+                "AssignProcessToJobObject": k32.AssignProcessToJobObject,
+                "TerminateJobObject": k32.TerminateJobObject,
+                "CloseHandle": lambda self_k, h: (closed.append(h), k32.CloseHandle(h))[1],
+            })()
+            return job, fake
+
+        with unittest.mock.patch.object(forge, "_win_job_object", side_effect=tracked_job), \
+                unittest.mock.patch.object(subprocess, "Popen", side_effect=OSError("spawn failed")):
+            with self.assertRaises(OSError):
+                forge._run_tests([sys.executable, "-c", "pass"], self.target)
+        self.assertEqual(len(closed), 1, "Job Object handle leaked when Popen raised")
 
     def test_a_run_starting_during_tests_blocks_the_merge(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
