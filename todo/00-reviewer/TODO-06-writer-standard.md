@@ -8,7 +8,7 @@ title: "TODO-06 -- One standard for both writers"
 
 # TODO-06 -- One standard for both writers
 
-> **Goal:** Claude and Gemini, the two writers that implement TODO sections, are held to one standard that takes each one's strength as the bar for both: Gemini's plan depth, in-place fixing and evidenced fix notes, and Claude's completion reliability, fewer repeat cycles and stable tooling. Every rule that can be checked is checked by a script (the dispatcher, `stamp`, the heartbeat or CI), not left to the writer's memory. The order is fixed (owner, 2026-11-30): build and prove it in Conclave-SDK first (§1 to §12), then update the kits' shipped defaults (§13), then roll out to every repository on Windows (§14) and in WSL (§15), and measure the fleet again (§16).
+> **Goal:** Claude and Gemini, the two writers that implement TODO sections, are held to one standard that takes each one's strength as the bar for both: Gemini's plan depth, in-place fixing and evidenced fix notes, and Claude's completion reliability, fewer repeat cycles and stable tooling. Every rule that can be checked is checked by a script (the dispatcher, `stamp`, the heartbeat or CI), not left to the writer's memory. The order is fixed (owner, 2026-11-30): build and prove it in Conclave-SDK first (§1 to §12), then update the kits' shipped defaults (§13), then close what the run-start kit update leaves in every repository on Windows and in WSL (§14), and measure the fleet again (§15).
 
 > **Current state:** Measured 2026-11-30 from the owner's writer comparison (about 9,700 review passes across 31 repositories, 14 on Windows and 17 in WSL; the fair table counts only `gpt-6.2-astra` reviews in the 10 repositories where both writers worked: Claude 188 sections and 1,186 passes, Gemini 310 and 1,908). Plan review: Claude 7.73 findings per pass with a `P1` in 93%, Gemini 5.95 and 75%. Round 1: a tie (6.30 and 6.23 findings), `P1` in 72% and 60%. Completion review: a `P1` gap in 25% (Claude) and 37% (Gemini); passed first time 5% and 10%. Fix-and-recheck cycles per section 2.16 and 3.22; a gap back twice in 28% and 40% of sections. Findings left for a later section 8% and 3% under the same reviewer (26% and 4% all-time). Median hours per section 1.07 and 0.62. Fix notes citing a commit, `file:line` or test result 30 to 38% and 68 to 69%. Tool incidents: none for Claude; Gemini went idle twice with work uncommitted, stalled 11 minutes once, failed to launch on 1.5.9 and refused shell commands in plan mode (2026-11-13 and 14). Gemini ran three models in 8 days (Carbon, Orchestrator, Neon). Commit slips for Claude: a refused commit swept a fix in under the wrong message, and one `--no-verify` commit. Post-approval audits: 273 for Claude (38% found a missed `P1`), 5 for Gemini (3 found one). Receipts naming the exact writer model: 30% and 2%. In the kits today: `review-dispatch.py` records `writer` (family) but no writer model, and `stamp` checks only that the reviewer's family differs (`todo_graph.py:713`); no script samples stamped sections for audit (audit stance in `review-todo-section/SKILL.md` runs only when asked); `D00 T01 §12` checks that resolution entries exist but not that they carry evidence; nothing checks the `Done when:` items before a completion review is dispatched; `unattended-run.py heartbeat` nudges an idle run but has no stall rule for an `agy` session with uncommitted work. Limits of the data: Gemini's numbers are mostly from November and Claude's from mid-October; Gemini worked mostly in Updates, rizonesoft-com and SDK; the Muse, Codex and Copilot writers are left out; jmr-online's 557 parsed receipts use another format; the Berth Gemini trial of 2026-11-19 has no recorded verdict.
 
@@ -48,9 +48,8 @@ title: "TODO-06 -- One standard for both writers"
 | 11 | §11 | Writer standard in the SDK's entrypoints and pin | §3, §4, §5, §6, §7, §8, §9, §10 | [ ] |
 | 12 | §12 | Proof on the SDK: both writers against the standard | §11 | [ ] |
 | 13 | §13 | Kit defaults: entrypoints, template pin and README | §12 | [ ] |
-| 14 | §14 | Rollout to every Windows repository | §13 | [ ] |
-| 15 | §15 | Rollout to every WSL repository | §13 | [ ] |
-| 16 | §16 | Fleet scorecard two weeks after rollout | §14, §15 | [ ] |
+| 14 | §14 | Writer standard hand merges in every repository | §13 | [ ] |
+| 15 | §15 | Fleet scorecard two weeks after rollout | §14 | [ ] |
 
 ## 1. Writer scorecard over receipts and findings
 
@@ -329,9 +328,11 @@ With the SDK's proof in hand, the kits ship the standard: the base kit's entrypo
 
 **Test checkpoint:** `python -m unittest tests.test_forge -k writer_standard` and `python forge.py check-all --only kit-reviewer` pass.
 
-## 14. Rollout to every Windows repository
+## 14. Writer standard hand merges in every repository
 
-Every Windows repository with the kits takes the update in its own pipeline and under its own `AGENTS.md`.
+**Corrected 2026-12-01 (owner):** the unattended kit's run start now brings a project's kits up to date through `forge.py fleet-update` on whichever side the run starts, so the Windows and WSL rollouts (§14 and §15) are one section and no longer update each repository by hand. It keeps what that update cannot do: a kit with a file holding the project's own edits (its `AGENTS.md`, a fine-tuned `.conclave/reviewers.toml`) is skipped whole and named for a hand merge, a repository that never starts a fresh run is never updated, and the before scorecard must still be taken. The sections were unbuilt, so their items are merged and rewritten, and the fleet scorecard moves from §16 to §15.
+
+Every repository with the kits, on Windows and in WSL (including Cadence and the Impossible OS family), runs the standard under its own `AGENTS.md`.
 
 **Phase:** 0
 **Needs:** windows-host
@@ -339,39 +340,19 @@ Every Windows repository with the kits takes the update in its own pipeline and 
 
 **Build order:**
 
-1. List the Windows repositories with `.conclave/kits.json` from `.conclave/local.toml` `[[projects]]`. Done when: the list is recorded here by name, with no machine path.
-2. Update each. Done when: each repository's pin, skills and scripts match the kits.
+1. List the repositories with `.conclave/kits.json` on both sides and record each one's scorecard before its update. Done when: each has a row here, by name, with no machine path.
+2. Close the gaps the run-start update leaves. Done when: each repository's pin, skills and scripts match the kits.
 
-- [ ] Record each listed repository's scorecard before the update with `writer-scorecard.py --repo`. Done when: each has a row here.
-- [ ] Run `python forge.py update` in each repository, skipping a tree another session holds and reporting it. Done when: each updated repository's `review-dispatch.py` refuses a dispatch without a writer model.
-- [ ] Merge the "Writer standard" section into each repository's own `AGENTS.md` where it has one of its own. Done when: each `AGENTS.md` holds the section once.
-- [ ] Commit each repository's update in that repository, pushing only where its own rules say to. Done when: `git log --oneline -1` in each names the update.
-- [ ] Commit: `todo: the writer standard runs in every Windows repository`
+- [ ] List the Windows repositories from `.conclave/local.toml` `[[projects]]` and the WSL repositories from their own side, each with `.conclave/kits.json`. Done when: both lists are recorded here by name.
+- [ ] Record each listed repository's scorecard with `writer-scorecard.py --repo`, counting only passes before its kit update commit. Done when: each has a row here.
+- [ ] Update the listed repositories the run-start update has not reached (no unattended kit, or no fresh run since §13) with one `python forge.py fleet-update <repo>...` (`python3` from WSL for the WSL ones). Done when: each repository reports `committed` or `current`, or `skipped` naming a file to merge by hand.
+- [ ] Hand-merge each file `fleet-update` names with `python forge.py update --kit-new` and `record --merged` in that repository, adding the "Writer standard" section to an `AGENTS.md` of its own and `audit_rate` to its pin, skipping a tree another session holds (an Impossible OS worktree in use by a run) and reporting it. Done when: each `AGENTS.md` holds the section once and each repository's `review-dispatch.py` refuses a dispatch without a writer model.
+- [ ] Commit each repository's merge in that repository, pushing only where its own rules say to. Done when: `git log --oneline -1` in each names the merge.
+- [ ] Commit: `todo: the writer standard runs in every repository`
 
-**Test checkpoint:** `python scripts/writer-scorecard.py --repo <each>` runs in every listed repository and every new pass names its writer model.
+**Test checkpoint:** `python scripts/writer-scorecard.py --repo <each>` (`python3` in WSL) runs in every listed repository and every new pass names its writer model.
 
-## 15. Rollout to every WSL repository
-
-The same update for every repository on the WSL side (including Cadence and the Impossible OS family), run from WSL in each repository's own pipeline.
-
-**Phase:** 0
-**Needs:** none
-**Surface:** no
-
-**Build order:**
-
-1. List the WSL repositories with `.conclave/kits.json`. Done when: the list is recorded here by name.
-2. Update each. Done when: each repository's pin, skills and scripts match the kits.
-
-- [ ] Record each listed repository's scorecard before the update. Done when: each has a row here.
-- [ ] Run `python3 forge.py update` from WSL in each repository, skipping a tree another session holds (an Impossible OS worktree in use by a run) and reporting it. Done when: each updated repository's dispatcher refuses a dispatch without a writer model.
-- [ ] Merge the "Writer standard" section into each repository's own `AGENTS.md`. Done when: each holds it once.
-- [ ] Commit each repository's update there, pushing only where its own rules say to. Done when: `git log --oneline -1` in each names the update.
-- [ ] Commit: `todo: the writer standard runs in every WSL repository`
-
-**Test checkpoint:** `python3 scripts/writer-scorecard.py --repo <each>` runs in every listed WSL repository and every new pass names its writer model.
-
-## 16. Fleet scorecard two weeks after rollout
+## 15. Fleet scorecard two weeks after rollout
 
 The fleet is measured the way the owner's comparison was, so the effect of the standard is a number, not a claim.
 

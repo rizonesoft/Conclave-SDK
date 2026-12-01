@@ -173,6 +173,8 @@ The heartbeat sees idle time but cannot tell a run repeating itself from one wai
 
 **Corrected 2026-11-30 (owner):** the rollout reaches only repositories that ask for the `mechanics` kit, not every repository with a host kit. The section was unbuilt, so its items are rewritten.
 
+**Corrected 2026-12-01 (owner):** the unattended kit's run start now updates a project's kits through `forge.py fleet-update`, so the update item covers only repositories that update has not reached and the files it names for a hand merge.
+
 The standing order's last step. A use built in §2 to §5 is done when every repository that installed the `mechanics` kit runs it acting within its budget. The Cadence `oliver_mechanics` job (§8) lists the opted-in repositories still owing each use.
 
 **Phase:** 10
@@ -181,10 +183,10 @@ The standing order's last step. A use built in §2 to §5 is done when every rep
 
 **Build order:**
 
-1. Update the kits in every repository the job lists. Done when: each has the `mechanics` kit, its budget keys and the use's updated host script.
+1. Close the gaps the run-start kit update leaves in every repository the job lists. Done when: each has the `mechanics` kit, its budget keys and the use's updated host script.
 2. Replay each use there and record the pass. Done when: the job reports no finding for two mornings running.
 
-- [ ] Run `python forge.py update` for the host kits and the `mechanics` kit in each repository whose `.conclave/kits.json` lists `mechanics`, in that repository's own pipeline and under its own `AGENTS.md`. Done when: each has the current `scripts/mechanics.py` and the use's updated host script, and no repository without the kit gained it.
+- [ ] Update each repository whose `.conclave/kits.json` lists `mechanics` and that the unattended kit's run-start update has not reached (no unattended kit, or no fresh run since the use shipped) with one `python forge.py fleet-update <repo>...`, and hand-merge each file it names with `python forge.py update --kit-new` and `record --merged` under that repository's own `AGENTS.md`. Done when: each has the current `scripts/mechanics.py` and the use's updated host script, and no repository without the kit gained it.
 - [ ] Set each opted-in repository's budget in its `.conclave/local.toml` `[mechanics]` from §7's defaults or its own choice. Done when: `python scripts/mechanics.py --spend` there prints its caps. Cheaper substitute: leaving the defaults unread.
 - [ ] Run each use's replay in each opted-in repository against its own history, on the model its budget names, and record the pass in its `.conclave/mechanics.json` with the replay's evidence. Done when: `may_act(use)` returns True there. A repository whose history has no case for a use records the replay over the kit's fixture set and says so in `evidence`.
 - [ ] Record each opted-in repository's spend for its first week acting from `mechanics.py --spend` in this section. Done when: this section holds calls and dollars per repository and use, and none passed its daily cap.

@@ -48,7 +48,7 @@ title: "TODO-05 -- Review chains that converge"
 | 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [ ] |
 | 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [ ] |
 | 7 | §7 | Kit defaults: template pin, README and section template | §6 | [ ] |
-| 8 | §8 | Rollout to every repository with the reviewer kit | §7 | [ ] |
+| 8 | §8 | Hand merges and census after the reviewer kit update | §7 | [ ] |
 
 ## 1. Review chain census across repositories
 
@@ -255,9 +255,11 @@ Only after the SDK has proven the rules do the kits ship them as defaults, so a 
 
 **Test checkpoint:** `python forge.py check-all --only kit-reviewer` and `python -m unittest tests.test_forge -k markdown_table` pass.
 
-## 8. Rollout to every repository with the reviewer kit
+## 8. Hand merges and census after the reviewer kit update
 
-The fix is done when every repository runs it. Each repository takes the kit update in its own pipeline, keeps its own pin choices, and gets the caps unless its `AGENTS.md` says otherwise.
+**Corrected 2026-12-01 (owner):** the unattended kit's run start now brings a project's kits up to date through `forge.py fleet-update`, so this section no longer updates each repository by hand. It keeps what that update cannot do: a kit with a file holding the project's own edits (a fine-tuned `.conclave/reviewers.toml`) is skipped whole and named for a hand merge, a repository that never starts a fresh run is never updated, and nothing measures the effect. The section was unbuilt, so its items are rewritten.
+
+The fix is done when every repository runs it. Each repository keeps its own pin choices and gets the caps unless its `AGENTS.md` says otherwise.
 
 **Phase:** 0
 **Needs:** none
@@ -265,13 +267,13 @@ The fix is done when every repository runs it. Each repository takes the kit upd
 
 **Build order:**
 
-1. Census every repository with the reviewer kit before the update. Done when: the before table is recorded here.
-2. Update the kits and turn on the caps in each. Done when: `review_pin.py --caps` prints `recurrence_cap` and `replan_cap` in each.
+1. Census every repository with the reviewer kit before its update. Done when: the before table is recorded here.
+2. Close the gaps the run-start update leaves. Done when: `review_pin.py --caps` prints `recurrence_cap` and `replan_cap` in each.
 
-- [ ] List the repositories with `.conclave/reviewers.toml` from `.conclave/local.toml` `[[projects]]` (and the WSL project from its own side). Done when: the list is recorded here by name, with no machine path in this file.
-- [ ] Run `python scripts/review-census.py --json` over the list and record the before table. Done when: each repository has a row.
-- [ ] Run `python forge.py update` for the reviewer and todo kits in each repository under its own `AGENTS.md`, skipping a tree another session holds and reporting it. Done when: each updated repository's `review-dispatch.py` and `review_pin.py` match the kit.
-- [ ] Set `recurrence_cap = 3` and `replan_cap = 2` in each pin as its own commit between sections. Done when: `python scripts/review_pin.py --check --all` prints `ok` in each.
+- [ ] List the repositories with `.conclave/reviewers.toml` from `.conclave/local.toml` `[[projects]]` (and the WSL projects from their own side). Done when: the list is recorded here by name, with no machine path in this file.
+- [ ] Run `python scripts/review-census.py --json` over the list, counting in each repository only chains started before its `kits: reviewer from Conclave-SDK` update commit, and record the before table. Done when: each repository has a row.
+- [ ] Update the listed repositories the run-start update has not reached (no unattended kit, or no fresh run since §7) with one `python forge.py fleet-update <repo>... --kit reviewer --kit todo` (`python3` from WSL for the WSL ones). Done when: each repository reports `committed` or `current`, or `skipped` naming a file to merge by hand.
+- [ ] Hand-merge each file `fleet-update` names with `python forge.py update --kit-new` and `record --merged` in that repository, keeping its own pin choices and adding `recurrence_cap = 3` and `replan_cap = 2`, as its own commit between sections, skipping a tree another session holds and reporting it. Done when: `python scripts/review_pin.py --check --all` prints `ok` in each and `review-dispatch.py` and `review_pin.py` match the kit.
 - [ ] Re-run the census a week after the update and record the after table. Done when: the share of chains past 5 reconciliations is recorded for each repository.
 - [ ] Commit: `todo: review convergence rules run in every repository`
 

@@ -8,7 +8,7 @@ Format and rules: `todo/README.md`. Run sections with the `process-plan`, `proce
 
 ### Phase 0: Three-pass review
 
-Sections: 32 | Checklist items: 248
+Sections: 31 | Checklist items: 244
 
 | Status | Reference   | Deliverable                                             | Needs        | Items |
 | ------ | ----------- | ------------------------------------------------------- | ------------ | ----- |
@@ -27,7 +27,7 @@ Sections: 32 | Checklist items: 248
 | [ ]    | D00 T05 §5  | Convergence caps on in the SDK's own pin                | none         | 5     |
 | [ ]    | D00 T05 §6  | Proof on the SDK: replays, recall set and live sections | none         | 6     |
 | [ ]    | D00 T05 §7  | Kit defaults: template pin, README and section template | none         | 5     |
-| [ ]    | D00 T05 §8  | Rollout to every repository with the reviewer kit       | none         | 6     |
+| [ ]    | D00 T05 §8  | Hand merges and census after the reviewer kit update    | none         | 6     |
 | [ ]    | D00 T06 §1  | Writer scorecard over receipts and findings             | none         | 9     |
 | [ ]    | D00 T06 §2  | Exact writer model on every receipt                     | none         | 7     |
 | [ ]    | D00 T06 §3  | Plan self-check before the plan review                  | none         | 5     |
@@ -41,9 +41,8 @@ Sections: 32 | Checklist items: 248
 | [ ]    | D00 T06 §11 | Writer standard in the SDK's entrypoints and pin        | none         | 3     |
 | [ ]    | D00 T06 §12 | Proof on the SDK: both writers against the standard     | none         | 5     |
 | [ ]    | D00 T06 §13 | Kit defaults: entrypoints, template pin and README      | none         | 5     |
-| [ ]    | D00 T06 §14 | Rollout to every Windows repository                     | windows-host | 5     |
-| [ ]    | D00 T06 §15 | Rollout to every WSL repository                         | none         | 5     |
-| [ ]    | D00 T06 §16 | Fleet scorecard two weeks after rollout                 | none         | 4     |
+| [ ]    | D00 T06 §14 | Writer standard hand merges in every repository         | windows-host | 6     |
+| [ ]    | D00 T06 §15 | Fleet scorecard two weeks after rollout                 | none         | 4     |
 
 ### Phase 1: Install record, diff and update
 
@@ -279,6 +278,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 141/189 verified sections, 11 ready to run now.
+Progress: 141/188 verified sections, 11 ready to run now.
 
-Checklist: 1118/1388 items completed (includes Commit items).
+Checklist: 1118/1384 items completed (includes Commit items).
