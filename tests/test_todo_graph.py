@@ -3174,6 +3174,15 @@ class ThreePassStamp(Stamp):
             self.assertNotIn("finish the current chain", str(ctx.exception))
             self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
             self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
+            # A failed section_contract read on that path must surface the read error rather than advising continuation.
+            with mock.patch.object(tg, "section_contract", side_effect=tg.Refused("git show failed: missing commit")):
+                with self.assertRaises(tg.Refused) as ctx:
+                    self.replan_now("2026-10-26T00:35Z")
+                self.assertIn("could not read the section contract", str(ctx.exception))
+                self.assertIn("missing commit", str(ctx.exception))
+                self.assertNotIn("finish the current chain", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
 
             # 4. Absent replan_cap: 3rd replan succeeds uninterrupted.
             todo, own, pin_file = reset_with_pin("pass_cap = 45")
