@@ -2112,6 +2112,40 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ["Bug at `.github/workflows/tests.yml:1` and `../outside.py:2`."]},
                                 wf_sha, cc_wf, self.repo, {}),
         )
+        # Reconciliation 1 gaps 2, 6, 7: emphasized out-of-repo citation falls back to None; line:col diagnostics
+        # extract the line number and blame cleanly; NUL/control characters reject cleanly without crashing git.
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Bug at .github/workflows/tests.yml:1 and **../outside.py:2**"]},
+                                wf_sha, cc_wf, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Bug at .github/workflows/tests.yml:1 and _../outside.py:2_"]},
+                                wf_sha, cc_wf, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Bug at .github/workflows/tests.yml:1 and C:/outside/foo.py:2"]},
+                                wf_sha, cc_wf, self.repo, {}),
+        )
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["See `.github/workflows/tests.yml:1:5` and `Dockerfile:1:2:`"]}),
+            ([(".github/workflows/tests.yml", 1), ("Dockerfile", 1)], False),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Diagnostic at .github/workflows/tests.yml:1:5"]},
+                                wf_sha, cc_wf, self.repo, {}),
+            "ci-class",
+        )
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["bad\x00.py:1"]}),
+            ([], True),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["bad\x00.py:1"]}, wf_sha, cc_wf, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": [".github/workflows/tests.yml:1 and bad\x00.py:1"]},
+                                wf_sha, cc_wf, self.repo, {}),
+        )
         # Finding 12: Shared blame_cache avoids duplicate git blame launches on repeated lookups.
         git_calls = [0]
         real_git_in = m._git_in

@@ -1006,8 +1006,9 @@ def empty_ledger():
     return {"passes": [], "classes": {}}
 
 
-CITATION_RE = re.compile(r"(?:^|[\s`(\[,;])([A-Za-z_.][A-Za-z0-9_./-]*):([1-9]\d{0,8})(?=$|[\s`)\],;.:])")
-ANY_PATH_LINE_RE = re.compile(r"(?:^|[\s`(\[,;])([^\s`(\[,;]+):(\d+)(?=$|[\s`)\],;.:])")
+ANY_PATH_LINE_RE = re.compile(
+    r"(?:^|[\s`(\[,;*\"'~<])((?:[A-Za-z]:)?[^\s`(\[,;*\"'~<:]+):(\d+)(?::(\d+))?(?=$|[\s`)\],;.:*\"'~>_])"
+)
 IMPL_LINE_RE = re.compile(r"^\s*-\s+Implemented:\s*(.+)$", re.IGNORECASE)
 REPAIR_SHA_IN_RE = re.compile(r"\bin\s+`?([0-9a-f]{7,40})`?(?![A-Za-z0-9])", re.IGNORECASE)
 REPAIR_SHA_PAREN_RE = re.compile(r"\(`?([0-9a-f]{7,40})`?\)", re.IGNORECASE)
@@ -1022,9 +1023,10 @@ REGRESSION_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Regression(?:\*\*)?:\s*(.+?
 
 def _parse_item_citations(item):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
-    Accepts tracked dot-directories (`.github/workflows/tests.yml:3`) and extensionless filenames (`Dockerfile:1`),
-    caps line numbers to 9 digits, and flags `has_invalid=True` whenever any path-like `path:digits` token is
-    out-of-repo (`..`, absolute/drive path) or has an invalid/oversized line number."""
+    Accepts tracked dot-directories (`.github/workflows/tests.yml:3`), extensionless filenames (`Dockerfile:1`),
+    and optional `:col` diagnostics (`file.py:951:5`), handles Markdown emphasis around citations, caps line numbers
+    to 9 digits, and flags `has_invalid=True` whenever any path-like `path:digits` token is out-of-repo (`..`,
+    absolute/drive path), contains control characters (including NUL), or has an invalid/oversized line number."""
     found = []
     seen = set()
     has_invalid = False
@@ -1032,11 +1034,23 @@ def _parse_item_citations(item):
         for m in ANY_PATH_LINE_RE.finditer(line):
             raw_path, line_str = m.group(1), m.group(2)
             start = m.start(1)
+            # Strip matched Markdown underscore emphasis (e.g. `_../outside.py:2_`) without harming `__init__.py:1`.
+            if raw_path.startswith("_") and m.end() < len(line) and line[m.end()] == "_":
+                trail_u = 0
+                while m.end() + trail_u < len(line) and line[m.end() + trail_u] == "_":
+                    trail_u += 1
+                lead_u = len(raw_path) - len(raw_path.lstrip("_"))
+                strip_u = min(lead_u, trail_u, 2)
+                raw_path = raw_path[strip_u:]
+                start += strip_u
             prefix = line[max(0, start - 8):start]
             if "://" in prefix or "://" in raw_path:
                 continue
             # Ignore pure-digit clocks like 12:30 or non-path prose tokens.
             if raw_path.isdigit():
+                continue
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+                has_invalid = True
                 continue
             # Check if this token looks like a path/file citation (contains `/`, `\`, `.`, or is a valid identifier).
             is_path_like = ("/" in raw_path or "\\" in raw_path or "." in raw_path
@@ -1070,13 +1084,15 @@ def _item_citations(item):
 
 
 def _git_in(repo_root, *args, timeout=15):
+    if any("\x00" in str(a) for a in args):
+        return None
     try:
         return subprocess.run(
             ["git", *args], cwd=repo_root, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
