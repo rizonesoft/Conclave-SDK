@@ -1078,6 +1078,11 @@ def class_problems(review, kind, levels, ledger):
     declared = declared_highest(review)
     worst = min((i["severity"] for i in items if i["state"] == "open" and i["severity"]), default="none")
     any_blocking = any(i["state"] == "open" and i["severity"] in levels for i in items)
+    # The verdict too: a tracked open item at a blocking level cannot sit under a complete verdict, whatever HIGHEST
+    # says (under blocking = ["P1", "P3"] a worst P2 is not blocking while a listed P3 is).
+    last = ([x.strip() for x in (review or "").splitlines() if x.strip()] or [""])[-1]
+    if any_blocking and not problems and last in (f"{kind.upper()}: complete",):
+        problems.append(f"a tracked open item at a blocking level under {last}")
     if (declared in levels or any_blocking) and not problems and worst != declared:  # either way round, any levels
         where = "gap list" if kind == "completion" else "tracked"
         problems.append(f"no {where} item at its HIGHEST {declared}" if worst == "none"

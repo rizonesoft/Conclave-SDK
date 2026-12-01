@@ -101,6 +101,10 @@ class Pure(unittest.TestCase):
         gapped = "## Gap list\n1. **P2.** a.\n   Class: x\n2. **P3.** b.\n   Class: y\nHIGHEST: none"
         self.assertEqual(self.dispatch.class_problems(gapped, "completion", ["P1", "P3"], empty),
                          ["the gap list items' worst is P2, not its HIGHEST none"])
+        # reconciliation 5: an accurate HIGHEST P2 under ["P1", "P3"] with a listed P3 and a complete verdict
+        accurate = "## Gap list\n1. **P2.** a.\n   Class: x\n2. **P3.** b.\n   Class: y\nHIGHEST: P2\nCOMPLETION: complete"
+        self.assertEqual(self.dispatch.class_problems(accurate, "completion", ["P1", "P3"], empty),
+                         ["a tracked open item at a blocking level under COMPLETION: complete"])
         hidden = "## Part 1\n1. **P1.** worse.\n## Gap list\n1. **P2.** lesser.\n   Class: stale-display\nHIGHEST: P1"
         self.assertEqual(self.dispatch.class_problems(hidden, "completion", levels, empty),
                          ["the gap list items' worst is P2, not its HIGHEST P1"])
