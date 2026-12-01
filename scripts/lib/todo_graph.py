@@ -980,12 +980,15 @@ _OUT_OF_MODEL_HINT = re.compile(
 
 
 _ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+_INLINE_HTML_CODE = re.compile(r"<(code|kbd|samp)\b[^>]*>.*?</\1[ \t]*>", re.I | re.S)
+_ITEM_BLOCK_HEADING = re.compile(r"^[ \t]*#{1,6}(?:[ \t]|$)")
+_ITEM_BLOCK_LIST = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 
 
 def _strip_inline_code_spans(text):
-    """Remove CommonMark §6.1 inline backtick code spans (respecting §2.4 backslash escapes outside code spans and
-    never crossing blank-line paragraph breaks) so quoted tokens like `` `(out-of-model)` `` never spoof an
-    out-of-model classification while escaped `` \\` `` never eats a real `(out-of-model)` marker."""
+    """Remove CommonMark §6.1 inline backtick code spans (respecting §2.4 backslash escapes outside code spans) and
+    inline HTML `<code>`/`<kbd>`/`<samp>` spans from a single leaf block so quoted tokens never spoof an
+    out-of-model classification while an unclosed backtick never crosses into another block."""
     out, i, n = [], 0, len(text)
     while i < n:
         if text[i] == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
@@ -1000,8 +1003,6 @@ def _strip_inline_code_spans(text):
             k = j
             close = -1
             while k < n:
-                if text[k] == "\n" and k + 1 < n and text[k + 1] == "\n":
-                    break
                 if text[k] == "`":
                     m = k
                     while m < n and text[m] == "`":
@@ -1021,7 +1022,34 @@ def _strip_inline_code_spans(text):
             continue
         out.append(text[i])
         i += 1
-    return "".join(out)
+    return _INLINE_HTML_CODE.sub(" ", "".join(out))
+
+
+def _item_leaf_blocks(lines):
+    """Split a finding item's lines into independent leaf blocks (breaking on whitespace-only blank lines, nested
+    ATX headings, and nested list items) so inline backtick spans stay bounded to their own CommonMark block."""
+    blocks, cur = [], []
+    for idx, ln in enumerate(lines):
+        if not ln.strip(" \t"):
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+            continue
+        if _ITEM_BLOCK_HEADING.match(ln):
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+            blocks.append(ln)
+            continue
+        if idx > 0 and _ITEM_BLOCK_LIST.match(ln):
+            if cur:
+                blocks.append("\n".join(cur))
+            cur = [ln]
+            continue
+        cur.append(ln)
+    if cur:
+        blocks.append("\n".join(cur))
+    return blocks
 
 
 def _out_of_model_p3_numbers(review_text, kind=None):
@@ -1039,7 +1067,7 @@ def _out_of_model_p3_numbers(review_text, kind=None):
         str(item["number"])
         for item in items
         if item["state"] == "open" and item["severity"] == "P3"
-        and _OUT_OF_MODEL_HINT.search(_strip_inline_code_spans("\n".join(item["lines"])))
+        and any(_OUT_OF_MODEL_HINT.search(_strip_inline_code_spans(blk)) for blk in _item_leaf_blocks(item["lines"]))
     ]
 
 
