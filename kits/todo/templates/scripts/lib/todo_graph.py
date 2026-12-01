@@ -979,11 +979,19 @@ _OUT_OF_MODEL_HINT = re.compile(
 )
 
 
+_ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
 def _strip_inline_code_spans(text):
-    """Remove CommonMark §6.1 inline backtick code spans so quoted tokens like `` `(out-of-model)` `` in evidence
-    never spoof an out-of-model classification."""
+    """Remove CommonMark §6.1 inline backtick code spans (respecting §2.4 backslash escapes outside code spans and
+    never crossing blank-line paragraph breaks) so quoted tokens like `` `(out-of-model)` `` never spoof an
+    out-of-model classification while escaped `` \\` `` never eats a real `(out-of-model)` marker."""
     out, i, n = [], 0, len(text)
     while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
         if text[i] == "`":
             j = i
             while j < n and text[j] == "`":
@@ -992,6 +1000,8 @@ def _strip_inline_code_spans(text):
             k = j
             close = -1
             while k < n:
+                if text[k] == "\n" and k + 1 < n and text[k + 1] == "\n":
+                    break
                 if text[k] == "`":
                     m = k
                     while m < n and text[m] == "`":

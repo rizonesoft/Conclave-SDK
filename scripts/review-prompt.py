@@ -389,6 +389,8 @@ def resolve_threat_model(ref: str, candidate: str | None = None, resolved: tuple
         if accepted:
             lookup_sha = accepted
     tm_enabled = _pin_requires_threat_model(root, lookup_sha)
+    if not tm_enabled and given is None and not GRAPH.is_file():
+        return None, False
     data = None
     if GRAPH.is_file():
         data, _code = resolved if resolved is not None else resolve_section(ref, "--threat-model")
