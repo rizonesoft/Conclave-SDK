@@ -2116,18 +2116,27 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         # Markdown emphasis/delimiters with invalid/drive paths, plus single-letter filenames with :line:col.
         for bad_cite in (
             "**../outside.py:2**",
+            "**../outside.py:2**?",
+            "_../outside.py:2_!",
             "_../outside.py:2_",
             "C:/outside/foo.py:2",
             "_C:/outside/foo.py:2_",
             "(**_C:\\outside\\foo.py:2:5_.**)",
             "[/etc/passwd:1]",
+            "`C:/other/old Dockerfile:1`",
             "bad\x00.py:1",
         ):
             self.assertIsNone(
-                m._blame_item_class({"lines": [f"Bug at .github/workflows/tests.yml:1 and {bad_cite}"]},
+                m._blame_item_class({"lines": [f"Does .github/workflows/tests.yml:1 also affect {bad_cite}"]},
                                     wf_sha, cc_wf, self.repo, {}),
                 f"expected conservative fallback for mixed citation with {bad_cite!r}",
             )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `other/old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
+        )
         self.assertEqual(
             m._parse_item_citations({"lines": ["See `.github/workflows/tests.yml:1:5`, `Dockerfile:1:2:`, `a:1:5`, `__init__.py:1`."]}),
             ([(".github/workflows/tests.yml", 1), ("Dockerfile", 1), ("a", 1), ("__init__.py", 1)], False),

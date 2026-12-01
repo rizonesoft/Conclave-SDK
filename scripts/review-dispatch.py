@@ -1006,6 +1006,7 @@ def empty_ledger():
     return {"passes": [], "classes": {}}
 
 
+CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
 PATH_LINE_RE = re.compile(r"^(.+):(\d+)$")
@@ -1026,24 +1027,48 @@ def _strip_citation_wrappers(tok):
     prev = None
     while tok and tok != prev:
         prev = tok
-        tok = tok.strip("*~\"'").rstrip(".:")
+        tok = tok.strip("*~\"'\u2018\u2019\u201c\u201d").rstrip(".:?!")
         if len(tok) >= 2 and tok.startswith("_") and tok.endswith("_"):
             tok = tok[1:-1]
     return tok
 
 
+def _iter_citation_tokens(line):
+    """Yield candidate citation tokens from a single line, preserving inline Markdown code spans that look like a
+    `path:line[:col]` citation as atomic tokens so spaces inside backticked paths cannot leak their trailing word."""
+    pos = 0
+    for m in CODE_SPAN_RE.finditer(line):
+        if m.start() > pos:
+            for tok in TOKEN_SPLIT_RE.split(line[pos:m.start()]):
+                if tok:
+                    yield tok
+        inner = m.group(2).strip()
+        cleaned = _strip_citation_wrappers(inner)
+        if cleaned and (PATH_LINE_COL_RE.fullmatch(cleaned) or PATH_LINE_RE.fullmatch(cleaned)):
+            yield inner
+        else:
+            for tok in TOKEN_SPLIT_RE.split(inner):
+                if tok:
+                    yield tok
+        pos = m.end()
+    if pos < len(line):
+        for tok in TOKEN_SPLIT_RE.split(line[pos:]):
+            if tok:
+                yield tok
+
+
 def _parse_item_citations(item):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
-    Tokenizes each line, strips surrounding Markdown wrappers/punctuation, right-parses `path:line[:col]` so
-    single-letter filenames (`a:1:5`) and drive-letter paths (`C:/outside/foo.py:2`) never collide, accepts tracked
-    dot-directories and extensionless filenames, caps line numbers to 9 digits, and flags `has_invalid=True` whenever
-    any path-like `path:digits` token is out-of-repo, contains control characters (including NUL), or has an invalid
-    or oversized line number."""
+    Preserves backticked code spans, strips surrounding Markdown wrappers and sentence punctuation, right-parses
+    `path:line[:col]` so single-letter filenames (`a:1:5`) and drive-letter paths (`C:/outside/foo.py:2`) never
+    collide, accepts tracked dot-directories and extensionless filenames, caps line numbers to 9 digits, and flags
+    `has_invalid=True` whenever any path-like `path:digits` token is out-of-repo, contains control characters
+    (including NUL), or has an invalid or oversized line number."""
     found = []
     seen = set()
     has_invalid = False
     for line in item.get("lines", ()):
-        for raw_tok in TOKEN_SPLIT_RE.split(line):
+        for raw_tok in _iter_citation_tokens(line):
             if not raw_tok or "://" in raw_tok:
                 continue
             tok = _strip_citation_wrappers(raw_tok)
