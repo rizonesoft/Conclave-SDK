@@ -1798,12 +1798,42 @@ def _win_job_object():
     return job, k32
 
 
-def _kill_process_tree(proc: subprocess.Popen, job=None, k32=None) -> None:
-    """End `proc` and every descendant it started, on both POSIX (process group) and Windows (Job Object with
-    `taskkill /T /F` fallback)."""
+def _kill_tagged_posix(tag: str) -> None:
+    """SIGKILL every process of this user whose /proc/<pid>/environ carries `CONCLAVE_FLEET_TEST=<tag>`, catching
+    descendants that called `start_new_session=True` (setsid) and left the original process group."""
+    if os.name == "nt" or not tag or not os.path.isdir("/proc"):
+        return
+    needle = f"CONCLAVE_FLEET_TEST={tag}".encode()
+    me, my_uid = os.getpid(), os.getuid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == me:
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != my_uid:
+                continue
+            raw = Path(f"/proc/{entry}/environ").read_bytes()
+        except OSError:
+            continue
+        if needle in raw.split(b"\x00"):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def _kill_process_tree(proc: subprocess.Popen, job=None, k32=None, tag: str = "") -> None:
+    """End `proc` and every descendant it started, on both POSIX (process group plus tagged /proc scan for
+    new-session children) and Windows (Job Object with `taskkill /T /F` fallback)."""
     if os.name != "nt":
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
+        if tag:
+            _kill_tagged_posix(tag)
         return
     if job and k32 is not None:
         k32.TerminateJobObject(job, 1)
@@ -1844,14 +1874,16 @@ def _kit_tests(target: Path, kit_name: str) -> list[str]:
                   and (target / rel).is_file())
 
 
-def _log_last_line(log, max_bytes: int = 65536) -> str:
-    """The last non-empty line from the bounded tail of a test log file, never reading the whole file into memory."""
+def _log_last_line(log, max_bytes: int = 65536, max_chars: int = 200) -> str:
+    """The last non-empty line from the bounded tail of a test log file, reading at most `max_bytes` bytes and
+    capping the returned summary line at `max_chars` characters."""
     log.seek(0, os.SEEK_END)
     end = log.tell()
     log.seek(max(0, end - max_bytes))
-    data = log.read()
+    data = log.read(max_bytes)
     text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
-    return (text.strip().splitlines() or ["no output"])[-1]
+    line = (text.strip().splitlines() or ["no output"])[-1]
+    return line[:max_chars]
 
 
 def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None = None) -> tuple[int, str]:
@@ -1906,22 +1938,25 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.wait(timeout=10)
                 k32.CloseHandle(job)
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        tag = f"{os.getpid()}-{time.monotonic_ns()}"
+        posix_env = {**(os.environ if env is None else env), "CONCLAVE_FLEET_TEST": tag}
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=posix_env,
+                                start_new_session=True)
         cleaned = False
         try:
             try:
                 code = proc.wait(timeout=FLEET_TEST_SECONDS)
             except subprocess.TimeoutExpired:
-                _kill_process_tree(proc)
+                _kill_process_tree(proc, tag=tag)
                 cleaned = True
                 proc.wait()
                 return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-            _kill_process_tree(proc)
+            _kill_process_tree(proc, tag=tag)
             cleaned = True
             return code, _log_last_line(log)
         finally:
             if not cleaned:
-                _kill_process_tree(proc)
+                _kill_process_tree(proc, tag=tag)
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=10)
 
@@ -2020,8 +2055,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             if code != 0:
                 return result("failed", f"{kit_name} tests failed ({summary}); the project is as it was")
         message = (f"kits: {kit_name} from Conclave-SDK {(sdk_commit() or 'unknown')[:8]}\n\n"
-                   f"Written by forge.py fleet-update. {kit_name} tests: {summary}.")
-        committed = _git(tree, "commit", "-q", "-m", message)
+                   f"Written by forge.py fleet-update. {kit_name} tests: {summary[:200]}.")
+        committed = subprocess.run(["git", "commit", "-q", "-F", "-"], cwd=tree, input=message,
+                                   capture_output=True, text=True, timeout=600)
         if committed.returncode != 0:
             return result("failed", f"the commit was refused ({(committed.stderr or committed.stdout).strip()[-200:]})"
                                     "; the project is as it was")
@@ -2049,7 +2085,11 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         out = result("committed", _git(target, "log", "--oneline", "-1", new).stdout.strip())
         if any(rel in changed_files for rel in SHORTCUT_SOURCES) and (
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
-            shortcuts = _refresh_shortcuts(target)
+            if _git(target, "rev-parse", "HEAD").stdout.strip() == new:
+                shortcuts = _refresh_shortcuts(target)
+            else:
+                shortcuts = {"refreshed": False,
+                             "detail": "HEAD is not at the updated main commit; refresh shortcuts once back on main"}
             out["shortcuts"] = shortcuts
             if not shortcuts.get("refreshed") and shortcuts.get("detail"):
                 out["detail"] = f"{out['detail']} ({shortcuts['detail']})"

@@ -2957,6 +2957,35 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(said, "FINAL_LINE")
         self.assertEqual(order, ["kill", "read"])
+        # Bounded read and capped summary length even if a file grows after seek or has an 80 KB single line.
+        read_sizes = []
+
+        class _GrowingLog:
+            def __init__(self):
+                self.pos = 0
+                self.data = b"a" * 80000
+
+            def seek(self, offset, whence=0):
+                self.pos = len(self.data) if whence == os.SEEK_END else offset
+
+            def tell(self):
+                return self.pos
+
+            def read(self, n=-1):
+                read_sizes.append(n)
+                self.data += b"b" * 80000  # grows after end was sampled
+                return self.data[self.pos:] if n < 0 else self.data[self.pos:self.pos + n]
+
+        tail = forge._log_last_line(_GrowingLog(), max_bytes=1024, max_chars=200)
+        self.assertEqual(read_sizes, [1024])
+        self.assertEqual(len(tail), 200)
+
+    def test_long_test_output_line_still_commits_cleanly(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        huge = subprocess.CompletedProcess([], 0, stdout="x" * 80000 + "\n", stderr="")
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["test_x"]):
+            result = forge.fleet_update_project(self.target, "todo", run=lambda *a, **k: huge)
+        self.assertEqual(result["outcome"], "committed", result)
 
     def test_a_run_starting_during_tests_blocks_the_merge(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
@@ -2997,6 +3026,40 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(result["outcome"], "committed", result)
         self.assertEqual(refreshed, [self.target.resolve()])
         self.assertEqual(result["shortcuts"], {"refreshed": True, "detail": "refreshed 1 shortcut"})
+
+    def test_shortcut_refresh_is_skipped_when_head_moved_off_updated_main(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        (self.target / "build").mkdir(exist_ok=True)
+        (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        real_update = forge.update_project
+        real_git = forge._git
+        head_checks = [0]
+
+        def fake_update(tree, kit, **kw):
+            out = real_update(tree, kit, **kw)
+            sc = pathlib.Path(tree) / forge.SHORTCUT_SOURCES[0]
+            sc.parent.mkdir(parents=True, exist_ok=True)
+            sc.write_text("# shortcut\n", encoding="utf-8")
+            return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
+
+        def racing_git(target, *args, **kw):
+            done = real_git(target, *args, **kw)
+            if pathlib.Path(target).resolve() == self.target.resolve() and args == ("rev-parse", "--abbrev-ref", "HEAD"):
+                head_checks[0] += 1
+                if head_checks[0] == 2:
+                    subprocess.run(["git", "checkout", "-qb", "side"], cwd=self.target, check=True,
+                                   capture_output=True, creationflags=no_win)
+            return done
+
+        with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
+                unittest.mock.patch.object(forge, "_git", side_effect=racing_git), \
+                unittest.mock.patch.object(forge, "_refresh_shortcuts",
+                                           side_effect=AssertionError("refreshed against wrong branch")):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertFalse(result["shortcuts"]["refreshed"])
+        self.assertIn("refresh shortcuts once back on main", result["detail"])
 
     def test_a_helper_left_by_a_passing_test_is_ended_on_normal_exit(self):
         pid_file = pathlib.Path(self.tmp.name) / "normal-helper.pid"
@@ -3079,6 +3142,13 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows Job Object assignment check")
     def test_job_assignment_failure_refuses_without_running_tests(self):
         marker = pathlib.Path(self.tmp.name) / "ran.txt"
+        startup_marker = pathlib.Path(self.tmp.name) / "startup.txt"
+        site_dir = pathlib.Path(self.tmp.name) / "site_inject"
+        site_dir.mkdir()
+        (site_dir / "sitecustomize.py").write_text(
+            f"open({str(startup_marker)!r}, 'w').write('startup')\n", encoding="utf-8"
+        )
+        env = {**os.environ, "PYTHONPATH": str(site_dir)}
         real_win_job = forge._win_job_object
 
         def failing_job():
@@ -3092,9 +3162,10 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
 
         with unittest.mock.patch.object(forge, "_win_job_object", side_effect=failing_job):
             code, said = forge._run_tests(
-                [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], self.target)
+                [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], self.target, env=env)
         self.assertEqual(code, 1)
         self.assertIn("refused to run tests unguarded", said)
+        self.assertFalse(startup_marker.exists(), "sitecustomize ran before Job Object assignment (wrapper not isolated)")
         self.assertFalse(marker.exists(), "test command executed despite Job Object assignment failure")
 
     def test_ignored_new_kit_file_is_skipped_never_omitted_from_commit(self):
