@@ -2244,6 +2244,10 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ['Evidence: traced "C:/backup/Smith, John/copy of Dockerfile:1"']},
                                 fix_sha, cc_hist, self.repo, {}),
         )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ['The diagnostic cites "C:/backup/copy of Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
         self.assertEqual(
             m._blame_item_class({"lines": ["See `In file included from Dockerfile:1:`"]},
                                 fix_sha, cc_hist, self.repo, {}),
@@ -2251,6 +2255,16 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         self.assertEqual(
             m._blame_item_class({"lines": ["See `In file included from Dockerfile:1,`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `from Dockerfile:1,`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ['Evidence: traced "C:/work is the checkout, inspect Dockerfile:1"']},
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )

@@ -1033,6 +1033,9 @@ EXTERNAL_TOKEN_RE = re.compile(
     r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
     r":(\d+)(?::(\d+))?(?=$|[\s`)\],;.:?!*\"'~>_])"
 )
+QUOTED_EXTERNAL_CITE_RE = re.compile(
+    r"\"((?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\"\r\n:]+?):(\d+)(?::(\d+))?(?=\"|:\s+\S)"
+)
 CLAUSE_BOUNDARY_RE = re.compile(r"[.?!,;]\s")
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
@@ -1082,25 +1085,43 @@ def _split_code_span_list(text):
     return parts
 
 
+def _split_code_span_list_with_sep(text):
+    """Like `_split_code_span_list`, returning `(part, trailing_sep)` so GCC include-stack continuations ending in `,`
+    (`from forge.py:7,`) keep their comma signal."""
+    parts = _split_code_span_list(text)
+    if len(parts) == 1:
+        return [(parts[0], "")]
+    out = []
+    pos = 0
+    for idx, part in enumerate(parts):
+        pos += len(part)
+        sep = text[pos] if idx < len(parts) - 1 and pos < len(text) else ""
+        pos += len(sep)
+        out.append((part, sep))
+    return out
+
+
 def _iter_citation_tokens(line):
     """Yield `(token, from_code_span)` pairs from a single line.
-    Inside inline Markdown code spans, split lists only after `:digits`, strip leading severity/component prefixes
-    only when the span carries a `: <message>` diagnostic tail (never on standalone filenames like `[ERROR] forge.py:7`
-    or `debug-forge.py:1`), and keep any leading `path:line[:col]` prefix atomic (including spaces and parentheses),
-    then tokenize any trailing text after the prefix."""
+    Inside inline Markdown code spans, split lists only after `:digits`, strip `In file included from ` unconditionally
+    and strip `from ` / severity+tag prefixes only when the span carries a `: <message>` / `:` / `,` diagnostic tail
+    (never on standalone filenames like `[ERROR] forge.py:7` or `debug-forge.py:1`), and keep any leading
+    `path:line[:col]` prefix atomic (including spaces and parentheses), then tokenize any trailing text."""
     pos = 0
     for m in CODE_SPAN_RE.finditer(line):
         if m.start() > pos:
             for tok in TOKEN_SPLIT_RE.split(line[pos:m.start()]):
                 if tok:
                     yield tok, False
-        for part in _split_code_span_list(m.group(2)):
+        for part, trailing_sep in _split_code_span_list_with_sep(m.group(2)):
             raw_chunk = part.strip()
             if not raw_chunk:
                 continue
             chunk = CODE_SPAN_INCLUDE_PREFIX_RE.sub("", raw_chunk)
             if CODE_SPAN_DIAG_TAIL_RE.search(chunk):
                 chunk = CODE_SPAN_LOG_PREFIX_RE.sub("", chunk)
+            elif trailing_sep == "," and chunk.startswith("from "):
+                chunk = chunk[5:].lstrip()
             if not chunk:
                 continue
             dm = CODE_SPAN_CITE_RE.match(chunk)
@@ -1121,12 +1142,24 @@ def _iter_citation_tokens(line):
                 yield tok, False
 
 
+def _path_tail_has_clause(path):
+    """True when clause punctuation (`[.?!,;]\\s`) appears after the last path separator (`/` or `\\`).
+    Allows commas inside directory names (`C:/backup/Smith, John/copy of forge.py`) while rejecting quoted prose
+    (`C:/work is the checkout, inspect forge.py`)."""
+    last_sep = max(path.rfind("/"), path.rfind("\\"))
+    tail = path[last_sep + 1:] if last_sep >= 0 else path
+    return bool(CLAUSE_BOUNDARY_RE.search(tail))
+
+
 def _has_external_citation(line):
     if EXTERNAL_TOKEN_RE.search(line):
         return True
     lm = LINE_EXTERNAL_DIAG_RE.match(line)
-    if lm and (lm.group("q") or not CLAUSE_BOUNDARY_RE.search(lm.group(0))):
+    if lm and not _path_tail_has_clause(lm.group(0)):
         return True
+    for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
+        if not _path_tail_has_clause(qm.group(1)):
+            return True
     return False
 
 
