@@ -575,8 +575,8 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
         prompt = prompt.rstrip("\n") + review_pin.class_rule(schedule)
         if kind == "reconciliation":
             prompt = prompt.rstrip("\n") + ledger_block(ledger or empty_ledger())
-    if kind in ("round", "completion", "reconciliation") and threat_model_text:
-        prompt = prompt.rstrip("\n") + review_pin.threat_model_block(threat_model_text)
+    if kind in ("plan", "round", "completion", "reconciliation") and threat_model_text:
+        prompt = prompt.rstrip("\n") + review_pin.threat_model_block(threat_model_text, kind=kind)
     # Every dispatched pass receives the single likelihood-weighted severity rubric (with the threat-model rule when
     # enabled on the pin) and the finding label rule once, outside the schedule gate.
     prompt = prompt.rstrip("\n") + review_pin.severity_rubric(schedule) + review_pin.FINDING_LABEL
@@ -2228,7 +2228,7 @@ def check_section_threat_model(kind, record_path, candidate, schedule):
         return None
     current = _read_committed_threat_model(candidate, ref, kind)
     if kind == "plan":
-        return None
+        return current
     raw_text = existing_findings(Path(record_path), f"{kind} review")
     found = read_findings(raw_text) or {"plans": []}
     plans = [e for e in found.get("plans", []) if returned_one_pass(e, "plan") and e.get("candidate")]

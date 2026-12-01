@@ -934,6 +934,33 @@ class ThreatModelPromptTests(Filler):
         """), encoding="utf-8")
         self.refused("reconciliation", "has no **Threat model:** line", "--ref", REF)
 
+    def test_default_pin_plan_prompt_omits_threat_model_and_instructions_for_absent_blank_or_duplicate(self):
+        for label, extra_line in (
+            ("absent", ""),
+            ("blank", "**Threat model:**   \\n"),
+            ("duplicate", "**Threat model:** a\\n**Threat model:** b\\n"),
+        ):
+            with self.subTest(case=label):
+                (self.root / "scripts" / "todo-graph.py").write_text(textwrap.dedent(f"""\
+                    import json
+                    print(json.dumps({{"ref": {REF!r}, "path": {TODO!r}, "number": 7,
+                                      "body": "## 7. Example\\n\\n**Surface:** no\\n{extra_line}", "exit": 0}}))
+                """), encoding="utf-8")
+                text = self.ok("plan", "--ref", REF)
+                self.assertNotIn("- Threat model:", text)
+                self.assertNotIn("accept the section's proposed", text)
+
+    def test_unreadable_findings_file_refuses_instead_of_falling_back_to_candidate(self):
+        bad_bytes = self.root / "docs/reviews/00-reviewer/D00-T01-s7.md"
+        bad_bytes.parent.mkdir(parents=True, exist_ok=True)
+        bad_bytes.write_bytes(b"\xff\xfe\x00invalid utf8")
+        self.refused("reconciliation", "cannot be read to recover the accepted threat model", "--ref", REF,
+                     "--findings", "docs/reviews/00-reviewer/D00-T01-s7.md")
+        bad_dir = self.root / "docs/reviews/00-reviewer/as-dir.md"
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        self.refused("reconciliation", "cannot be read to recover the accepted threat model", "--ref", REF,
+                     "--findings", "docs/reviews/00-reviewer/as-dir.md")
+
 
 if __name__ == "__main__":
     unittest.main()

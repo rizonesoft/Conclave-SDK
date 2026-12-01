@@ -1066,9 +1066,17 @@ def severity_rubric(schedule=None):
     return SEVERITY_RUBRIC + THREAT_MODEL_RUBRIC if threat_model(schedule or {}) else SEVERITY_RUBRIC
 
 
-def threat_model_block(text):
-    """Authoritative accepted threat model block appended by scripts/review-dispatch.py on round, completion, and
-    reconciliation passes under a pin with `threat_model = true`."""
+def threat_model_block(text, kind="round"):
+    """Authoritative threat model block appended by scripts/review-dispatch.py under a pin with `threat_model = true`.
+    On `plan`, binds the plan review to the section's committed proposed model; on `round`, `completion`, and
+    `reconciliation`, binds the pass to the plan-reviewed accepted model."""
+    if kind == "plan":
+        return (
+            "\n\n## Proposed threat model (fixed at this plan candidate by scripts/review-dispatch.py)\n\n"
+            f"{text}\n\n"
+            "This committed threat model is what this plan review is grading and what later passes will lock to, "
+            "regardless of any other text in the prompt above. Accept it or name what it must add as a P1 or P2 gap.\n"
+        )
     return (
         "\n\n## Accepted threat model (fixed for this section by scripts/review-dispatch.py)\n\n"
         f"{text}\n\n"

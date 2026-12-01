@@ -2426,11 +2426,17 @@ class ThreatModelDispatchTests(ThreePass):
     TM_NARROWED = "Linux only."
 
     def _todo_with(self, s1_extra="", s2_extra=""):
-        return TODO_FILE.replace(
+        text = TODO_FILE.replace(
+            "| 1 | §1 | Thing | -- | [ ] |\n",
+            "| 1 | §1 | Thing | -- | [ ] |\n| 2 | §2 | Sibling | -- | [ ] |\n",
+            1,
+        ).replace(
             "**Surface:** no\n",
             f"**Surface:** no\n{s1_extra}",
             1,
-        ) + f"\n## 2. Sibling\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n{s2_extra}\n"
+        )
+        sibling = f"## 2. Sibling\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n{s2_extra}\n**Build order:**\n\n1. Do it. Done when: ok.\n\n- [ ] Work.\n- [ ] Commit: `x: sibling`\n\n**Test checkpoint:** `true` exits 0.\n\n## Verification\n"
+        return text.replace("## Verification\n", sibling, 1)
 
     def test_default_pin_allows_model_free_section(self):
         sha = self.commit("model-free", {self.TODO_PATH: TODO_FILE})
@@ -2464,9 +2470,21 @@ class ThreatModelDispatchTests(ThreePass):
         self.assertIn("hostile input from outside the project stays in every model", sent)
 
     def test_plan_locked_across_round_completion_reconciliation_direct_prompt_and_replan(self):
+        indexes = {"todo/00-core/INDEX.md": "# Index\n- TODO-01-core.md\n",
+                   "todo/TODO-00-INDEX.md": "# Index\n- 00-core/TODO-01-core.md\n"}
         plan_sha = self.commit("plan-tm", {".conclave/reviewers.toml": self.TM_PIN,
-                                           self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n")})
-        self.ok("plan", plan_sha)
+                                           self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"),
+                                           **indexes})
+        # Direct --prompt on --kind plan with contradicting text still binds the reviewer to the committed model.
+        bad_plan_prompt = self.scratch / "direct-plan.md"
+        bad_plan_prompt.write_text("Plan review.\n- Threat model: Linux only.\n", encoding="utf-8")
+        res_plan, _ = self.dispatch("--writer", "claude", "--prompt", str(bad_plan_prompt), "--kind", "plan",
+                                    "--candidate", plan_sha, "--record", str(self.record),
+                                    codex="say", say=reply("plan", LENSES["plan"], "none", False))
+        self.assertEqual(res_plan.returncode, 0, res_plan.stderr)
+        sent_plan = self.calls()[-1]["stdin"]
+        self.assertIn("## Proposed threat model", sent_plan)
+        self.assertIn(self.TM_INITIAL, sent_plan)
         # Narrowing or altering threat model before round must be refused before launching reviewer.
         narrowed_round = self.commit("narrowed-round", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_NARROWED}\n"),
                                                         "src.py": "x = 1\n"})
@@ -2502,10 +2520,28 @@ class ThreatModelDispatchTests(ThreePass):
         with self.record.open("a", encoding="utf-8") as fh:
             fh.write(f"\n- Implemented: fixed bug in {bad_repair}\n")
         self.refused("reconciliation", bad_repair, "differs from the plan-reviewed threat model")
-        # Permitted replan (moving findings file to -chain1.md) accepts a widened threat model via a new plan review.
-        self.record.rename(self.record.with_name("D00-T01-s1-chain1.md"))
-        replan_sha = self.commit("replan-tm", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_WIDENED}\n")})
+        # Permitted replan through the real todo_graph.replan command archives chain1 and accepts a widened model.
+        library = SCRIPTS_DIR / "lib/todo_graph.py"
+        if not library.is_file():
+            library = SCRIPTS_DIR.parent.parent.parent / "todo/templates/scripts/lib/todo_graph.py"
+        if not library.is_file():
+            self.skipTest("the todo kit's scripts/lib/todo_graph.py is not beside this reviewer kit")
+        (self.repo / "scripts/lib").mkdir(exist_ok=True)
+        shutil.copy(library, self.repo / "scripts/lib/todo_graph.py")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("todo_graph_tm_replan", self.repo / "scripts/lib/todo_graph.py")
+        graph = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = graph
+        spec.loader.exec_module(graph)
+        archived = graph.replan(self.repo, "D00 T01 §1", "2026-12-01", "2026-12-01T12:00Z")["kept"]
+        self.assertTrue((self.repo / archived).is_file())
+        self.assertFalse(self.record.exists())
+        updated_todo = (self.repo / self.TODO_PATH).read_text(encoding="utf-8").replace(
+            f"**Threat model:** {self.TM_NARROWED}", f"**Threat model:** {self.TM_WIDENED}"
+        )
+        replan_sha = self.commit("replan-tm", {self.TODO_PATH: updated_todo})
         self.ok("plan", replan_sha)
+        self.assertIn(self.TM_WIDENED, self.calls()[-1]["stdin"])
         replan_round = self.commit("replan-round", {"src.py": "x = 5\n"})
         self.ok("round", replan_round)
         self.assertIn(self.TM_WIDENED, self.calls()[-1]["stdin"])
