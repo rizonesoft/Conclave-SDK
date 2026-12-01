@@ -44,7 +44,7 @@ title: "TODO-05 -- Review chains that converge"
 | 1 | §1 | Review chain census across repositories | -- | [x] |
 | 2 | §2 | Finding ledger with a class per blocking finding | §1 | [x] |
 | 3 | §3 | Recurrence counted from the ledger and forced redesign | §2 | [x] |
-| 4 | §4 | Threat model fixed at plan review | §2 | [ ] |
+| 4 | §4 | Threat model fixed at plan review | §2 | [x] |
 | 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [ ] |
 | 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [ ] |
 | 7 | §7 | Kit defaults: template pin, README and section template | §6 | [ ] |
@@ -209,13 +209,16 @@ The second spiral shape is drift: each repair invites a new environment the sect
 - [x] Add the `**Threat model:**` line and its four parts (platforms and interpreter versions, concurrent writers, hostile or special filesystem objects, input origin) to `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md` step 2 and to every template section (`## 1.` and `## 2.`) in `kits/todo/templates/todo/templates/TODO-template.md`, and add the out-of-model `P3` filing instruction (file via `add-todo` with `- Filed: DNN TNN §N` while keeping in-model findings actionable) to `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md`. Done when: `tests/test_forge.py` verifies all four parts in all three agent copies of `process-todo-section`, on both template sections in `todo/templates/TODO-template.md`, and the filing rule in all three agent copies of `review-todo-section`.
 - [x] Add real `stamp` tests in `tests/test_todo_graph.py` exercising an out-of-model `P3` with a resolving `- Filed:` destination (stamps cleanly under `blocking = ["P1", "P2"]`), an unresolved destination (refused), and an in-model `P2` (blocks stamp), plus a mixed-round test with one in-model actionable finding and one filed out-of-model finding. Done when: `CONCLAVE_FULL_TESTS=1 python -m unittest tests.test_todo_graph -k threat_model` passes.
 - [x] Enable `threat_model = true` in the SDK's own `.conclave/reviewers.toml` only (leaving `kits/reviewer/templates/.conclave/reviewers.toml` untouched until §7), and run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `python scripts/review_pin.py --check --all` prints `ok`, `python forge.py skill-copies --check` exits 0, `tests/test_forge.py -k self_sync` passes, and `kits/reviewer/templates/.conclave/reviewers.toml` has no `threat_model` key.
-- [ ] Commit: `reviewer: a section's threat model is fixed at plan review`
+- [x] Commit: `reviewer: a section's threat model is fixed at plan review`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests`, `python forge.py skill-copies --check`, `python -m unittest tests.test_forge -k micro_todo -k markdown_table -k self_sync`, and `python -c "import os, subprocess, sys; os.environ['CONCLAVE_FULL_TESTS']='1'; sys.exit(subprocess.call([sys.executable,'-m','unittest','tests.test_todo_graph','-k','threat_model']))"` pass.
 
 **Corrected 2026-12-01 (plan review):** addressed all 7 chain-1 plan-review findings (`docs/reviews/00-reviewer/D00-T05-s4-chain1.md`) and all 9 chain-2 plan-review findings (`docs/reviews/00-reviewer/D00-T05-s4.md`): (1) locked accepted threat model from `plan` across `round`/`completion`/`reconciliation` (any widening uses `todo-graph.py replan` and a fresh plan review, documented in `process-todo-section/SKILL.md`), refused untouched `CHANGEME` template placeholders, and injected authoritative committed model in `review-dispatch.py` on all four passes; (2) enforced mixed-round `- Filed:` resolution and read-back in `todo_graph.py`; (3) failed closed on unreadable/corrupt pins and findings files in `review-prompt.py`, resolved committed sections from Git first, gated mandatory plan-review adequacy instructions on `threat_model = true`, and removed duplicated fallback parsers; (4) widened `§4`'s threat model with disk/git read failures, full disks, interrupted writes, and Windows sharing violations, aligned `**Depends:** D00 T05 §2`, and assigned template-pin `threat_model = true` activation and fresh-install proof to `§7`. **Corrected 2026-12-01:** chain-2's 9 plan-review findings are recorded in `docs/reviews/00-reviewer/D00-T05-s4-chain2.md`.
 
 **Corrected 2026-12-01:** before the plan review, added `> **Started:**` and `**Threat model:**`, named the exact kit source paths (`kits/todo/templates/todo/templates/TODO-template.md`, `kits/reviewer/templates/scripts/review-dispatch.py`, `kits/reviewer/templates/docs/*-review-prompt.md`, `kits/reviewer/templates/scripts/review_pin.py`, `kits/reviewer/templates/scripts/review-prompt.py`), specified committed-`--candidate` lookup for `--kind plan` and `--ref` resolution in `review-prompt.py`, and wired the stub replay proof into the fourth item.
+
+> **Verified:** 2026-12-01 | §4 | f9e82189ace119a49b722e5b1a418822a165e58b
+> **Review:** `docs/reviews/d00-t05-s4.json`
 
 ## 5. Convergence caps on in the SDK's own pin
 
