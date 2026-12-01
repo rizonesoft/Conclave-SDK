@@ -543,10 +543,20 @@ class WriterScorecardTests(unittest.TestCase):
             rc_fmt, out_fmt, err_fmt = self._run_cli("--repo", str(fm_repo))
             self.assertEqual(rc_fmt, 0, err_fmt)
             self.assertIn("By writer model:", out_fmt)
-            self.assertIn("claude:claude-opus-4-6", out_fmt)
-            self.assertIn("1stPlP1", out_fmt)
-            self.assertIn("ModKnwn", out_fmt)
-            self.assertIn("AudP1", out_fmt)
+            m_lines = [ln for ln in out_fmt.splitlines() if ln.strip()]
+            m_idx = next(i for i, ln in enumerate(m_lines) if ln.startswith("Model ") and "1stPlP1" in ln)
+            m_cols = m_lines[m_idx].split()
+            m_rows = {}
+            for ln in m_lines[m_idx + 2:]:
+                parts = ln.split()
+                if len(parts) == len(m_cols):
+                    m_rows[parts[0]] = dict(zip(m_cols, parts))
+            m_row = m_rows["claude:claude-opus-4-6"]
+            self.assertEqual(m_row["Sec"], "1")
+            self.assertEqual(m_row["1stPlP1"], "--")
+            self.assertEqual(m_row["ModKnwn"], "100.0%")
+            self.assertEqual(m_row["AudP1"], "--")
+            self.assertEqual(m_row["Filed"], "100.0%")
 
             # --matched includes a handoff repo where both claude and gemini have qualifying passes
             # even when only gemini owns the single section.
