@@ -1014,6 +1014,7 @@ CODE_SPAN_LOG_PREFIX_RE = re.compile(
     rf"from\s+"
     rf"|(?:"
     rf"[\[(]\s*(?i:{_SEV_WORD})\s*[\])]\s+"
+    rf"|{_SEV_WORD}:[A-Za-z0-9_.-]+:\s*"
     rf"|{_SEV_WORD}\s+"
     rf"|(?i:{_SEV_WORD}):\s+"
     rf")(?:\[[^\]\r\n]+\]\s+)*"
@@ -1142,23 +1143,24 @@ def _iter_citation_tokens(line):
                 yield tok, False
 
 
-def _path_tail_has_clause(path):
-    """True when clause punctuation (`[.?!,;]\\s`) appears after the last path separator (`/` or `\\`).
-    Allows commas inside directory names (`C:/backup/Smith, John/copy of forge.py`) while rejecting quoted prose
-    (`C:/work is the checkout, inspect forge.py`)."""
-    last_sep = max(path.rfind("/"), path.rfind("\\"))
-    tail = path[last_sep + 1:] if last_sep >= 0 else path
-    return bool(CLAUSE_BOUNDARY_RE.search(tail))
+PROSE_CLAUSE_PUNCT_RE = re.compile(r"\s\S+[.?!,;]\s")
+
+
+def _path_has_prose_clause(path):
+    """True when clause punctuation (`[.?!,;]\\s`) closes a whitespace-separated word (`C:/work is the checkout, ...`),
+    while allowing commas inside path components attached to a slash (`C:/backup/Smith, John/...`,
+    `C:/backup/archived, copy of forge.py`)."""
+    return bool(PROSE_CLAUSE_PUNCT_RE.search(path))
 
 
 def _has_external_citation(line):
     if EXTERNAL_TOKEN_RE.search(line):
         return True
     lm = LINE_EXTERNAL_DIAG_RE.match(line)
-    if lm and not _path_tail_has_clause(lm.group(0)):
+    if lm and not _path_has_prose_clause(lm.group(0)):
         return True
     for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
-        if not _path_tail_has_clause(qm.group(1)):
+        if not _path_has_prose_clause(qm.group(1)):
             return True
     return False
 

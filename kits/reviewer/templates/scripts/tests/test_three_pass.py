@@ -2248,6 +2248,20 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ['The diagnostic cites "C:/backup/copy of Dockerfile:1".']},
                                 fix_sha, cc_hist, self.repo, {}),
         )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ['The diagnostic cites "C:/backup/archived, copy of Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `ERROR:parser:Dockerfile:1: invalid option`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ['Evidence: traced "C:/work is the checkout, inspect .github/workflows/tests.yml:1"']},
+                                wf_sha, cc_wf, self.repo, {}),
+            "ci-class",
+        )
         self.assertEqual(
             m._blame_item_class({"lines": ["See `In file included from Dockerfile:1:`"]},
                                 fix_sha, cc_hist, self.repo, {}),
