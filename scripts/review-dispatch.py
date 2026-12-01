@@ -972,28 +972,38 @@ def finding_items(review, kind):
     """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
     `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
     `Class:` value in the item. An item runs from a numbered line to the next peer item or peer heading; a fenced
-    block is skipped. In a completion review only the items under its last top-level `## Gap list` heading count
-    (nested headings indented to any active list item's content column never displace or end the gap list)."""
+    block is skipped. In a completion review only the items under its top-level `## Gap list` heading count: once
+    that section ends at a peer heading, scanning stops so trailing notes can never alter or clear collected gaps."""
     lines = unfenced(review)
     in_scope = kind != "completion"
-    items, current, current_indent, list_col = [], None, 0, None
+    gap_list_seen = False
+    items, current, current_indent, list_col, prev_blank = [], None, 0, None, True
     for line in lines:
         lead = len(line) - len(line.lstrip(" "))
         is_blank = not line.strip()
-        if not is_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):
+        if is_blank:
+            prev_blank = True
+            if current is not None:
+                current["lines"].append(line)
+            continue
+        if prev_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):
             list_col = None
+        prev_blank = False
         if HEADING_LINE.match(line):
             is_peer = list_col is None or lead < list_col
             if is_peer:
                 list_col = None
                 if kind == "completion":
                     if GAP_LIST_HEADING.match(line):
+                        if gap_list_seen:
+                            break
                         in_scope = True
-                        items = []
+                        gap_list_seen = True
                         current = None
                         continue
                     if re.match(r"^[ ]{0,3}#{1,2}[ \t]", line):
-                        in_scope = False
+                        if in_scope:
+                            break
                         current = None
                         continue
                 current = None
@@ -1014,13 +1024,16 @@ def finding_items(review, kind):
             label = bold_span if bold_span is not None else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
             severity = LABEL_SEVERITY.search(label)
             is_closed = bool(LABEL_CLOSED.search(label))
-            has_label = bool(
-                (bold_span is not None and EXACT_BOLD_LABEL.fullmatch(bold_span))
-                or re.match(r"^(?:open|closed|P[123])\s*[.,:]", rest.strip(), re.I)
+            has_bold_label = bool(bold_span is not None and EXACT_BOLD_LABEL.fullmatch(bold_span))
+            # A numbered line indented to or past the current item's content column (`list_col`) is a nested
+            # sub-item, never a peer finding. Deeper indentation below `list_col` only starts a peer finding when it
+            # carries an exact bold finding label (so accidental 1-space indents still start findings while nested
+            # unbolded evidence steps stay attached to their parent).
+            is_nested = current is not None and (
+                (list_col is not None and indent >= list_col)
+                or (indent > current_indent and not has_bold_label)
             )
-            # An indented numbered step inside an open item (deeper indentation and no explicit finding label) stays
-            # part of the current finding instead of detaching its Class: line.
-            if current is None or indent <= current_indent or has_label:
+            if not is_nested:
                 current = {"number": int(num_str), "state": "closed" if is_closed else "open",
                            "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
                 current_indent = indent

@@ -4791,24 +4791,32 @@ class ThreePassStamp(Stamp):
                     elif mode == "completion-gap-list-once":
                         repeated_comp = (
                             "## Part 1\n1. **P3.** (out-of-model) FIFO handling.\n\n"
-                            "   ## Gap list\n"
+                            "## Gap list\n"
                             "1. **P3.** Minor wording.\n"
                             "   ## Evidence\n"
                             "   ## Gap list\n"
                             "   1. Open the receipt.\n"
                             "2. **P3.** (out-of-model) FIFO handling.\n"
-                            "        ## Gap list\n\n"
-                            " ## Notes\n1. **P3.** (out-of-model) repeated summary in trailing notes.\n"
+                            "        ## Gap list\n"
+                            "3. **P3.** (out-of-model) Symlink edge.\n\n"
+                            "## Notes\n1. **P3.** (out-of-model) repeated summary in trailing notes.\n"
+                            "wrapped continuation at column zero.\n"
                             "   ## Gap list\n"
                             "LENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P3\nCOMPLETION: gaps"
                         )
+                        self.assertEqual(tg._out_of_model_p3_numbers(repeated_comp, "completion"), ["2", "3"])
                         self.passed("completion", sha, review=repeated_comp)
-                        self.stamp3_refuses(sha, "- Filed:", verdict="filed")
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
                             handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO)\n")
+                        self.stamp3_refuses(
+                            sha, "reported 2 out-of-model P3 finding(s) under threat_model = true, but only 1",
+                            verdict="filed",
+                        )
+                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                            handle.write("- Filed: D00 T01 §3 (out-of-model symlink)\n")
                         data = self.stamp3(sha, verdict="filed")
                         self.assertEqual(data["completion"]["verdict"], "filed")
-                        self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
+                        self.assertEqual(data["completion"]["filed"], ["D00 T01 §2", "D00 T01 §3"])
                     else:
                         self.passed("completion", sha, "P3", True)
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
