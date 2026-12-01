@@ -1803,14 +1803,15 @@ def _win_job_object():
 
 
 def _decode_console(raw: bytes | None) -> str:
-    """Decode subprocess bytes as UTF-8 first, falling back to the machine's preferred code page (with replacement)
-    so non-UTF-8 hook diagnostics on Windows keep their readable text instead of failing or becoming U+FFFD."""
+    """Decode subprocess bytes as UTF-8 first, falling back to the OS native encoding (`locale.getencoding()`, which
+    stays the native Windows code page even under Python `-X utf8` mode) so non-UTF-8 hook diagnostics stay readable."""
     if not raw:
         return ""
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
-        return raw.decode(locale.getpreferredencoding(False), errors="replace")
+        native = locale.getencoding() if hasattr(locale, "getencoding") else locale.getpreferredencoding(False)
+        return raw.decode(native, errors="replace")
 
 
 def _kill_pid_with_starttime(pid: int, starttime: str, use_pidfd: bool) -> bool:
@@ -1818,17 +1819,26 @@ def _kill_pid_with_starttime(pid: int, starttime: str, use_pidfd: bool) -> bool:
     before re-verifying starttime when available (and falling back to `os.kill` on EMFILE/ENFILE) so PID reuse
     cannot redirect the signal and descriptor pressure never silently skips a target."""
     pidfd = None
+    fd_exhausted = (getattr(os, "EMFILE", 24), getattr(os, "ENFILE", 23))
     try:
         if use_pidfd:
             try:
                 pidfd = os.pidfd_open(pid, 0)
             except OSError as exc:
-                if exc.errno not in (getattr(os, "EMFILE", 24), getattr(os, "ENFILE", 23)):
+                if exc.errno not in fd_exhausted:
                     return False
         try:
             stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
             cur_start = stat_text.rsplit(")", 1)[1].split()[19]
-        except (OSError, IndexError):
+        except OSError as exc:
+            if exc.errno not in fd_exhausted:
+                return False
+            # Descriptor limit prevents re-opening /proc/<pid>/stat; fall back to signalling the scanned PID directly.
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGKILL)
+                return True
+            return False
+        except IndexError:
             return False
         if cur_start != starttime:
             return False
@@ -2099,8 +2109,12 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         except ValueError as exc:
             return result("skipped", str(exc))
         plan = sources[kit_name]["plan"]
-        dirty = _git(FORGE_ROOT, "status", "--porcelain", "--", *[str(s) for s in plan.values() if s]).stdout.strip()
-        if dirty:
+        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--", *[str(s) for s in plan.values() if s])
+        if dirty_proc.returncode != 0:
+            why = (dirty_proc.stderr or dirty_proc.stdout).strip()[-200:]
+            return result("skipped", f"could not check whether the SDK has uncommitted changes to the {kit_name} kit"
+                                     + (f" ({why})" if why else ""))
+        if dirty_proc.stdout.strip():
             return result("skipped", f"the SDK has uncommitted changes to the {kit_name} kit; commit them first")
         merge = []
         for item in report["kits"][kit_name]["files"]:
@@ -2180,14 +2194,19 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         out = result("committed", _git(target, "log", "--oneline", "-1", new).stdout.strip())
         if any(rel in changed_files for rel in SHORTCUT_SOURCES) and (
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
-            if _git(target, "rev-parse", "HEAD").stdout.strip() == new:
-                shortcuts = _refresh_shortcuts(target, script_root=tree)
-                if _git(target, "rev-parse", "HEAD").stdout.strip() != new:
+            try:
+                if _git(target, "rev-parse", "HEAD").stdout.strip() == new:
+                    shortcuts = _refresh_shortcuts(target, script_root=tree)
+                    if _git(target, "rev-parse", "HEAD").stdout.strip() != new:
+                        shortcuts = {"refreshed": False,
+                                     "detail": "HEAD moved during shortcut refresh; refresh shortcuts once back on main"}
+                else:
                     shortcuts = {"refreshed": False,
-                                 "detail": "HEAD moved during shortcut refresh; refresh shortcuts once back on main"}
-            else:
+                                 "detail": "HEAD is not at the updated main commit; refresh shortcuts once back on main"}
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 shortcuts = {"refreshed": False,
-                             "detail": "HEAD is not at the updated main commit; refresh shortcuts once back on main"}
+                             "detail": f"shortcut refresh failed after publication ({exc}); run {SHORTCUT_REFRESH} "
+                                       "on Windows"}
             out["shortcuts"] = shortcuts
             if not shortcuts.get("refreshed") and shortcuts.get("detail"):
                 out["detail"] = f"{out['detail']} ({shortcuts['detail']})"

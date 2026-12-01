@@ -2999,9 +2999,68 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         result = self.update()
         self.assertEqual(result["outcome"], "failed", result)
         self.assertIn("hook-sentinel-", result["detail"])
-        # Legacy code-page diagnostics decode in the machine's preferred encoding instead of becoming U+FFFD.
-        with unittest.mock.patch.object(forge.locale, "getpreferredencoding", return_value="cp1251"):
+        # Legacy code-page diagnostics decode via locale.getencoding() even when Python UTF-8 mode is active.
+        with unittest.mock.patch.object(forge.locale, "getencoding", return_value="cp1251", create=True), \
+                unittest.mock.patch.object(forge.locale, "getpreferredencoding", return_value="utf-8"):
             self.assertEqual(forge._decode_console(b"\xce\xf2\xea\xe0\xe7"), "\u041e\u0442\u043a\u0430\u0437")
+        with unittest.mock.patch.object(forge.locale, "getencoding", return_value="cp1252", create=True), \
+                unittest.mock.patch.object(forge.locale, "getpreferredencoding", return_value="utf-8"):
+            self.assertEqual(forge._decode_console(b"caf\xe9"), "caf\u00e9")
+
+    def test_failed_sdk_status_check_skips_instead_of_publishing(self):
+        real = forge._git
+
+        def failing_status(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain"):
+                return subprocess.CompletedProcess([], 128, stdout="", stderr="fatal: index file corrupt\n")
+            return real(target, *args, **kw)
+
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head()
+        with unittest.mock.patch.object(forge, "_git", side_effect=failing_status):
+            result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("could not check whether the SDK has uncommitted changes", result["detail"])
+        self.assertEqual(self.head(), before)
+
+    def test_post_publication_shortcut_refresh_exception_still_reports_committed(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        (self.target / "build").mkdir(exist_ok=True)
+        (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
+        real_update = forge.update_project
+
+        def fake_update(tree, kit, **kw):
+            out = real_update(tree, kit, **kw)
+            sc = pathlib.Path(tree) / forge.SHORTCUT_SOURCES[0]
+            sc.parent.mkdir(parents=True, exist_ok=True)
+            sc.write_text("# shortcut\n", encoding="utf-8")
+            return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
+
+        with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
+                unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=OSError("pwsh launch failed")):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertFalse(result["shortcuts"]["refreshed"])
+        self.assertIn("shortcut refresh failed after publication", result["detail"])
+
+    def test_emfile_during_posix_starttime_recheck_falls_back_to_direct_kill(self):
+        emfile = OSError(getattr(os, "EMFILE", 24), "Too many open files")
+        killed = []
+        sigkill = getattr(forge.signal, "SIGKILL", 9)
+        with unittest.mock.patch.object(forge.os, "pidfd_open", side_effect=emfile, create=True), \
+                unittest.mock.patch.object(forge.Path, "read_text", side_effect=emfile), \
+                unittest.mock.patch.object(forge.signal, "SIGKILL", sigkill, create=True), \
+                unittest.mock.patch.object(forge.os, "kill", side_effect=lambda p, s: killed.append((p, s))):
+            self.assertTrue(forge._kill_pid_with_starttime(4242, "12345", True))
+        self.assertEqual(killed, [(4242, sigkill)])
+
+    def test_shortcut_script_reads_profile_and_title_from_detached_config_root(self):
+        script = (FORGE_ROOT / "kits/unattended/templates/scripts/unattended-shortcut.ps1").read_text(encoding="utf-8")
+        self.assertIn("$configRoot = Split-Path $here", script)
+        self.assertIn("$root = if ($ProjectRoot) { $ProjectRoot } else { $configRoot }", script)
+        self.assertIn("(Join-Path $here 'lib\\unattended.py') $configRoot", script)
+        self.assertIn("Test-Path -LiteralPath (Join-Path $configRoot '.conclave\\launchers.json')", script)
+        self.assertIn("$loader title --root $configRoot", script)
 
     @unittest.skipUnless(os.name == "nt", "Windows Job Object handle cleanup")
     def test_job_handle_closed_when_popen_raises(self):
