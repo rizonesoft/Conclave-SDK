@@ -3787,16 +3787,27 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
 
     def test_run_tests_catches_single_byte_overrun_with_helper_holding_stdout(self):
         one_over = (
-            "import subprocess, sys\n"
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], "
-            "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n"
+            "import sys, time\n"
             "sys.stdout.buffer.write(b'x' * 8193)\n"
             "sys.stdout.buffer.flush()\n"
+            "time.sleep(30)\n"
         )
-        with unittest.mock.patch.object(forge, "FLEET_TEST_MAX_BYTES", 8192):
+        seen_status = []
+        real_wait = forge._wait_proc_bounded
+
+        def spy_wait(*args, **kwargs):
+            res = real_wait(*args, **kwargs)
+            seen_status.append(res)
+            return res
+
+        with unittest.mock.patch.object(forge, "FLEET_TEST_MAX_BYTES", 8192), \
+                unittest.mock.patch.object(forge, "FLEET_TEST_SECONDS", 2), \
+                unittest.mock.patch.object(forge, "_wait_proc_bounded", side_effect=spy_wait):
             code, said = forge._run_tests([sys.executable, "-c", one_over], self.target)
         self.assertEqual(code, 1)
         self.assertIn("output exceeded 8192 bytes", said)
+        self.assertEqual(seen_status, [("budget", None)],
+                         "overrun must trigger immediately via read1 while writer still holds pipe, not on timeout")
 
     @unittest.skipUnless(os.name == "nt", "Windows Job Object drainer-start cleanup")
     def test_win_drainer_start_failure_terminates_assigned_wrapper(self):
