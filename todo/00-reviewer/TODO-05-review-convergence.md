@@ -319,7 +319,9 @@ The fix is done when every repository runs it. Each repository keeps its own pin
 
 ## 9. Blame citation and redesign-note edge-case follow-up
 
-> **Started:** 2026-12-01T19:42Z
+> **Started:** 2026-12-01T20:08Z
+
+**Corrected 2026-12-01:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-01T19:42Z; its review chain is kept as `docs/reviews/00-reviewer/D00-T05-s9-chain1.md`.
 
 Closes the three remaining edge-case gaps filed when `D00 T05 §3` capped at `pass_cap = 33` (`docs/reviews/00-reviewer/D00-T05-s3.md`): quoted sibling archive paths with spaces before a slash (`invalid-citation-fallback`), comma-separated `<repo_root>, relative/path:line` pairs without an intervening verb (`external-path-prose-overmatch`), and rejecting explicit code-freeze/decline text in `valid_redesign_notes` (`declined-redesign-credit`). Scheduled after §5 so the section runs under the fixed threat model and convergence caps.
 
