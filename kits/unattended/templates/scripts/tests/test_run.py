@@ -2988,6 +2988,22 @@ class WriterModelLaunchAndResumeTest(unittest.TestCase):
                 self.assertEqual(m_fb["model"], "claude-opus-4-6")
                 self.assertEqual(calls[0], 2)
 
+    def test_stop_and_tick_keep_working_for_pre_upgrade_alias_profile_while_start_refuses(self):
+        import contextlib
+        import io
+        run = load_run_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_root(tmp, model="opus")
+            with self.assertRaisesRegex(run.lib.ProfileError, "exact non-moving model id"):
+                run.start(root, supervise=False, out=io.StringIO())
+            # Heartbeat tick and stop both accept pre-upgrade alias profiles via strict_model=False.
+            self.assertEqual(run.tick(root, 0.0, {}, out=io.StringIO()), run.FINISHED)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(unittest.mock.patch.object(run.lib, "launch_lock", return_value=contextlib.nullcontext()))
+                stack.enter_context(unittest.mock.patch.object(run, "_alive", return_value=False))
+                stack.enter_context(unittest.mock.patch.object(run, "tmux", return_value=subprocess.CompletedProcess([], 0, "", "")))
+                self.assertEqual(run.stop(root, out=io.StringIO()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

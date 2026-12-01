@@ -984,7 +984,7 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
     """One heartbeat tick: FINISHED when the run is over, 0 otherwise. `state` is updated in place. A dead run is
     recorded as ended, never restarted (owner decision 2026-11-12)."""
     out = out or sys.stdout
-    profile = lib.load_profile(root)
+    profile = lib.load_profile(root, strict_model=False)
     marker, problem = read_marker(root)
     if problem:
         # A marker that is there but cannot be read (a failing disk, a write in flight) names a run this tick cannot
@@ -1183,7 +1183,7 @@ def _end_guard(root: Path, session: str) -> subprocess.CompletedProcess:
 
 def status(root: Path, out=None) -> int:
     out = out or sys.stdout
-    profile = lib.load_profile(root)
+    profile = lib.load_profile(root, strict_model=False)
     marker, problem = read_marker(root)
     run_session, heartbeat = (marker["tmux_session"], marker["heartbeat_session"]) if marker else names(profile)
 
@@ -1369,7 +1369,7 @@ def stop(root: Path, out=None) -> int:
         print(f"stop: refused inside the run ({INSIDE}=1): a run does not stop itself; stop it from a terminal",
               file=out)
         return 2
-    profile = lib.load_profile(root)
+    profile = lib.load_profile(root, strict_model=False)
     with lib.launch_lock(root, wait=STOP_LOCK_WAIT_SECONDS):
         marker, problem = read_marker(root)
         if problem:

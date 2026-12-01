@@ -6616,6 +6616,8 @@ class WriterModelStampTests(ThreePassStamp):
                                                kind="reconciliation")
         b7 = self.build("fix4")
         self.passed("reconciliation", b7, top="none", gaps=False, writer_model="claude-opus-4-6")
+        todo_p = self.root / "todo/00-workspace/TODO-01-a.md"
+        pre_stamp_todo = todo_p.read_text(encoding="utf-8")
         data = self.stamp3(b7, verdict="reconciled")
         receipt_path = self.root / "docs/reviews/d00-t01-s1.json"
         self.assertEqual(data["writer_model"], "claude-opus-4-6")
@@ -6642,13 +6644,20 @@ class WriterModelStampTests(ThreePassStamp):
         with self.assertRaisesRegex(tg.Refused, "does not match findings"):
             tg.graph(self.root)
 
-        # 6. Restore valid receipt, verify identical retry succeeds and differing retry is refused preserving bytes.
+        # 6. Restore valid receipt, verify identical retry succeeds, and test real interrupted-stamp retry through
+        # tg.stamp with a different valid model: refuses, preserves receipt bytes, and leaves TODO unstamped!
         receipt_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(self.stamp3(b7, verdict="reconciled"), data)
+        # Simulate interrupted stamp: receipt is on disk, TODO is still unstamped, findings now hold claude-sonnet-4-6.
+        todo_p.write_text(pre_stamp_todo, encoding="utf-8")
+        findings_p = self.root / self.FILE
+        findings_p.write_text(findings_p.read_text(encoding="utf-8").replace("claude-opus-4-6", "claude-sonnet-4-6"),
+                              encoding="utf-8")
         before_bytes = receipt_path.read_bytes()
-        self.assertIn("writer model", tg.same_request(before_bytes, faked))
-        self.assertIn("reconciliations", tg.same_request(before_bytes, trimmed))
+        with self.assertRaisesRegex(tg.Refused, "receipt already exists.*writer model"):
+            self.stamp3(b7, verdict="reconciled")
         self.assertEqual(receipt_path.read_bytes(), before_bytes)
+        self.assertFalse(tg.graph(self.root)["D00 T01 §1"].done)
 
     def test_writer_model_freeze_legacy_immutable_rev_and_replan_cutover(self):
         self._tick_work()
@@ -6701,6 +6710,19 @@ class WriterModelStampTests(ThreePassStamp):
                                encoding="utf-8")
         with self.assertRaisesRegex(tg.Refused, "before_writer_model"):
             tg.graph(self.root)
+
+        # Non-default configured layout.receipts (e.g. custom/rev_audit) is frozen cleanly via git ls-tree -z.
+        plan_json = self.root / "todo/plan.json"
+        plan_cfg = json.loads(plan_json.read_text(encoding="utf-8")) if plan_json.is_file() else {}
+        plan_cfg.setdefault("layout", {})["receipts"] = "custom/rev_audit"
+        plan_json.write_text(json.dumps(plan_cfg, indent=2) + "\n", encoding="utf-8")
+        acc_dir = self.root / "custom/rev_audit"
+        acc_dir.mkdir(parents=True, exist_ok=True)
+        (acc_dir / "d00-t01-s1.json").write_text(json.dumps(old_data, indent=2) + "\n", encoding="utf-8")
+        acc_rev = self.commit("custom receipts dir")
+        res_acc = tg.freeze_legacy(self.root, acc_rev)
+        self.assertEqual(res_acc["added"], 1)
+        self.assertIn("D00 T01 §1", tg.receipts_before_writer_model(self.root))
 
 
 if __name__ == "__main__":

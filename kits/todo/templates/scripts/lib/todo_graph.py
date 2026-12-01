@@ -632,8 +632,8 @@ def freeze_legacy(root, rev):
             f"freeze-legacy --rev {rev!r} is not a valid git commit")
     commit_sha = sha_run.stdout.strip()
     rel_dir = receipts_folder(root).rstrip("/")
-    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "--name-only", commit_sha, "--", rel_dir],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "-z", "--name-only", commit_sha, "--", rel_dir],
+                            capture_output=True, timeout=30)
     require(listed.returncode == 0, f"could not list {rel_dir} at {commit_sha}")
     shown = f"{rel_dir}/{LEGACY_RECEIPTS}"
     legacy_path = root / shown
@@ -654,7 +654,8 @@ def freeze_legacy(root, rev):
     bucket = dict(payload.get(key, {}))
     added = 0
     prefix = rel_dir + "/"
-    for line in sorted(listed.stdout.splitlines()):
+    raw_paths = [p.decode("utf-8", errors="surrogateescape") for p in listed.stdout.split(b"\0") if p]
+    for line in sorted(raw_paths):
         if not line.startswith(prefix):
             continue
         sub = line[len(prefix):]

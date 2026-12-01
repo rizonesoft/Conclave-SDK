@@ -60,8 +60,9 @@ def is_agy_orchestrator(model: object) -> bool:
                  or (model.startswith("gemini-pro-orchestrator-") and model != "gemini-pro-orchestrator-")))
 
 
-def load_profile(root) -> dict:
-    """The run profile, every key checked: a fault names `.conclave/unattended.json` and the key, never a default."""
+def load_profile(root, *, strict_model: bool = True) -> dict:
+    """The run profile, every key checked: a fault names `.conclave/unattended.json` and the key, never a default.
+    `strict_model=False` allows supervising or stopping an already-marked pre-upgrade run whose profile used an alias."""
     root = Path(root)
     path = root / PROFILE
 
@@ -77,14 +78,15 @@ def load_profile(root) -> dict:
             raise fault(where, "must not contain whitespace")
         if model == "gemini-pro-orchestrator-":
             raise fault(where, "gemini-pro-orchestrator- needs a non-empty suffix")
-        if not MODEL_ID_RE.fullmatch(model):
-            raise fault(where, f"must be an ASCII model id of at most 128 characters (got {model!r})")
-        base = MODEL_CONTEXT_SUFFIX.sub("", model)
-        low = base.lower()
-        if (not base or "[" in base or "]" in base or low in MODEL_ALIASES
-                or any(low.endswith(sfx) for sfx in MODEL_MOVING_SUFFIXES)
-                or not ("-" in base or any(c.isdigit() for c in base))):
-            raise fault(where, f"must be an exact non-moving model id, not alias/selector {model!r}")
+        if strict_model:
+            if not MODEL_ID_RE.fullmatch(model):
+                raise fault(where, f"must be an ASCII model id of at most 128 characters (got {model!r})")
+            base = MODEL_CONTEXT_SUFFIX.sub("", model)
+            low = base.lower()
+            if (not base or "[" in base or "]" in base or low in MODEL_ALIASES
+                    or any(low.endswith(sfx) for sfx in MODEL_MOVING_SUFFIXES)
+                    or not ("-" in base or any(c.isdigit() for c in base))):
+                raise fault(where, f"must be an exact non-moving model id, not alias/selector {model!r}")
         return model
 
     def check_effort(where: str, agent: str, model: str, effort: object) -> None:
