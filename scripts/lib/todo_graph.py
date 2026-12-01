@@ -986,15 +986,22 @@ _ITEM_BLOCK_LIST = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 
 
 def _strip_inline_code_spans(text):
-    """Remove CommonMark §6.1 inline backtick code spans (respecting §2.4 backslash escapes outside code spans) and
-    inline HTML `<code>`/`<kbd>`/`<samp>` spans from a single leaf block so quoted tokens never spoof an
-    out-of-model classification while an unclosed backtick never crosses into another block."""
+    """Single-pass left-to-right removal of CommonMark §6.1 backtick code spans (respecting §2.4 backslash escapes
+    outside code spans) and inline HTML `<code>`/`<kbd>`/`<samp>` spans from a single leaf block, so earliest opener
+    wins (`<code>`</code>` never pairs its literal backtick with a later code span, and `` `<code>` `` never opens
+    an HTML tag)."""
     out, i, n = [], 0, len(text)
     while i < n:
         if text[i] == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
             out.append(text[i : i + 2])
             i += 2
             continue
+        if text[i] == "<":
+            hm = _INLINE_HTML_CODE.match(text, i)
+            if hm:
+                out.append(" ")
+                i = hm.end()
+                continue
         if text[i] == "`":
             j = i
             while j < n and text[j] == "`":
@@ -1022,7 +1029,7 @@ def _strip_inline_code_spans(text):
             continue
         out.append(text[i])
         i += 1
-    return _INLINE_HTML_CODE.sub(" ", "".join(out))
+    return "".join(out)
 
 
 def _item_leaf_blocks(lines):

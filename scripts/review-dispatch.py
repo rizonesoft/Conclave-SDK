@@ -1079,12 +1079,16 @@ def finding_items(review, kind):
             continue
         new_fence, inside = _fence_step(content, None, content_col)
         if inside:
+            if current is not None and current["lines"] and current["lines"][-1] != "":
+                current["lines"].append("")
             fence, fence_containers = new_fence, [list(f) for f in containers]
             in_para = False
             i += 1
             continue
         html_started, next_html_end = _html_block_start(content, in_para)
         if html_started:
+            if current is not None and current["lines"] and current["lines"][-1] != "":
+                current["lines"].append("")
             html_end, html_containers = next_html_end, [list(f) for f in containers]
             in_para = False
             i += 1
@@ -1119,28 +1123,40 @@ def finding_items(review, kind):
                 if kind == "completion" and in_scope:
                     break
                 current = None
+            elif current is not None and current["lines"] and current["lines"][-1] != "":
+                current["lines"].append("")
             in_para = False
             i += 1
             continue
         if THEMATIC_BREAK.match(content):
             if not containers:
                 current = None
+            elif current is not None and current["lines"] and current["lines"][-1] != "":
+                current["lines"].append("")
             in_para = False
             i += 1
             continue
         if len(content) - len(content.lstrip(" ")) >= 4 and not in_para:
+            if current is not None and current["lines"] and current["lines"][-1] != "":
+                current["lines"].append("")
             i += 1
             continue
         if not in_para:
             ref_label, next_i = _consume_ref_def(lines, i, content, containers)
             if ref_label is not None:
+                if current is not None and current["lines"] and current["lines"][-1] != "":
+                    current["lines"].append("")
                 in_para = False
                 i = next_i
                 continue
         in_para = True
-        if current is not None and not in_bq:
-            current["lines"].append(line)
-            current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
+        if current is not None:
+            if in_bq:
+                if current["lines"] and current["lines"][-1] != "":
+                    current["lines"].append("")
+            else:
+                current["lines"].append(line)
+                current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
         i += 1
     return items
 

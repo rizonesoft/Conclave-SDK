@@ -4811,6 +4811,17 @@ class ThreePassStamp(Stamp):
                             "LENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P3\nCOMPLETION: gaps"
                         )
                         self.assertEqual(tg._out_of_model_p3_numbers(repeated_comp, "completion"), ["2", "3"])
+                        # Keep every prior out-of-model classifier edge case explicitly asserted alongside the stamp case:
+                        # escaped literal backtick, fenced sample between stray backtick and Path, and `<code>`</code>`.
+                        for edge_label, edge_body in (
+                            ("escaped-backtick", "1. **P3.** FIFO.\n**Evidence:** literal \\`.\n**Path:** (out-of-model) `mkfifo`.\n"),
+                            ("fenced-sample", "1. **P3.** FIFO.\n   Diagnostic ends in `.\n   ```\n   sample\n   ```\n   Path: (out-of-model) `mkfifo`.\n"),
+                            ("html-code-backtick", "1. **P3.** FIFO.\n   Evidence: ends in <code>`</code>.\n   Path: (out-of-model) `mkfifo`.\n"),
+                        ):
+                            with self.subTest(edge=edge_label):
+                                self.assertEqual(
+                                    tg._out_of_model_p3_numbers("## Gap list\n" + edge_body, "completion"), ["1"]
+                                )
                         self.passed("completion", sha, review=repeated_comp)
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
                             handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO)\n")
