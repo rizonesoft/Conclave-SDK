@@ -1007,6 +1007,8 @@ def empty_ledger():
 
 
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
+CODE_SPAN_LIST_SPLIT_RE = re.compile(r"[,;]+")
+DIAG_PREFIX_RE = re.compile(r"^(.+?):(\d+)(?::(\d+))?(?=$|[:\s])")
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
 PATH_LINE_RE = re.compile(r"^(.+):(\d+)$")
@@ -1034,22 +1036,31 @@ def _strip_citation_wrappers(tok):
 
 
 def _iter_citation_tokens(line):
-    """Yield candidate citation tokens from a single line, preserving inline Markdown code spans that look like a
-    `path:line[:col]` citation as atomic tokens so spaces inside backticked paths cannot leak their trailing word."""
+    """Yield candidate citation tokens from a single line.
+    Inside inline Markdown code spans, split on list separators (`,` and `;`) and keep any leading `path:line[:col]`
+    diagnostic prefix atomic (so spaces inside backticked paths cannot leak their trailing word even when followed by
+    a compiler message), then tokenize any trailing text after the prefix."""
     pos = 0
     for m in CODE_SPAN_RE.finditer(line):
         if m.start() > pos:
             for tok in TOKEN_SPLIT_RE.split(line[pos:m.start()]):
                 if tok:
                     yield tok
-        inner = m.group(2).strip()
-        cleaned = _strip_citation_wrappers(inner)
-        if cleaned and (PATH_LINE_COL_RE.fullmatch(cleaned) or PATH_LINE_RE.fullmatch(cleaned)):
-            yield inner
-        else:
-            for tok in TOKEN_SPLIT_RE.split(inner):
-                if tok:
-                    yield tok
+        for part in CODE_SPAN_LIST_SPLIT_RE.split(m.group(2)):
+            chunk = part.strip()
+            if not chunk:
+                continue
+            dm = DIAG_PREFIX_RE.match(chunk)
+            if dm and "://" not in dm.group(0):
+                yield dm.group(0)
+                rest = chunk[dm.end():]
+                for tok in TOKEN_SPLIT_RE.split(rest):
+                    if tok:
+                        yield tok
+            else:
+                for tok in TOKEN_SPLIT_RE.split(chunk):
+                    if tok:
+                        yield tok
         pos = m.end()
     if pos < len(line):
         for tok in TOKEN_SPLIT_RE.split(line[pos:]):

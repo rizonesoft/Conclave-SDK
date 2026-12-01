@@ -2135,7 +2135,20 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
-            m._blame_item_class({"lines": ["See `other/old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
+            m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1: error: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `other/old Dockerfile:1: error: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["Both `Dockerfile:1, .github/workflows/tests.yml:1` fail."]}),
+            ([("Dockerfile", 1), (".github/workflows/tests.yml", 1)], False),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `Dockerfile:1, Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
+            "class-a",
         )
         self.assertEqual(
             m._parse_item_citations({"lines": ["See `.github/workflows/tests.yml:1:5`, `Dockerfile:1:2:`, `a:1:5`, `__init__.py:1`."]}),
