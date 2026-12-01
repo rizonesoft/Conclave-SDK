@@ -1342,23 +1342,27 @@ PROSE_ROOT_CLAUSE_RE = re.compile(
     r"|[,;]\s+(?:inspect|check|see|open|fix|run|edit|read|review|trace|verify|look|compare|test)\s+)",
     re.IGNORECASE,
 )
-DECLINED_MECHANISM_RE = re.compile(
-    r"^\s*(?:(?:we|i|writer|author)\s+)?(?:(?:have|had)\s+)?"
-    r"(?:frozen|declined|deferred|waived|skipped|postponed)\b(?![-])"
-    r"|^\s*(?:(?:the\s+)?(?:code|mechanism|implementation|fix|redesign|branch|candidate)\s+(?:is|remains|was)\s+)"
-    r"(?:frozen|declined|deferred|waived|skipped|unchanged|kept\s+as\s+is)\b(?![-])"
-    r"|^\s*(?:code[- ]freeze\b(?!\s+(?:flag|check|guard|rule|mode|setting|option|gate|handler|test|logic|path|branch|filter|pattern|regex|detector|rejection)\b)"
-    r"|no\s+(?:code\s+|mechanism\s+|further\s+)?(?:change|changes|redesign|edit|edits|fix|fixes)\b"
-    r"|unchanged\b|none\b|n/a\b)"
-    r"|\b(?:made|make|making|did|do|doing)\s+no\s+(?:code\s+|mechanism\s+|further\s+)?(?:change|changes|redesign|edit|edits|fix|fixes)\b"
-    r"|\bno\s+(?:code\s+|mechanism\s+|further\s+)?(?:change|changes|redesign|edit|edits|fix|fixes)\s+(?:was|were|are|is)\s+(?:made|applied|needed|required|done)\b"
-    r"|\b(?:will|shall|going\s+to|plan(?:ned)?\s+to|decided\s+to|chose\s+to|opted\s+to)\s+"
-    r"(?:(?:defer|postpone|skip|waive|decline|freeze)(?:\s+(?:the|this|any|further))?\s+(?:redesign|change|changes|fix|fixes|mechanism|rewrite|refactor|work|it)\b"
-    r"|(?:defer|postpone|skip|waive|decline|freeze)(?=$|[.,;])"
-    r"|leave\s+(?:the\s+)?(?:code|mechanism|implementation|parser|gate|it)\s+(?:unchanged|frozen|as\s+is)\b)"
-    r"|\b(?:leave|leaving|keep|keeping)\s+(?:the\s+)?(?:code|mechanism|implementation|parser|gate|it)\s+(?:unchanged|frozen|as\s+is)\b"
-    r"|\b(?:frozen\s+(?:at|for|on)\b|declined\s+(?:to\s+redesign|redesign|further\b)"
-    r"|deferred\s+(?:the\s+)?redesign\b|no\s+(?:mechanism|code)\s+change\b)",
+AFFIRMATIVE_CHANGE_RE = re.compile(
+    r"\b(?:(?:not|never|without|no|hardly|scarcely|n't)\s+)?"
+    r"(?P<verb>replaced|rewrote|rewritten|refactored|redesigned|removed|eliminated|deleted|moved|extracted|"
+    r"consolidated|unified|delegated|switched|converted|migrated|introduced|added|tightened|narrowed|widened|"
+    r"fixed|changed|updated|simplified|split|merged|rebuilt|restructured|reimplemented|extended|scoped|bounded|"
+    r"stripped|preserved|recorded|guarded|taught|wired|enforced|validated|normalized|filtered|masked|parsed|"
+    r"resolved|cached|tracked|handled|checked|rejected|accepted|propagated|surfaced|distinguished|compared|"
+    r"restricted|isolated|separated|aligned|reordered|retargeted|"
+    r"now\s+(?:uses|gates|enforces|parses|checks|validates|rejects|accepts|handles|delegates|resolves|"
+    r"compares|tracks|caches|strips|normalizes|reads|writes|returns|emits|computes|runs))\b",
+    re.IGNORECASE,
+)
+DECLINED_SIGNAL_RE = re.compile(
+    r"^\s*(?:skipped|waived|none|n/a)\b"
+    r"|\b(?:frozen(?![-])|freeze(?![-\s]+(?:flag|check|guard|rule|mode|setting|option|gate|handler|test|logic|"
+    r"path|branch|filter|pattern|regex|detector|rejection)\b)|declin(?:e|ed|ing)|defer(?:red|ring)?|"
+    r"postpon(?:e|ed|ing)|waiv(?:e|ed|ing)|unchanged|"
+    r"skip(?:ped|ping)?(?:\s+(?:the|this|any|further))?\s+(?:redesign|change|changes|fix|fixes|mechanism|rewrite|refactor|work)\b|"
+    r"no\s+(?:\w+\s+){0,2}(?:change|changes|redesign|edit|edits|fix|fixes)|"
+    r"(?:did|do|does|will|would|could|should|have|has|had)\s+not\s+(?:change|modify|redesign|edit|fix|update|replace)|"
+    r"not\s+(?:changed|modified|redesigned|fixed|updated|replaced)|kept\s+as\s+is)\b",
     re.IGNORECASE,
 )
 
@@ -1366,6 +1370,21 @@ DECLINED_MECHANISM_RE = re.compile(
 def _strip_mechanism_markup(text):
     """Strip inline Markdown emphasis/code delimiters from a `Mechanism:` value before checking decline patterns."""
     return re.sub(r"[*_`]+", "", (text or "")).strip()
+
+
+def _is_declined_mechanism(text):
+    """True when a `Mechanism:` value records a freeze, decline, deferral, or no-change decision without stating an
+    affirmative mechanism replacement/change."""
+    cleaned = _strip_mechanism_markup(text)
+    if not cleaned:
+        return True
+    has_affirmative = any(
+        m.group(0).lower().startswith(m.group("verb").lower())
+        for m in AFFIRMATIVE_CHANGE_RE.finditer(cleaned)
+    )
+    if has_affirmative:
+        return False
+    return bool(DECLINED_SIGNAL_RE.search(cleaned))
 
 
 def _norm_dir(path):
@@ -1654,7 +1673,7 @@ def valid_redesign_notes(tails, *, reject_declined=True):
             has_mech = any(
                 (mm := MECHANISM_LINE.match(b))
                 and _has_plain_value(mm.group(1))
-                and (not reject_declined or not DECLINED_MECHANISM_RE.search(_strip_mechanism_markup(mm.group(1))))
+                and (not reject_declined or not _is_declined_mechanism(mm.group(1)))
                 for b in body
             )
             has_reg = any(

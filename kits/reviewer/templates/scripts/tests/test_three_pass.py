@@ -2585,8 +2585,11 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "**Declined** further heuristic edits.",
             "We deferred the redesign to the next section.",
             "We will defer the redesign until the next pass.",
+            "We will defer further heuristic edits until the next pass.",
             "We decided to leave the mechanism unchanged.",
             "We made no changes.",
+            "We did not change the mechanism.",
+            "We have not replaced the parser.",
             "Deferred to D00 T05 §9 follow-up.",
             "No mechanism change; existing tests pass.",
             "Code freeze; leaving parser unchanged.",
@@ -2606,6 +2609,8 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "Replaced the code-freeze flag with a revision comparison.",
             "Code-freeze flag now gates writes by revision.",
             "Replaced the parser with a state machine that will skip fenced blocks.",
+            "Replaced the parser with a state machine that will skip change records inside fenced blocks.",
+            "Replaced the parser with a state machine and made no changes to its public API.",
         ):
             due_ok, _ledger, redesigned_ok = m.redesign_needed(
                 found_with_mechanism(accepted_mech), sched_capped, repo_root=self.repo
