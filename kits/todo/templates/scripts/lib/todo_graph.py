@@ -988,8 +988,9 @@ _ITEM_BLOCK_LIST = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 def _visible_block_prose(text, ref_defs, dispatch):
     """Extract visible prose from one leaf block by unwrapping CommonMark §6.3/§6.4 inline and reference links via
     `dispatch._unwrap_markdown_segments`, then stripping §6.1 backtick code spans (respecting §2.4 escapes), inline
-    HTML `<code>`/`<kbd>`/`<samp>` elements, and inline HTML tags (`dispatch.HTML_INLINE_TAG`) in a single
-    left-to-right pass so link metadata, HTML tag attributes, and code snippets never spoof an out-of-model marker."""
+    HTML `<code>`/`<kbd>`/`<samp>` elements, and inline HTML tags/comments (`dispatch.HTML_INLINE_TAG` and
+    `dispatch.CM_HTML_TAG`) in a single left-to-right pass so link metadata, HTML tag attributes, comments, and code
+    snippets never spoof an out-of-model marker."""
     unwrapped = "".join(piece for piece, _ in dispatch._unwrap_markdown_segments(text, ref_defs))
     out, i, n = [], 0, len(unwrapped)
     while i < n:
@@ -1003,7 +1004,7 @@ def _visible_block_prose(text, ref_defs, dispatch):
                 out.append(" ")
                 i = hm.end()
                 continue
-            tm = dispatch.CM_HTML_TAG.match(unwrapped, i)
+            tm = dispatch.HTML_INLINE_TAG.match(unwrapped, i) or dispatch.CM_HTML_TAG.match(unwrapped, i)
             if tm:
                 out.append(" ")
                 i = tm.end()

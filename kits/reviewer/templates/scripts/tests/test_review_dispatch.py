@@ -1628,8 +1628,12 @@ class SeverityRubricDispatch(Harness):
         # Fill the real production reconciliation-review-prompt.md and have the stub read the findings file on disk
         # for both a named-path finding (retains P2, blocking=True) and a pathless Writer-note dispute (P3, blocking=False).
         (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "scripts").mkdir(exist_ok=True)
         shutil.copyfile(SCRIPTS.parent / "docs" / "reconciliation-review-prompt.md",
                         self.repo / "docs" / "reconciliation-review-prompt.md")
+        for helper in ("review-prompt.py", "review_pin.py", "review_layout.py"):
+            if (SCRIPTS / helper).is_file():
+                shutil.copyfile(SCRIPTS / helper, self.repo / "scripts" / helper)
         gates_file = self.repo / "gates.txt"
         gates_file.write_text("OK\n", encoding="utf-8")
         for label, note_line, want_grade, want_blocking in (
@@ -1643,7 +1647,7 @@ class SeverityRubricDispatch(Harness):
                     fh.write(f"\n## Writer note: contested grade\n\n- {note_line}\n")
                 filled_prompt = self.repo / f"reconcile-{label}.md"
                 filled = subprocess.run(
-                    [sys.executable, "-B", str(SCRIPTS / "review-prompt.py"), "--kind", "reconciliation",
+                    [sys.executable, "-B", str(self.repo / "scripts" / "review-prompt.py"), "--kind", "reconciliation",
                      "--candidate", self.CANDIDATE, "--failed", self.CANDIDATE, "--ref", "D00 T01 §11",
                      "--fidelity", "none (Surface: no)",
                      "--findings", case_rec.name, "--gates", str(gates_file), "--governing", "AGENTS.md",

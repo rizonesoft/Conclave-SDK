@@ -3047,7 +3047,7 @@ def _unwrap_markdown_segments(text, ref_defs=()):
             i = j
             continue
         if ch == "<":
-            hm = HTML_INLINE_TAG.match(text, i)
+            hm = HTML_INLINE_TAG.match(text, i) or CM_HTML_TAG.match(text, i)
             if hm:
                 out.append((text[i : hm.end()], False))
                 i = hm.end()

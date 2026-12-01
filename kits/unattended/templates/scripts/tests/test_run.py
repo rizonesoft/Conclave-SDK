@@ -2146,7 +2146,7 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.write_marker()
         self.alive, self.ended, self.out = True, [], __import__("io").StringIO()
 
-        def end_run(root, observed, reason, state, now, out, gone=False):
+        def end_run(root, observed, reason, state, now, out, gone=False, finished=False):
             self.ended.append(reason)
             state["ended"] = {"reason": reason, "at": self.run._iso(now)}
             (root / "build" / "unattended-run.json").unlink()
