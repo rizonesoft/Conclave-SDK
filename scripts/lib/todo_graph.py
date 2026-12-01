@@ -982,58 +982,22 @@ _FENCE_LINE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 
 def _out_of_model_p3_numbers(review_text, kind=None):
-    """Unfenced P3 findings in `review_text` identified as out-of-model (respecting CommonMark <=3-space fences).
-    For `kind == "completion"`, when an unfenced `## Gap list` heading is present, counts only items under
-    `## Gap list` so findings repeated from Part 1 are counted once."""
-    fence_char = None
-    fence_len = 0
-    raw_lines = (review_text or "").splitlines()
-    scan_lines = raw_lines
-    if kind == "completion":
-        fc, fl = None, 0
-        gap_idx = None
-        for idx, line in enumerate(raw_lines):
-            if fc is None:
-                fm = _FENCE_LINE.match(line)
-                if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
-                    fc, fl = fm.group(1)[0], len(fm.group(1))
-                    continue
-                if re.match(r"^##\s+Gap list\s*$", line, re.I):
-                    gap_idx = idx + 1
-            else:
-                if re.match(rf"^[ ]{{0,3}}{re.escape(fc)}{{{fl},}}[ \t]*$", line):
-                    fc, fl = None, 0
-        if gap_idx is not None:
-            scan_lines = raw_lines[gap_idx:]
-    items = []
-    cur_num = None
-    cur_lines = []
-    for line in scan_lines:
-        if fence_char is None:
-            fm = _FENCE_LINE.match(line)
-            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
-                fence_char, fence_len = fm.group(1)[0], len(fm.group(1))
-                continue
-        else:
-            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
-                fence_char, fence_len = None, 0
-            continue
-        hm = _P3_ITEM_HEAD.match(line)
-        if hm:
-            if cur_num is not None:
-                items.append((cur_num, "\n".join(cur_lines)))
-            cur_num = hm.group(1)
-            cur_lines = [line]
-        elif cur_num is not None:
-            if re.match(r"^\s*(?:\d+\.\s+|##\s|###\s|LENS |HIGHEST:|OVERALL:|COMPLETION:|RECONCILIATION:)", line):
-                items.append((cur_num, "\n".join(cur_lines)))
-                cur_num = None
-                cur_lines = []
-            else:
-                cur_lines.append(line)
-    if cur_num is not None:
-        items.append((cur_num, "\n".join(cur_lines)))
-    return [num for num, body in items if _OUT_OF_MODEL_HINT.search(body)]
+    """Unfenced open P3 findings in `review_text` identified as out-of-model, parsed through
+    `review-dispatch.py`'s own `finding_items` so `## Gap list` scoping (including indented headings and trailing
+    peer headings) and fence handling stay identical between dispatcher and stamp."""
+    dispatch = review_dispatch()
+    effective_kind = kind or "round"
+    items = dispatch.finding_items(review_text or "", effective_kind)
+    if effective_kind == "completion" and not items and not any(
+        dispatch.GAP_LIST_HEADING.match(ln.strip()) for ln in dispatch.unfenced(review_text or "")
+    ):
+        items = dispatch.finding_items(review_text or "", "round")
+    return [
+        str(item["number"])
+        for item in items
+        if item["state"] == "open" and item["severity"] == "P3"
+        and _OUT_OF_MODEL_HINT.search("\n".join(item["lines"]))
+    ]
 
 
 def _check_out_of_model_filings(review_text, writer_lines, where, ref, kind=None):

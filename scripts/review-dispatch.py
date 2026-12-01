@@ -973,7 +973,7 @@ def finding_items(review, kind):
         start = max((i for i, line in enumerate(lines) if GAP_LIST_HEADING.match(line.strip())), default=None)
         if start is None:
             return []
-        end = next((i for i in range(start + 1, len(lines)) if re.match(r"^#{1,2}[ \t]", lines[i])), len(lines))
+        end = next((i for i in range(start + 1, len(lines)) if re.match(r"^[ ]{0,3}#{1,2}[ \t]", lines[i])), len(lines))
         lines = lines[start + 1:end]
     items, current = [], None
     for line in lines:
