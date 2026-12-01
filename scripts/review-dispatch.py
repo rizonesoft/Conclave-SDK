@@ -1007,27 +1007,25 @@ def empty_ledger():
 
 
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
-CODE_SPAN_LIST_SPLIT_RE = re.compile(r"[,;]+")
+CODE_SPAN_LIST_SPLIT_RE = re.compile(r"(?<=:\d)[,;]\s*")
+_SEV_WORD = r"(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)"
 CODE_SPAN_LOG_PREFIX_RE = re.compile(
-    r"^(?:"
-    r"\[[^\]\r\n]+\]\s+"
-    r"|(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)\s+"
-    r"|(?i:error|warn(?:ing)?|info|debug|trace|note|hint|fatal|fail|critical):\s+"
-    r")+"
+    rf"^(?:"
+    rf"[\[(]\s*(?i:{_SEV_WORD})\s*[\])]\s+"
+    rf"|{_SEV_WORD}\s+"
+    rf"|(?i:{_SEV_WORD}):\s+"
+    rf")(?:\[[^\]\r\n]+\]\s+)*"
 )
 CODE_SPAN_CITE_RE = re.compile(
     r"^(.+?):(\d+)(?::(\d+))?(?=$|[\s.:?!*\"'~>_])"
 )
-SENTENCE_SPLIT_RE = re.compile(r"[.?!]+\s+")
 EXTERNAL_TOKEN_RE = re.compile(
     r"(?:^|[\s`(\[,;*\"'~<_])"
     r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
     r":(\d+)(?::(\d+))?(?=$|[\s`)\],;.:?!*\"'~>_])"
 )
-EXTERNAL_SPACE_DIAG_RE = re.compile(
-    r"(?:^|[\s`(\[,;*\"'~<_])"
-    r"((?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^`\[\],;<>:\r\n]+?)"
-    r":(\d+)(?::(\d+))?:\s"
+QUOTED_EXTERNAL_CITE_RE = re.compile(
+    r"\"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\"\r\n:]+?:(\d+)(?::(\d+))?(?=[\" \t.:?!])"
 )
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
@@ -1090,21 +1088,17 @@ def _iter_citation_tokens(line):
 
 
 def _has_external_citation(line):
-    if EXTERNAL_TOKEN_RE.search(line):
-        return True
-    for sentence in SENTENCE_SPLIT_RE.split(line):
-        if EXTERNAL_SPACE_DIAG_RE.search(sentence):
-            return True
-    return False
+    return bool(EXTERNAL_TOKEN_RE.search(line) or QUOTED_EXTERNAL_CITE_RE.search(line))
 
 
 def _parse_item_citations(item):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
-    Detects external/out-of-repo citations (non-whitespace tokens anywhere, and space-containing compiler diagnostics
-    ending in `:line[:col]: ` within a single sentence, without any prose-word heuristics), preserves atomic backticked
-    paths (including spaces and parentheses) after stripping bracketed/log-level prefixes, right-parses
-    `path:line[:col]`, caps line numbers to 9 digits, and flags `has_invalid=True` whenever any path-like `path:digits`
-    token is out-of-repo, contains control characters (including NUL), or has an invalid or oversized line number."""
+    Uses unambiguous delimiters only: inline code spans (`...`) preserve spaces, parentheses, and commas inside
+    filenames (splitting lists only after `:digits`, and stripping only recognized severity prefixes plus following
+    bracketed tags), double-quoted external paths (`"C:/dir/file:line"`) and non-whitespace external tokens
+    (`../outside.py:2`, `C:/outside/foo.py:2`, `/etc/passwd:1`) set `has_invalid=True`, and unquoted plain text is
+    whitespace-tokenized without cross-space heuristics (which are formally ambiguous between space-containing
+    external filenames and prose mentioning a checkout directory before a local citation)."""
     found = []
     seen = set()
     has_invalid = False

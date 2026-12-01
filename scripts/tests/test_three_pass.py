@@ -2140,18 +2140,18 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
-            m._blame_item_class({"lines": ["Evidence: traced C:/backup/copy of Dockerfile:1: error"]},
+            m._blame_item_class({"lines": ["See `C:/backup/archive,Dockerfile:1`."]},
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
-            m._blame_item_class({"lines": ["Evidence: traced C:/other/old Dockerfile:1: error"]},
+            m._blame_item_class({"lines": ['Evidence: traced "C:/backup/copy of Dockerfile:1": error']},
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
             m._blame_item_class({"lines": ["See `old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
-            m._blame_item_class({"lines": ["/tmp/old Dockerfile:1: error"]}, fix_sha, cc_hist, self.repo, {}),
+            m._blame_item_class({"lines": ['"/tmp/old Dockerfile:1: error"']}, fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
             m._blame_item_class({"lines": ["See `C:/Program Files (x86)/old Dockerfile:1`."]},
@@ -2164,15 +2164,15 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1.`"]}, fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
-            m._blame_item_class({"lines": ["C:/other/old Dockerfile:1: error: invalid option"]},
-                                fix_sha, cc_hist, self.repo, {}),
-        )
-        self.assertIsNone(
             m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1: error: invalid option`."]},
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
             m._blame_item_class({"lines": ["See `other/old Dockerfile:1: error: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `[archive] Dockerfile:1`."]},
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertEqual(
@@ -2182,6 +2182,11 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         self.assertEqual(
             m._blame_item_class({"lines": ["See `[ERROR] Dockerfile:1: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `(WARNING) Dockerfile:1: invalid option`."]},
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )
@@ -2206,6 +2211,11 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         self.assertEqual(
             m._blame_item_class({"lines": ["Under C:/work inspect Dockerfile:1."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Under C:/work inspect Dockerfile:1: the check fails."]},
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )
