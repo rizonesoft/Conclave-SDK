@@ -45,7 +45,7 @@ title: "TODO-05 -- Review chains that converge"
 | 2 | §2 | Finding ledger with a class per blocking finding | §1 | [x] |
 | 3 | §3 | Recurrence counted from the ledger and forced redesign | §2 | [x] |
 | 4 | §4 | Threat model fixed at plan review | §2 | [x] |
-| 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [ ] |
+| 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [x] |
 | 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [ ] |
 | 7 | §7 | Kit defaults: template pin, README and section template | §6 | [ ] |
 | 8 | §8 | Hand merges and census after the reviewer kit update | §7 | [ ] |
@@ -246,6 +246,9 @@ The caps exist and nobody turned them on. The SDK turns on `recurrence_cap = 3` 
 **Corrected 2026-12-01 (plan review):** addressed all 7 plan-review findings (`docs/reviews/00-reviewer/D00-T05-s5.md`): (1) made `replan` refusal messages chain-aware (early chain vs eligible `capped` chain vs `at_cap = "hold"`); (2) specified governing pin selection (committed pin at current chain's returned plan candidate when present, else working-tree pin, fail-closed on git/OS/parse error); (3) ordered `self-sync` before editing `.conclave/reviewers.toml` in its own standalone commit and asserted exact `--caps` output; (4) added `replan_cap = 1`, `2`, absent, `PermissionError`, `1`/`999`/`1000`/`1.5`, and interrupted-retry/`already` tests; (5) removed the contradictory `Cheaper substitute:` line.
 
 **Corrected 2026-12-01:** before the plan review, added `> **Started:**` and `**Threat model:**`, specified `replan_cap` bounds (`1..MAX_PASS_CAP`, rejecting `bool`) and `faults`/`--caps` wiring in `kits/reviewer/templates/scripts/review_pin.py`, and specified fail-closed pin reads plus interrupted-replan retry handling in `kits/todo/templates/scripts/lib/todo_graph.py`.
+
+> **Verified:** 2026-12-01 | §5 | 85bdcf11d8bbb5d9a53499f5602cedaf48b5fa0f
+> **Review:** `docs/reviews/d00-t05-s5.json`
 
 ## 6. Proof on the SDK: replays, recall set and live sections
 

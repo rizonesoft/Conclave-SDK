@@ -1,0 +1,91 @@
+{
+  "ref": "D00 T05 \u00a75",
+  "title": "Convergence caps on in the SDK's own pin",
+  "implementation_sha": "85bdcf11d8bbb5d9a53499f5602cedaf48b5fa0f",
+  "date": "2026-12-01",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/00-reviewer/D00-T05-s5.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "python forge.py check-all --only kit-reviewer -> PASS 344 tests (815.5s)",
+    "CI tests.yml run 46721423613 on c7cccda5 (holding None-findings guard fix after 85bdcf11) -> 7/7 green"
+  ],
+  "completion": {
+    "report": "docs/reviews/00-reviewer/D00-T05-s5.md",
+    "verdict": "reconciled",
+    "candidate": "85bdcf11d8bbb5d9a53499f5602cedaf48b5fa0f",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": []
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/00-reviewer/D00-T05-s5.md",
+    "candidate": "472295070fe2bff77eb2e6d2040b05ad3a4361ee",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ]
+  },
+  "schedule_sha": "472295070fe2bff77eb2e6d2040b05ad3a4361ee",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 6,
+  "pass_cap": 33
+}
