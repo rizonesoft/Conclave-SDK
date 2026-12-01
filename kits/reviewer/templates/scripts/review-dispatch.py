@@ -1008,13 +1008,15 @@ def empty_ledger():
 
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 _SEV_WORD = r"(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)"
+_LOG_TS = r"(?:(?:\d{4}-\d{2}-\d{2}[ T])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+)?"
 CODE_SPAN_INCLUDE_PREFIX_RE = re.compile(r"^In file included from\s+")
 CODE_SPAN_LOG_PREFIX_RE = re.compile(
-    rf"^(?:"
+    rf"^{_LOG_TS}(?:"
     rf"from\s+"
     rf"|(?:"
     rf"[\[(]\s*(?i:{_SEV_WORD})\s*[\])]\s+"
     rf"|{_SEV_WORD}:[A-Za-z0-9_.-]+:\s*"
+    rf"|{_SEV_WORD}\s+[A-Za-z0-9_.-]+:\s+"
     rf"|{_SEV_WORD}\s+"
     rf"|(?i:{_SEV_WORD}):\s+"
     rf")(?:\[[^\]\r\n]+\]\s+)*"
@@ -1037,7 +1039,6 @@ EXTERNAL_TOKEN_RE = re.compile(
 QUOTED_EXTERNAL_CITE_RE = re.compile(
     r"\"((?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\"\r\n:]+?):(\d+)(?::(\d+))?(?=\"|:\s+\S)"
 )
-CLAUSE_BOUNDARY_RE = re.compile(r"[.?!,;]\s")
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
 PATH_LINE_RE = re.compile(r"^(.+):(\d+)$")
@@ -1072,6 +1073,8 @@ def _split_code_span_list(text):
     start = 0
     for i, ch in enumerate(text):
         if ch not in (",", ";"):
+            continue
+        if ch == "," and i + 1 < len(text) and text[i + 1].isdigit():
             continue
         j = i - 1
         while j >= start and text[j].isspace():

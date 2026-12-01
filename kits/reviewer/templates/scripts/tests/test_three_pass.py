@@ -2258,6 +2258,11 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "class-a",
         )
         self.assertEqual(
+            m._blame_item_class({"lines": ["See `2026-12-01 10:55:53,227 ERROR parser: Dockerfile:1: invalid option`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
             m._blame_item_class({"lines": ['Evidence: traced "C:/work is the checkout, inspect .github/workflows/tests.yml:1"']},
                                 wf_sha, cc_wf, self.repo, {}),
             "ci-class",
