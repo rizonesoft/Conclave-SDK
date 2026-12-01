@@ -183,7 +183,9 @@ The "gap reopened twice" rule becomes a gate. Recurrence is counted from the led
 
 ## 4. Threat model fixed at plan review
 
-> **Started:** 2026-12-01T12:42Z
+> **Started:** 2026-12-01T13:00Z
+
+**Corrected 2026-12-01:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-01T12:42Z; its review chain is kept as `docs/reviews/00-reviewer/D00-T05-s4-chain2.md`.
 
 **Corrected 2026-12-01:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-01T11:39:00Z; its review chain is kept as `docs/reviews/00-reviewer/D00-T05-s4-chain1.md`.
 
