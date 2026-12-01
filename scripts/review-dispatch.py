@@ -1204,16 +1204,16 @@ CODE_SPAN_CITE_RE = re.compile(
 )
 LINE_EXTERNAL_DIAG_RE = re.compile(
     r"^\s*(?:[-*>]+\s*)?(?:(?:Path|Evidence|Location|File)\s*:\s*(?:(?:traced|at|in|from|see)\s+)?)?"
-    r"(?P<q>\"?)(?P<path>(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?):(\d+)(?::(\d+))?(?P=q)(?=$|:\s+\S)",
+    r"(?P<q>[\"'`]?)(?P<path>(?:[A-Za-z]:[/\\]|\\\\[^\\/\r\n]+\\|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?):(\d+)(?::(\d+))?(?P=q)(?=$|:\s+\S)",
     re.IGNORECASE,
 )
 EXTERNAL_TOKEN_RE = re.compile(
     r"(?:^|[\s`(\[,;*\"'~<_])"
-    r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
+    r"(?:[A-Za-z]:[/\\]|\\\\[^\\/\r\n]+\\|\.\.[/\\]|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
     r":(\d+)(?::(\d+))?(?=$|[\s`)\],;.:?!*\"'~>_])"
 )
 QUOTED_EXTERNAL_CITE_RE = re.compile(
-    r"\"((?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\"\r\n:]+?):(\d+)(?::(\d+))?(?=\"|:\s+\S)"
+    r"(?P<q>[\"'`])(?P<path>(?:[A-Za-z]:[/\\]|\\\\[^\\/\r\n]+\\|\.\.[/\\]|[/\\](?![/\\]))[^\"'`\r\n:]+?):(?P<line>\d+)(?::(?P<col>\d+))?(?=(?P=q)|:\s+\S)"
 )
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
@@ -1341,14 +1341,21 @@ PROSE_ROOT_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 DECLINED_MECHANISM_RE = re.compile(
-    r"^\s*(?:(?:the\s+)?(?:code|mechanism|implementation|fix|redesign)\s+(?:is|remains|was)\s+)?"
-    r"(?:frozen|code[- ]freeze|declined|deferred|waived|skipped|unchanged|"
-    r"no\s+(?:code\s+|mechanism\s+|further\s+)?(?:change|changes|redesign|edit|edits|fix|fixes)|"
-    r"none|n/a)\b"
-    r"|\b(?:code[- ]freeze|frozen\s+(?:at|for|on)\b|declined\s+(?:to\s+redesign|redesign|further\b)|"
-    r"no\s+(?:mechanism|code)\s+change)\b",
+    r"^\s*(?:(?:we|i|writer|author)\s+)?(?:(?:have|had)\s+)?"
+    r"(?:frozen|declined|deferred|waived|skipped|postponed)\b(?![-])"
+    r"|^\s*(?:(?:the\s+)?(?:code|mechanism|implementation|fix|redesign|branch|candidate)\s+(?:is|remains|was)\s+)"
+    r"(?:frozen|declined|deferred|waived|skipped|unchanged|kept\s+as\s+is)\b(?![-])"
+    r"|^\s*(?:code[- ]freeze\b|no\s+(?:code\s+|mechanism\s+|further\s+)?(?:change|changes|redesign|edit|edits|fix|fixes)\b"
+    r"|unchanged\b|none\b|n/a\b)"
+    r"|\b(?:frozen\s+(?:at|for|on)\b|declined\s+(?:to\s+redesign|redesign|further\b)"
+    r"|deferred\s+(?:the\s+)?redesign\b|no\s+(?:mechanism|code)\s+change\b)",
     re.IGNORECASE,
 )
+
+
+def _strip_mechanism_markup(text):
+    """Strip inline Markdown emphasis/code delimiters from a `Mechanism:` value before checking decline patterns."""
+    return re.sub(r"[*_`]+", "", (text or "")).strip()
 
 
 def _norm_dir(path):
@@ -1368,45 +1375,48 @@ def _valid_contained_rel_path(raw_path):
 
 
 def _split_repo_root_tail(path, repo_root):
-    """Classify a matched external-root path against `repo_root`: returns `("prose", None)` for a prose checkout
-    mention, `("rel", rel_path)` for a comma/semicolon-separated repo-relative path (stripping an optional leading
-    action verb), or `("external", None)` otherwise."""
+    """Classify a matched external-root path against `repo_root`: returns `("prose", None, None)` for a prose
+    checkout mention, `("rel", literal_rel, stripped_rel)` for a comma/semicolon-separated repo-relative path
+    (where `stripped_rel` is the optional leading-verb-stripped fallback when `literal_rel` starts with an action
+    verb), or `("external", None, None)` otherwise."""
     if not repo_root:
-        return "external", None
+        return "external", None, None
     norm_root = _norm_dir(repo_root)
     cand = os.path.normcase(path).replace("\\", "/")
     if not cand.startswith(norm_root):
-        return "external", None
+        return "external", None, None
     raw_rest = path[len(norm_root):]
     if raw_rest[:1] in ("/", "\\") and (len(raw_rest) == 1 or raw_rest[1] in (" ", "\t", ",", ";")):
         raw_rest = raw_rest[1:]
     if not raw_rest:
-        return "prose", None
+        return "prose", None, None
     if raw_rest[0] in (" ", "\t"):
         pm = re.match(r"^\s*\([^)\r\n]+\)\s*(.*)$", raw_rest)
         if pm:
             raw_rest = pm.group(1)
             if not raw_rest:
-                return "prose", None
+                return "prose", None, None
         elif PROSE_COPULA_RE.match(raw_rest):
-            return "prose", None
+            return "prose", None, None
         else:
-            return "external", None
+            return "external", None, None
     if raw_rest[0] in (",", ";"):
-        after = raw_rest[1:].lstrip()
-        rel = LEADING_ACTION_VERB_RE.sub("", after, count=1).strip()
-        return "rel", rel
+        after = raw_rest[1:].lstrip().strip()
+        stripped = LEADING_ACTION_VERB_RE.sub("", after, count=1).strip()
+        return "rel", after, (stripped if stripped != after else None)
     if raw_rest[0] == "." and (len(raw_rest) == 1 or raw_rest[1].isspace()):
-        return "prose", None
-    return "external", None
+        return "prose", None, None
+    return "external", None, None
 
 
 def _starts_with_repo_root(path, repo_root):
-    kind, rel = _split_repo_root_tail(path, repo_root)
+    kind, literal, stripped = _split_repo_root_tail(path, repo_root)
     if kind == "prose":
         return True
     if kind == "rel":
-        return _valid_contained_rel_path(rel) is not None
+        return _valid_contained_rel_path(literal) is not None or (
+            stripped is not None and _valid_contained_rel_path(stripped) is not None
+        )
     return False
 
 
@@ -1418,15 +1428,37 @@ def _path_has_prose_clause(path, repo_root=None):
     return bool(PROSE_ROOT_CLAUSE_RE.match(path))
 
 
-def _interpret_quoted_external(qm, repo_root=None):
-    """Single authoritative classification for a `QUOTED_EXTERNAL_CITE_RE` match: returns `("cite", (rel, line_no))`
-    for a repo-root + contained relative path, `("prose", None)` for a prose checkout clause, or `("invalid", None)`
-    for an external citation."""
-    raw_path, line_str = qm.group(1), qm.group(2)
-    kind, rel = _split_repo_root_tail(raw_path, repo_root)
+def _resolve_candidate_rel(literal_rel, stripped_rel, repo_root, candidate):
+    """Choose between `literal_rel` and `stripped_rel` when a repo-root tail starts with an action verb (e.g.
+    `test data/forge.py` vs `revisit Dockerfile`). Gives `literal_rel` precedence at the committed `candidate` via
+    `git cat-file -e`; returns `(None, True)` on Git/OS startup error so callers fall back conservatively."""
+    norm_lit = _valid_contained_rel_path(literal_rel)
+    norm_strip = _valid_contained_rel_path(stripped_rel) if stripped_rel is not None else None
+    if norm_strip is None:
+        return norm_lit, False
+    if norm_lit is None:
+        return norm_strip, False
+    if repo_root and candidate:
+        done = _git_in(repo_root, "cat-file", "-e", f"{candidate}:{norm_lit}")
+        if done is None:
+            return None, True
+        if done.returncode == 0:
+            return norm_lit, False
+        return norm_strip, False
+    return norm_strip, False
+
+
+def _interpret_quoted_external(qm, repo_root=None, candidate=None):
+    """Single authoritative classification for a `QUOTED_EXTERNAL_CITE_RE` match across `"..."`, `'...'`, and
+    `` `...` ``: returns `("cite", (rel, line_no))` for a repo-root + contained relative path, `("prose", None)`
+    for a prose checkout clause, or `("invalid", None)` for an external citation or Git error."""
+    raw_path, line_str = qm.group("path"), qm.group("line")
+    if "://" in raw_path:
+        return "prose", None
+    kind, literal, stripped = _split_repo_root_tail(raw_path, repo_root)
     if kind == "rel":
-        norm_rel = _valid_contained_rel_path(rel)
-        if norm_rel is None or len(line_str) > 9 or line_str.startswith("0") or int(line_str) <= 0:
+        norm_rel, git_err = _resolve_candidate_rel(literal, stripped, repo_root, candidate)
+        if git_err or norm_rel is None or len(line_str) > 9 or line_str.startswith("0") or int(line_str) <= 0:
             return "invalid", None
         return "cite", (norm_rel, int(line_str))
     if kind == "prose" or PROSE_ROOT_CLAUSE_RE.match(raw_path):
@@ -1434,26 +1466,25 @@ def _interpret_quoted_external(qm, repo_root=None):
     return "invalid", None
 
 
-def _has_external_citation(line, repo_root=None):
+def _has_external_citation(line, repo_root=None, candidate=None):
     if EXTERNAL_TOKEN_RE.search(line):
         return True
     lm = LINE_EXTERNAL_DIAG_RE.match(line)
     if lm and not _path_has_prose_clause(lm.group("path"), repo_root=repo_root):
         return True
     for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
-        if _interpret_quoted_external(qm, repo_root=repo_root)[0] == "invalid":
+        if _interpret_quoted_external(qm, repo_root=repo_root, candidate=candidate)[0] == "invalid":
             return True
     return False
 
 
-def _parse_item_citations(item, repo_root=None):
+def _parse_item_citations(item, repo_root=None, candidate=None):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
-    Uses unambiguous delimiters only: inline code spans (`...`) preserve spaces, parentheses, and commas inside
-    filenames (splitting lists only after `:digits`, and stripping only recognized severity prefixes plus following
-    bracketed tags), double-quoted external/checkout spans (`"C:/dir/file:line"`) get one authoritative interpretation
-    (emitting a single contained repo-relative path or setting `has_invalid=True` while suppressing re-tokenization
-    inside the span), non-whitespace external tokens (`../outside.py:2`, `C:/outside/foo.py:2`, `/etc/passwd:1`) set
-    `has_invalid=True`, and unquoted plain text is whitespace-tokenized."""
+    Uses unambiguous delimiters only: quoted external/checkout spans across `"..."`, `'...'`, and `` `...` `` get
+    one authoritative interpretation (emitting a single contained repo-relative path with literal-path precedence at
+    `candidate`, or setting `has_invalid=True` while suppressing re-tokenization inside the span); remaining inline
+    code spans preserve spaces, parentheses, and commas inside filenames; non-whitespace external tokens (including
+    UNC paths) set `has_invalid=True`; unquoted plain text is whitespace-tokenized."""
     found = []
     seen = set()
     has_invalid = False
@@ -1465,15 +1496,17 @@ def _parse_item_citations(item, repo_root=None):
             has_invalid = True
         masked = []
         for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
-            qkind, qval = _interpret_quoted_external(qm, repo_root=repo_root)
+            qkind, qval = _interpret_quoted_external(qm, repo_root=repo_root, candidate=candidate)
             if qkind == "cite":
                 if qval not in seen:
                     seen.add(qval)
                     found.append(qval)
-                masked.append((qm.start(), qm.end()))
+                end = qm.end() + (1 if qm.end() < len(line) and line[qm.end()] == qm.group("q") else 0)
+                masked.append((qm.start(), end))
             elif qkind == "invalid":
                 has_invalid = True
-                masked.append((qm.start(), qm.end()))
+                end = qm.end() + (1 if qm.end() < len(line) and line[qm.end()] == qm.group("q") else 0)
+                masked.append((qm.start(), end))
         if masked:
             pieces = []
             pos = 0
@@ -1600,7 +1633,7 @@ def valid_redesign_notes(tails, *, reject_declined=True):
             has_mech = any(
                 (mm := MECHANISM_LINE.match(b))
                 and _has_plain_value(mm.group(1))
-                and (not reject_declined or not DECLINED_MECHANISM_RE.search(mm.group(1).strip()))
+                and (not reject_declined or not DECLINED_MECHANISM_RE.search(_strip_mechanism_markup(mm.group(1))))
                 for b in body
             )
             has_reg = any(
@@ -1739,7 +1772,7 @@ def _prefetch_blames(chain, levels, repo_root, blames):
         for item in finding_items(entry.get("review"), "reconciliation"):
             if item["state"] != "open" or item["severity"] not in levels:
                 continue
-            citations, has_invalid = _parse_item_citations(item, repo_root=repo_root)
+            citations, has_invalid = _parse_item_citations(item, repo_root=repo_root, candidate=cand)
             if has_invalid or not citations:
                 continue
             for rel_path, _line_no in citations:
@@ -1762,7 +1795,7 @@ def _blame_item_class(item, candidate, commit_classes, repo_root, blame_cache):
     unblamable eligible citation fall back conservatively to None (keeping the item's reported slug)."""
     if not repo_root or not candidate or not commit_classes:
         return None
-    citations, has_invalid = _parse_item_citations(item, repo_root=repo_root)
+    citations, has_invalid = _parse_item_citations(item, repo_root=repo_root, candidate=candidate)
     if has_invalid or not citations:
         return None
     matched = set()
@@ -1860,7 +1893,8 @@ def ledger_from_findings(found, levels, *, repo_root=None, max_passes=None, sha_
     return ledger
 
 
-def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None, sha_cache=None, blame_cache=None):
+def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None, sha_cache=None, blame_cache=None,
+                    reject_declined=True):
     """Single redesign gate shared by dispatch and `stamp`. For a pin with `finding_classes = true`, returns
     `(due, ledger, redesigned)` over the first `prefix_len` returned passes (completion + reconciliations): `due` is
     the sorted list of `(class_slug, open_in_passes)` for every currently-open blocking class with `>= 3` open passes
@@ -1881,7 +1915,6 @@ def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None, sha_cac
                                   sha_cache=sha_cache, blame_cache=blame_cache)
     stop_before = chain[n] if n < len(chain) else None
     tails = _writer_tails_between(found, chain[n - 1], stop_before=stop_before)
-    reject_declined = prefix_len is None or review_pin.recurrence_cap(schedule) is not None
     redesigned = valid_redesign_notes(tails, reject_declined=reject_declined)
     due = sorted(
         (slug, list(rec["open_in"]))

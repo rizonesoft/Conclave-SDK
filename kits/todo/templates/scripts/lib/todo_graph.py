@@ -531,7 +531,8 @@ def receipt_digest(data):
 
 
 def _frozen(root, key):
-    """ref -> digest under `key` in LEGACY_RECEIPTS ("receipts" or "before_plan"); empty when the file or key is absent."""
+    """ref -> digest under `key` in LEGACY_RECEIPTS ("receipts", "before_plan", or "before_strict_redesign");
+    empty when the file or key is absent."""
     shown = f"{receipts_folder(root)}/{LEGACY_RECEIPTS}"
     path = Path(root) / shown
     if not path.is_file():
@@ -541,12 +542,12 @@ def _frozen(root, key):
     except ValueError:
         raise Refused(f"{shown} is not JSON") from None
     ok = isinstance(data, dict) and data.get("schema_version") == 1 and "receipts" in data
-    maps = {name: data.get(name, {}) for name in ("receipts", "before_plan")} if ok else {}
+    maps = {name: data.get(name, {}) for name in ("receipts", "before_plan", "before_strict_redesign")} if ok else {}
     require(ok and all(isinstance(m, dict) and all(
         isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for k, v in m.items())
         for m in maps.values()),
-            f"{shown} needs schema_version 1 and receipts (and any before_plan) mapping each ref to a "
-            f"SHA-256 digest")
+            f"{shown} needs schema_version 1 and receipts (and any before_plan / before_strict_redesign) mapping "
+            f"each ref to a SHA-256 digest")
     return maps[key]
 
 
@@ -602,6 +603,11 @@ def legacy_receipts(root):
 def receipts_before_plan(root):
     """ref -> digest of every receipt written since rounds_spent but before the plan and schedule fields existed."""
     return _frozen(root, "before_plan")
+
+
+def receipts_before_strict_redesign(root):
+    """ref -> digest of every receipt stamped before strict declined-redesign rejection existed."""
+    return _frozen(root, "before_strict_redesign")
 
 
 def report_ok(root, raw_report, ref):
@@ -1170,6 +1176,15 @@ def three_pass_ok(root, data, ref, found):
                 f"a reconciliation under the pin's recurrence_cap lacks its single RECURRING line: {ref}")
     redesign_fn = getattr(dispatch, "redesign_needed", None)
     terminal_fn = getattr(dispatch, "terminal_recurrence", None)
+    before_strict = root is not None and receipts_before_strict_redesign(root).get(ref) == receipt_digest(data)
+    def call_redesign(prefix_len):
+        kw = {"prefix_len": prefix_len, "repo_root": root, "sha_cache": sha_cache, "blame_cache": blame_cache}
+        if before_strict:
+            try:
+                return redesign_fn(found, schedule, reject_declined=False, **kw)
+            except TypeError:
+                return redesign_fn(found, schedule, **kw)
+        return redesign_fn(found, schedule, **kw)
     sha_cache, blame_cache = {}, {}
     for i in range(len(passed)):
         # A reconciliation before this one that ended complete (or below the pin's blocking levels) on a changed
@@ -1195,9 +1210,7 @@ def three_pass_ok(root, data, ref, found):
         if unsettled:
             due_i, recurred = [], None
         elif redesign_fn is not None and terminal_fn is not None:
-            due_i, ledger_i, redesigned_i = redesign_fn(
-                found, schedule, prefix_len=i + 1, repo_root=root, sha_cache=sha_cache, blame_cache=blame_cache
-            )
+            due_i, ledger_i, redesigned_i = call_redesign(i + 1)
             recurred = terminal_fn(schedule, tail[:i + 1], ledger_i, due_i, redesigned_i)
         else:
             due_i = []
@@ -1232,9 +1245,7 @@ def three_pass_ok(root, data, ref, found):
                 break
             run += 1
         if redesign_fn is not None and terminal_fn is not None:
-            final_due, final_ledger, final_redesigned = redesign_fn(
-                found, schedule, prefix_len=len(tail), repo_root=root, sha_cache=sha_cache, blame_cache=blame_cache
-            )
+            final_due, final_ledger, final_redesigned = call_redesign(len(tail))
             final_recurred = bool(terminal_fn(schedule, tail, final_ledger, final_due, final_redesigned))
         else:
             final_recurred = bool(recurrence and recurrence(schedule, tail))

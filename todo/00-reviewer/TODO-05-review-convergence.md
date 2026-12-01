@@ -341,7 +341,7 @@ Closes the three remaining edge-case gaps filed when `D00 T05 §3` capped at `pa
 - [x] Run `python forge.py self-sync` and verify byte equality between the changed `kits/reviewer/templates/scripts/` files and their installed `scripts/` copies. Done when: `tests/test_forge.py -k self_sync` passes and direct SHA-256 / byte comparison matches on `review-dispatch.py` and `test_three_pass.py`.
 - [x] Commit: `reviewer: close capped D00 T05 s3 citation and redesign-note edge cases`
 
-**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes and `scripts/review-dispatch.py` matches `kits/reviewer/templates/scripts/review-dispatch.py` byte-for-byte.
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes.
 
 **Corrected 2026-12-01 (plan review):** addressed all 5 plan-review findings (`docs/reviews/00-reviewer/D00-T05-s9.md`): (1) removed the live worktree filesystem probe in favor of single authoritative span parsing passed directly to candidate-scoped `git blame` (preserving historical replay after rename and Git/OS failure fallback); (2) tightened `_path_has_prose_clause` so `is`/`inspect` inside directory segments cannot rescue external paths; (3) suppressed re-tokenization of parsed quoted spans so full paths with spaces never fall back to basenames; (4) moved redesign assertions to the shared `redesign_needed` gate covering freeze, decline (`Declined further heuristic edits`), deferral, no-change, `frozen-set`, and `todo-graph.py validate`; (5) added direct byte-equality verification between kit and installed copies after `self-sync`.
 
