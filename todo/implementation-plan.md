@@ -22,7 +22,7 @@ Sections: 32 | Checklist items: 248
 | [x]    | D00 T01 §8  | Stamp that recovers from a write cut short              | none         | 6     |
 | [x]    | D00 T05 §1  | Review chain census across repositories                 | none         | 19    |
 | [x]    | D00 T05 §2  | Finding ledger with a class per blocking finding        | none         | 12    |
-| [ ]    | D00 T05 §3  | Recurrence counted from the ledger and forced redesign  | none         | 7     |
+| [x]    | D00 T05 §3  | Recurrence counted from the ledger and forced redesign  | none         | 7     |
 | [ ]    | D00 T05 §4  | Threat model fixed at plan review                       | none         | 7     |
 | [ ]    | D00 T05 §5  | Convergence caps on in the SDK's own pin                | none         | 5     |
 | [ ]    | D00 T05 §6  | Proof on the SDK: replays, recall set and live sections | none         | 6     |
@@ -279,6 +279,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 142/189 verified sections, 12 ready to run now.
+Progress: 143/189 verified sections, 11 ready to run now.
 
 Checklist: 1126/1388 items completed (includes Commit items).

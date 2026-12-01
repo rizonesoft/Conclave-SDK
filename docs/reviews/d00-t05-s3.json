@@ -1,0 +1,91 @@
+{
+  "ref": "D00 T05 \u00a73",
+  "title": "Recurrence counted from the ledger and forced redesign",
+  "implementation_sha": "464e70be19fba178ba127bb34822b28f219bef24",
+  "date": "2026-12-01",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/00-reviewer/D00-T05-s3.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "CI tests.yml green 7/7 on 464e70be (https://github.com/rizonesoft/Conclave-SDK/actions/runs/46629558622); local python forge.py check-all --only kit-reviewer PASS 327 tests; blame-mutation check failed as expected (AssertionError: [completion] != [completion, reconciliation 1]) and passed intact."
+  ],
+  "completion": {
+    "report": "docs/reviews/00-reviewer/D00-T05-s3.md",
+    "verdict": "capped",
+    "candidate": "ee62a204018846f0c5ee0bc08983b6e962586a4c",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [
+      "D00 T05 \u00a79"
+    ]
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/00-reviewer/D00-T05-s3.md",
+    "candidate": "e9ff64c96e26966bda435ac4ae786047c8667227",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ]
+  },
+  "schedule_sha": "e9ff64c96e26966bda435ac4ae786047c8667227",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 33,
+  "pass_cap": 33
+}

@@ -43,7 +43,7 @@ title: "TODO-05 -- Review chains that converge"
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Review chain census across repositories | -- | [x] |
 | 2 | §2 | Finding ledger with a class per blocking finding | §1 | [x] |
-| 3 | §3 | Recurrence counted from the ledger and forced redesign | §2 | [ ] |
+| 3 | §3 | Recurrence counted from the ledger and forced redesign | §2 | [x] |
 | 4 | §4 | Threat model fixed at plan review | §2 | [ ] |
 | 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [ ] |
 | 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [ ] |
@@ -177,6 +177,9 @@ The "gap reopened twice" rule becomes a gate. Recurrence is counted from the led
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` and `python -m unittest tests.test_todo_graph -k redesign` pass, and removing the blame attribution makes the reworded-class test fail.
 
 **Corrected 2026-12-01 (plan review):** addressed all 8 plan-review findings (`docs/reviews/00-reviewer/D00-T05-s3.md`): defined the exact report/reopen/redesign/cap state machine (3rd open report triggers forced redesign, grants one post-redesign pass, 4th open report / 3rd reopen terminally stops under `recurrence_cap = 3`), defined conservative single-class commit attribution with ambiguity fallback, unified effective identity across `--ledger`/dispatch/reconciliation, shared one prefix-bounded redesign gate between dispatch and `stamp` with strict unfenced writer-tail parsing, added real-git fallback and plan-vs-working pin tests, added `**Depends:** D00 T05 §2`, and aligned `todo/06-global/TODO-05-smart-mechanics-kits.md:98` to consume `D00 T05 §3`'s blame attribution.
+
+> **Verified:** 2026-12-01 | §3 | 464e70be19fba178ba127bb34822b28f219bef24
+> **Review:** `docs/reviews/d00-t05-s3.json`
 
 ## 4. Threat model fixed at plan review
 
