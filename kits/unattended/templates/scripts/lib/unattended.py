@@ -44,6 +44,8 @@ class ProfileError(ValueError):
     """A run profile the launcher cannot run, named with the file and the key."""
 
 
+MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}\Z")
+MODEL_CONTEXT_SUFFIX = re.compile(r"\[[0-9]+[kKmM]\]\Z")
 MODEL_ALIASES = frozenset({
     "opus", "sonnet", "haiku", "claude", "gemini", "agy", "codex",
     "gpt", "o1", "o3", "o4", "default", "auto", "latest",
@@ -75,8 +77,13 @@ def load_profile(root) -> dict:
             raise fault(where, "must not contain whitespace")
         if model == "gemini-pro-orchestrator-":
             raise fault(where, "gemini-pro-orchestrator- needs a non-empty suffix")
-        low = model.lower()
-        if low in MODEL_ALIASES or any(low.endswith(sfx) for sfx in MODEL_MOVING_SUFFIXES) or not ("-" in model or any(c.isdigit() for c in model)):
+        if not MODEL_ID_RE.fullmatch(model):
+            raise fault(where, f"must be an ASCII model id of at most 128 characters (got {model!r})")
+        base = MODEL_CONTEXT_SUFFIX.sub("", model)
+        low = base.lower()
+        if (not base or "[" in base or "]" in base or low in MODEL_ALIASES
+                or any(low.endswith(sfx) for sfx in MODEL_MOVING_SUFFIXES)
+                or not ("-" in base or any(c.isdigit() for c in base))):
             raise fault(where, f"must be an exact non-moving model id, not alias/selector {model!r}")
         return model
 

@@ -1717,7 +1717,7 @@ class WriterModelTests(Harness):
         self.assertIn("--writer-model", res.stderr)
 
         # Explicit empty or invalid flag even when CONCLAVE_WRITER_MODEL is valid.
-        for bad in ("", "opus", "gpt-latest", "claude-opus-4-6 ", "claude-opus-4-6\n"):
+        for bad in ("", "opus", "opus[1m]", "claude-opus-latest[1m]", "gpt-latest", "claude-opus-4-6 ", "claude-opus-4-6\n"):
             res, _ = self.dispatch("--writer", "claude", "--writer-model", bad, "--prompt", str(self.prompt),
                                    env_writer_model="claude-opus-4-6")
             self.assertEqual(res.returncode, 2, f"expected refusal for {bad!r}")
@@ -1744,16 +1744,21 @@ class WriterModelTests(Harness):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(summary["writer_model"], "claude-opus-4-6")
 
-        # Digitless fixed model id (gemini-pro-orchestrator) accepted via env.
+        # Digitless fixed model id (gemini-pro-orchestrator) and fixed model with context suffix accepted.
         res2, summary2 = self.dispatch("--writer", "claude", "--prompt", str(self.prompt),
                                        "--record", str(rec), env_writer_model="gemini-pro-orchestrator")
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertEqual(summary2["writer_model"], "gemini-pro-orchestrator")
+        res3, summary3 = self.dispatch("--writer", "claude", "--writer-model", "claude-opus-4-6[1m]",
+                                       "--prompt", str(self.prompt), "--record", str(rec), writer_model=None)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        self.assertEqual(summary3["writer_model"], "claude-opus-4-6[1m]")
 
         mod = self.module()
         found = mod.read_findings(rec.read_text(encoding="utf-8"))
         self.assertIsNotNone(found)
-        self.assertEqual([r["writer_model"] for r in found["rounds"]], ["claude-opus-4-6", "gemini-pro-orchestrator"])
+        self.assertEqual([r["writer_model"] for r in found["rounds"]],
+                         ["claude-opus-4-6", "gemini-pro-orchestrator", "claude-opus-4-6[1m]"])
 
         # Round-trip one-pass kinds (plan, completion, reconciliation) and reject duplicate/invalid Writer model lines.
         one = self.repo / "docs/reviews/one.md"

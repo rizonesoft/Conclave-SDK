@@ -6676,19 +6676,27 @@ class WriterModelStampTests(ThreePassStamp):
         res = tg.freeze_legacy(self.root, pre_rev)
         self.assertEqual(res["added"], 1)
         tg.graph(self.root)
+        legacy_path = self.root / "docs/reviews/legacy-receipts.json"
+        frozen_bytes = legacy_path.read_bytes()
 
-        # Tampering the frozen receipt fails validate, and rerunning freeze_legacy at pre_rev cannot widen exemption!
+        # Identical retry at pre_rev is idempotent and leaves manifest byte-identical.
+        res_same = tg.freeze_legacy(self.root, pre_rev)
+        self.assertEqual(res_same["added"], 0)
+        self.assertEqual(legacy_path.read_bytes(), frozen_bytes)
+
+        # Later commit cannot widen exemptions; freeze_legacy refuses and leaves manifest byte-identical!
+        later_rev = self.commit("post-adoption commit")
+        with self.assertRaisesRegex(tg.Refused, "already frozen"):
+            tg.freeze_legacy(self.root, later_rev)
+        self.assertEqual(legacy_path.read_bytes(), frozen_bytes)
+
+        # Tampering the frozen receipt fails validate!
         tampered = {**old_data, "checks": ["tampered"]}
         receipt_path.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
         with self.assertRaises(tg.Refused):
             tg.graph(self.root)
-        res2 = tg.freeze_legacy(self.root, pre_rev)
-        self.assertEqual(res2["added"], 0)
-        with self.assertRaises(tg.Refused):
-            tg.graph(self.root)
 
         # Malformed before_writer_model map is refused.
-        legacy_path = self.root / "docs/reviews/legacy-receipts.json"
         legacy_path.write_text(json.dumps({"schema_version": 1, "receipts": {}, "before_writer_model": {"D00 T01 §1": "not-sha"}}),
                                encoding="utf-8")
         with self.assertRaisesRegex(tg.Refused, "before_writer_model"):

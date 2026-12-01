@@ -619,12 +619,13 @@ def receipts_before_writer_model(root):
 LIVE_RECEIPT_FILE = re.compile(r"^d(\d{2})-t(\d{2})-s([1-9]\d*)\.json$")
 
 
-def freeze_legacy(root, rev, key="before_writer_model"):
+def freeze_legacy(root, rev):
     """Snapshot pre-adoption receipts from an immutable git revision `rev` into `<receipts>/legacy-receipts.json`
-    under `key`, preserving all existing entries and never reading live working-tree receipts."""
+    under `before_writer_model`, bound to the first adoption commit (`before_writer_model_rev`) so later revisions
+    cannot widen exemptions and never reading live working-tree receipts."""
     root = Path(root)
-    valid_keys = ("receipts", "before_plan", "before_strict_redesign", "before_writer_model")
-    require(key in valid_keys, f"freeze-legacy key must be one of {', '.join(valid_keys)}, not {key!r}")
+    key = "before_writer_model"
+    rev_key = "before_writer_model_rev"
     sha_run = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", f"{rev}^{{commit}}"],
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     require(sha_run.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha_run.stdout.strip()),
@@ -642,6 +643,14 @@ def freeze_legacy(root, rev, key="before_writer_model"):
         payload = json.loads(read_text(legacy_path))
     else:
         payload = {"schema_version": 1, "receipts": {}}
+    existing_rev = payload.get(rev_key)
+    if existing_rev is not None:
+        require(isinstance(existing_rev, str) and re.fullmatch(r"[0-9a-f]{40}", existing_rev),
+                f"{shown} {rev_key} must be a 40-character commit SHA")
+        require(existing_rev == commit_sha,
+                f"{shown} {key} is already frozen at {existing_rev}; refusing to widen from {commit_sha}")
+    elif key in payload and payload[key]:
+        raise Refused(f"{shown} {key} is already populated without {rev_key}; refusing to widen from {commit_sha}")
     bucket = dict(payload.get(key, {}))
     added = 0
     prefix = rel_dir + "/"
@@ -663,8 +672,11 @@ def freeze_legacy(root, rev, key="before_writer_model"):
         if ref not in bucket:
             bucket[ref] = receipt_digest(obj)
             added += 1
+    payload[rev_key] = commit_sha
     payload[key] = dict(sorted(bucket.items()))
-    atomic(legacy_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    new_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    if not legacy_path.is_file() or read_text(legacy_path) != new_text:
+        atomic(legacy_path, new_text)
     return {"rev": commit_sha, "key": key, "path": shown, "added": added, "total": len(payload[key])}
 
 
@@ -1562,9 +1574,8 @@ def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=Non
                         f"receipt completion.writer_model does not match findings {expected_wm!r}: {ref}")
                 require(all(r.get("writer_model") == expected_wm for r in rounds),
                         f"receipt reviews[*].writer_model does not match findings {expected_wm!r}: {ref}")
-                if three_pass:
-                    require(data.get("reconciliations") == expected_recons,
-                            f"receipt reconciliations do not match returned reconciliations in findings: {ref}")
+                require(data.get("reconciliations") == expected_recons,
+                        f"receipt reconciliations do not match returned reconciliations in findings: {ref}")
     elif not building:
         frozen = root is not None and (legacy_receipts(root).get(ref) == receipt_digest(data)
                                        or receipts_before_plan(root).get(ref) == receipt_digest(data))
@@ -3531,8 +3542,7 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
     data["completion"]["writer_model"] = wm
     for r in data["reviews"]:
         r["writer_model"] = wm
-    if data["schedule"].get("policy") == dispatch.THREE_PASS:
-        data["reconciliations"] = recons
+    data["reconciliations"] = recons
     receipt_data_ok(data, ref, sha, root=root, surface=field(row.body, "Surface") == "yes")
     receipt_path = root / receipt
     plan_path = root / plan_file(root)

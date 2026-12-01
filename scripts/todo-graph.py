@@ -97,11 +97,8 @@ def main():
     ad.add_argument("--phase-map", help="a JSON file from a section reference or TODO file path to its phase, for "
                                         "stamped sections with no Phase field (a section's key wins over its file's)")
     fl = sub.add_parser("freeze-legacy", help="snapshot pre-adoption receipts from an immutable git commit into "
-                                              "legacy-receipts.json without reading working-tree receipts")
+                                              "legacy-receipts.json under before_writer_model")
     fl.add_argument("--rev", required=True, help="immutable pre-adoption git commit or ref")
-    fl.add_argument("--key", default="before_writer_model",
-                    choices=["receipts", "before_plan", "before_strict_redesign", "before_writer_model"],
-                    help="legacy-receipts.json map to populate (default: before_writer_model)")
     rp = sub.add_parser("replan", help="a review chain that cannot settle: keep it as -chain<k>.md and start again")
     rp.add_argument("ref")
     rp.add_argument("--date", default=date.today().isoformat())
@@ -129,7 +126,7 @@ def main():
         print(f"adopted {len(adopted)} stamps")
         return 0
     if args.command == "freeze-legacy":
-        res = freeze_legacy(ROOT, args.rev, key=args.key)
+        res = freeze_legacy(ROOT, args.rev)
         print(f"froze {res['added']} receipts into {res['path']} ({res['key']}: {res['total']} total) from {res['rev'][:12]}")
         return 0
     if args.command == "replan":

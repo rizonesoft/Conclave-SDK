@@ -699,6 +699,7 @@ RECONCILIATION_HEADING = re.compile(
 COMPLETION_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
 WRITER_MODEL_ENV = "CONCLAVE_WRITER_MODEL"
 WRITER_MODEL = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}\Z")
+WRITER_MODEL_CONTEXT_SUFFIX = re.compile(r"\[[0-9]+[kKmM]\]\Z")
 WRITER_MODEL_ALIASES = frozenset({
     "opus", "sonnet", "haiku", "claude", "gemini", "agy", "codex",
     "gpt", "o1", "o3", "o4", "default", "auto", "latest",
@@ -710,12 +711,15 @@ def valid_writer_model(value):
     """True when `value` is an exact, non-moving model identifier (raw string, no surrounding whitespace)."""
     if not isinstance(value, str) or not WRITER_MODEL.fullmatch(value):
         return False
-    low = value.lower()
+    base = WRITER_MODEL_CONTEXT_SUFFIX.sub("", value)
+    if not base or "[" in base or "]" in base:
+        return False
+    low = base.lower()
     if low in WRITER_MODEL_ALIASES:
         return False
     if any(low.endswith(sfx) for sfx in WRITER_MODEL_MOVING_SUFFIXES):
         return False
-    return "-" in value or any(ch.isdigit() for ch in value)
+    return "-" in base or any(ch.isdigit() for ch in base)
 
 
 def resolve_writer_model(flag_value, env=None):
