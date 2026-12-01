@@ -1008,7 +1008,17 @@ def empty_ledger():
 
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 CODE_SPAN_LIST_SPLIT_RE = re.compile(r"[,;]+")
-DIAG_PREFIX_RE = re.compile(r"^(.+?):(\d+)(?::(\d+))?(?=$|[:\s])")
+CODE_SPAN_DIR_CITE_RE = re.compile(
+    r"^[^:\s]*[/\\][^:]*?:(\d+)(?::(\d+))?(?=$|[\s.:?!*\"'~>_])"
+)
+EXTERNAL_CITE_RE = re.compile(
+    r"(?:^|[\s`(\[,;*\"'~<_])"
+    r"(?:"
+    r"[A-Za-z]:[/\\][^`()\[\],;<>:\r\n]+?"
+    r"|(?:(?:\.\.[/\\])|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
+    r")"
+    r":(\d+)(?::(\d+))?(?=$|[\s`)\],;.:?!*\"'~>_])"
+)
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
 PATH_LINE_RE = re.compile(r"^(.+):(\d+)$")
@@ -1037,9 +1047,10 @@ def _strip_citation_wrappers(tok):
 
 def _iter_citation_tokens(line):
     """Yield candidate citation tokens from a single line.
-    Inside inline Markdown code spans, split on list separators (`,` and `;`) and keep any leading `path:line[:col]`
-    diagnostic prefix atomic (so spaces inside backticked paths cannot leak their trailing word even when followed by
-    a compiler message), then tokenize any trailing text after the prefix."""
+    Inside inline Markdown code spans, split on list separators (`,` and `;`) and keep any leading directory-path
+    `dir/file:line[:col]` prefix atomic (so spaces inside backticked paths cannot leak their trailing word even when
+    followed by a compiler message or trailing punctuation, while severity labels like `ERROR forge.py:7` still
+    tokenize normally), then tokenize any trailing text after the prefix."""
     pos = 0
     for m in CODE_SPAN_RE.finditer(line):
         if m.start() > pos:
@@ -1050,7 +1061,7 @@ def _iter_citation_tokens(line):
             chunk = part.strip()
             if not chunk:
                 continue
-            dm = DIAG_PREFIX_RE.match(chunk)
+            dm = CODE_SPAN_DIR_CITE_RE.match(chunk)
             if dm and "://" not in dm.group(0):
                 yield dm.group(0)
                 rest = chunk[dm.end():]
@@ -1070,15 +1081,17 @@ def _iter_citation_tokens(line):
 
 def _parse_item_citations(item):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
-    Preserves backticked code spans, strips surrounding Markdown wrappers and sentence punctuation, right-parses
-    `path:line[:col]` so single-letter filenames (`a:1:5`) and drive-letter paths (`C:/outside/foo.py:2`) never
-    collide, accepts tracked dot-directories and extensionless filenames, caps line numbers to 9 digits, and flags
+    Detects external/out-of-repo citations (drive paths with or without spaces, root-slash, and `..` traversal) across
+    both plain text and inline code spans, preserves directory-prefixed code spans while keeping severity-prefixed
+    diagnostics (`ERROR forge.py:7`) intact, right-parses `path:line[:col]`, caps line numbers to 9 digits, and flags
     `has_invalid=True` whenever any path-like `path:digits` token is out-of-repo, contains control characters
     (including NUL), or has an invalid or oversized line number."""
     found = []
     seen = set()
     has_invalid = False
     for line in item.get("lines", ()):
+        if EXTERNAL_CITE_RE.search(line):
+            has_invalid = True
         for raw_tok in _iter_citation_tokens(line):
             if not raw_tok or "://" in raw_tok:
                 continue

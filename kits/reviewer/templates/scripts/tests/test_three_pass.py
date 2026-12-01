@@ -2135,12 +2135,29 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
+            m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1.`"]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["C:/other/old Dockerfile:1: error: invalid option"]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
             m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1: error: invalid option`."]},
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
             m._blame_item_class({"lines": ["See `other/old Dockerfile:1: error: invalid option`."]},
                                 fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `ERROR Dockerfile:1: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["When the repo lives under /tmp/foo and Dockerfile:1 runs."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
         )
         self.assertEqual(
             m._parse_item_citations({"lines": ["Both `Dockerfile:1, .github/workflows/tests.yml:1` fail."]}),
