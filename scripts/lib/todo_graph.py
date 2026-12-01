@@ -1177,13 +1177,14 @@ def three_pass_ok(root, data, ref, found):
     redesign_fn = getattr(dispatch, "redesign_needed", None)
     terminal_fn = getattr(dispatch, "terminal_recurrence", None)
     before_strict = root is not None and receipts_before_strict_redesign(root).get(ref) == receipt_digest(data)
+    supports_reject = False
+    if redesign_fn is not None:
+        import inspect
+        supports_reject = "reject_declined" in inspect.signature(redesign_fn).parameters
     def call_redesign(prefix_len):
         kw = {"prefix_len": prefix_len, "repo_root": root, "sha_cache": sha_cache, "blame_cache": blame_cache}
-        if before_strict:
-            try:
-                return redesign_fn(found, schedule, reject_declined=False, **kw)
-            except TypeError:
-                return redesign_fn(found, schedule, **kw)
+        if before_strict and supports_reject:
+            kw["reject_declined"] = False
         return redesign_fn(found, schedule, **kw)
     sha_cache, blame_cache = {}, {}
     for i in range(len(passed)):

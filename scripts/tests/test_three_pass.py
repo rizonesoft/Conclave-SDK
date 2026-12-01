@@ -2442,13 +2442,17 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             wf_sha: {"ci-class"},
         }
 
-        # 1. Sibling archive across double quotes, single quotes, backticks, `is` in dir name, and Windows UNC path:
+        # 1. Sibling archive across double quotes, single quotes, backticks, `is` in dir name, apostrophe inside
+        #    double quotes, `<repo_root> is archived/...`, and Windows backslash + forward-slash UNC paths:
         #    has_invalid=True, cites=[], and blame returns None even though forge.py:7 maps to base-class.
         for ext_line in (
             'The diagnostic cites "C:/backup/December is archived/old forge.py:7".',
             "The diagnostic cites 'C:/backup/December archive/old forge.py:7'.",
             'The diagnostic cites `C:/backup/December archive/old forge.py:7`.',
+            'See "C:/backup/O\'Brien archive/old forge.py:7".',
+            f'See "{repo_posix} is archived/old forge.py:7".',
             r'The diagnostic cites "\\server\share\December archive\old forge.py:7".',
+            'See "//server/share/December archive/old forge.py:7".',
         ):
             ext_item = {"lines": [ext_line]}
             cites, has_invalid = m._parse_item_citations(ext_item, repo_root=self.repo, candidate=wf_sha)
@@ -2477,9 +2481,35 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                 self.assertEqual(m._blame_item_class(spaced_item, wf_sha, cc, self.repo, {}), "spaced-class")
 
         # 5. Literal path precedence over leading verb stripping: both `test data/forge.py` and `data/forge.py` exist
-        #    at wf_sha with different blame commits; literal path wins.
+        #    at wf_sha with different blame commits; literal path wins, non-zero git read error refuses fallback,
+        #    trailing-space directory segment is not vetoed, PermissionError on Path.resolve does not abort, and
+        #    repeated copies invoke git ls-tree only once.
         lit_item = {"lines": [f'Evidence: traced "{repo_posix}, test data/forge.py:7"']}
         self.assertEqual(m._blame_item_class(lit_item, wf_sha, cc, self.repo, {}), "literal-class")
+        bad_git = subprocess.CompletedProcess(["git"], 128, "", "fatal: unable to read object")
+        with unittest.mock.patch.object(m.subprocess, "run", return_value=bad_git):
+            self.assertEqual(m._parse_item_citations(lit_item, repo_root=self.repo, candidate=wf_sha), ([], True))
+        self.assertEqual(
+            m._parse_item_citations({"lines": [f'See "{repo_posix}, docs/Example /forge.py:7".']},
+                                    repo_root=self.repo, candidate=wf_sha),
+            ([("docs/Example /forge.py", 7)], False),
+        )
+        with unittest.mock.patch.object(Path, "resolve", side_effect=PermissionError("no access")):
+            cites_p, inv_p = m._parse_item_citations(
+                {"lines": ['See "C:/backup/O\'Brien archive/old forge.py:7".']}, repo_root=self.repo, candidate=wf_sha
+            )
+            self.assertEqual((cites_p, inv_p), ([], True))
+        ls_calls = [0]
+        real_run = m.subprocess.run
+        def count_ls(*args, **kwargs):
+            if args and isinstance(args[0], list) and "ls-tree" in args[0]:
+                ls_calls[0] += 1
+            return real_run(*args, **kwargs)
+        repeated = {"lines": [f'Evidence: traced "{repo_posix}, inspect forge.py:7"'] * 10}
+        with unittest.mock.patch.object(m.subprocess, "run", side_effect=count_ls):
+            cites_r, inv_r = m._parse_item_citations(repeated, repo_root=self.repo, candidate=wf_sha)
+        self.assertEqual((cites_r, inv_r), ([("forge.py", 7)], False))
+        self.assertEqual(ls_calls[0], 1)
 
         # 6. Historical replay after rename in a newer commit still resolves spaced-class at the older candidate wf_sha.
         (self.repo / "folder name/old forge.py").unlink()
@@ -2545,6 +2575,8 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "Declined further heuristic edits to keep the parser simple.",
             "**Declined** further heuristic edits.",
             "We deferred the redesign to the next section.",
+            "We will defer the redesign until the next pass.",
+            "We decided to leave the mechanism unchanged.",
             "Deferred to D00 T05 §9 follow-up.",
             "No mechanism change; existing tests pass.",
             "Code freeze; leaving parser unchanged.",
@@ -2562,6 +2594,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "Replaced frozen-set cache with normalized dict lookup in `review-dispatch.py`.",
             "Frozen-set lookup replaced the mutable class cache.",
             "Replaced the code-freeze flag with a revision comparison.",
+            "Code-freeze flag now gates writes by revision.",
         ):
             due_ok, _ledger, redesigned_ok = m.redesign_needed(
                 found_with_mechanism(accepted_mech), sched_capped, repo_root=self.repo
