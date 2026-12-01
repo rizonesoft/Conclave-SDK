@@ -275,11 +275,13 @@ class Dispatched(ThreePass):
             "   ## Gap list\n"
             "   1. Open the receipt.\n"
             "   2. **Inspect the closed receipt**.\n"
+            "   3. P2 is the expected grade.\n"
             "   Class: wrong-result\n"
             "        ## Gap list\n"
             "2. **P3.** (out-of-model) FIFO handling.\n\n"
             " ## Notes\n"
             "1. **P3.** (out-of-model) repeated summary in trailing notes.\n"
+            "   ## Gap list\n"
             "HIGHEST: P2\n"
             "COMPLETION: gaps\n"
         )

@@ -965,20 +965,27 @@ def unfenced(review):
     return lines
 
 
+LIST_MARKER = re.compile(r"^([ ]{0,3})((?:[-*+]|\d{1,3}[.)])[ \t]+)")
+
+
 def finding_items(review, kind):
     """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
     `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
     `Class:` value in the item. An item runs from a numbered line to the next peer item or peer heading; a fenced
     block is skipped. In a completion review only the items under its last top-level `## Gap list` heading count
-    (nested headings indented to an item's content column never displace or end the gap list)."""
+    (nested headings indented to any active list item's content column never displace or end the gap list)."""
     lines = unfenced(review)
     in_scope = kind != "completion"
-    items, current, current_indent, content_col = [], None, 0, 0
+    items, current, current_indent, list_col = [], None, 0, None
     for line in lines:
         lead = len(line) - len(line.lstrip(" "))
+        is_blank = not line.strip()
+        if not is_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):
+            list_col = None
         if HEADING_LINE.match(line):
-            is_peer = current is None or lead < content_col
+            is_peer = list_col is None or lead < list_col
             if is_peer:
+                list_col = None
                 if kind == "completion":
                     if GAP_LIST_HEADING.match(line):
                         in_scope = True
@@ -990,7 +997,11 @@ def finding_items(review, kind):
                         current = None
                         continue
                 current = None
+                continue
         if not in_scope:
+            lm = LIST_MARKER.match(line)
+            if lm and (list_col is None or len(lm.group(1)) < list_col):
+                list_col = len(lm.group(1)) + len(lm.group(2))
             continue
         started = ITEM_START.match(line)
         if started:
@@ -1005,7 +1016,7 @@ def finding_items(review, kind):
             is_closed = bool(LABEL_CLOSED.search(label))
             has_label = bool(
                 (bold_span is not None and EXACT_BOLD_LABEL.fullmatch(bold_span))
-                or re.match(r"^(?:(?:open|closed)\s*[.,:]|P[123](?:\b|[.,:]))", rest.strip(), re.I)
+                or re.match(r"^(?:open|closed|P[123])\s*[.,:]", rest.strip(), re.I)
             )
             # An indented numbered step inside an open item (deeper indentation and no explicit finding label) stays
             # part of the current finding instead of detaching its Class: line.
@@ -1013,8 +1024,12 @@ def finding_items(review, kind):
                 current = {"number": int(num_str), "state": "closed" if is_closed else "open",
                            "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
                 current_indent = indent
-                content_col = indent + len(marker)
+                list_col = indent + len(marker)
                 items.append(current)
+        elif list_col is None:
+            lm = LIST_MARKER.match(line)
+            if lm:
+                list_col = len(lm.group(1)) + len(lm.group(2))
         if current is not None:
             current["lines"].append(line)
             current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
