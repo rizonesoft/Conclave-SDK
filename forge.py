@@ -1987,9 +1987,13 @@ def _kit_history_digests(source: Path | RootedPin, cache: dict) -> set[str]:
     return cache[key]
 
 
-def _sdk_dirty_lines(status_stdout: str) -> list[str]:
-    """Return porcelain status lines that represent real SDK working-tree dirt, ignoring Python/pytest cache dirs
-    that `kit_plan` already excludes from every kit."""
+def _sdk_dirty_lines(status_stdout: str, *, input_roots: tuple[str, ...] = (),
+                     input_files: set[str] | None = None) -> list[str]:
+    """Return porcelain status lines that represent real SDK working-tree dirt. For git-ignored entries (`!! `),
+    ignore Python/pytest cache dirs that `kit_plan` already excludes, and when `input_roots`/`input_files` are given,
+    ignore entries outside the kit's template roots and planned inputs (such as top-level `.DS_Store` or `Thumbs.db`)."""
+    files = input_files or set()
+    roots = tuple(r.rstrip("/") + "/" for r in input_roots)
     dirty = []
     for line in status_stdout.splitlines():
         if not line.strip():
@@ -1998,7 +2002,10 @@ def _sdk_dirty_lines(status_stdout: str) -> list[str]:
             raw_path = line[3:].strip()
             if len(raw_path) >= 2 and raw_path[0] == '"' and raw_path[-1] == '"':
                 raw_path = raw_path[1:-1]
-            if CACHE_DIRS.intersection(raw_path.replace("\\", "/").split("/")):
+            norm = raw_path.replace("\\", "/")
+            if CACHE_DIRS.intersection(norm.split("/")):
+                continue
+            if (roots or files) and norm not in files and not any(norm.startswith(r) for r in roots):
                 continue
         dirty.append(line)
     return dirty
@@ -2006,8 +2013,9 @@ def _sdk_dirty_lines(status_stdout: str) -> list[str]:
 
 def _verify_written_against_sdk_head(tree: Path, changed_files: list[str], plan: dict,
                                      sdk_head: str | None) -> str | None:
-    """Verify that every non-generated file written or merged into `tree` matches the exact blob committed at
-    `sdk_head` in `FORGE_ROOT`. Returns an error description on mismatch, or None when all files match."""
+    """Verify that every non-generated file staged in `tree`'s index for commit matches the exact raw bytes committed
+    at `sdk_head` in `FORGE_ROOT` (no CRLF-to-LF normalization, so a CRLF shell hook cannot slip past). Returns an
+    error description on mismatch, or None when all staged blobs match."""
     if not sdk_head:
         return "could not determine the SDK commit"
     for rel in changed_files:
@@ -2031,8 +2039,10 @@ def _verify_written_against_sdk_head(tree: Path, changed_files: list[str], plan:
                 expected = source.format_bytes(expected)
             except (UnicodeDecodeError, json.JSONDecodeError, KeyError):
                 return f"{rel} could not be rendered from SDK commit {sdk_head[:8]}"
-        actual = (tree / rel).read_bytes()
-        if file_digest(actual) != file_digest(expected):
+        staged = subprocess.run(["git", "show", f":{rel}"], cwd=tree, capture_output=True, timeout=60)
+        if staged.returncode != 0:
+            return f"{rel} is not staged in the update index"
+        if staged.stdout != expected:
             return f"{rel} bytes do not match SDK commit {sdk_head[:8]}"
     return None
 
@@ -2198,10 +2208,16 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             return result("skipped", str(exc))
         plan = sources[kit_name]["plan"]
         kit_dir = str(FORGE_ROOT / "kits" / kit_name)
-        sdk_check_paths = sorted({
-            kit_dir,
-            *(str(s.seed if isinstance(s, RootedPin) else s) for s in plan.values() if s),
-        })
+        plan_seeds = [s.seed if isinstance(s, RootedPin) else Path(s) for s in plan.values() if s]
+        sdk_check_paths = sorted({kit_dir, *(str(p) for p in plan_seeds)})
+        input_roots = [f"kits/{kit_name}/templates"]
+        if kit_name == "wordpress":
+            wp_host = report["kits"][kit_name].get("host") or "pressable"
+            input_roots.append(f"kits/wordpress/hosts/{wp_host}/templates")
+        input_files = set()
+        for seed in plan_seeds:
+            with contextlib.suppress(ValueError):
+                input_files.add(seed.resolve().relative_to(FORGE_ROOT).as_posix())
         sdk_head = sdk_commit()
         dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--ignored",
                           "--", *sdk_check_paths)
@@ -2209,7 +2225,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             why = (dirty_proc.stderr or dirty_proc.stdout).strip()[-200:]
             return result("skipped", f"could not check whether the SDK has uncommitted changes to the {kit_name} kit"
                                      + (f" ({why})" if why else ""))
-        if _sdk_dirty_lines(dirty_proc.stdout):
+        if _sdk_dirty_lines(dirty_proc.stdout, input_roots=tuple(input_roots), input_files=input_files):
             return result("skipped", f"the SDK has uncommitted changes to the {kit_name} kit; commit them first")
         merge = []
         for item in report["kits"][kit_name]["files"]:
@@ -2232,11 +2248,12 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             for rel in merge:
                 (tree / rel).write_bytes((tree / (rel + KIT_NEW)).read_bytes())
             record_project(tree, kit_name, merged=merge)
-        # Re-verify the SDK revision, kit directory (including untracked and git-ignored files) and all shared inputs
-        # after copying, and verify every written/merged file byte-for-byte against `sdk_head`.
+        # Re-verify the SDK revision, kit directory (including untracked and git-ignored template inputs) and all
+        # shared inputs after copying, then verify every staged blob byte-for-byte against `sdk_head`.
         after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--ignored",
                            "--", *sdk_check_paths)
-        if sdk_commit() != sdk_head or after_dirty.returncode != 0 or _sdk_dirty_lines(after_dirty.stdout):
+        if sdk_commit() != sdk_head or after_dirty.returncode != 0 or _sdk_dirty_lines(
+                after_dirty.stdout, input_roots=tuple(input_roots), input_files=input_files):
             return result("skipped", f"the SDK {kit_name} kit changed during update; run fleet-update again")
         tree_status = _git(tree, "status", "--porcelain")
         if tree_status.returncode != 0:

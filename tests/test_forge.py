@@ -3543,6 +3543,53 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertIn("do not match SDK commit", result["detail"])
         self.assertEqual(self.head(), before)
 
+    def test_crlf_shell_hook_staged_bytes_mismatch_sdk_head(self):
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        rel = "scripts/hooks/laravel-lsp-pre-push.sh"
+        seed = FORGE_ROOT / "kits" / "laravel" / "templates" / rel
+        sdk_head = forge.sdk_commit()
+        lf_bytes = subprocess.run(
+            ["git", "show", f"{sdk_head}:kits/laravel/templates/{rel}"], cwd=FORGE_ROOT,
+            check=True, capture_output=True, creationflags=no_win,
+        ).stdout
+        self.assertIn(b"\n", lf_bytes)
+        self.assertNotIn(b"\r\n", lf_bytes)
+        crlf_bytes = lf_bytes.replace(b"\n", b"\r\n")
+        subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=self.target, check=True,
+                       capture_output=True, creationflags=no_win)
+        dst = self.target / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(crlf_bytes)
+        subprocess.run(["git", "add", rel], cwd=self.target, check=True, capture_output=True, creationflags=no_win)
+        err = forge._verify_written_against_sdk_head(self.target, [rel], {rel: seed}, sdk_head)
+        self.assertIsNotNone(err)
+        self.assertIn("bytes do not match SDK commit", err)
+
+    def test_ignored_non_input_metadata_outside_templates_does_not_skip_update(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        real_git = forge._git
+
+        def ds_store_status(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain") and "--ignored" in args:
+                return subprocess.CompletedProcess(
+                    [], 0, stdout="!! kits/todo/.DS_Store\n!! kits/todo/Thumbs.db\n", stderr=""
+                )
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=ds_store_status):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertEqual(
+            forge._sdk_dirty_lines("!! kits/todo/.DS_Store\n!! kits/todo/Thumbs.db\n",
+                                   input_roots=("kits/todo/templates",)),
+            [],
+        )
+        self.assertEqual(
+            forge._sdk_dirty_lines("!! kits/todo/templates/.DS_Store\n",
+                                   input_roots=("kits/todo/templates",)),
+            ["!! kits/todo/templates/.DS_Store"],
+        )
+
     def test_nested_web_app_rooted_pin_history_lookup_handles_custom_and_standard_edits(self):
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         app_dir = self.target / "web"
