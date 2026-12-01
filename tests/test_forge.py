@@ -3590,6 +3590,46 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
             ["!! kits/todo/templates/.DS_Store"],
         )
 
+    def test_pre_commit_hook_rewriting_kit_file_refuses_publication(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        before = self.head()
+        hook_dir = self.target / ".git" / "hooks"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        hook = hook_dir / "pre-commit"
+        hook.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, subprocess\n"
+            f"p = pathlib.Path({self.STANDARD!r})\n"
+            "p.write_bytes(p.read_bytes() + b'\\n# rewritten by pre-commit\\n')\n"
+            f"subprocess.run(['git', 'add', {self.STANDARD!r}], check=True, "
+            "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n",
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            hook.chmod(0o755)
+        result = self.update()
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn("commit hook altered updated kit files", result["detail"])
+        self.assertEqual(self.head(), before)
+
+    def test_laravel_ignored_metadata_inside_templates_does_not_skip_update(self):
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        (self.target / "artisan").write_text("#!/usr/bin/env php\n", encoding="utf-8")
+        forge.apply_kit(self.target, "laravel", agent="claude")
+        subprocess.run(["git", "add", "-A"], cwd=self.target, check=True, capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "commit", "-qm", "install laravel"], cwd=self.target, check=True,
+                       capture_output=True, creationflags=no_win)
+        real_git = forge._git
+
+        def laravel_ds_store(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain") and "--ignored" in args:
+                return subprocess.CompletedProcess([], 0, stdout="!! kits/laravel/templates/.DS_Store\n", stderr="")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=laravel_ds_store):
+            result = forge.fleet_update_project(self.target, "laravel", test=False)
+        self.assertEqual(result["outcome"], "current", result)
+
     def test_nested_web_app_rooted_pin_history_lookup_handles_custom_and_standard_edits(self):
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         app_dir = self.target / "web"

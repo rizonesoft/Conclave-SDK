@@ -2012,10 +2012,11 @@ def _sdk_dirty_lines(status_stdout: str, *, input_roots: tuple[str, ...] = (),
 
 
 def _verify_written_against_sdk_head(tree: Path, changed_files: list[str], plan: dict,
-                                     sdk_head: str | None) -> str | None:
-    """Verify that every non-generated file staged in `tree`'s index for commit matches the exact raw bytes committed
-    at `sdk_head` in `FORGE_ROOT` (no CRLF-to-LF normalization, so a CRLF shell hook cannot slip past). Returns an
-    error description on mismatch, or None when all staged blobs match."""
+                                     sdk_head: str | None, *, ref: str = "") -> str | None:
+    """Verify that every non-generated file in `tree` at `ref` (empty string = staged index, or a commit SHA) matches
+    the exact raw bytes committed at `sdk_head` in `FORGE_ROOT` (no CRLF-to-LF normalization, so a CRLF shell hook or
+    a rewriting pre-commit hook cannot slip past). Returns an error description on mismatch, or None when all blobs
+    match."""
     if not sdk_head:
         return "could not determine the SDK commit"
     for rel in changed_files:
@@ -2039,9 +2040,10 @@ def _verify_written_against_sdk_head(tree: Path, changed_files: list[str], plan:
                 expected = source.format_bytes(expected)
             except (UnicodeDecodeError, json.JSONDecodeError, KeyError):
                 return f"{rel} could not be rendered from SDK commit {sdk_head[:8]}"
-        staged = subprocess.run(["git", "show", f":{rel}"], cwd=tree, capture_output=True, timeout=60)
+        staged = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=tree, capture_output=True, timeout=60)
         if staged.returncode != 0:
-            return f"{rel} is not staged in the update index"
+            where = f"commit {ref[:8]}" if ref else "the update index"
+            return f"{rel} is not present in {where}"
         if staged.stdout != expected:
             return f"{rel} bytes do not match SDK commit {sdk_head[:8]}"
     return None
@@ -2210,7 +2212,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         kit_dir = str(FORGE_ROOT / "kits" / kit_name)
         plan_seeds = [s.seed if isinstance(s, RootedPin) else Path(s) for s in plan.values() if s]
         sdk_check_paths = sorted({kit_dir, *(str(p) for p in plan_seeds)})
-        input_roots = [f"kits/{kit_name}/templates"]
+        input_roots = [] if kit_name == "laravel" else [f"kits/{kit_name}/templates"]
         if kit_name == "wordpress":
             wp_host = report["kits"][kit_name].get("host") or "pressable"
             input_roots.append(f"kits/wordpress/hosts/{wp_host}/templates")
@@ -2266,15 +2268,15 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         # skipped by .gitignore so .conclave/kits.json never records a file omitted from the commit.
         _git(tree, "add", "-A")
         changed_files = sorted(set(updated.get("written", [])) | set(merge))
-        mismatch = _verify_written_against_sdk_head(tree, changed_files, plan, sdk_head)
-        if mismatch:
-            return result("skipped", f"the SDK {kit_name} kit changed during update ({mismatch}); "
-                                     "run fleet-update again")
         if changed_files:
             staged = set(_git(tree, "ls-files", "--", *changed_files).stdout.splitlines())
             omitted = [rel for rel in changed_files if rel not in staged]
             if omitted:
                 return result("skipped", f"{', '.join(omitted)} is ignored by the project's .gitignore; update by hand")
+        mismatch = _verify_written_against_sdk_head(tree, changed_files, plan, sdk_head)
+        if mismatch:
+            return result("skipped", f"the SDK {kit_name} kit changed during update ({mismatch}); "
+                                     "run fleet-update again")
         tests = _kit_tests(tree, kit_name) if test else []
         summary = "not run"
         if tests:
@@ -2297,6 +2299,10 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             diag = (_decode_console(committed.stderr) or _decode_console(committed.stdout)).strip()[-200:]
             return result("failed", f"the commit was refused ({diag}); the project is as it was")
         new = _git(tree, "rev-parse", "HEAD").stdout.strip()
+        post_commit_mismatch = _verify_written_against_sdk_head(tree, changed_files, plan, sdk_head, ref=new)
+        if post_commit_mismatch:
+            return result("failed", f"a commit hook altered updated kit files ({post_commit_mismatch}); "
+                                    "the project is as it was")
         push_note = ""
         try:
             with _fleet_publish_lock(target):
