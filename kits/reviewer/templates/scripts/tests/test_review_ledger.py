@@ -315,6 +315,27 @@ class Dispatched(ThreePass):
         self.assertEqual([(it["number"], it["severity"]) for it in tq_items], [(1, "P2"), (2, "P3")])
         self.assertEqual(tq_items[0]["classes"], ["tab-stop"])
 
+        # Left-margin thematic breaks (`- - -`) and fenced blocks terminate prior lists (even though `- - -` starts
+        # with `- `) both before `## Gap list` and between peer findings inside `## Gap list`.
+        for sep in ("- - -", "```\nexample\n```"):
+            with self.subTest(sep=sep):
+                sep_review = (
+                    "## Part 1\n"
+                    "1. Summary line.\n"
+                    f"{sep}\n"
+                    "   ## Gap list\n"
+                    "1. **P2.** First finding.\n"
+                    "   Class: sep-boundary\n"
+                    f"{sep}\n"
+                    "   2. **P3.** (out-of-model) FIFO.\n"
+                    "HIGHEST: P2\n"
+                    "COMPLETION: gaps\n"
+                )
+                self.assertEqual(m.class_problems(sep_review, "completion", ("P1", "P2"), m.empty_ledger()), [])
+                sep_items = m.finding_items(sep_review, "completion")
+                self.assertEqual([(it["number"], it["severity"]) for it in sep_items], [(1, "P2"), (2, "P3")])
+                self.assertEqual(sep_items[0]["classes"], ["sep-boundary"])
+
 
 if __name__ == "__main__":
     unittest.main()

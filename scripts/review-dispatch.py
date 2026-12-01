@@ -966,7 +966,9 @@ def unfenced(review):
 
 
 LIST_MARKER = re.compile(r"^([ ]{0,3})((?:[-*+]|\d{1,3}[.)])[ \t]+)")
-BLOCK_INTERRUPT = re.compile(r"^[ ]{0,3}(?:>|(?:[-*_][ \t]*){3,}$)")
+THEMATIC_BREAK = re.compile(r"^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+BLOCK_QUOTE = re.compile(r"^[ ]{0,3}>")
+FENCE_OPEN = re.compile(r"^([ ]{0,3})(`{3,}|~{3,})(.*)$")
 
 
 def _col(prefix):
@@ -978,22 +980,41 @@ def finding_items(review, kind):
     """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
     `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
     `Class:` value in the item. An item runs from a numbered line to the next peer item or peer heading; a fenced
-    block is skipped. In a completion review only the items under its top-level `## Gap list` heading count: once
-    that section ends at a peer heading, scanning stops so trailing notes can never alter or clear collected gaps."""
-    lines = unfenced(review)
+    block is skipped while preserving its indentation as a list-interrupting boundary. In a completion review only
+    the items under its top-level `## Gap list` heading count: once that section ends at a peer heading, scanning
+    stops so trailing notes can never alter or clear collected gaps."""
     in_scope = kind != "completion"
     gap_list_seen = False
-    items, current, current_indent, list_col, prev_blank = [], None, 0, None, True
-    for line in lines:
+    items, current, current_indent, list_col, prev_blank, fence = [], None, 0, None, True, None
+    for line in (review or "").splitlines():
+        if fence is not None:
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
+                fence = None
+            continue
         lead = _col(line[:len(line) - len(line.lstrip(" \t"))])
+        opened = FENCE_OPEN.match(line)
+        if opened and not (opened.group(2)[0] == "`" and "`" in opened.group(3)):
+            if list_col is not None and lead < list_col:
+                list_col = None
+                current = None
+            fence = opened.group(2)
+            prev_blank = False
+            continue
         is_blank = not line.strip()
         if is_blank:
             prev_blank = True
             if current is not None:
                 current["lines"].append(line)
             continue
-        if (list_col is not None and lead < list_col
-                and (prev_blank or BLOCK_INTERRUPT.match(line)) and not LIST_MARKER.match(line)):
+        is_break = bool(THEMATIC_BREAK.match(line))
+        is_quote = bool(BLOCK_QUOTE.match(line))
+        if is_break or is_quote:
+            if list_col is None or lead < list_col:
+                list_col = None
+                current = None
+            prev_blank = False
+            continue
+        if prev_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):
             list_col = None
         prev_blank = False
         if HEADING_LINE.match(line):
