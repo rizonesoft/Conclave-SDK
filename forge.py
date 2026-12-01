@@ -1873,6 +1873,11 @@ def _kill_posix_tree(root_pid: int, tag: str) -> None:
         try:
             entries = os.listdir("/proc")
         except OSError:
+            # Descriptor exhaustion prevents scanning /proc; still signal any already-known process groups.
+            for grp in seen_groups:
+                if grp > 1 and grp != my_pgrp:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(grp, signal.SIGKILL)
             return
         children: dict[int, list[int]] = {}
         pgrps: dict[int, int] = {}
@@ -2109,7 +2114,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         except ValueError as exc:
             return result("skipped", str(exc))
         plan = sources[kit_name]["plan"]
-        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--", *[str(s) for s in plan.values() if s])
+        plan_paths = [str(s) for s in plan.values() if s]
+        sdk_head = sdk_commit()
+        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--", *plan_paths)
         if dirty_proc.returncode != 0:
             why = (dirty_proc.stderr or dirty_proc.stdout).strip()[-200:]
             return result("skipped", f"could not check whether the SDK has uncommitted changes to the {kit_name} kit"
@@ -2137,7 +2144,15 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             for rel in merge:
                 (tree / rel).write_bytes((tree / (rel + KIT_NEW)).read_bytes())
             record_project(tree, kit_name, merged=merge)
-        if not _git(tree, "status", "--porcelain").stdout.strip():
+        # Re-verify the SDK revision and kit cleanliness after copying so copied bytes match `sdk_head`.
+        after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--", *plan_paths)
+        if sdk_commit() != sdk_head or after_dirty.returncode != 0 or after_dirty.stdout.strip():
+            return result("skipped", f"the SDK {kit_name} kit changed during update; run fleet-update again")
+        tree_status = _git(tree, "status", "--porcelain")
+        if tree_status.returncode != 0:
+            why = (tree_status.stderr or tree_status.stdout).strip()[-200:]
+            return result("failed", f"could not check worktree status ({why}); the project is as it was")
+        if not tree_status.stdout.strip():
             return result("current", "already up to date")
         # Stage the kit update before running tests, and never re-stage afterwards, so any bytecode or scratch file a
         # test produces in the worktree can never enter the commit. Refuse if any installed/merged kit file was
@@ -2163,7 +2178,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             code, summary = _run_tests(argv, tree, run, env=test_env)
             if code != 0:
                 return result("failed", f"{kit_name} tests failed ({summary}); the project is as it was")
-        message = (f"kits: {kit_name} from Conclave-SDK {(sdk_commit() or 'unknown')[:8]}\n\n"
+        message = (f"kits: {kit_name} from Conclave-SDK {(sdk_head or 'unknown')[:8]}\n\n"
                    f"Written by forge.py fleet-update. {kit_name} tests: {summary[:200]}.")
         committed = subprocess.run(["git", "commit", "-q", "-F", "-"], cwd=tree, input=message.encode("utf-8"),
                                    capture_output=True, timeout=600)
@@ -2191,7 +2206,11 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         if moved.returncode != 0:
             return result("failed", f"main could not take the update ({(moved.stderr or moved.stdout).strip()[-200:]})"
                                     "; the project is as it was: run fleet-update again")
-        out = result("committed", _git(target, "log", "--oneline", "-1", new).stdout.strip())
+        try:
+            detail = _git(target, "log", "--oneline", "-1", new).stdout.strip() or new[:8]
+        except (OSError, subprocess.SubprocessError):
+            detail = new[:8]
+        out = result("committed", detail)
         if any(rel in changed_files for rel in SHORTCUT_SOURCES) and (
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
             try:
@@ -2212,8 +2231,10 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                 out["detail"] = f"{out['detail']} ({shortcuts['detail']})"
         return out
     finally:
-        _git(target, "worktree", "remove", "--force", str(tree))
-        _git(target, "worktree", "prune")
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _git(target, "worktree", "remove", "--force", str(tree))
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _git(target, "worktree", "prune")
         shutil.rmtree(scratch, ignore_errors=True)
 
 

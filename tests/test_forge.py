@@ -3061,6 +3061,92 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertIn("(Join-Path $here 'lib\\unattended.py') $configRoot", script)
         self.assertIn("Test-Path -LiteralPath (Join-Path $configRoot '.conclave\\launchers.json')", script)
         self.assertIn("$loader title --root $configRoot", script)
+        if os.name != "nt" or not shutil.which("pwsh"):
+            return
+        # End-to-end behavioral proof on Windows: detached worktree holds Published Title + claude while live checkout
+        # holds Switched Title + codex; links written with -ProjectRoot must use the detached worktree's profile/title.
+        detached = pathlib.Path(self.tmp.name) / "detached"
+        live = pathlib.Path(self.tmp.name) / "live"
+        out_dir = pathlib.Path(self.tmp.name) / "links"
+        detached.mkdir()
+        live.mkdir()
+        out_dir.mkdir()
+        forge.apply_kit(detached, "unattended", agent="claude")
+        forge.apply_kit(live, "unattended", agent="claude")
+        import base64
+        png_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        )
+        for folder, title, agent in ((detached, "Published Title", "claude"), (live, "Switched Title", "codex")):
+            prof = json.loads((folder / ".conclave/unattended.json").read_text(encoding="utf-8"))
+            prof.update(name="demo-run", agent=agent, model="m", effort="high", idle_minutes=30, tick_seconds=120,
+                        prompt_file="docs/unattended-prompt.md", runners={})
+            (folder / ".conclave/unattended.json").write_text(json.dumps(prof), encoding="utf-8")
+            (folder / "brand.png").write_bytes(png_bytes)
+            lprof = json.loads((folder / ".conclave/launchers.json").read_text(encoding="utf-8"))
+            lprof.update(title=title, icon="brand.png")
+            (folder / ".conclave/launchers.json").write_text(json.dumps(lprof), encoding="utf-8")
+        fake_wsl = pathlib.Path(self.tmp.name) / "fake-wsl.cmd"
+        fake_wsl.write_text("@echo off\r\nif \"%1\"==\"-l\" (echo FakeDistro& exit /b 0)\r\n"
+                            "echo /mnt/d/demo\r\n", encoding="utf-8")
+        icon_dir = pathlib.Path(self.tmp.name) / "icons"
+        icon_dir.mkdir()
+        icon_png = detached / "brand.png"
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        done = subprocess.run(
+            [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File",
+             str(detached / "scripts/unattended-shortcut.ps1"),
+             "-Distro", "FakeDistro", "-Icon", str(icon_png), "-IconDir", str(icon_dir),
+             "-Project", "/mnt/d/demo", "-ProjectRoot", str(live),
+             "-ShortcutDir", str(out_dir), "-Wsl", str(fake_wsl), "-Python", sys.executable],
+            capture_output=True, text=True, timeout=60, creationflags=no_win,
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        names = sorted(p.name for p in out_dir.glob("*.lnk"))
+        self.assertTrue(any("Published Title" in n and "Claude" in n for n in names), names)
+        self.assertFalse(any("Switched Title" in n or "Codex" in n for n in names), names)
+
+    def test_post_publication_log_or_cleanup_error_still_reports_committed(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        real_git = forge._git
+
+        def failing_post(target, *args, **kw):
+            if args[:2] in (("log", "--oneline"), ("worktree", "remove")):
+                raise OSError("post-publish git failed")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=failing_post):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+
+    def test_sdk_revision_change_during_copy_skips_publication(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head()
+        calls = [0]
+
+        def moving_sdk():
+            calls[0] += 1
+            return "a" * 40 if calls[0] <= 2 else "b" * 40
+
+        with unittest.mock.patch.object(forge, "sdk_commit", side_effect=moving_sdk):
+            result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("changed during update", result["detail"])
+        self.assertEqual(self.head(), before)
+
+    def test_failed_worktree_status_check_fails_instead_of_reporting_current(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        real_git = forge._git
+
+        def failing_tree_status(target, *args, **kw):
+            if pathlib.Path(target) != FORGE_ROOT and args == ("status", "--porcelain"):
+                return subprocess.CompletedProcess([], 128, stdout="", stderr="fatal: corrupt index\n")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=failing_tree_status):
+            result = self.update()
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn("could not check worktree status", result["detail"])
 
     @unittest.skipUnless(os.name == "nt", "Windows Job Object handle cleanup")
     def test_job_handle_closed_when_popen_raises(self):
