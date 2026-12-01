@@ -1,12 +1,14 @@
 """Tests for kits/reviewer/templates/scripts/writer-scorecard.py."""
 from __future__ import annotations
 
+import builtins
 import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -313,13 +315,28 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertEqual(data["writers"]["claude"]["completion_p1_gap_share"], 0.5)
             self.assertEqual(data["writers"]["gemini"]["sections"], 2)
 
-            # Table output matches JSON values.
+            # Table output matches JSON values by exact column index.
             rc_t, out_table, _ = self._run_cli(
                 "--repo", str(repo_ab), "--repo", str(repo_ab2), "--repo", str(repo_cc), "--matched"
             )
             self.assertEqual(rc_t, 0)
             self.assertIn("excluded by --matched: 1", out_table)
-            self.assertIn("50.0%", out_table)
+            table_lines = [ln for ln in out_table.splitlines() if ln.strip()]
+            header_idx = next(i for i, ln in enumerate(table_lines) if ln.startswith("Writer ") and "Sec" in ln)
+            cols = table_lines[header_idx].split()
+            rows = {}
+            for ln in table_lines[header_idx + 2:]:
+                parts = ln.split()
+                if len(parts) == len(cols):
+                    rows[parts[0]] = dict(zip(cols, parts))
+            self.assertEqual(rows["claude"]["Sec"], "2")
+            self.assertEqual(rows["claude"]["CompP1"], "50.0%")
+            self.assertEqual(rows["claude"]["1stPass"], "50.0%")
+            self.assertEqual(rows["claude"]["Cycles"], "0.50")
+            self.assertEqual(rows["gemini"]["Sec"], "2")
+            self.assertEqual(rows["gemini"]["CompP1"], "0.0%")
+            self.assertEqual(rows["gemini"]["1stPass"], "100.0%")
+            self.assertEqual(rows["gemini"]["Cycles"], "0.00")
 
             # Same-day timestamp cutoff splits 09:00Z (before 12:00Z) from 15:00Z (after 12:00Z).
             rc_pre, out_pre, _ = self._run_cli("--repo", str(repo_ab), "--until", "2026-11-20T12:00:00Z", "--json")
@@ -345,13 +362,20 @@ class WriterScorecardTests(unittest.TestCase):
             bad_layout = Path(td) / "bad_layout"
             _write(bad_layout / "todo" / "plan.json", json.dumps({"schema_version": 1, "layout": {"receipts": "../outside"}}))
 
+            # Copy scripts into `good/scripts/` so any accidental __pycache__ creation is caught in the snapshot.
+            scripts_src = SCRIPT.parent
+            scripts_dst = good / "scripts"
+            scripts_dst.mkdir(parents=True, exist_ok=True)
+            for fname in ("writer-scorecard.py", "review-census.py", "review-dispatch.py", "review_pin.py", "review_layout.py"):
+                shutil.copy2(scripts_src / fname, scripts_dst / fname)
+
             before_good = _tree_snapshot(good)
             before_bad = _tree_snapshot(bad_layout)
 
             # Run as a real subprocess with PYTHONDONTWRITEBYTECODE unset to prove script itself sets dont_write_bytecode.
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             proc = subprocess.run(
-                [sys.executable, str(SCRIPT), "--repo", str(good), "--repo", str(bad_layout), "--json"],
+                [sys.executable, str(scripts_dst / "writer-scorecard.py"), "--repo", str(good), "--repo", str(bad_layout), "--json"],
                 capture_output=True, text=True, encoding="utf-8", env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -363,9 +387,127 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertIn("d00-t01-s1.json", proc.stderr)
             self.assertIn("D00-T01-s2.md", proc.stderr)
             self.assertIn("bad_layout", proc.stderr)
-            # Both scanned trees are byte-identical after execution!
+            # Both scanned trees (including scripts/ where __pycache__ would land) are byte-identical after execution!
             self.assertEqual(_tree_snapshot(good), before_good)
             self.assertEqual(_tree_snapshot(bad_layout), before_bad)
+
+            # In-process write-interception check: scorecard must never open any file for writing.
+            real_open = builtins.open
+
+            def guarded_open(file, mode="r", *args, **kwargs):
+                if any(ch in mode for ch in ("w", "a", "x", "+")):
+                    raise AssertionError(f"unexpected write open({file!r}, {mode!r})")
+                return real_open(file, mode, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=guarded_open):
+                rc_ro, _, _ = self._run_cli("--repo", str(good), "--json")
+            self.assertEqual(rc_ro, 2)
+
+    def test_round1_regressions(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Truncated/malformed findings and audit files must record refusals and exit 2.
+            mal = Path(td) / "malformed"
+            _write(mal / "docs" / "reviews" / "00-core" / "D00-T01-s1.md",
+                   "# Review findings\n\n## Round 1: astra\n\n- Lines: 5\n\nonly 1 line\n")
+            _write(mal / "docs" / "reviews" / "00-core" / "audit-d00-t01-s1.md",
+                   "# Audit\n\n## Round 1: astra\n\n- Lines: 5\n\nonly 1 line\n")
+            rc_m, out_m, err_m = self._run_cli("--repo", str(mal), "--json")
+            self.assertEqual(rc_m, 2)
+            ref_m = json.loads(out_m)["refused"]
+            self.assertEqual(len(ref_m), 2)
+            self.assertIn("D00-T01-s1.md", err_m)
+            self.assertIn("audit-d00-t01-s1.md", err_m)
+
+            # 2. Linked .conclave/reviewers.toml and linked TODO file must be refused with exit 2.
+            lnk = Path(td) / "linked"
+            _write(lnk / ".conclave" / "reviewers.toml", "schema = 1\n")
+            _write(lnk / "todo" / "00-core" / "TODO-01-core.md", "# TODO\n\n## 1. One\n\n> **Started:** 2026-11-15T08:00:00Z\n")
+            pin_file = lnk / ".conclave" / "reviewers.toml"
+            todo_file = lnk / "todo" / "00-core" / "TODO-01-core.md"
+            with mock.patch.object(self.mod.review_layout, "is_link", side_effect=lambda p: Path(p) == pin_file):
+                rc_pin, out_pin, _ = self._run_cli("--repo", str(lnk), "--json")
+            self.assertEqual(rc_pin, 2)
+            self.assertIn("linked reviewer pin", json.loads(out_pin)["refused"][0]["refused"])
+            with mock.patch.object(self.mod.review_layout, "is_link", side_effect=lambda p: Path(p) == todo_file):
+                rc_td, out_td, _ = self._run_cli("--repo", str(lnk), "--json")
+            self.assertEqual(rc_td, 2)
+            self.assertIn("linked TODO file", json.loads(out_td)["refused"][0]["refused"])
+
+            # 3. Handoff + --until: matched owner is claude (not excluded gemini), and claude does NOT borrow
+            # gemini's receipt writer_model. Also tests filed_findings in exact-model bucket, 3 same-class findings
+            # in 1 pass NOT counting as gap_back_twice, and peer heading inside completion review.
+            ho = Path(td) / "handoff"
+            _write(ho / "docs" / "reviews" / "d00-t01-s1.json", json.dumps({
+                "ref": "D00 T01 §1", "date": "2026-11-15", "writer": "agy", "writer_model": "gemini-4-neon-medium",
+            }))
+            _write(
+                ho / "docs" / "reviews" / "00-core" / "D00-T01-s1.md",
+                "# Review findings\n\n"
+                + _pass_block(
+                    "Round 1", writer="claude", run="2026-11-15T10:00:00Z",
+                    body="1. **P2.** First.\nLENS adversarial: findings\nHIGHEST: P2\nOVERALL: needs-attention",
+                    tail="- Filed: D00 T02 §1 (deferred item).",
+                )
+                + _pass_block(
+                    "Completion review", writer="agy", run="2026-11-15T14:00:00Z",
+                    body=(
+                        "## Gap list\n\n"
+                        "1. **P2.** Symptom A.\n   Class: dup-c\n"
+                        "2. **P2.** Symptom B.\n   Class: dup-c\n"
+                        "3. **P2.** Symptom C.\n   Class: dup-c\n"
+                        "## Notes\n\n1. **P1.** Not a gap finding.\n"
+                        "LENS plan-delivery: findings\nHIGHEST: P2\nCOMPLETION: gaps"
+                    ),
+                )
+                + _pass_block(
+                    "Reconciliation review", writer="agy", run="2026-11-15T15:00:00Z",
+                    body="1. **closed.** All fixed.\n   Class: dup-c\nLENS adversarial: clean\nHIGHEST: none\nRECONCILIATION: complete",
+                ),
+            )
+            # With --until before 12:00Z: only Claude's Round 1 matches -> Claude owns the section and does NOT inherit
+            # gemini-4-neon-medium!
+            rc_h1, out_h1, err_h1 = self._run_cli("--repo", str(ho), "--until", "2026-11-15T12:00:00Z", "--json")
+            self.assertEqual(rc_h1, 0, err_h1)
+            d_h1 = json.loads(out_h1)
+            self.assertEqual(d_h1["writers"]["claude"]["sections"], 1)
+            self.assertNotIn("gemini", d_h1["writers"])
+            self.assertNotIn("claude:gemini-4-neon-medium", d_h1["writer_models"])
+
+            # Full history: 3 findings of `dup-c` in ONE completion pass -> gap_back_twice is False (0.0), not True!
+            rc_h2, out_h2, err_h2 = self._run_cli("--repo", str(ho), "--json")
+            self.assertEqual(rc_h2, 0, err_h2)
+            d_h2 = json.loads(out_h2)
+            self.assertEqual(d_h2["writers"]["gemini"]["gap_back_twice_share"], 0.0)
+            # Peer heading `## Notes` must not leak a P1 into completion_p1_gap_share!
+            self.assertEqual(d_h2["writers"]["gemini"]["completion_p1_gap_share"], 0.0)
+
+            # 4. Filed findings on a pass with resolved writer_model populate the exact-model bucket too.
+            fm_repo = Path(td) / "filed_model"
+            _write(fm_repo / "docs" / "reviews" / "d00-t01-s1.json", json.dumps({
+                "ref": "D00 T01 §1", "date": "2026-11-15", "writer": "claude", "writer_model": "claude-opus-4-6",
+            }))
+            _write(
+                fm_repo / "docs" / "reviews" / "00-core" / "D00-T01-s1.md",
+                "# Review findings\n\n"
+                + _pass_block(
+                    "Completion review", writer="claude", run="2026-11-15T10:00:00Z",
+                    body="## Gap list\n\n1. **P2.** Minor.\nLENS plan-delivery: findings\nHIGHEST: P2\nCOMPLETION: gaps",
+                    tail="- Filed: D00 T02 §1 (minor).",
+                ),
+            )
+            rc_fm, out_fm, err_fm = self._run_cli("--repo", str(fm_repo), "--json")
+            self.assertEqual(rc_fm, 0, err_fm)
+            d_fm = json.loads(out_fm)
+            self.assertEqual(d_fm["writers"]["claude"]["filed_findings"], 1)
+            self.assertEqual(d_fm["writer_models"]["claude:claude-opus-4-6"]["filed_findings"], 1)
+
+            # 5. Default --repo uses Path.cwd(), not SCRIPT's parent repo.
+            with mock.patch.object(Path, "cwd", return_value=fm_repo):
+                rc_cwd, out_cwd, err_cwd = self._run_cli("--json")
+            self.assertEqual(rc_cwd, 0, err_cwd)
+            d_cwd = json.loads(out_cwd)
+            self.assertEqual(len(d_cwd["repos"]), 1)
+            self.assertEqual(d_cwd["repos"][0]["repo"], str(fm_repo))
 
 
 if __name__ == "__main__":

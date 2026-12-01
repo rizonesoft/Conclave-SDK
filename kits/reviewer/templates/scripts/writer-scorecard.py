@@ -162,10 +162,13 @@ def _ref_from_groups(d, t, s):
 
 
 def _scan_started_timestamps(repo_path, problems):
-    """Read `> **Started:**` UTC timestamps per `ref` from `<repo>/todo/**` without following links."""
+    """Read `> **Started:**` UTC timestamps per `ref` from `<repo>/todo/**`, refusing linked TODO paths."""
     out = {}
     todo_dir = repo_path / "todo"
-    if not todo_dir.exists() or review_layout.is_link(todo_dir) or not todo_dir.is_dir():
+    if review_layout.is_link(todo_dir):
+        problems.append(f"linked TODO directory skipped: {todo_dir}")
+        return out
+    if not todo_dir.exists() or not todo_dir.is_dir():
         return out
     try:
         domains = sorted(todo_dir.iterdir(), key=lambda p: p.name)
@@ -173,7 +176,10 @@ def _scan_started_timestamps(repo_path, problems):
         problems.append(f"unreadable todo directory {todo_dir}: {exc}")
         return out
     for dom in domains:
-        if review_layout.is_link(dom) or not dom.is_dir():
+        if review_layout.is_link(dom):
+            problems.append(f"linked TODO domain skipped: {dom}")
+            continue
+        if not dom.is_dir():
             continue
         dm = TODO_DOMAIN_RE.match(dom.name)
         if not dm:
@@ -185,7 +191,10 @@ def _scan_started_timestamps(repo_path, problems):
             problems.append(f"unreadable todo domain {dom}: {exc}")
             continue
         for tf in files:
-            if review_layout.is_link(tf) or not tf.is_file():
+            if review_layout.is_link(tf):
+                problems.append(f"linked TODO file skipped: {tf}")
+                continue
+            if not tf.is_file():
                 continue
             tm = TODO_FILE_RE.match(tf.name)
             if not tm or tf.suffix.lower() != ".md":
@@ -211,17 +220,10 @@ def _scan_started_timestamps(repo_path, problems):
 
 
 def _pass_counts(entry, kind, blocking_levels):
-    """Return `(open_total, open_p1, open_blocking)` for one returned pass using `review-census.py`'s parser."""
+    """Return `(open_total, open_p1, open_blocking)` for one returned pass using `review-dispatch` / `review-census`."""
     review = entry.get("review") or ""
-    if kind == "completion":
-        # Count only the closing Gap list when present (matching review-census.py) so items are not double-counted.
-        lines = review.splitlines()
-        gap_idx = None
-        for i, line in enumerate(lines):
-            if census.GAP_LIST.match(line):
-                gap_idx = i
-        if gap_idx is not None:
-            review = "\n".join(lines[gap_idx + 1:])
+    # Pass the full review text to dispatch.finding_items so its CommonMark completion Gap-list scope and peer-heading
+    # termination work as designed without discarding the heading.
     items = dispatch.finding_items(review, kind if kind in ("completion", "reconciliation") else "round")
     if items:
         open_items = [it for it in items if it["state"] == "open"]
@@ -230,9 +232,24 @@ def _pass_counts(entry, kind, blocking_levels):
         open_blocking = sum(1 for it in open_items if it["severity"] in blocking_levels)
         return open_total, open_p1, open_blocking
     # Fallback to census line-level severity parser for older non-numbered formats.
+    scan_text = review
+    if kind == "completion":
+        lines = review.splitlines()
+        gap_idx = None
+        for i, line in enumerate(lines):
+            if census.GAP_LIST.match(line):
+                gap_idx = i
+        if gap_idx is not None:
+            # Stop at the next peer heading so trailing notes quoting severities are not counted.
+            tail_lines = []
+            for line in lines[gap_idx + 1:]:
+                if re.match(r"^[ ]{0,3}#{1,2}[ \t]+", line):
+                    break
+                tail_lines.append(line)
+            scan_text = "\n".join(tail_lines)
     open_total = open_p1 = open_blocking = 0
     in_fence = None
-    for line in review.splitlines():
+    for line in scan_text.splitlines():
         fm = census.FENCE.match(line)
         if fm:
             marker = fm.group(1)
@@ -289,6 +306,8 @@ def _gap_back_twice_status(comp_entries, recon_entries, blocking_levels):
     for idx, entry in enumerate(tail):
         kind = "completion" if (idx == 0 and comp_entries) else "reconciliation"
         items = dispatch.finding_items(entry.get("review") or "", kind)
+        seen_classes = set()
+        seen_gaps = set()
         for it in items:
             if it["state"] != "open" or it["severity"] not in blocking_levels:
                 continue
@@ -296,15 +315,17 @@ def _gap_back_twice_status(comp_entries, recon_entries, blocking_levels):
             if classes:
                 has_linked_evidence = True
                 for slug in classes:
-                    class_counts[slug] = class_counts.get(slug, 0) + 1
+                    seen_classes.add(slug)
             elif kind == "reconciliation":
-                # Check explicit repeated/original gap number reference in the item lead.
                 first_line = (it.get("lines") or [""])[0]
                 gm = re.search(r"\b(?:repeated|original|reopened)?\s*gap\s+(\d+)\b", first_line, re.IGNORECASE)
                 if gm:
                     has_linked_evidence = True
-                    gnum = int(gm.group(1))
-                    gap_num_counts[gnum] = gap_num_counts.get(gnum, 0) + 1
+                    seen_gaps.add(int(gm.group(1)))
+        for slug in seen_classes:
+            class_counts[slug] = class_counts.get(slug, 0) + 1
+        for gnum in seen_gaps:
+            gap_num_counts[gnum] = gap_num_counts.get(gnum, 0) + 1
     if has_linked_evidence:
         if any(c >= 3 for c in class_counts.values()):
             return True
@@ -363,15 +384,18 @@ def _iter_safe_files(base_dir, problems):
                 yield entry.relative_to(base_dir).as_posix(), entry
 
 
-def _pass_writer_model(entry, receipt):
-    """Return exact writer model string for a pass when recorded, else None."""
+def _pass_writer_model(entry, receipt, pass_writer=None):
+    """Return exact writer model string for a pass when recorded, else None. Only falls back to the receipt's
+    `writer_model` when the receipt belongs to the same writer family (or names no writer)."""
     wm = entry.get("writer_model")
     if isinstance(wm, str) and wm.strip():
         return wm.strip()
     if receipt:
-        rwm = receipt.get("writer_model")
-        if isinstance(rwm, str) and rwm.strip():
-            return rwm.strip()
+        rec_writer = normalize_writer(receipt.get("writer"))
+        if rec_writer is None or pass_writer is None or rec_writer == pass_writer:
+            rwm = receipt.get("writer_model")
+            if isinstance(rwm, str) and rwm.strip():
+                return rwm.strip()
     return None
 
 
@@ -461,6 +485,10 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
     """Scan one repository read-only and return `(repo_result, problems)`."""
     repo_path = Path(repo)
     problems = []
+    conclave_dir = repo_path / ".conclave"
+    pin_path = conclave_dir / "reviewers.toml"
+    if review_layout.is_link(conclave_dir) or review_layout.is_link(pin_path):
+        raise ValueError(f"linked reviewer pin in {repo_path}")
     blocking_levels = census.blocking_levels(repo_path)
     receipts_rel, receipts_dir = _read_receipts_dir(repo_path, problems)
     started_map = _scan_started_timestamps(repo_path, problems)
@@ -518,6 +546,7 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
                 problems.append(f"unreadable findings file {fpath}: {exc}")
                 continue
             if not found:
+                problems.append(f"unreadable findings file {fpath}: malformed or truncated review record")
                 continue
             for e in found.get("plans", []):
                 if dispatch.returned_one_pass(e, "plan"):
@@ -563,9 +592,10 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
 
         # Per-pass attribution (respecting writer handoffs!).
         counted_any_for_ref = False
-        section_open_findings_by_writer = {}
-        filed_lines_by_writer = {}  # writer -> list of filed note texts
-        counted_recons_by_writer = {}
+        filed_lines_by_key = {}  # (writer_family, writer_model) -> list of filed note texts
+        matched_passes = []
+        matched_comps = []
+        matched_recons = []
 
         for kind, entry in all_passes:
             if not pass_matches(entry):
@@ -573,15 +603,19 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
             w_fam = normalize_writer(entry.get("writer")) or receipt_writer
             if not w_fam:
                 continue
-            w_mod = _pass_writer_model(entry, receipt)
+            w_mod = _pass_writer_model(entry, receipt, w_fam)
             wb, mb = get_buckets(w_fam, w_mod)
             targets = [b for b in (wb, mb) if b is not None]
             counted_any_for_ref = True
+            matched_passes.append(entry)
+            if kind == "completion":
+                matched_comps.append(entry)
+            elif kind == "reconciliation":
+                matched_recons.append(entry)
 
             open_total, open_p1, open_blocking = _pass_counts(entry, kind, blocking_levels)
             impls, filed = _extract_writer_notes(entry)
-            section_open_findings_by_writer[w_fam] = section_open_findings_by_writer.get(w_fam, 0) + open_total
-            filed_lines_by_writer.setdefault(w_fam, []).extend(filed)
+            filed_lines_by_key.setdefault((w_fam, w_mod), []).extend(filed)
 
             for b in targets:
                 b["passes"] += 1
@@ -627,14 +661,15 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
                         if ended_complete and open_blocking == 0:
                             b["first_time_completion_passed"] += 1
             elif kind == "reconciliation":
-                counted_recons_by_writer[w_fam] = counted_recons_by_writer.get(w_fam, 0) + 1
                 for b in targets:
                     b["reconciliations"] += 1
 
-        # Section-level metrics (owned by the final completion/reconciliation writer, or receipt writer).
-        owner_entry = recons[-1] if recons else (comps[-1] if comps else final_pass)
+        # Section-level metrics (owned by the final matched completion/reconciliation/pass writer).
+        owner_entry = matched_recons[-1] if matched_recons else (
+            matched_comps[-1] if matched_comps else (matched_passes[-1] if matched_passes else None)
+        )
         owner_fam = (normalize_writer(owner_entry.get("writer")) if owner_entry else None) or receipt_writer
-        owner_mod = _pass_writer_model(owner_entry, receipt) if owner_entry else (
+        owner_mod = _pass_writer_model(owner_entry, receipt, owner_fam) if owner_entry else (
             receipt.get("writer_model") if receipt and isinstance(receipt.get("writer_model"), str) else None
         )
         if counted_any_for_ref and owner_fam:
@@ -664,14 +699,16 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
                     for b in targets:
                         b["durations_hours"].append(delta_hours)
 
-            # Filed findings: count `- Filed:` lines per writer; only use receipt `completion.filed` destinations that
-            # are NOT already named by any `- Filed:` line in this section (avoiding double-count!).
+            # Filed findings: count `- Filed:` lines per (writer, model); only use receipt `completion.filed`
+            # destinations that are NOT already named by any `- Filed:` line in this section (avoiding double-count!).
             all_filed_dests = set()
-            for w_f, flines in filed_lines_by_writer.items():
+            for (w_f, w_m), flines in filed_lines_by_key.items():
                 if not flines:
                     continue
-                f_wb, f_mb = get_buckets(w_f, None)
+                f_wb, f_mb = get_buckets(w_f, w_m)
                 f_wb["filed_findings"] += len(flines)
+                if f_mb is not None:
+                    f_mb["filed_findings"] += len(flines)
                 for line in flines:
                     for dm in DEST_REF_RE.finditer(line):
                         all_filed_dests.add(_ref_from_groups(dm.group(1), dm.group(2), dm.group(3)))
@@ -694,6 +731,7 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
                 problems.append(f"unreadable audit file {apath}: {exc}")
                 continue
             if not found:
+                problems.append(f"unreadable audit file {apath}: malformed or truncated review record")
                 continue
             audit_entries = [e for e in found.get("rounds", []) if dispatch.returned_review(e)]
             audit_entries += [e for e in found.get("completions", []) if dispatch.returned_one_pass(e, "completion")]
@@ -703,7 +741,7 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
                 w_fam = normalize_writer(entry.get("writer")) or receipt_writer
                 if not w_fam:
                     continue
-                w_mod = _pass_writer_model(entry, receipt)
+                w_mod = _pass_writer_model(entry, receipt, w_fam)
                 wb, mb = get_buckets(w_fam, w_mod)
                 _tot, open_p1, _blk = _pass_counts(entry, "round", blocking_levels)
                 for b in (x for x in (wb, mb) if x is not None):
@@ -854,7 +892,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         report = build_report(
-            args.repo or [str(ROOT)],
+            args.repo or [str(Path.cwd())],
             reviewer_model=args.reviewer_model,
             since=args.since,
             until=args.until,
