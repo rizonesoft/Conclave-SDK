@@ -1129,8 +1129,13 @@ class ForgeProvisionTests(unittest.TestCase):
             for part in ("**Threat model:**", "platforms and interpreter versions", "concurrent writers",
                          "hostile or special filesystem objects", "input origin"):
                 self.assertIn(part, section_body, (heading, part))
-        template_pin = (ROOT / "kits/reviewer/templates/.conclave/reviewers.toml").read_text(encoding="utf-8")
+        template_pin = (FORGE_ROOT / "kits/reviewer/templates/.conclave/reviewers.toml").read_text(encoding="utf-8")
         self.assertNotIn("threat_model", template_pin)
+        pin_spec = importlib.util.spec_from_file_location("sdk_review_pin", FORGE_ROOT / "scripts/review_pin.py")
+        pin_mod = importlib.util.module_from_spec(pin_spec)
+        pin_spec.loader.exec_module(pin_mod)
+        sdk_pin = pin_mod.load_pin(FORGE_ROOT / ".conclave/reviewers.toml")
+        self.assertTrue(pin_mod.threat_model(sdk_pin["schedule"]))
         agy_rule = (self.target / ".agents/rules/agy-output-and-safety.md").read_text(encoding="utf-8")
         self.assertIn("gemini-4-neon-medium", agy_rule)
         self.assertIn("plan and build one TODO section at a time in one session", agy_rule)

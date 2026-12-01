@@ -966,6 +966,21 @@ class ThreatModelPromptTests(Filler):
         self.refused("round", "contradicts", "--candidate", sha, "--ref", REF, "--fidelity", "none (Surface: no)",
                      "--threat-model", "Linux only.", "--purpose", "Test.", "--governing", "docs/plan.md", common=False)
 
+    def test_mismatched_todo_path_is_refused_against_ref(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.root, check=True)
+        t1 = self.root / TODO
+        t2 = self.root / "todo/00-reviewer/TODO-02-other.md"
+        t1.parent.mkdir(parents=True, exist_ok=True)
+        t1.write_text(f"## 7. Real\n\n**Surface:** no\n**Threat model:** {self.TM}\n", encoding="utf-8")
+        t2.write_text("## 7. Other\n\n**Surface:** no\n**Threat model:** Linux only.\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "two-todos"], cwd=self.root, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.refused("plan", "does not match section", "--candidate", sha, "--ref", REF,
+                     "--todo", "todo/00-reviewer/TODO-02-other.md", "--governing", "docs/plan.md", common=False)
+
     def test_standalone_with_and_without_explicit_threat_model(self):
         without = self.ok("reconciliation")
         self.assertNotIn("- Threat model:", without)

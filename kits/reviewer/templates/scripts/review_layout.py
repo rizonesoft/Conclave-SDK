@@ -99,9 +99,36 @@ def receipts_folder(root):
     return receipts
 
 
+FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+
+
+def _strip_fenced_lines(text: str) -> list[str]:
+    """Return lines with lines inside Markdown fenced code blocks replaced by empty strings, preserving line indices."""
+    out = []
+    fence_char = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is None:
+            m = FENCE_OPEN.match(line)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                out.append("")
+                continue
+            out.append(line)
+        else:
+            stripped = line.lstrip(" \t")
+            if stripped.startswith(fence_char * fence_len) and stripped.rstrip(" \t") == fence_char * len(stripped.rstrip(" \t")):
+                fence_char = None
+                fence_len = 0
+            out.append("")
+    return out
+
+
 def section_field_values(body: str, name: str) -> list[str]:
-    """Every raw value of a `**Name:** value` line in a section body (including blank values)."""
-    return [m.strip() for m in re.findall(r"^(?:> )?\*\*" + re.escape(name) + r":\*\*(?:[ \t]*(.*))?$", body, re.M)]
+    """Every raw value of a `**Name:** value` line outside fenced code blocks in a section body."""
+    unfenced = "\n".join(_strip_fenced_lines(body))
+    return [m.strip() for m in re.findall(r"^(?:> )?\*\*" + re.escape(name) + r":\*\*(?:[ \t]*(.*))?$", unfenced, re.M)]
 
 
 def section_field(body: str, name: str) -> str | None:
@@ -113,15 +140,37 @@ def section_field(body: str, name: str) -> str | None:
 
 
 def extract_section_body(text: str, number: int) -> str | None:
-    """Body of `## <number>. ...` up to the next `##` heading (matching todo_graph.section_text)."""
-    m = re.search(rf"^## {number}\. [^\n]*\n(.*?)(?=^##(?:\s|$)|\Z)", text, re.M | re.S)
-    return m.group(1) if m else None
+    """Body of `## <number>. ...` up to the next unfenced `##` heading (ignoring fenced Markdown examples)."""
+    raw_lines = text.splitlines()
+    unfenced = _strip_fenced_lines(text)
+    head_pat = re.compile(rf"^## {number}\. [^\n]*$")
+    next_pat = re.compile(r"^##(?:\s|$)")
+    start = None
+    for idx, line in enumerate(unfenced):
+        if head_pat.match(line):
+            start = idx + 1
+            break
+    if start is None:
+        return None
+    end = len(raw_lines)
+    for idx in range(start, len(unfenced)):
+        if next_pat.match(unfenced[idx]):
+            end = idx
+            break
+    return "\n".join(raw_lines[start:end])
+
+
+def _ref_path_pattern(ref: str) -> re.Pattern[str] | None:
+    m = re.fullmatch(r"D(\d{2}) T(\d{2}) §([1-9]\d*)", ref)
+    if not m:
+        return None
+    return re.compile(rf"^todo/{m[1]}-[^/]+/TODO-{m[2]}-[^/]+\.md$")
 
 
 def find_todo_at_commit(root: Path, candidate: str, ref: str) -> str | None:
     """Locate `ref`'s TODO file inside `candidate` via `git ls-tree`."""
-    m = re.fullmatch(r"D(\d{2}) T(\d{2}) §([1-9]\d*)", ref)
-    if not m:
+    pat = _ref_path_pattern(ref)
+    if pat is None:
         return None
     try:
         listed = subprocess.run(
@@ -132,20 +181,25 @@ def find_todo_at_commit(root: Path, candidate: str, ref: str) -> str | None:
         raise LayoutError(f"listing todo/ at candidate {candidate} failed ({error})") from None
     if listed.returncode != 0:
         return None
-    pat = re.compile(rf"^todo/{m[1]}-[^/]+/TODO-{m[2]}-[^/]+\.md$")
     matches = sorted(line.strip() for line in listed.stdout.splitlines() if pat.fullmatch(line.strip()))
     return matches[0] if len(matches) == 1 else None
 
 
 def read_section_at_commit(root: Path, candidate: str, ref: str, rel_paths=()) -> str:
-    """Read `ref`'s section body from committed revision `candidate` in `root` (raising LayoutError on failure)."""
+    """Read `ref`'s section body from committed revision `candidate` in `root` (raising LayoutError on failure).
+    Any explicit path in `rel_paths` must match `ref`'s `D<NN> T<NN>` TODO identity."""
     num_match = re.search(r"§([1-9]\d*)$", ref)
     if not num_match:
         raise LayoutError(f"cannot parse section number from {ref!r}")
+    ref_pat = _ref_path_pattern(ref)
     candidates_to_try = []
     for p in rel_paths:
-        if isinstance(p, str) and p and p not in candidates_to_try:
-            candidates_to_try.append(p)
+        if isinstance(p, str) and p:
+            norm = p.replace("\\", "/")
+            if ref_pat is not None and not ref_pat.fullmatch(norm):
+                raise LayoutError(f"{p} does not match section {ref}")
+            if norm not in candidates_to_try:
+                candidates_to_try.append(norm)
     shown = None
     used_path = None
     for p in candidates_to_try:

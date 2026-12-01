@@ -2450,6 +2450,7 @@ class ThreatModelDispatchTests(ThreePass):
             "missing": self._todo_with(""),
             "blank": self._todo_with("**Threat model:**   \n"),
             "placeholder": self._todo_with("**Threat model:** CHANGEME: platforms and interpreter versions; concurrent writers; hostile or special filesystem objects; input origin.\n"),
+            "fenced-only": self._todo_with("```markdown\n**Threat model:** Windows and Linux.\n```\n"),
             "duplicate": self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n**Threat model:** {self.TM_WIDENED}\n"),
             "sibling-only": self._todo_with("", f"**Threat model:** {self.TM_INITIAL}\n"),
         }
@@ -2461,9 +2462,13 @@ class ThreatModelDispatchTests(ThreePass):
         sha = self.commit("wt-only", {".conclave/reviewers.toml": self.TM_PIN, self.TODO_PATH: self._todo_with("")})
         (self.repo / self.TODO_PATH).write_text(self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"), encoding="utf-8")
         self.refused("plan", sha, "Threat model")
-        # Committed Threat model removed in working tree must still succeed (reads committed candidate).
+        # Committed Threat model (even alongside a fenced example) removed in working tree must still succeed.
+        real_plus_fenced = (
+            f"**Threat model:** {self.TM_INITIAL}\n"
+            "```markdown\n## 2. Fake heading\n**Threat model:** Fake fenced example.\n```\n"
+        )
         sha_good = self.commit("committed-tm", {".conclave/reviewers.toml": self.TM_PIN,
-                                                self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n")})
+                                                self.TODO_PATH: self._todo_with(real_plus_fenced)})
         (self.repo / self.TODO_PATH).write_text(self._todo_with(""), encoding="utf-8")
         self.ok("plan", sha_good)
         sent = self.calls()[-1]["stdin"]
