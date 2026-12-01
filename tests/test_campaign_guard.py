@@ -903,6 +903,18 @@ class Lifecycle(Workspace):
         ended = json.loads(Path(self.root, "build", guard.ENDED_FILE).read_text(encoding="utf-8"))
         self.assertEqual((ended["run_id"], ended["session_id"], ended["launch_tag"], ended["reason"]),
                          (rid, SESSION, "tag-7", "park"))
+
+    def test_acquire_clears_a_stale_end_record(self):
+        with mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_TAG": "tag-7"}):
+            self.acquire()
+        rid = self.run_id()
+        self.write(RUN_FILE, f"# Run\n\nPARKED 2026-11-12T00:00:00Z run={rid} nothing runnable\n")
+        guard.end(self.root, SESSION, "park")
+        ended_path = Path(self.root, "build", guard.ENDED_FILE)
+        self.assertTrue(ended_path.exists())
+        with mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_TAG": "tag-7"}):
+            guard.acquire(self.root, SESSION, 8, "docs/phase-runs/phase-8.md", "job-2")
+        self.assertFalse(ended_path.exists(), "acquire left a stale end record beside the live guard")
     def test_a_torn_guard_needs_a_handover_and_the_scope_is_kept(self):
         self.write("build/claude-campaign-guard.json", "")
         with self.assertRaises(guard.GuardError):

@@ -828,13 +828,28 @@ def _clear_stall_notice(root: Path, out, reason: str) -> None:
 
 
 def run_finished(root: Path, marker: dict) -> bool:
-    """Whether the run's own agent ended it: the guard's end record names the run's tag or its agent session. A
-    guard that is merely absent proves nothing (the agent may not have taken it yet)."""
+    """Whether the run's own agent ended it: the guard's end record names the run's tag or its agent session, and no
+    live guard owned by this run holds a different run_id. A guard that is merely absent proves nothing (the agent may
+    not have taken it yet); an unreadable guard defers teardown to the next tick."""
     ended = read_json(root / ENDED)
     if not ended:
         return False
-    return ended.get("launch_tag") == marker["session"] or bool(
+    matches = ended.get("launch_tag") == marker["session"] or bool(
         marker.get("agent_session") and ended.get("session_id") == marker["agent_session"])
+    if not matches:
+        return False
+    try:
+        guard_data = json.loads((root / GUARD).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    if isinstance(guard_data, dict):
+        owned = guard_data.get("launch_tag") == marker["session"] or bool(
+            marker.get("agent_session") and str(guard_data.get("session_id")) == marker["agent_session"])
+        if owned and (not ended.get("run_id") or guard_data.get("run_id") != ended.get("run_id")):
+            return False
+    return True
 
 
 def _nudge(root: Path, run_session: str, profile: dict, state: dict, now: float, out,
@@ -891,10 +906,12 @@ def note_resumption(root: Path, out) -> None:
     print(f"heartbeat: {said[-1][-200:] if said else f'heartbeat-still exited {done.returncode}'}", file=out)
 
 
-def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, out, gone: bool = False) -> str:
+def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, out, gone: bool = False,
+            finished: bool = False) -> str:
     """Record the run `observed` as ended, under the launch lock and only while the marker still is `observed` (its
     whole record: a resume keeps the tag but starts a new process group, so the tag alone cannot tell the runs apart),
-    and, for a run seen dead (`gone`), only while tmux still says its session is gone. Stop its tmux session, every
+    and, for a run seen dead (`gone`), only while tmux still says its session is gone, and, for a run seen ended by
+    its agent (`finished`), only while `run_finished` still holds. Stop its tmux session, every
     process tagged with it and its group, end its own guard, then clear the run's claim and only then its marker.
     OVER when the run is over; REPLACED when the marker names the operator's newer run, which is left alone; RETRY
     when any step failed or the lock is held, keeping the marker for the next tick to try again."""
@@ -908,6 +925,11 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
             if gone and run_alive(marker) is not False:
                 state["last_error"] = (f"tmux session {marker['tmux_session']} is not confirmed gone under the launch "
                                        "lock; nothing ended, looked at again next tick")
+                print(f"heartbeat: {state['last_error']}", file=out)
+                return RETRY
+            if finished and not run_finished(root, marker):
+                state["last_error"] = (f"run {marker['session']} is no longer finished under the launch lock; "
+                                       "nothing ended, looked at again next tick")
                 print(f"heartbeat: {state['last_error']}", file=out)
                 return RETRY
             if marker.get("tmux_socket") == lib.tmux_socket_path():
@@ -964,7 +986,8 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
         # flag in this heartbeat's session says so; the guard's end reason cannot, since the heartbeat's own cleanup
         # ends a guard as operator-stop too.
         stopped = stopped_run() == marker["session"]
-        return _ended(root, marker, STOP_REASON if stopped else "the run ended itself", state, now, out)
+        return _ended(root, marker, STOP_REASON if stopped else "the run ended itself", state, now, out,
+                      finished=True)
     if marker["ship_limit"] and (state.get("ships") or 0) >= marker["ship_limit"]:
         print(f"heartbeat: run {marker['session']} shipped {state['ships']} of its {marker['ship_limit']} section(s)",
               file=out)
@@ -986,10 +1009,11 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
     return 0
 
 
-def _ended(root: Path, marker: dict, reason: str, state: dict, now: float, out, gone: bool = False) -> int:
+def _ended(root: Path, marker: dict, reason: str, state: dict, now: float, out, gone: bool = False,
+           finished: bool = False) -> int:
     """FINISHED once the run is ended (its last health then says it is not alive, and its stall notice, which says it
     is alive, goes), 0 while the cleanup waits."""
-    if end_run(root, marker, reason, state, now, out, gone=gone) != OVER:
+    if end_run(root, marker, reason, state, now, out, gone=gone, finished=finished) != OVER:
         return 0
     state["alive"] = False
     remove_own_notice(root, marker["session"], out)

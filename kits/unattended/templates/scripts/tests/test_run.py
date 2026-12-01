@@ -1711,7 +1711,9 @@ class HeartbeatTickTest(unittest.TestCase):
         self.ended = []
         self.out = __import__("io").StringIO()
 
-        def end_run(root, observed, reason, state, now, out, gone=False):
+        self.real_end_run = self.run.end_run
+
+        def end_run(root, observed, reason, state, now, out, gone=False, finished=False):
             # What the real end_run leaves behind once a run is over: its end in the state, no marker.
             self.ended.append(reason)
             state["ended"] = {"reason": reason, "at": "2026-11-12T00:00:00Z"}
@@ -1917,6 +1919,81 @@ class HeartbeatTickTest(unittest.TestCase):
             json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "reason": "closeout"}), encoding="utf-8")
         self.assertEqual(self.tick(1.0, self.state()), self.run.FINISHED)
         self.assertEqual(self.ended, ["the run ended itself"])
+
+    def test_a_live_guard_with_a_newer_run_id_supersedes_a_stale_end_record(self):
+        # A stale end record from an earlier phase (same launch_tag/session, older run_id) must not kill a live guard
+        # for a newer run_id; an interrupted end (same run_id on both files) still reads as finished; an unreadable
+        # guard defers teardown to the next tick.
+        (self.root / "build" / "claude-campaign-ended.json").write_text(
+            json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "run_id": "oldrun111111", "reason": "park"}),
+            encoding="utf-8")
+        guard_path = self.root / "build" / "claude-campaign-guard.json"
+        guard_path.write_text(
+            json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "run_id": "newrun222222"}),
+            encoding="utf-8")
+        with unittest.mock.patch.object(self.run, "_nudge"):
+            self.assertFalse(self.run.run_finished(self.root, self.marker))
+            self.assertEqual(self.tick(0.0, self.state()), 0)
+        self.assertEqual(self.ended, [])
+        guard_path.write_text(
+            json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "run_id": "oldrun111111"}),
+            encoding="utf-8")
+        self.assertTrue(self.run.run_finished(self.root, self.marker))
+        guard_path.write_text("{broken", encoding="utf-8")
+        self.assertFalse(self.run.run_finished(self.root, self.marker))
+
+    def test_end_run_aborts_teardown_if_acquire_lands_before_kill(self):
+        (self.root / "build" / "claude-campaign-ended.json").write_text(
+            json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "run_id": "oldrun111111", "reason": "park"}),
+            encoding="utf-8")
+        (self.root / "build" / "claude-campaign-guard.json").write_text(
+            json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "run_id": "newrun222222"}),
+            encoding="utf-8")
+        observed, _ = self.run.read_marker(self.root)
+        with unittest.mock.patch.object(self.run, "tmux") as mock_tmux:
+            outcome = self.real_end_run(self.root, observed, "the run ended itself", self.state(), 1.0,
+                                        self.out, finished=True)
+        self.assertEqual(outcome, self.run.RETRY)
+        self.assertIn("no longer finished under the launch lock", self.out.getvalue())
+        mock_tmux.assert_not_called()
+
+    def test_acquire_clears_only_superseded_end_records(self):
+        ended = self.root / "build" / "claude-campaign-ended.json"
+        guard_mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_file_location("campaign_guard_test", TODO / "scripts" / "campaign_guard.py"))
+        guard_mod.__spec__.loader.exec_module(guard_mod)
+        # An unrelated session's end record stays intact.
+        ended.write_text(
+            json.dumps({"launch_tag": "other-tag", "session_id": "other-session", "run_id": "other111111",
+                        "reason": "park"}),
+            encoding="utf-8")
+        guard_mod.acquire(str(self.root), "tag-1", 8, "docs/phase-runs/phase-8.md", "job-2", scope="plan")
+        self.assertTrue(ended.exists(), "acquire deleted another session's end record")
+        # A matching interrupted-end run_id stays intact on a same-run re-point.
+        rid = guard_mod.read_guard(str(self.root))["run_id"]
+        ended.write_text(
+            json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "run_id": rid, "reason": "park"}),
+            encoding="utf-8")
+        guard_mod.acquire(str(self.root), "tag-1", 8, "docs/phase-runs/phase-8.md", "job-3", scope="plan")
+        self.assertTrue(ended.exists(), "acquire erased a matching interrupted-end record")
+        # A superseded end record (same session, different run_id) is cleared.
+        ended.write_text(
+            json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "run_id": "oldrun111111", "reason": "park"}),
+            encoding="utf-8")
+        guard_mod.acquire(str(self.root), "tag-1", 9, "docs/phase-runs/phase-9.md", "job-4", scope="plan")
+        self.assertFalse(ended.exists(), "acquire left a superseded end record beside the live guard")
+        # A transient unlink error after committing the guard does not fail acquire.
+        ended.write_text(
+            json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "run_id": "oldrun222222", "reason": "park"}),
+            encoding="utf-8")
+        real_unlink = os.unlink
+        def deny_ended(path):
+            if str(path).endswith("claude-campaign-ended.json"):
+                raise PermissionError("locked")
+            return real_unlink(path)
+        with unittest.mock.patch.object(guard_mod.os, "unlink", side_effect=deny_ended):
+            out = guard_mod.acquire(str(self.root), "tag-1", 10, "docs/phase-runs/phase-10.md", "job-5", scope="plan")
+        self.assertIn("acquire: guard re-pointed", out)
 
     def test_a_guard_ended_by_stop_is_recorded_as_the_operators_stop(self):
         # The guard reads operator-stop either way: the heartbeat's own cleanup ends it so too. Only the stop's flag

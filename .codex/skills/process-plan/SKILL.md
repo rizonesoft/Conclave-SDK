@@ -92,7 +92,7 @@ python scripts/campaign_guard.py whoami --session "$CODEX_THREAD_ID" --generatio
 
 #### Phase change
 
-At each phase change (section 2), write the new phase's run file, then re-point the guard to it with a fresh generation, for the same session, and read it back:
+At each phase change (section 2), write the new phase's run file, then re-point the guard in place with a fresh generation for the same session using `acquire`, and read it back. Never call `campaign_guard.py end` at a phase change: `end` writes `build/claude-campaign-ended.json` and signals the unattended runner to shut down the session.
 
 ```sh
 python scripts/campaign_guard.py mint-generation

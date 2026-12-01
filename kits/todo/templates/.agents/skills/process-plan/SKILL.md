@@ -102,7 +102,7 @@ python scripts/campaign_guard.py whoami --session "$ANTIGRAVITY_CONVERSATION_ID"
 
 #### Phase change
 
-At each phase change (section 2), write the new phase's run file, cancel the old timer, mint a fresh generation, create a new timer for the new phase and run file, and re-point the guard to them for the same session:
+At each phase change (section 2), write the new phase's run file, cancel the old timer, mint a fresh generation, create a new timer for the new phase and run file, and re-point the guard in place for the same session with `acquire`. Never call `campaign_guard.py end` at a phase change: `end` writes `build/claude-campaign-ended.json` and signals the unattended runner to shut down the session.
 
 ```sh
 python scripts/campaign_guard.py mint-generation

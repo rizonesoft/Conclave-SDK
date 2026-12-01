@@ -248,6 +248,22 @@ def _acquire_locked(root: str, session: str, phase: int | None, run_file: str, c
             os.unlink(state_path)  # a fresh or handed-over run starts a fresh breaker
         except FileNotFoundError:
             pass
+    # Only clear a prior end record that this run actually supersedes (same session or launch_tag, different run_id):
+    # another session's end record or a matching interrupted-end run_id stays intact, and a best-effort unlink error
+    # never turns an already-committed guard acquisition into a CLI failure.
+    ended_path = os.path.join(os.path.dirname(guard), ENDED_FILE)
+    try:
+        with open(ended_path, encoding="utf-8") as fh:
+            prior_end = json.load(fh)
+    except (OSError, ValueError):
+        prior_end = None
+    if isinstance(prior_end, dict):
+        same_owner = prior_end.get("session_id") == session or bool(tag and prior_end.get("launch_tag") == tag)
+        if same_owner and prior_end.get("run_id") != doc["run_id"]:
+            try:
+                os.unlink(ended_path)
+            except OSError:
+                pass
     return (f"acquire: guard {what} for session {session} (phase {phase}, scope {doc['scope']}, {run_file}, "
             f"job {cron_id}, generation {doc['generation']}, run {doc['run_id']})")
 
