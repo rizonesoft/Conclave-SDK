@@ -2846,6 +2846,14 @@ def _consume_ref_def(raw_lines, i, content, containers):
     if dest_end is None:
         return None, i
     if rest[dest_end:].strip(" \t") == "":
+        if start + 1 < n:
+            title_exp = _read_ref_continuation(raw_lines[start + 1], containers)
+            if title_exp is not None:
+                title_rest = title_exp.lstrip(" \t")
+                if title_rest and title_rest[0] in "\"'(":
+                    end_line = _scan_multiline_title(raw_lines, start + 1, title_rest, 0, containers)
+                    if end_line is not None:
+                        return _norm_ref_label(label), end_line + 1
         return _norm_ref_label(label), start + 1
     j = dest_end
     while j < len(rest) and rest[j] in " \t":

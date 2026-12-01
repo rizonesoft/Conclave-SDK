@@ -455,15 +455,19 @@ class Dispatched(ThreePass):
         self.assertEqual(hnh_items[0]["classes"], ["hr-sep"])
         self.assertIn("### Path (out-of-model)", "\n".join(hnh_items[1]["lines"]))
 
-        # Link reference definition before `---`, empty `##` heading ending the gap list, and quoted
+        # Link reference definition (with next-line title) before `---`, link title mentioning `(out-of-model)`
+        # inside an in-model finding, empty `##` heading ending the gap list, and quoted
         # `   > ### Previous diagnosis (out-of-model)` inside an in-model finding.
         ref_empty_bq = (
             "## Gap list\n"
             "1. **P2.** First finding.\n"
             "   Class: ref-def\n\n"
             "[log]: https://example.com/log\n"
+            '  "Build log"\n'
             "---\n"
-            "2. **P3.** In-model wording defect.\n"
+            "2. **P3.** In-model wording defect.\n\n"
+            "   [prev]: https://example.com/prev\n"
+            '   "Previous diagnosis (out-of-model)"\n'
             "   > ### Previous diagnosis (out-of-model)\n"
             "   Fix the wording.\n"
             "3. **P3.** (out-of-model) FIFO.\n"
