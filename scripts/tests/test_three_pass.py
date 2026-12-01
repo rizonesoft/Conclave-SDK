@@ -2112,23 +2112,30 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ["Bug at `.github/workflows/tests.yml:1` and `../outside.py:2`."]},
                                 wf_sha, cc_wf, self.repo, {}),
         )
-        # Reconciliation 1 gaps 2, 6, 7: emphasized out-of-repo citation falls back to None; line:col diagnostics
-        # extract the line number and blame cleanly; NUL/control characters reject cleanly without crashing git.
-        self.assertIsNone(
-            m._blame_item_class({"lines": ["Bug at .github/workflows/tests.yml:1 and **../outside.py:2**"]},
-                                wf_sha, cc_wf, self.repo, {}),
-        )
-        self.assertIsNone(
-            m._blame_item_class({"lines": ["Bug at .github/workflows/tests.yml:1 and _../outside.py:2_"]},
-                                wf_sha, cc_wf, self.repo, {}),
-        )
-        self.assertIsNone(
-            m._blame_item_class({"lines": ["Bug at .github/workflows/tests.yml:1 and C:/outside/foo.py:2"]},
-                                wf_sha, cc_wf, self.repo, {}),
-        )
+        # Reconciliation 2 redesign (gaps 2 & 6): tokenizer + wrapper-strip + right-parse handles every combination of
+        # Markdown emphasis/delimiters with invalid/drive paths, plus single-letter filenames with :line:col.
+        for bad_cite in (
+            "**../outside.py:2**",
+            "_../outside.py:2_",
+            "C:/outside/foo.py:2",
+            "_C:/outside/foo.py:2_",
+            "(**_C:\\outside\\foo.py:2:5_.**)",
+            "[/etc/passwd:1]",
+            "bad\x00.py:1",
+        ):
+            self.assertIsNone(
+                m._blame_item_class({"lines": [f"Bug at .github/workflows/tests.yml:1 and {bad_cite}"]},
+                                    wf_sha, cc_wf, self.repo, {}),
+                f"expected conservative fallback for mixed citation with {bad_cite!r}",
+            )
         self.assertEqual(
-            m._parse_item_citations({"lines": ["See `.github/workflows/tests.yml:1:5` and `Dockerfile:1:2:`"]}),
-            ([(".github/workflows/tests.yml", 1), ("Dockerfile", 1)], False),
+            m._parse_item_citations({"lines": ["See `.github/workflows/tests.yml:1:5`, `Dockerfile:1:2:`, `a:1:5`, `__init__.py:1`."]}),
+            ([(".github/workflows/tests.yml", 1), ("Dockerfile", 1), ("a", 1), ("__init__.py", 1)], False),
+        )
+        single_sha = self.commit("fix-single", {"a": "x = 1\n"})
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Diagnostic at a:1:5"]}, single_sha, {single_sha: {"short-class"}}, self.repo, {}),
+            "short-class",
         )
         self.assertEqual(
             m._blame_item_class({"lines": ["Diagnostic at .github/workflows/tests.yml:1:5"]},
@@ -2141,10 +2148,6 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         self.assertIsNone(
             m._blame_item_class({"lines": ["bad\x00.py:1"]}, wf_sha, cc_wf, self.repo, {}),
-        )
-        self.assertIsNone(
-            m._blame_item_class({"lines": [".github/workflows/tests.yml:1 and bad\x00.py:1"]},
-                                wf_sha, cc_wf, self.repo, {}),
         )
         # Finding 12: Shared blame_cache avoids duplicate git blame launches on repeated lookups.
         git_calls = [0]

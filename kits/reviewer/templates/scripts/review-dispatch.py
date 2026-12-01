@@ -1006,9 +1006,9 @@ def empty_ledger():
     return {"passes": [], "classes": {}}
 
 
-ANY_PATH_LINE_RE = re.compile(
-    r"(?:^|[\s`(\[,;*\"'~<])((?:[A-Za-z]:)?[^\s`(\[,;*\"'~<:]+):(\d+)(?::(\d+))?(?=$|[\s`)\],;.:*\"'~>_])"
-)
+TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
+PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
+PATH_LINE_RE = re.compile(r"^(.+):(\d+)$")
 IMPL_LINE_RE = re.compile(r"^\s*-\s+Implemented:\s*(.+)$", re.IGNORECASE)
 REPAIR_SHA_IN_RE = re.compile(r"\bin\s+`?([0-9a-f]{7,40})`?(?![A-Za-z0-9])", re.IGNORECASE)
 REPAIR_SHA_PAREN_RE = re.compile(r"\(`?([0-9a-f]{7,40})`?\)", re.IGNORECASE)
@@ -1021,32 +1021,39 @@ MECHANISM_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Mechanism(?:\*\*)?:\s*(.+?)\
 REGRESSION_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Regression(?:\*\*)?:\s*(.+?)\s*$", re.IGNORECASE)
 
 
+def _strip_citation_wrappers(tok):
+    """Strip surrounding Markdown emphasis, quotes, and trailing sentence punctuation from a token."""
+    prev = None
+    while tok and tok != prev:
+        prev = tok
+        tok = tok.strip("*~\"'").rstrip(".:")
+        if len(tok) >= 2 and tok.startswith("_") and tok.endswith("_"):
+            tok = tok[1:-1]
+    return tok
+
+
 def _parse_item_citations(item):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
-    Accepts tracked dot-directories (`.github/workflows/tests.yml:3`), extensionless filenames (`Dockerfile:1`),
-    and optional `:col` diagnostics (`file.py:951:5`), handles Markdown emphasis around citations, caps line numbers
-    to 9 digits, and flags `has_invalid=True` whenever any path-like `path:digits` token is out-of-repo (`..`,
-    absolute/drive path), contains control characters (including NUL), or has an invalid/oversized line number."""
+    Tokenizes each line, strips surrounding Markdown wrappers/punctuation, right-parses `path:line[:col]` so
+    single-letter filenames (`a:1:5`) and drive-letter paths (`C:/outside/foo.py:2`) never collide, accepts tracked
+    dot-directories and extensionless filenames, caps line numbers to 9 digits, and flags `has_invalid=True` whenever
+    any path-like `path:digits` token is out-of-repo, contains control characters (including NUL), or has an invalid
+    or oversized line number."""
     found = []
     seen = set()
     has_invalid = False
     for line in item.get("lines", ()):
-        for m in ANY_PATH_LINE_RE.finditer(line):
-            raw_path, line_str = m.group(1), m.group(2)
-            start = m.start(1)
-            # Strip matched Markdown underscore emphasis (e.g. `_../outside.py:2_`) without harming `__init__.py:1`.
-            if raw_path.startswith("_") and m.end() < len(line) and line[m.end()] == "_":
-                trail_u = 0
-                while m.end() + trail_u < len(line) and line[m.end() + trail_u] == "_":
-                    trail_u += 1
-                lead_u = len(raw_path) - len(raw_path.lstrip("_"))
-                strip_u = min(lead_u, trail_u, 2)
-                raw_path = raw_path[strip_u:]
-                start += strip_u
-            prefix = line[max(0, start - 8):start]
-            if "://" in prefix or "://" in raw_path:
+        for raw_tok in TOKEN_SPLIT_RE.split(line):
+            if not raw_tok or "://" in raw_tok:
                 continue
-            # Ignore pure-digit clocks like 12:30 or non-path prose tokens.
+            tok = _strip_citation_wrappers(raw_tok)
+            if not tok or "://" in tok:
+                continue
+            m = PATH_LINE_COL_RE.fullmatch(tok) or PATH_LINE_RE.fullmatch(tok)
+            if not m:
+                continue
+            raw_path, line_str = m.group(1), m.group(2)
+            # Ignore pure-digit clocks like 12:30 or 12:30:45.
             if raw_path.isdigit():
                 continue
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
@@ -1058,7 +1065,6 @@ def _parse_item_citations(item):
             if not is_path_like:
                 continue
             if (raw_path.startswith(("/", "\\")) or ":" in raw_path
-                    or (start > 0 and line[start - 1] in ("/", "\\", ":"))
                     or len(line_str) > 9 or line_str.startswith("0")):
                 has_invalid = True
                 continue
