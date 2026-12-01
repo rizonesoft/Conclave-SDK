@@ -3785,6 +3785,37 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("output exceeded 8192 bytes", said)
 
+    def test_run_tests_catches_single_byte_overrun_with_helper_holding_stdout(self):
+        one_over = (
+            "import subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], "
+            "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n"
+            "sys.stdout.buffer.write(b'x' * 8193)\n"
+            "sys.stdout.buffer.flush()\n"
+        )
+        with unittest.mock.patch.object(forge, "FLEET_TEST_MAX_BYTES", 8192):
+            code, said = forge._run_tests([sys.executable, "-c", one_over], self.target)
+        self.assertEqual(code, 1)
+        self.assertIn("output exceeded 8192 bytes", said)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object drainer-start cleanup")
+    def test_win_drainer_start_failure_terminates_assigned_wrapper(self):
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def spy_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        with unittest.mock.patch.object(forge.subprocess, "Popen", side_effect=spy_popen), \
+                unittest.mock.patch.object(forge.threading.Thread, "start",
+                                           side_effect=RuntimeError("cannot start thread")):
+            with self.assertRaises(RuntimeError):
+                forge._run_tests([sys.executable, "-c", "pass"], self.target)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll(), "wrapper process must be terminated when drainer thread fails to start")
+
     def test_commit_tree_read_failure_reports_read_error_not_hook_mutation(self):
         self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
         real_git = forge._git

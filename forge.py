@@ -2090,10 +2090,11 @@ def _start_output_drainer(pipe, max_bytes: int, max_tail: int = 65536):
 
     def _drain() -> None:
         total = 0
+        reader = getattr(pipe, "read1", pipe.read)
         try:
             while True:
                 try:
-                    chunk = pipe.read(8192)
+                    chunk = reader(8192)
                 except (OSError, ValueError):
                     break
                 if not chunk:
@@ -2163,7 +2164,6 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            drainer, over_budget, get_tail = _start_output_drainer(getattr(proc, "stdout", None), FLEET_TEST_MAX_BYTES)
             if not k32.AssignProcessToJobObject(job, int(proc._handle)):
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
@@ -2171,6 +2171,7 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
                     proc.terminate()
                 proc.wait(timeout=10)
                 return 1, "could not assign test process to Windows Job Object; refused to run tests unguarded"
+            drainer, over_budget, get_tail = _start_output_drainer(getattr(proc, "stdout", None), FLEET_TEST_MAX_BYTES)
             try:
                 proc.stdin.write(b"1")
                 proc.stdin.close()
@@ -2183,13 +2184,16 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
                 proc.wait(timeout=10)
             if drainer is not None:
                 drainer.join(timeout=5)
-            if status == "budget":
+            if status == "budget" or over_budget.is_set():
                 return 1, f"output exceeded {FLEET_TEST_MAX_BYTES} bytes; its processes were ended"
             if status == "timeout":
                 return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
             return code, _log_last_line(io.BytesIO(get_tail()))
         finally:
             if proc is not None:
+                if getattr(proc, "stdin", None) is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
                 if not cleaned:
                     _kill_process_tree(proc, job, k32)
                 if getattr(proc, "stdout", None) is not None:
@@ -2231,7 +2235,7 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
             proc.wait(timeout=10)
         if drainer is not None:
             drainer.join(timeout=5)
-        if status == "budget":
+        if status == "budget" or over_budget.is_set():
             return 1, f"output exceeded {FLEET_TEST_MAX_BYTES} bytes; its processes were ended"
         if status == "timeout":
             return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
