@@ -3015,10 +3015,13 @@ class ThreePassStamp(Stamp):
                 fh.write(f"\n- Implemented: gap 1 in {sha}\n")
             sha2 = self.build("fix gap 1")
             self.passed("reconciliation", sha2, "P2", True)
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
             with self.assertRaises(tg.Refused) as ctx:
                 self.replan_now("2026-10-27T00:10Z")
             self.assertIn(f"stamp the current chain with --completion {self.FILE}:capped", str(ctx.exception))
             self.assertNotIn("finish the current chain", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain3.md").exists())
             todo.write_text(todo.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
             sha3 = self.build("final post-cap fix")
             with open(own, "a", encoding="utf-8", newline="") as fh:
@@ -3026,17 +3029,23 @@ class ThreePassStamp(Stamp):
             receipt = self.stamp3(sha3, verdict="capped")
             self.assertEqual(receipt["completion"]["verdict"], "capped")
 
-            # 3. at_cap = "hold" with replan_cap = 1: refusal names at_cap = "hold"; then operator commits an override
-            #    at HEAD (at_cap = "ship", pass_cap = 4) -> refusal honors section_cap and advertises :capped!
+            # 3. at_cap = "hold" with replan_cap = 1: refusal names at_cap = "hold" and does not advise raising
+            #    replan_cap when a committed plan pin governs; then operator commits an override at HEAD
+            #    (at_cap = "ship", pass_cap = 4) -> refusal honors section_cap and advertises :capped!
             todo, own, pin_file = reset_with_pin('pass_cap = 10\nat_cap = "hold"\nreplan_cap = 1')
             self.passed("plan", self.start)
             self.replan_now("2026-10-25T00:00Z")
             self.start = self.commit("replan 1 hold")
             own.write_text("# Review findings\n", encoding="utf-8")
             self.passed("plan", self.start)
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
             with self.assertRaises(tg.Refused) as ctx:
                 self.replan_now("2026-10-26T00:00Z")
             self.assertIn('at_cap = "hold"', str(ctx.exception))
+            self.assertIn('commit at_cap = "ship" on HEAD', str(ctx.exception))
+            self.assertNotIn("raise replan_cap", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
             sha_h = self.build("build hold chain")
             self.passed("round", sha_h)
             self.passed("completion", sha_h, "P2", True)
@@ -3049,10 +3058,13 @@ class ThreePassStamp(Stamp):
                 encoding="utf-8",
             )
             self.commit("operator overrides at_cap=ship and pass_cap=4")
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
             with self.assertRaises(tg.Refused) as ctx:
                 self.replan_now("2026-10-26T00:10Z")
             self.assertIn(f"stamp the current chain with --completion {self.FILE}:capped", str(ctx.exception))
             self.assertNotIn('at_cap = "hold"', str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
 
             # 3b. Terminal recurrence before pass_cap: recurrence_cap = 3 with finding_classes = true stops on pass 6
             #     (completion + 3 reconciliations after redesign) even when pass_cap = 10, so refusal advertises :capped.
@@ -3128,10 +3140,40 @@ class ThreePassStamp(Stamp):
                     "HIGHEST: P2\nRECURRING: 1\nRECONCILIATION: gaps"
                 ),
             )
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
             with self.assertRaises(tg.Refused) as ctx:
                 self.replan_now("2026-10-26T00:20Z")
             self.assertIn(f"stamp the current chain with --completion {self.FILE}:capped", str(ctx.exception))
             self.assertNotIn("finish the current chain", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
+
+            # 3c. Below-blocking last pass at pass_cap on a changed section contract still qualifies for :capped
+            #     (matching three_pass_ok), so replan advertises :capped and leaves files byte-identical.
+            todo, own, pin_file = reset_with_pin('pass_cap = 4\nblocking = ["P1", "P2"]\nreplan_cap = 1')
+            self.passed("plan", self.start)
+            self.replan_now("2026-10-25T00:00Z")
+            self.start = self.commit("replan 1 contract")
+            own.write_text("# Review findings\n", encoding="utf-8")
+            self.passed("plan", self.start)
+            sha_c = self.build("build contract chain")
+            self.passed("round", sha_c)
+            self.passed("completion", sha_c, "P2", True)
+            with open(own, "a", encoding="utf-8", newline="") as fh:
+                fh.write(f"\n- Implemented: gap 1 in {sha_c}\n")
+            orig_todo_text = todo.read_text(encoding="utf-8")
+            todo.write_text(orig_todo_text.replace("- [ ] Work.", "- [ ] Altered work."), encoding="utf-8")
+            sha_c2 = self.build("changed contract at recon")
+            self.passed("reconciliation", sha_c2, "P3", True)
+            todo.write_text(orig_todo_text, encoding="utf-8")
+            self.commit("restore contract")
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now("2026-10-26T00:30Z")
+            self.assertIn(f"stamp the current chain with --completion {self.FILE}:capped", str(ctx.exception))
+            self.assertNotIn("finish the current chain", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
 
             # 4. Absent replan_cap: 3rd replan succeeds uninterrupted.
             todo, own, pin_file = reset_with_pin("pass_cap = 45")

@@ -3070,6 +3070,16 @@ def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, 
     """Build the refusal message when `replan_cap` is reached, naming the next valid action for the current chain."""
     cap, ships = section_cap(root, schedule, "HEAD")
     if not ships:
+        plan_governed = any(
+            dispatch.returned_one_pass(e, "plan") and e.get("candidate")
+            for e in (found or {}).get("plans", [])
+        )
+        if plan_governed:
+            return (
+                f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
+                f"its pin sets at_cap = \"hold\", so fix the remaining gaps on the current chain or ask the operator "
+                f"to commit at_cap = \"ship\" on HEAD so the chain can stamp capped once a cap stops it"
+            )
         return (
             f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
             f"its pin sets at_cap = \"hold\", so fix the remaining gaps on the current chain or ask the operator "
@@ -3100,7 +3110,16 @@ def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, 
         else:
             final_recurred = bool(recurrence and recurrence(schedule, tail))
         stopped = 3 + len(recons) >= cap or (stall is not None and run >= stall) or final_recurred
-        eligible = stopped and not below
+        kept = True
+        if len(tail) > 1 and tail[-1].get("candidate") and completions[-1].get("candidate"):
+            try:
+                kept = (
+                    section_contract(root, tail[-1]["candidate"], ref)
+                    == section_contract(root, completions[-1]["candidate"], ref)
+                )
+            except Refused:
+                kept = True
+        eligible = stopped and (not below or not kept)
     if eligible:
         return (
             f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
