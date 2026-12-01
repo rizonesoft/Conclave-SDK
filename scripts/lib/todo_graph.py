@@ -979,6 +979,41 @@ _OUT_OF_MODEL_HINT = re.compile(
 )
 
 
+def _strip_inline_code_spans(text):
+    """Remove CommonMark §6.1 inline backtick code spans so quoted tokens like `` `(out-of-model)` `` in evidence
+    never spoof an out-of-model classification."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            ticks = j - i
+            k = j
+            close = -1
+            while k < n:
+                if text[k] == "`":
+                    m = k
+                    while m < n and text[m] == "`":
+                        m += 1
+                    if m - k == ticks:
+                        close = m
+                        break
+                    k = m
+                else:
+                    k += 1
+            if close != -1:
+                out.append(" ")
+                i = close
+                continue
+            out.append(text[i:j])
+            i = j
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def _out_of_model_p3_numbers(review_text, kind=None):
     """Unfenced open P3 findings in `review_text` identified as out-of-model, parsed through
     `review-dispatch.py`'s own `finding_items` so `## Gap list` scoping (including indented headings and trailing
@@ -994,7 +1029,7 @@ def _out_of_model_p3_numbers(review_text, kind=None):
         str(item["number"])
         for item in items
         if item["state"] == "open" and item["severity"] == "P3"
-        and _OUT_OF_MODEL_HINT.search("\n".join(item["lines"]))
+        and _OUT_OF_MODEL_HINT.search(_strip_inline_code_spans("\n".join(item["lines"])))
     ]
 
 

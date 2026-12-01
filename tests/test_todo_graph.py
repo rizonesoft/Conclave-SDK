@@ -4793,6 +4793,7 @@ class ThreePassStamp(Stamp):
                             "## Part 1\n1. **P3.** (out-of-model) FIFO handling.\n\n"
                             "## Gap list\n"
                             "1. **P3.** Minor wording.\n"
+                            "**Evidence:** The help text displays `(out-of-model)` twice.\n"
                             "   ## Evidence\n"
                             "   ## Gap list\n"
                             "   1. Open the receipt.\n"
