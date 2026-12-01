@@ -4794,6 +4794,7 @@ class ThreePassStamp(Stamp):
                             "   ## Gap list\n"
                             "1. **P3.** Minor wording.\n"
                             "   ## Evidence\n"
+                            "   ## Gap list\n"
                             "   1. Open the receipt.\n"
                             "2. **P3.** (out-of-model) FIFO handling.\n"
                             "        ## Gap list\n\n"

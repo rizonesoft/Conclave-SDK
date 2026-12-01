@@ -945,6 +945,10 @@ HEADING_LINE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]")
 GAP_LIST_HEADING = re.compile(r"^[ ]{0,3}##[ \t]+gap[ \t]+list[ \t]*$", re.IGNORECASE)
 LABEL_SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
 LABEL_CLOSED = re.compile(r"\bclosed\b", re.IGNORECASE)
+EXACT_BOLD_LABEL = re.compile(
+    r"^(?:(?:open|closed|new|reopened|still\s+open)(?:\s*,\s*|\s+))?(?:P[123]|open|closed)(?:\s*,\s*(?:open|closed|P[123]))?[.:]?$",
+    re.IGNORECASE,
+)
 
 
 def unfenced(review):
@@ -964,37 +968,43 @@ def unfenced(review):
 def finding_items(review, kind):
     """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
     `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
-    `Class:` value in the item. An item runs from a numbered line at the margin to the next one or a heading; a fenced
-    block is skipped. In a completion review only the items under its last `## Gap list` heading count."""
+    `Class:` value in the item. An item runs from a numbered line to the next peer item or peer heading; a fenced
+    block is skipped. In a completion review only the items under its last top-level `## Gap list` heading count
+    (nested headings indented to an item's content column never displace or end the gap list)."""
     lines = unfenced(review)
-    if kind == "completion":
-        # Only the gap list counts: from its last heading (at <=3 leading spaces, never an indented code block) to
-        # the next top-level peer heading (one not indented to the current list item's content column).
-        start = max((i for i, line in enumerate(lines) if GAP_LIST_HEADING.match(line)), default=None)
-        if start is None:
-            return []
-        lines = lines[start + 1:]
+    in_scope = kind != "completion"
     items, current, current_indent, content_col = [], None, 0, 0
     for line in lines:
         lead = len(line) - len(line.lstrip(" "))
         if HEADING_LINE.match(line):
             is_peer = current is None or lead < content_col
             if is_peer:
-                if kind == "completion" and re.match(r"^[ ]{0,3}#{1,2}[ \t]", line):
-                    break
+                if kind == "completion":
+                    if GAP_LIST_HEADING.match(line):
+                        in_scope = True
+                        items = []
+                        current = None
+                        continue
+                    if re.match(r"^[ ]{0,3}#{1,2}[ \t]", line):
+                        in_scope = False
+                        current = None
+                        continue
                 current = None
+        if not in_scope:
+            continue
         started = ITEM_START.match(line)
         if started:
             indent = len(started.group(1))
             marker = started.group(2)
             num_str = re.match(r"\d+", marker).group(0)
             rest = started.group(3)
-            bold_label = rest.startswith("**") and rest.find("**", 2) > 0
-            label = rest[2:rest.find("**", 2)] if bold_label else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
+            bold_end = rest.find("**", 2) if rest.startswith("**") else -1
+            bold_span = rest[2:bold_end].strip() if bold_end > 2 else None
+            label = bold_span if bold_span is not None else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
             severity = LABEL_SEVERITY.search(label)
             is_closed = bool(LABEL_CLOSED.search(label))
             has_label = bool(
-                (bold_label and (severity or is_closed))
+                (bold_span is not None and EXACT_BOLD_LABEL.fullmatch(bold_span))
                 or re.match(r"^(?:(?:open|closed)\s*[.,:]|P[123](?:\b|[.,:]))", rest.strip(), re.I)
             )
             # An indented numbered step inside an open item (deeper indentation and no explicit finding label) stays
