@@ -985,11 +985,38 @@ _ITEM_BLOCK_HEADING = re.compile(r"^[ \t]*#{1,6}(?:[ \t]|$)")
 _ITEM_BLOCK_LIST = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 
 
+def _skip_inline_link_dest(text, open_paren):
+    """If `open_paren` begins a CommonMark §6.3 inline link destination/title `(...)`, return the index right after
+    the closing `)`, else -1."""
+    i, n, depth = open_paren + 1, len(text), 1
+    in_quote = None
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
+            i += 2
+            continue
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
 def _strip_inline_code_spans(text):
     """Single-pass left-to-right removal of CommonMark §6.1 backtick code spans (respecting §2.4 backslash escapes
-    outside code spans) and inline HTML `<code>`/`<kbd>`/`<samp>` spans from a single leaf block, so earliest opener
-    wins (`<code>`</code>` never pairs its literal backtick with a later code span, and `` `<code>` `` never opens
-    an HTML tag)."""
+    outside code spans), inline HTML `<code>`/`<kbd>`/`<samp>` spans, and inline link `(dest "title")` tails from a
+    single leaf block, so earliest opener wins (`<code>`</code>` never pairs its literal backtick with a later code
+    span, `` `<code>` `` never opens an HTML tag, and `[log](url "(out-of-model)")` never spoofs a filing)."""
     out, i, n = [], 0, len(text)
     while i < n:
         if text[i] == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
@@ -1027,6 +1054,12 @@ def _strip_inline_code_spans(text):
             out.append(text[i:j])
             i = j
             continue
+        if text[i] == "]" and i + 1 < n and text[i + 1] == "(":
+            end = _skip_inline_link_dest(text, i + 1)
+            if end != -1:
+                out.append("] ")
+                i = end
+                continue
         out.append(text[i])
         i += 1
     return "".join(out)

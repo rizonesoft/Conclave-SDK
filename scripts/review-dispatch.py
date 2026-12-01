@@ -1071,6 +1071,8 @@ def finding_items(review, kind):
             containers.extend(opened)
             in_para = False
         in_bq = any(f[0] == "bq" for f in containers)
+        if in_bq and current is not None and current["lines"] and current["lines"][-1] != "":
+            current["lines"].append("")
         if not content.strip(" \t"):
             if current is not None and not in_bq:
                 current["lines"].append(line)
