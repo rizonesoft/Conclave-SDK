@@ -941,14 +941,9 @@ CLASS_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # quoted output that happens to hold the word.
 CLASS_LINE = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?Class:[ \t]*`?([^\s`]*)`?[ \t]*$", re.IGNORECASE)
 ITEM_START = re.compile(r"^([ ]{0,3})(\d{1,3}[.)][ \t]+)(.*)$")
-HEADING_LINE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]")
-GAP_LIST_HEADING = re.compile(r"^[ ]{0,3}##[ \t]+gap[ \t]+list[ \t]*$", re.IGNORECASE)
+GAP_LIST_HEADING = re.compile(r"^[ ]{0,3}##[ \t]+gap[ \t]+list(?:[ \t]+#+)?[ \t]*$", re.IGNORECASE)
 LABEL_SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
 LABEL_CLOSED = re.compile(r"\bclosed\b", re.IGNORECASE)
-EXACT_BOLD_LABEL = re.compile(
-    r"^(?:(?:open|closed|new|reopened|still\s+open)(?:\s*,\s*|\s+))?(?:P[123]|open|closed)(?:\s*,\s*(?:open|closed|P[123]))?[.:]?$",
-    re.IGNORECASE,
-)
 
 
 def unfenced(review):
@@ -1016,7 +1011,7 @@ def finding_items(review, kind):
                 if html_end(inner):
                     html_end = None
                 continue
-        matched, base_text, base_col, blank_at = _match_containers(line, containers)
+        matched, base_text, base_col, blank_at = _match_containers(line, containers, allow_thematic_exit=False)
         if blank_at is not None:
             containers = containers[:matched]
             while containers and containers[-1][0] == "list" and containers[-1][2]:

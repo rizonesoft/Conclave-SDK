@@ -414,6 +414,28 @@ class Dispatched(ThreePass):
         self.assertEqual([(it["number"], it["severity"]) for it in cs_items], [(1, "P3")])
         self.assertIn("Path: (out-of-model) FIFO.", "\n".join(cs_items[0]["lines"]))
 
+        # ATX closing hashes (`## Gap list ##`), nested Setext underline (`   Evidence\n   ---`) inside finding 1,
+        # and nested thematic break (`   ***`) inside finding 2 all preserve every finding, class, and filing tag.
+        nested_setext_and_hr = (
+            "## Part 1\n"
+            "1. **P3.** (out-of-model) Summary mention only.\n\n"
+            "## Gap list ##\n"
+            "1. **P2.** First finding.\n"
+            "   Evidence\n"
+            "   ---\n"
+            "   Class: nested-setext\n"
+            "2. **P3.** Second finding.\n\n"
+            "   ***\n\n"
+            "   Path: (out-of-model) FIFO.\n"
+            "HIGHEST: P2\n"
+            "COMPLETION: gaps\n"
+        )
+        self.assertEqual(m.class_problems(nested_setext_and_hr, "completion", ("P1", "P2"), m.empty_ledger()), [])
+        nsh_items = m.finding_items(nested_setext_and_hr, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in nsh_items], [(1, "P2"), (2, "P3")])
+        self.assertEqual(nsh_items[0]["classes"], ["nested-setext"])
+        self.assertIn("Path: (out-of-model) FIFO.", "\n".join(nsh_items[1]["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()
