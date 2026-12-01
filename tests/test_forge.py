@@ -2931,6 +2931,9 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
 
         def fake_update(tree, kit, **kw):
             out = real_update(tree, kit, **kw)
+            sc = pathlib.Path(tree) / forge.SHORTCUT_SOURCES[0]
+            sc.parent.mkdir(parents=True, exist_ok=True)
+            sc.write_text("# shortcut\n", encoding="utf-8")
             return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
 
         refreshed = []
@@ -2981,20 +2984,86 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertFalse(alive(helper), f"helper process {helper} survived normal parent exit")
 
     def test_reviewer_kit_test_modules_load_under_fleet_update_test_command(self):
+        # End-to-end through fleet_update_project and the real _run_tests path (run=None): removing production's
+        # PYTHONPATH=scripts/tests assignment breaks test_review_ledger's `import test_three_pass`.
         forge.apply_kit(self.target, "reviewer", agent="claude")
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(["git", "add", "-A"], cwd=self.target, check=True, capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "commit", "-qm", "install reviewer"], cwd=self.target, check=True,
+                       capture_output=True, creationflags=no_win)
         tests = forge._kit_tests(self.target, "reviewer")
         self.assertIn("test_review_ledger", tests)
-        tests_dir = str(self.target / "scripts" / "tests")
-        env = dict(os.environ)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONPATH"] = tests_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        code, said = forge._run_tests(
-            [sys.executable, "-B", "-c", "import test_review_ledger; print('LOADED')"],
-            self.target, env=env,
-        )
-        self.assertEqual(code, 0, said)
-        self.assertEqual(said, "LOADED")
+        rel = "scripts/tests/test_review_ledger.py"
+        (self.target / rel).unlink()
+        rec = self.loaded()
+        rec["files"].pop(rel, None)
+        (self.target / forge.RECORD).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-qam", "pre-ledger reviewer"], cwd=self.target, check=True,
+                       capture_output=True, creationflags=no_win)
+        with unittest.mock.patch.object(
+                forge, "_kit_tests",
+                return_value=["test_review_ledger.Pure.test_a_class_in_prose_or_quoted_output_is_not_read"]):
+            result = forge.fleet_update_project(self.target, "reviewer")
+        self.assertEqual(result["outcome"], "committed", result)
         self.assertFalse((self.target / "scripts" / "tests" / "__pycache__").exists())
+
+    def test_keyboard_interrupt_kills_test_process_tree(self):
+        killed = []
+        real_kill = forge._kill_process_tree
+        real_wait = subprocess.Popen.wait
+
+        def record_kill(*args, **kwargs):
+            killed.append(True)
+            return real_kill(*args, **kwargs)
+
+        def interrupting_wait(self_proc, *args, **kwargs):
+            if not killed:
+                raise KeyboardInterrupt()
+            return real_wait(self_proc, *args, **kwargs)
+
+        with unittest.mock.patch.object(forge, "_kill_process_tree", side_effect=record_kill), \
+                unittest.mock.patch.object(subprocess.Popen, "wait", interrupting_wait):
+            with self.assertRaises(KeyboardInterrupt):
+                forge._run_tests([sys.executable, "-c", "import time; time.sleep(60)"], self.target)
+        self.assertTrue(killed, "_kill_process_tree did not run on KeyboardInterrupt")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object assignment check")
+    def test_job_assignment_failure_refuses_without_running_tests(self):
+        marker = pathlib.Path(self.tmp.name) / "ran.txt"
+        real_win_job = forge._win_job_object
+
+        def failing_job():
+            job, k32 = real_win_job()
+            fake = type("FakeK32", (), {
+                "AssignProcessToJobObject": lambda self_k, j, h: 0,
+                "TerminateJobObject": k32.TerminateJobObject,
+                "CloseHandle": k32.CloseHandle,
+            })()
+            return job, fake
+
+        with unittest.mock.patch.object(forge, "_win_job_object", side_effect=failing_job):
+            code, said = forge._run_tests(
+                [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], self.target)
+        self.assertEqual(code, 1)
+        self.assertIn("refused to run tests unguarded", said)
+        self.assertFalse(marker.exists(), "test command executed despite Job Object assignment failure")
+
+    def test_ignored_new_kit_file_is_skipped_never_omitted_from_commit(self):
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # Simulate a newly added kit file (absent from disk and kits.json) that the project's .gitignore ignores.
+        (self.target / self.STANDARD).unlink()
+        rec = self.loaded()
+        rec["files"].pop(self.STANDARD, None)
+        (self.target / forge.RECORD).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        (self.target / ".gitignore").write_text(f"build/\n{self.STANDARD}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=self.target, check=True, capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "commit", "-qm", "ignore standard"], cwd=self.target, check=True,
+                       capture_output=True, creationflags=no_win)
+        before = self.head()
+        result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("ignored by the project's .gitignore", result["detail"])
+        self.assertEqual(self.head(), before)
 
     def test_test_output_created_in_worktree_is_never_committed(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")

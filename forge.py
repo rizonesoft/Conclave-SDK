@@ -1845,35 +1845,66 @@ def _kit_tests(target: Path, kit_name: str) -> list[str]:
 
 
 def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None = None) -> tuple[int, str]:
-    """Run a kit's tests in a process group (POSIX) or Job Object (Windows) of their own, ended whole on timeout and
-    on exit: a helper a test starts never outlives it or keeps writing. (exit code, the output's last line)."""
+    """Run a kit's tests in a process group (POSIX) or Job Object (Windows) of their own, ended whole on timeout,
+    interrupt, and normal exit: a helper a test starts never outlives it or keeps writing. On Windows the child
+    blocks on a 1-byte stdin gate until it is assigned to the Job Object (refusing if assignment fails), so no
+    descendant can start outside the job. Returns (exit code, the output's last line)."""
     if run is not None:
         done = run(argv, cwd=cwd, capture_output=True, text=True, timeout=FLEET_TEST_SECONDS)
         output = (done.stdout or "") + (done.stderr or "")
         return done.returncode, (output.strip().splitlines() or ["no output"])[-1]
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
-        extra = {"start_new_session": True} if os.name != "nt" else {
-            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        }
-        job, k32 = _win_job_object() if os.name == "nt" else (None, None)
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env, **extra)
-        if job and k32 is not None:
-            if not k32.AssignProcessToJobObject(job, int(proc._handle)):
+        if os.name == "nt":
+            job, k32 = _win_job_object()
+            if not job:
+                return 1, "could not create Windows Job Object; refused to run tests unguarded"
+            gate = ("import subprocess, sys; "
+                    "sys.exit(1) if sys.stdin.buffer.read(1) != b'1' else sys.exit(subprocess.call(sys.argv[1:]))")
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-c", gate, *argv], cwd=cwd, stdin=subprocess.PIPE,
+                stdout=log, stderr=subprocess.STDOUT, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                if not k32.AssignProcessToJobObject(job, int(proc._handle)):
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
+                    with contextlib.suppress(OSError):
+                        proc.terminate()
+                    proc.wait(timeout=10)
+                    return 1, "could not assign test process to Windows Job Object; refused to run tests unguarded"
+                try:
+                    proc.stdin.write(b"1")
+                    proc.stdin.close()
+                except OSError as exc:
+                    return 1, f"failed to release test gate after Job Object assignment ({exc})"
+                try:
+                    code = proc.wait(timeout=FLEET_TEST_SECONDS)
+                except subprocess.TimeoutExpired:
+                    _kill_process_tree(proc, job, k32)
+                    proc.wait()
+                    return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
+                log.seek(0)
+                return code, (log.read().strip().splitlines() or ["no output"])[-1]
+            finally:
+                _kill_process_tree(proc, job, k32)
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=10)
                 k32.CloseHandle(job)
-                job = None
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
         try:
             try:
                 code = proc.wait(timeout=FLEET_TEST_SECONDS)
             except subprocess.TimeoutExpired:
-                _kill_process_tree(proc, job, k32)
+                _kill_process_tree(proc)
                 proc.wait()
                 return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-            _kill_process_tree(proc, job, k32)  # a helper left behind by a test that passed
             log.seek(0)
             return code, (log.read().strip().splitlines() or ["no output"])[-1]
         finally:
-            if job and k32 is not None:
-                k32.CloseHandle(job)
+            _kill_process_tree(proc)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=10)
 
 
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
@@ -1946,8 +1977,15 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         if not _git(tree, "status", "--porcelain").stdout.strip():
             return result("current", "already up to date")
         # Stage the kit update before running tests, and never re-stage afterwards, so any bytecode or scratch file a
-        # test produces in the worktree can never enter the commit.
+        # test produces in the worktree can never enter the commit. Refuse if any installed/merged kit file was
+        # skipped by .gitignore so .conclave/kits.json never records a file omitted from the commit.
         _git(tree, "add", "-A")
+        changed_files = sorted(set(updated.get("written", [])) | set(merge))
+        if changed_files:
+            staged = set(_git(tree, "ls-files", "--", *changed_files).stdout.splitlines())
+            omitted = [rel for rel in changed_files if rel not in staged]
+            if omitted:
+                return result("skipped", f"{', '.join(omitted)} is ignored by the project's .gitignore; update by hand")
         tests = _kit_tests(tree, kit_name) if test else []
         summary = "not run"
         if tests:
@@ -1976,16 +2014,20 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                 if (target / RUN_MARKER).exists():
                     return result("failed", f"a live or unended unattended run ({RUN_MARKER}) started while tests "
                                             "ran; the project is as it was")
-                moved = _git(target, "merge", "--ff-only", "-q", new)
-                if moved.returncode == 0 and _git(target, "rev-parse", "refs/heads/main").stdout.strip() != new:
-                    return result("failed", "refs/heads/main did not advance to the update (HEAD moved during merge)")
+                # Push directly to refs/heads/main with updateInstead and a lease on `base`: git atomically checks
+                # refs/heads/main == base and rejects dirty tracked edits, and can never advance any other branch.
+                moved = _git(
+                    tree, "push",
+                    "--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack",
+                    f"--force-with-lease=refs/heads/main:{base}",
+                    str(target), f"{new}:refs/heads/main",
+                )
         except TimeoutError as exc:
             return result("failed", f"{exc}; the project is as it was")
         if moved.returncode != 0:
             return result("failed", f"main could not take the update ({(moved.stderr or moved.stdout).strip()[-200:]})"
                                     "; the project is as it was: run fleet-update again")
         out = result("committed", _git(target, "log", "--oneline", "-1").stdout.strip())
-        changed_files = set(updated.get("written", [])) | set(merge)
         if any(rel in changed_files for rel in SHORTCUT_SOURCES) and (
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
             shortcuts = _refresh_shortcuts(target)
