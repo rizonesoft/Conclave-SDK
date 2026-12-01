@@ -948,7 +948,7 @@ def unfenced(review):
         opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
         if fence is None and opened:
             fence = opened.group(1)
-        elif fence is not None and line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+        elif fence is not None and re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
             fence = None
         elif fence is None:
             lines.append(line)
@@ -1006,7 +1006,8 @@ def empty_ledger():
     return {"passes": [], "classes": {}}
 
 
-CITATION_RE = re.compile(r"(?:^|[\s`(\[,;])([A-Za-z_][A-Za-z0-9_./-]*):([1-9]\d{0,8})(?=$|[\s`)\],;.:])")
+CITATION_RE = re.compile(r"(?:^|[\s`(\[,;])([A-Za-z_.][A-Za-z0-9_./-]*):([1-9]\d{0,8})(?=$|[\s`)\],;.:])")
+ANY_PATH_LINE_RE = re.compile(r"(?:^|[\s`(\[,;])([^\s`(\[,;]+):(\d+)(?=$|[\s`)\],;.:])")
 IMPL_LINE_RE = re.compile(r"^\s*-\s+Implemented:\s*(.+)$", re.IGNORECASE)
 REPAIR_SHA_IN_RE = re.compile(r"\bin\s+`?([0-9a-f]{7,40})`?(?![A-Za-z0-9])", re.IGNORECASE)
 REPAIR_SHA_PAREN_RE = re.compile(r"\(`?([0-9a-f]{7,40})`?\)", re.IGNORECASE)
@@ -1019,32 +1020,53 @@ MECHANISM_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Mechanism(?:\*\*)?:\s*(.+?)\
 REGRESSION_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Regression(?:\*\*)?:\s*(.+?)\s*$", re.IGNORECASE)
 
 
-def _item_citations(item):
-    """Eligible repo-relative `(posix_path, line_no)` citations inside one finding item's own unfenced lines.
-    Supports extensionless filenames (`Dockerfile:1`, `Makefile:1`) and caps line numbers to 9 digits."""
+def _parse_item_citations(item):
+    """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
+    Accepts tracked dot-directories (`.github/workflows/tests.yml:3`) and extensionless filenames (`Dockerfile:1`),
+    caps line numbers to 9 digits, and flags `has_invalid=True` whenever any path-like `path:digits` token is
+    out-of-repo (`..`, absolute/drive path) or has an invalid/oversized line number."""
     found = []
     seen = set()
+    has_invalid = False
     for line in item.get("lines", ()):
-        for m in CITATION_RE.finditer(line):
+        for m in ANY_PATH_LINE_RE.finditer(line):
             raw_path, line_str = m.group(1), m.group(2)
             start = m.start(1)
             prefix = line[max(0, start - 8):start]
-            if "://" in prefix or raw_path.startswith(("/", "\\")) or ":" in raw_path:
+            if "://" in prefix or "://" in raw_path:
                 continue
-            if start > 0 and line[start - 1] in ("/", "\\", ":"):
+            # Ignore pure-digit clocks like 12:30 or non-path prose tokens.
+            if raw_path.isdigit():
+                continue
+            # Check if this token looks like a path/file citation (contains `/`, `\`, `.`, or is a valid identifier).
+            is_path_like = ("/" in raw_path or "\\" in raw_path or "." in raw_path
+                            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", raw_path) is not None)
+            if not is_path_like:
+                continue
+            if (raw_path.startswith(("/", "\\")) or ":" in raw_path
+                    or (start > 0 and line[start - 1] in ("/", "\\", ":"))
+                    or len(line_str) > 9 or line_str.startswith("0")):
+                has_invalid = True
                 continue
             parts = raw_path.replace("\\", "/").split("/")
             if any(p in ("", ".", "..") for p in parts):
+                has_invalid = True
                 continue
             rel = "/".join(parts)
             line_no = int(line_str)
             if line_no <= 0:
+                has_invalid = True
                 continue
             key = (rel, line_no)
             if key not in seen:
                 seen.add(key)
                 found.append(key)
-    return found
+    return found, has_invalid
+
+
+def _item_citations(item):
+    """Eligible repo-relative `(posix_path, line_no)` citations inside one finding item's own unfenced lines."""
+    return _parse_item_citations(item)[0]
 
 
 def _git_in(repo_root, *args, timeout=15):
@@ -1229,8 +1251,8 @@ def _blame_item_class(item, candidate, commit_classes, repo_root, blame_cache):
     unblamable eligible citation fall back conservatively to None (keeping the item's reported slug)."""
     if not repo_root or not candidate or not commit_classes:
         return None
-    citations = _item_citations(item)
-    if not citations:
+    citations, has_invalid = _parse_item_citations(item)
+    if has_invalid or not citations:
         return None
     matched = set()
     for rel_path, line_no in citations:

@@ -1880,6 +1880,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             ("ship", False, "stamp it capped"),
             ("hold", False, "stays blocked for a redesign"),
             ("ship", True, "stamp it capped"),
+            ("hold", True, "stays blocked for a redesign"),
         ):
             with self.subTest(at_cap=at_cap, close_then_reopen=close_then_reopen):
                 self.tearDown()
@@ -2095,6 +2096,22 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                          "class-a")
         self.assertIsNone(m._blame_item_class({"lines": ["Bug at `Dockerfile:1` and `missing.py:1`."]},
                                               fix_sha, cc_hist, self.repo, blames))
+        # Gap 3 (completion): 4-space-indented closing fence inside a fenced example does NOT close the fence.
+        indented_fence = [([], ["~~~md", "    ~~~", "## Redesign: flaky-io", "Mechanism: hidden", "Regression: test_f", "~~~"])]
+        self.assertEqual(m.valid_redesign_notes(indented_fence), set())
+        # Gap 1 & 2 (completion): tracked dot-directories blame cleanly; mixed valid + out-of-repo falls back to None.
+        self.assertEqual(m._item_citations({"lines": ["See `.github/workflows/tests.yml:3` and `good.py:1`."]}),
+                         [(".github/workflows/tests.yml", 3), ("good.py", 1)])
+        wf_sha = self.commit("fix-workflow", {".github/workflows/tests.yml": "name: CI\non: push\n"})
+        cc_wf = {wf_sha: {"ci-class"}}
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Bug at `.github/workflows/tests.yml:1`."]}, wf_sha, cc_wf, self.repo, {}),
+            "ci-class",
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Bug at `.github/workflows/tests.yml:1` and `../outside.py:2`."]},
+                                wf_sha, cc_wf, self.repo, {}),
+        )
         # Finding 12: Shared blame_cache avoids duplicate git blame launches on repeated lookups.
         git_calls = [0]
         real_git_in = m._git_in
