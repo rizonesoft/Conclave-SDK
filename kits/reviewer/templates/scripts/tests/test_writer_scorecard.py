@@ -330,13 +330,19 @@ class WriterScorecardTests(unittest.TestCase):
                 if len(parts) == len(cols):
                     rows[parts[0]] = dict(zip(cols, parts))
             self.assertEqual(rows["claude"]["Sec"], "2")
+            self.assertEqual(rows["claude"]["1stPlP1"], "--")
             self.assertEqual(rows["claude"]["CompP1"], "50.0%")
             self.assertEqual(rows["claude"]["1stPass"], "50.0%")
             self.assertEqual(rows["claude"]["Cycles"], "0.50")
+            self.assertEqual(rows["claude"]["ModKnwn"], "0.0%")
+            self.assertEqual(rows["claude"]["AudP1"], "--")
             self.assertEqual(rows["gemini"]["Sec"], "2")
+            self.assertEqual(rows["gemini"]["1stPlP1"], "--")
             self.assertEqual(rows["gemini"]["CompP1"], "0.0%")
             self.assertEqual(rows["gemini"]["1stPass"], "100.0%")
             self.assertEqual(rows["gemini"]["Cycles"], "0.00")
+            self.assertEqual(rows["gemini"]["ModKnwn"], "0.0%")
+            self.assertEqual(rows["gemini"]["AudP1"], "--")
 
             # Same-day timestamp cutoff splits 09:00Z (before 12:00Z) from 15:00Z (after 12:00Z).
             rc_pre, out_pre, _ = self._run_cli("--repo", str(repo_ab), "--until", "2026-11-20T12:00:00Z", "--json")
@@ -538,6 +544,9 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertEqual(rc_fmt, 0, err_fmt)
             self.assertIn("By writer model:", out_fmt)
             self.assertIn("claude:claude-opus-4-6", out_fmt)
+            self.assertIn("1stPlP1", out_fmt)
+            self.assertIn("ModKnwn", out_fmt)
+            self.assertIn("AudP1", out_fmt)
 
             # --matched includes a handoff repo where both claude and gemini have qualifying passes
             # even when only gemini owns the single section.

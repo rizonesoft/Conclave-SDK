@@ -771,19 +771,22 @@ def _fmt_num(val):
 
 def _format_table_block(label_header, label_width, buckets):
     cols = (
-        f"{label_header:<{label_width}} {'Sec':>4} {'Pass':>5} {'PlanF':>6} {'PlanP1':>7} {'R1F':>6} {'R1P1':>7} "
-        f"{'CompP1':>7} {'1stPass':>8} {'Cycles':>6} {'Back2x':>7} {'Filed':>7} {'EvAny':>7} {'EvAll3':>7} {'MedHr':>6}"
+        f"{label_header:<{label_width}} {'Sec':>4} {'Pass':>5} {'PlanF':>6} {'PlanP1':>7} {'1stPlP1':>7} "
+        f"{'R1F':>6} {'R1P1':>7} {'CompP1':>7} {'1stPass':>8} {'Cycles':>6} {'Back2x':>7} "
+        f"{'Filed':>7} {'EvAny':>7} {'EvAll3':>7} {'ModKnwn':>7} {'AudP1':>7} {'MedHr':>6}"
     )
     out = [cols, "-" * len(cols)]
     for name, s in sorted(buckets.items()):
         out.append(
             f"{name:<{label_width}} {s['sections']:>4} {s['passes']:>5} "
             f"{_fmt_num(s['plan_findings_per_pass']):>6} {_fmt_rate(s['plan_p1_share']):>7} "
+            f"{_fmt_rate(s['first_try_plan_p1_share']):>7} "
             f"{_fmt_num(s['round1_findings_per_pass']):>6} {_fmt_rate(s['round1_p1_share']):>7} "
             f"{_fmt_rate(s['completion_p1_gap_share']):>7} {_fmt_rate(s['completion_first_time_pass_share']):>8} "
             f"{_fmt_num(s['fix_cycles_per_section']):>6} {_fmt_rate(s['gap_back_twice_share']):>7} "
             f"{_fmt_rate(s['filed_findings_share']):>7} {_fmt_rate(s['evidence_any_share']):>7} "
-            f"{_fmt_rate(s['evidence_all_three_share']):>7} {_fmt_num(s['median_hours']):>6}"
+            f"{_fmt_rate(s['evidence_all_three_share']):>7} {_fmt_rate(s['writer_model_known_share']):>7} "
+            f"{_fmt_rate(s['audit_p1_share']):>7} {_fmt_num(s['median_hours']):>6}"
         )
     return out
 
