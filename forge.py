@@ -32,6 +32,7 @@ import difflib
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import locale
 import os
@@ -45,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import tomllib
 import types
@@ -1702,6 +1704,7 @@ def record_project(target_root: Path, kit_name: str | None = None, *, dry_run: b
 RUN_MARKER = "build/unattended-run.json"
 RUN_LAUNCH_LOCK = "build/unattended-launch.lock"
 FLEET_TEST_SECONDS = 3600
+FLEET_TEST_MAX_BYTES = 16 * 1024 * 1024
 
 
 @contextlib.contextmanager
@@ -2077,101 +2080,176 @@ def _log_last_line(log, max_bytes: int = 65536, max_chars: int = 200) -> str:
     return line[:max_chars]
 
 
+def _start_output_drainer(pipe, max_bytes: int, max_tail: int = 65536):
+    """Drain a child's stdout/stderr pipe in memory without writing to disk, retaining at most `max_tail` trailing
+    bytes and signaling `over_budget` as soon as total output exceeds `max_bytes`."""
+    tail = bytearray()
+    over_budget = threading.Event()
+    if pipe is None:
+        return None, over_budget, lambda: b""
+
+    def _drain() -> None:
+        total = 0
+        try:
+            while True:
+                try:
+                    chunk = pipe.read(8192)
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                total += len(chunk)
+                tail.extend(chunk)
+                if len(tail) > max_tail * 2:
+                    del tail[:-max_tail]
+                if total > max_bytes:
+                    over_budget.set()
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+                    break
+        finally:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+    thread = threading.Thread(target=_drain, daemon=True)
+    thread.start()
+    return thread, over_budget, lambda: bytes(tail[-max_tail:])
+
+
+def _wait_proc_bounded(proc: subprocess.Popen, over_budget: threading.Event, timeout: float):
+    """Wait for `proc` to exit while watching `over_budget` and `timeout`. Returns ('ok', code), ('budget', None),
+    or ('timeout', None)."""
+    if not hasattr(proc, "poll"):
+        try:
+            return "ok", proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "timeout", None
+    deadline = time.monotonic() + timeout
+    while True:
+        if over_budget.is_set():
+            return "budget", None
+        code = proc.poll()
+        if code is not None:
+            return "ok", code
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "timeout", None
+        over_budget.wait(min(0.05, remaining))
+
+
 def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None = None) -> tuple[int, str]:
-    """Run a kit's tests in a process group (POSIX) or Job Object (Windows) of their own, ended whole on timeout,
-    interrupt, and normal exit before reading a bounded tail of the log: a helper a test starts never outlives it or
-    keeps writing. On Windows an isolated no-site wrapper (`-I -S -B`) blocks on a 1-byte stdin gate until it is
-    assigned to the Job Object (refusing if assignment fails), so no project or site startup code runs outside the
-    job. Returns (exit code, the output's last line)."""
+    """Run a kit's tests in a process group (POSIX) or Job Object (Windows) of their own, draining output in memory
+    under a hard byte budget (`FLEET_TEST_MAX_BYTES`, zero temp-file writes) and ending the whole tree on timeout,
+    budget overrun, interrupt, and normal exit before reading a bounded tail of the log: a helper a test starts never
+    outlives it or fills the disk. On Windows an isolated no-site wrapper (`-I -S -B`) blocks on a 1-byte stdin gate
+    until it is assigned to the Job Object (refusing if assignment fails), so no project or site startup code runs
+    outside the job. Returns (exit code, the output's last line)."""
     if run is not None:
         done = run(argv, cwd=cwd, capture_output=True, text=True, timeout=FLEET_TEST_SECONDS)
         output = (done.stdout or "") + (done.stderr or "")
         return done.returncode, (output.strip().splitlines() or ["no output"])[-1]
-    with tempfile.TemporaryFile("w+b") as log:
-        if os.name == "nt":
-            job, k32 = _win_job_object()
-            if not job:
-                return 1, "could not create Windows Job Object; refused to run tests unguarded"
-            gate = ("import subprocess, sys; "
-                    "sys.exit(1) if sys.stdin.buffer.read(1) != b'1' else sys.exit(subprocess.call(sys.argv[1:]))")
-            proc = None
-            cleaned = False
-            try:
-                proc = subprocess.Popen(
-                    [sys.executable, "-I", "-S", "-B", "-c", gate, *argv], cwd=cwd, stdin=subprocess.PIPE,
-                    stdout=log, stderr=subprocess.STDOUT, env=env,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                if not k32.AssignProcessToJobObject(job, int(proc._handle)):
-                    with contextlib.suppress(OSError):
-                        proc.stdin.close()
-                    with contextlib.suppress(OSError):
-                        proc.terminate()
-                    proc.wait(timeout=10)
-                    return 1, "could not assign test process to Windows Job Object; refused to run tests unguarded"
-                try:
-                    proc.stdin.write(b"1")
-                    proc.stdin.close()
-                except OSError as exc:
-                    return 1, f"failed to release test gate after Job Object assignment ({exc})"
-                try:
-                    code = proc.wait(timeout=FLEET_TEST_SECONDS)
-                except subprocess.TimeoutExpired:
-                    _kill_process_tree(proc, job, k32)
-                    cleaned = True
-                    proc.wait()
-                    return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-                _kill_process_tree(proc, job, k32)
-                cleaned = True
-                return code, _log_last_line(log)
-            finally:
-                if proc is not None:
-                    if not cleaned:
-                        _kill_process_tree(proc, job, k32)
-                    with contextlib.suppress(OSError, subprocess.SubprocessError):
-                        proc.wait(timeout=10)
-                k32.CloseHandle(job)
-        tag = f"{os.getpid()}-{time.monotonic_ns()}"
-        posix_env = {**(os.environ if env is None else env), "CONCLAVE_FLEET_TEST": tag}
-        # Reserve one file descriptor before spawning so teardown can release it right before scanning /proc,
-        # ensuring opendir("/proc") and per-PID stat/environ reads have a free slot even under EMFILE pressure.
-        reserve_fd = None
-        with contextlib.suppress(OSError):
-            reserve_fd = os.open(os.devnull, os.O_RDONLY)
+    if os.name == "nt":
+        job, k32 = _win_job_object()
+        if not job:
+            return 1, "could not create Windows Job Object; refused to run tests unguarded"
+        gate = ("import subprocess, sys; "
+                "sys.exit(1) if sys.stdin.buffer.read(1) != b'1' else sys.exit(subprocess.call(sys.argv[1:]))")
         proc = None
+        drainer = None
         cleaned = False
-
-        def _release_and_kill():
-            nonlocal reserve_fd
-            if reserve_fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(reserve_fd)
-                reserve_fd = None
-            if proc is not None:
-                _kill_process_tree(proc, tag=tag)
-
         try:
-            proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=posix_env,
-                                    start_new_session=True)
-            try:
-                code = proc.wait(timeout=FLEET_TEST_SECONDS)
-            except subprocess.TimeoutExpired:
-                _release_and_kill()
-                cleaned = True
-                proc.wait()
-                return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-            _release_and_kill()
-            cleaned = True
-            return code, _log_last_line(log)
-        finally:
-            if not cleaned:
-                _release_and_kill()
-            elif reserve_fd is not None:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-B", "-c", gate, *argv], cwd=cwd, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            drainer, over_budget, get_tail = _start_output_drainer(getattr(proc, "stdout", None), FLEET_TEST_MAX_BYTES)
+            if not k32.AssignProcessToJobObject(job, int(proc._handle)):
                 with contextlib.suppress(OSError):
-                    os.close(reserve_fd)
+                    proc.stdin.close()
+                with contextlib.suppress(OSError):
+                    proc.terminate()
+                proc.wait(timeout=10)
+                return 1, "could not assign test process to Windows Job Object; refused to run tests unguarded"
+            try:
+                proc.stdin.write(b"1")
+                proc.stdin.close()
+            except OSError as exc:
+                return 1, f"failed to release test gate after Job Object assignment ({exc})"
+            status, code = _wait_proc_bounded(proc, over_budget, FLEET_TEST_SECONDS)
+            _kill_process_tree(proc, job, k32)
+            cleaned = True
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=10)
+            if drainer is not None:
+                drainer.join(timeout=5)
+            if status == "budget":
+                return 1, f"output exceeded {FLEET_TEST_MAX_BYTES} bytes; its processes were ended"
+            if status == "timeout":
+                return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
+            return code, _log_last_line(io.BytesIO(get_tail()))
+        finally:
             if proc is not None:
+                if not cleaned:
+                    _kill_process_tree(proc, job, k32)
+                if getattr(proc, "stdout", None) is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stdout.close()
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.wait(timeout=10)
+            if drainer is not None:
+                drainer.join(timeout=2)
+            k32.CloseHandle(job)
+    tag = f"{os.getpid()}-{time.monotonic_ns()}"
+    posix_env = {**(os.environ if env is None else env), "CONCLAVE_FLEET_TEST": tag}
+    # Reserve one file descriptor before spawning so teardown can release it right before scanning /proc,
+    # ensuring opendir("/proc") and per-PID stat/environ reads have a free slot even under EMFILE pressure.
+    reserve_fd = None
+    with contextlib.suppress(OSError):
+        reserve_fd = os.open(os.devnull, os.O_RDONLY)
+    proc = None
+    drainer = None
+    cleaned = False
+
+    def _release_and_kill():
+        nonlocal reserve_fd
+        if reserve_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(reserve_fd)
+            reserve_fd = None
+        if proc is not None:
+            _kill_process_tree(proc, tag=tag)
+
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=posix_env,
+                                start_new_session=True)
+        drainer, over_budget, get_tail = _start_output_drainer(getattr(proc, "stdout", None), FLEET_TEST_MAX_BYTES)
+        status, code = _wait_proc_bounded(proc, over_budget, FLEET_TEST_SECONDS)
+        _release_and_kill()
+        cleaned = True
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=10)
+        if drainer is not None:
+            drainer.join(timeout=5)
+        if status == "budget":
+            return 1, f"output exceeded {FLEET_TEST_MAX_BYTES} bytes; its processes were ended"
+        if status == "timeout":
+            return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
+        return code, _log_last_line(io.BytesIO(get_tail()))
+    finally:
+        if not cleaned:
+            _release_and_kill()
+        elif reserve_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(reserve_fd)
+        if proc is not None:
+            if getattr(proc, "stdout", None) is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=10)
+        if drainer is not None:
+            drainer.join(timeout=2)
 
 
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,

@@ -3749,7 +3749,20 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(result["outcome"], "current", result)
 
     def test_ls_files_uses_nul_delimited_output_for_non_ascii_paths(self):
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        # Also verify forge._git + ls-files -z preserves a real non-ASCII path under core.quotepath=true.
+        utf8_rel = "docs/caf\u00e9.md"
+        (self.target / "docs").mkdir(exist_ok=True)
+        (self.target / utf8_rel).write_text("cafe\n", encoding="utf-8")
+        subprocess.run(["git", "config", "core.quotepath", "true"], cwd=self.target, check=True,
+                       capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "add", utf8_rel], cwd=self.target, check=True, capture_output=True, creationflags=no_win)
+        ls_out = forge._git(self.target, "ls-files", "-z", "--", utf8_rel)
+        self.assertEqual(ls_out.returncode, 0, ls_out.stderr)
+        self.assertIn(utf8_rel, {p for p in ls_out.stdout.split("\0") if p})
+        subprocess.run(["git", "rm", "-qf", utf8_rel], cwd=self.target, check=True, capture_output=True,
+                       creationflags=no_win)
         seen_ls = []
         real_git = forge._git
 
@@ -3762,6 +3775,15 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
             result = self.update()
         self.assertEqual(result["outcome"], "committed", result)
         self.assertTrue(seen_ls and "-z" in seen_ls[0], seen_ls)
+
+    def test_run_tests_enforces_output_budget_without_temp_file(self):
+        flood = "import sys\nfor _ in range(1000):\n    sys.stderr.write('x' * 4096)\n    sys.stderr.flush()\n"
+        with unittest.mock.patch.object(forge, "FLEET_TEST_MAX_BYTES", 8192), \
+                unittest.mock.patch.object(forge.tempfile, "TemporaryFile",
+                                           side_effect=AssertionError("must not write test output to temp file")):
+            code, said = forge._run_tests([sys.executable, "-c", flood], self.target)
+        self.assertEqual(code, 1)
+        self.assertIn("output exceeded 8192 bytes", said)
 
     def test_commit_tree_read_failure_reports_read_error_not_hook_mutation(self):
         self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
