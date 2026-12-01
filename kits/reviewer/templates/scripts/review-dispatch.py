@@ -969,6 +969,17 @@ LIST_MARKER = re.compile(r"^([ ]{0,3})((?:[-*+]|\d{1,3}[.)])[ \t]+)")
 THEMATIC_BREAK = re.compile(r"^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 BLOCK_QUOTE = re.compile(r"^[ ]{0,3}>")
 FENCE_OPEN = re.compile(r"^([ ]{0,3})(`{3,}|~{3,})(.*)$")
+_HTML_BLOCK_TAGS = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|"
+    "fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|"
+    "main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|"
+    "title|tr|track|ul"
+)
+HTML_BLOCK_START = re.compile(
+    rf"^[ ]{{0,3}}(?:<!--|<\?|<![A-Za-z]|<!\[CDATA\[|<(?:pre|script|style|textarea)(?:[ \t>]|$)|"
+    rf"</?(?:{_HTML_BLOCK_TAGS})(?:[ \t>]|/>|$))",
+    re.IGNORECASE,
+)
 
 
 def _col(prefix):
@@ -979,17 +990,22 @@ def _col(prefix):
 def finding_items(review, kind):
     """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
     `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
-    `Class:` value in the item. An item runs from a numbered line to the next peer item or peer heading; a fenced
-    block is skipped while preserving its indentation as a list-interrupting boundary. In a completion review only
-    the items under its top-level `## Gap list` heading count: once that section ends at a peer heading, scanning
-    stops so trailing notes can never alter or clear collected gaps."""
+    `Class:` value in the item. An item runs from a numbered line to the next peer item or peer heading; fenced
+    blocks and HTML comments are skipped while preserving their indentation as list-interrupting boundaries. In a
+    completion review only the items under its top-level `## Gap list` heading count: once that section ends at a
+    peer heading, scanning stops so trailing notes can never alter or clear collected gaps."""
     in_scope = kind != "completion"
     gap_list_seen = False
-    items, current, current_indent, list_col, prev_blank, fence = [], None, 0, None, True, None
+    items, current, current_indent, list_col, prev_blank = [], None, 0, None, True
+    fence, in_html_comment = None, False
     for line in (review or "").splitlines():
         if fence is not None:
             if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
                 fence = None
+            continue
+        if in_html_comment:
+            if "-->" in line:
+                in_html_comment = False
             continue
         lead = _col(line[:len(line) - len(line.lstrip(" \t"))])
         opened = FENCE_OPEN.match(line)
@@ -1006,12 +1022,12 @@ def finding_items(review, kind):
             if current is not None:
                 current["lines"].append(line)
             continue
-        is_break = bool(THEMATIC_BREAK.match(line))
-        is_quote = bool(BLOCK_QUOTE.match(line))
-        if is_break or is_quote:
+        if THEMATIC_BREAK.match(line) or BLOCK_QUOTE.match(line) or HTML_BLOCK_START.match(line):
             if list_col is None or lead < list_col:
                 list_col = None
                 current = None
+            if re.match(r"^[ ]{0,3}<!--", line) and "-->" not in line:
+                in_html_comment = True
             prev_blank = False
             continue
         if prev_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):
