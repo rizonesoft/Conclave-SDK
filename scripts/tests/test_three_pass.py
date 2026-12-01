@@ -2417,6 +2417,94 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ["Bug at `Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, blames)
         self.assertEqual(git_calls[0], 0, "cached blame result must not re-invoke git")
 
+    def test_quoted_external_citations_and_declined_redesign_gate(self):
+        m = self.module()
+        repo_posix = str(self.repo.resolve()).replace("\\", "/")
+        forge_sha = self.commit("fix-forge", {"forge.py": "\n".join(f"line_{i} = {i}" for i in range(1, 10)) + "\n"})
+        spaced_sha = self.commit(
+            "fix-spaced",
+            {"folder name/old forge.py": "\n".join(f"spaced_{i} = {i}" for i in range(1, 10)) + "\n"},
+        )
+        wf_sha = self.commit("fix-wf", {".github/workflows/tests.yml": "name: ci\n"})
+        cc = {forge_sha: {"base-class"}, spaced_sha: {"spaced-class"}, wf_sha: {"ci-class"}}
+
+        # 1. Sibling archive with `is` inside directory segment: has_invalid=True and blame returns None even though
+        #    forge.py:7 maps to base-class.
+        ext_item = {"lines": ['The diagnostic cites "C:/backup/December is archived/old forge.py:7".']}
+        cites, has_invalid = m._parse_item_citations(ext_item, repo_root=self.repo)
+        self.assertTrue(has_invalid)
+        self.assertEqual(cites, [])
+        self.assertIsNone(m._blame_item_class(ext_item, wf_sha, cc, self.repo, {}))
+
+        # 2. Quoted <repo_root>, December archive/old forge.py:7 emits full path (never basename forge.py:7) so blame
+        #    returns None even though forge.py:7 maps to base-class.
+        arch_item = {"lines": [f'The diagnostic cites "{repo_posix}, December archive/old forge.py:7".']}
+        cites, has_invalid = m._parse_item_citations(arch_item, repo_root=self.repo)
+        self.assertEqual(cites, [("December archive/old forge.py", 7)])
+        self.assertFalse(has_invalid)
+        self.assertIsNone(m._blame_item_class(arch_item, wf_sha, cc, self.repo, {}))
+
+        # 3. Quoted <repo_root>, tracked relative path without verb blames cleanly.
+        rel_item = {"lines": [f'Evidence: traced "{repo_posix}, .github/workflows/tests.yml:1"']}
+        self.assertEqual(m._blame_item_class(rel_item, wf_sha, cc, self.repo, {}), "ci-class")
+
+        # 4. Tracked file with spaces (comma/slash and semicolon/backslash) blames full path (spaced-class), NOT forge.py.
+        for sep, rel in ((",", "folder name/old forge.py"), (";", r"folder name\old forge.py")):
+            spaced_item = {"lines": [f'Evidence: traced "{repo_posix}{sep} {rel}:7"']}
+            self.assertEqual(m._blame_item_class(spaced_item, wf_sha, cc, self.repo, {}), "spaced-class")
+
+        # 5. Historical replay after rename in a newer commit still resolves spaced-class at the older candidate wf_sha.
+        (self.repo / "folder name/old forge.py").unlink()
+        self.commit("rename-spaced", {"folder name/renamed forge.py": "moved = 1\n"})
+        spaced_item = {"lines": [f'Evidence: traced "{repo_posix}, folder name/old forge.py:7"']}
+        self.assertEqual(m._blame_item_class(spaced_item, wf_sha, cc, self.repo, {}), "spaced-class")
+
+        # 6. Git/OS read failure returns None from blame, preserving the reported slug.
+        with unittest.mock.patch.object(m, "_git_in", return_value=None):
+            self.assertIsNone(m._blame_item_class(spaced_item, wf_sha, cc, self.repo, {}))
+
+        # 7. Shared redesign_needed gate rejects freeze, decline, deferral, and no-change mechanisms while accepting a
+        #    genuine mechanism mentioning `frozen-set`.
+        schedule = {"policy": "three-pass", "blocking": ["P1", "P2"], "finding_classes": True, "recurrence_cap": 3}
+
+        def found_with_mechanism(mech_text):
+            comp_rev = "## Gap list\n\n1. **P2.** First.\n   Class: alpha-bug\nLENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P2\nCOMPLETION: gaps"
+            rec_rev = "## Gap list\n\n1. **open, P2.** Again.\n   Class: alpha-bug\nLENS adversarial: findings\nLENS integration: clean\nLENS plan-delivery: clean\nLENS record: clean\nHIGHEST: P2\nRECURRING: 1\nRECONCILIATION: gaps"
+            tail_raw = [
+                "## Redesign: alpha-bug",
+                f"- Mechanism: {mech_text}",
+                "- Regression: test_alpha_bug_class covers the whole class.",
+            ]
+            meta = {"writer": "agy", "reviewer": "astra", "cli": "codex"}
+            return {
+                "plans": [],
+                "rounds": [],
+                "completions": [{**meta, "review": comp_rev, "candidate": forge_sha, "writer_lines": [], "writer_raw": []}],
+                "reconciliations": [
+                    {**meta, "review": rec_rev, "candidate": spaced_sha, "writer_lines": [], "writer_raw": []},
+                    {**meta, "review": rec_rev, "candidate": wf_sha, "writer_lines": tail_raw, "writer_raw": tail_raw},
+                ],
+            }
+
+        for rejected_mech in (
+            "Frozen at `2495e6f7` for final pass (`pass_cap = 33`).",
+            "Declined further heuristic edits to keep the parser simple.",
+            "Deferred to D00 T05 §9 follow-up.",
+            "No mechanism change; existing tests pass.",
+            "Code freeze; leaving parser unchanged.",
+        ):
+            due, _ledger, redesigned = m.redesign_needed(found_with_mechanism(rejected_mech), schedule, repo_root=self.repo)
+            self.assertEqual([slug for slug, _ in due], ["alpha-bug"], f"must reject: {rejected_mech}")
+            self.assertNotIn("alpha-bug", redesigned)
+
+        due_ok, _ledger, redesigned_ok = m.redesign_needed(
+            found_with_mechanism("Replaced frozen-set cache with normalized dict lookup in `review-dispatch.py`."),
+            schedule,
+            repo_root=self.repo,
+        )
+        self.assertEqual(due_ok, [])
+        self.assertIn("alpha-bug", redesigned_ok)
+
 
 class ThreatModelDispatchTests(ThreePass):
     TM_PIN = PIN.replace('policy = "three-pass"', 'policy = "three-pass"\nblocking = ["P1", "P2"]\nthreat_model = true')
