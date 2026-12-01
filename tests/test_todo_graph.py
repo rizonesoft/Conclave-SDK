@@ -4598,6 +4598,32 @@ class ThreePassStamp(Stamp):
             self.stamp3_refuses(sha, "recurrence_cap of 3", verdict="reconciled")
         finally:
             type(self).PIN_TEXT = THREE_PASS_PIN
+
+    def test_stamp_redesign_refuses_capped_at_third_open_report_before_redesign(self):
+        self.tearDown()
+        type(self).PIN_TEXT = THREE_PASS_PIN.replace(
+            "pass_cap = 45",
+            'pass_cap = 45\nat_cap = "ship"\nblocking = ["P1", "P2"]\nfinding_classes = true\nrecurrence_cap = 3',
+        )
+        try:
+            self.setUp()
+            self.passed("plan", self.start)
+            self.tick_work()
+            sha = self.build()
+            self.passed("round", sha)
+            self.passed("completion", sha, review=self._class_comp(["1. **P2.** A.\n   Class: class-a"]))
+            for n in (1, 2):
+                sha = self.build(f"repair {n}")
+                self.passed("reconciliation", sha, review=self._class_recon(
+                    ["1. **open, P2.** A.\n   Class: class-a"], recurring="none"
+                ))
+            # At the 3rd open report (2nd reopen) without a redesign note, capped must be REFUSED (redesign is due first).
+            fixed = self.build("ordinary fix")
+            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                handle.write(f"\n- Implemented: gap 1 in {fixed[:8]}\n")
+            self.stamp3_refuses(fixed, "stall cap reached", verdict="capped")
+        finally:
+            type(self).PIN_TEXT = THREE_PASS_PIN
     def capped_case(self, keys, notes="- Implemented: the gap in {fixed}", tops=("P2", "P2"), later=None,
                     review=None, reconciled=True):
         """A chain of plan, round, completion and one reconciliation, each with gaps, under a pin with `keys`, then a

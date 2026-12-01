@@ -1018,6 +1018,9 @@ def three_pass_ok(root, data, ref, found):
         # Every reconciliation under the cap carries its count, the last one too, or the stop could not see a repeat.
         require(all(dispatch.review_pin.declared_recurring(e["review"]) is not None for e in passed),
                 f"a reconciliation under the pin's recurrence_cap lacks its single RECURRING line: {ref}")
+    redesign_fn = getattr(dispatch, "redesign_needed", None)
+    terminal_fn = getattr(dispatch, "terminal_recurrence", None)
+    sha_cache, blame_cache = {}, {}
     for i in range(len(passed)):
         # A reconciliation before this one that ended complete (or below the pin's blocking levels) on a changed
         # promise settled nothing; it is held to neither the gaps rule nor the blocking levels, since it could not
@@ -1039,15 +1042,18 @@ def three_pass_ok(root, data, ref, found):
             require(run < stall, f"a reconciliation ran after {run} in a row made no progress, past the pin's "
                                  f"no_progress_cap of {stall}: {ref}")
         # A reviewer kit from before recurrence_cap has no such stop, and its pins cannot set the key.
-        redesign_fn = getattr(dispatch, "redesign_needed", None)
-        due_i, ledger_i, redesigned_i = ([], None, set()) if unsettled or redesign_fn is None else redesign_fn(
-            found, schedule, prefix_len=i + 1, repo_root=root
-        )
+        if unsettled:
+            due_i, recurred = [], None
+        elif redesign_fn is not None and terminal_fn is not None:
+            due_i, ledger_i, redesigned_i = redesign_fn(
+                found, schedule, prefix_len=i + 1, repo_root=root, sha_cache=sha_cache, blame_cache=blame_cache
+            )
+            recurred = terminal_fn(schedule, tail[:i + 1], ledger_i, due_i, redesigned_i)
+        else:
+            due_i = []
+            recurred = None if recurrence is None else recurrence(schedule, tail[:i + 1])
         require(not due_i, f"a reconciliation ran after class{'es' if len(due_i) > 1 else ''} "
                            f"{', '.join(s for s, _ in due_i)} reopened twice without a ## Redesign: note: {ref}")
-        recurred = None if unsettled or recurrence is None else recurrence(
-            schedule, tail[:i + 1], ledger=ledger_i, redesigned_classes=redesigned_i
-        )
         require(not recurred, f"a reconciliation ran after a pass reported a finding open in {recurred} passes, "
                               f"past the pin's recurrence_cap of {schedule.get('recurrence_cap')}: {ref}")
     chain = [("plan review", plan), ("round", round_entry), ("completion review", completion),
@@ -1070,12 +1076,14 @@ def three_pass_ok(root, data, ref, found):
             if rank[after] < rank[before]:
                 break
             run += 1
-        redesign_fn = getattr(dispatch, "redesign_needed", None)
-        _, final_ledger, final_redesigned = ([], None, set()) if redesign_fn is None else redesign_fn(
-            found, schedule, prefix_len=len(tail), repo_root=root
-        )
-        stopped = 3 + len(passed) >= cap or (stall is not None and run >= stall) \
-            or bool(recurrence and recurrence(schedule, tail, ledger=final_ledger, redesigned_classes=final_redesigned))
+        if redesign_fn is not None and terminal_fn is not None:
+            final_due, final_ledger, final_redesigned = redesign_fn(
+                found, schedule, prefix_len=len(tail), repo_root=root, sha_cache=sha_cache, blame_cache=blame_cache
+            )
+            final_recurred = bool(terminal_fn(schedule, tail, final_ledger, final_due, final_redesigned))
+        else:
+            final_recurred = bool(recurrence and recurrence(schedule, tail))
+        stopped = 3 + len(passed) >= cap or (stall is not None and run >= stall) or final_recurred
         require(stopped, f"completion verdict capped needs the section's {cap} review passes spent (pass_cap) or a "
                          f"stall cap reached, not {3 + len(passed)} passes: {ref}")
         # A last pass on a changed promise cannot be filed on, whatever it found: the restored commit stamps capped.

@@ -1006,17 +1006,22 @@ def empty_ledger():
     return {"passes": [], "classes": {}}
 
 
-CITATION_RE = re.compile(r"(?:^|[\s`(\[,;])([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):([1-9]\d*)(?=$|[\s`)\],;.:])")
+CITATION_RE = re.compile(r"(?:^|[\s`(\[,;])([A-Za-z_][A-Za-z0-9_./-]*):([1-9]\d{0,8})(?=$|[\s`)\],;.:])")
 IMPL_LINE_RE = re.compile(r"^\s*-\s+Implemented:\s*(.+)$", re.IGNORECASE)
-HEX_SHA_RE = re.compile(r"(?<![A-Za-z0-9])([0-9a-f]{7,40})(?![A-Za-z0-9])")
-GAP_NUM_RE = re.compile(r"(?:(?:^|[\s,;(\[])(?:gap|finding)\s+(\d+)\b|^\s*(\d+)\b)", re.IGNORECASE)
-REDESIGN_HEADING = re.compile(r"^##\s+Redesign:\s*(\S+)\s*$", re.IGNORECASE)
+REPAIR_SHA_IN_RE = re.compile(r"\bin\s+`?([0-9a-f]{7,40})`?(?![A-Za-z0-9])", re.IGNORECASE)
+REPAIR_SHA_PAREN_RE = re.compile(r"\(`?([0-9a-f]{7,40})`?\)", re.IGNORECASE)
+GAP_LIST_RE = re.compile(r"(?:(?:^|[\s,;(\[])(?:gaps?|findings?)\s+(\d+(?:\s*(?:,|and|&)\s*\d+)*)\b"
+                         r"|^\s*(\d+(?:\s*(?:,|and|&)\s*\d+)*)\b)", re.IGNORECASE)
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
+REDESIGN_HEADING = re.compile(r"^[ ]{0,3}##[ \t]+Redesign:\s*(\S+)\s*$", re.IGNORECASE)
 MECHANISM_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Mechanism(?:\*\*)?:\s*(.+?)\s*$", re.IGNORECASE)
 REGRESSION_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Regression(?:\*\*)?:\s*(.+?)\s*$", re.IGNORECASE)
 
 
 def _item_citations(item):
-    """Eligible repo-relative `(posix_path, line_no)` citations inside one finding item's own unfenced lines."""
+    """Eligible repo-relative `(posix_path, line_no)` citations inside one finding item's own unfenced lines.
+    Supports extensionless filenames (`Dockerfile:1`, `Makefile:1`) and caps line numbers to 9 digits."""
     found = []
     seen = set()
     for line in item.get("lines", ()):
@@ -1025,6 +1030,8 @@ def _item_citations(item):
             start = m.start(1)
             prefix = line[max(0, start - 8):start]
             if "://" in prefix or raw_path.startswith(("/", "\\")) or ":" in raw_path:
+                continue
+            if start > 0 and line[start - 1] in ("/", "\\", ":"):
                 continue
             parts = raw_path.replace("\\", "/").split("/")
             if any(p in ("", ".", "..") for p in parts):
@@ -1076,22 +1083,27 @@ def _has_plain_value(text):
     return bool(cleaned)
 
 
+def _strip_html_comments(text):
+    return HTML_COMMENT_RE.sub("", text or "")
+
+
 def valid_redesign_notes(tails):
-    """Set of valid class slugs that have a complete, unfenced `## Redesign: <slug>` block with non-empty
-    `Mechanism:` and `Regression:` lines inside the same writer-authored tail."""
+    """Set of valid class slugs that have a complete, unfenced, uncommented `## Redesign: <slug>` block with
+    non-empty `Mechanism:` and `Regression:` lines inside the same writer-authored tail."""
     valid = set()
     for _nonblank, raw in tails:
-        lines = unfenced("\n".join(raw))
+        uncommented = _strip_html_comments("\n".join(unfenced("\n".join(raw))))
+        lines = uncommented.splitlines()
         i = 0
         while i < len(lines):
-            m = REDESIGN_HEADING.match(lines[i].strip())
+            m = REDESIGN_HEADING.match(lines[i])
             if not m:
                 i += 1
                 continue
             slug = m.group(1)
             i += 1
             body = []
-            while i < len(lines) and not HEADING_LINE.match(lines[i]):
+            while i < len(lines) and not ATX_HEADING_RE.match(lines[i]):
                 body.append(lines[i])
                 i += 1
             if not CLASS_SLUG.fullmatch(slug):
@@ -1121,8 +1133,55 @@ def _resolve_commit_sha(repo_root, sha, sha_cache):
     return resolved
 
 
+def _extract_gap_numbers(body):
+    nums = set()
+    for gm in GAP_LIST_RE.finditer(body):
+        raw = gm.group(1) or gm.group(2)
+        for token in re.findall(r"\d+", raw):
+            nums.add(int(token))
+    return nums
+
+
+def _extract_repair_shas(body, repo_root):
+    """Extract only repair-commit SHAs (`in <sha>` or `(<sha>)`), ignoring explanatory historical SHAs like `from <sha>`."""
+    found = [m.group(1).lower() for m in REPAIR_SHA_IN_RE.finditer(body)]
+    found += [m.group(1).lower() for m in REPAIR_SHA_PAREN_RE.finditer(body)]
+    seen = []
+    for s in found:
+        if repo_root is None and s.isdigit():
+            continue
+        if s not in seen:
+            seen.append(s)
+    return seen
+
+
+def _logical_implemented_bodies(raw):
+    """Assemble `- Implemented:` entries including indented continuation lines, stripping fenced blocks."""
+    lines = unfenced("\n".join(raw))
+    bodies = []
+    i = 0
+    while i < len(lines):
+        m = IMPL_LINE_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        parts = [m.group(1).strip()]
+        i += 1
+        while i < len(lines):
+            nxt = lines[i]
+            if not nxt.strip() or ATX_HEADING_RE.match(nxt) or re.match(r"^\s*[-*+]\s+", nxt):
+                break
+            if nxt.startswith((" ", "\t")):
+                parts.append(nxt.strip())
+                i += 1
+            else:
+                break
+        bodies.append(" ".join(parts))
+    return bodies
+
+
 def _record_repair_commits(found, entry, next_entry, pass_items, repo_root, commit_classes, sha_cache):
-    """Map `- Implemented:` commit SHAs in the writer tails after `entry` to the class(es) they repaired in `entry`."""
+    """Map `- Implemented:` repair commit SHAs in the writer tails after `entry` to the class(es) they repaired."""
     num_to_class = {}
     known_slugs = set()
     for item in pass_items:
@@ -1132,20 +1191,12 @@ def _record_repair_commits(found, entry, next_entry, pass_items, repo_root, comm
             known_slugs.add(slug)
     if not num_to_class:
         return
-    for nonblank, raw in _writer_tails_between(found, entry, stop_before=next_entry):
-        for line in unfenced("\n".join(raw)):
-            m = IMPL_LINE_RE.match(line)
-            if not m:
-                continue
-            body = m.group(1)
-            shas = [s.lower() for s in HEX_SHA_RE.findall(body) if repo_root is not None or not s.isdigit()]
+    for _nonblank, raw in _writer_tails_between(found, entry, stop_before=next_entry):
+        for body in _logical_implemented_bodies(raw):
+            shas = _extract_repair_shas(body, repo_root)
             if not shas:
                 continue
-            matched_classes = set()
-            for gm in GAP_NUM_RE.finditer(body):
-                num = int(gm.group(1) or gm.group(2))
-                if num in num_to_class:
-                    matched_classes.add(num_to_class[num])
+            matched_classes = {num_to_class[n] for n in _extract_gap_numbers(body) if n in num_to_class}
             for slug in known_slugs:
                 if re.search(rf"(?<![A-Za-z0-9-]){re.escape(slug)}(?![A-Za-z0-9-])", body):
                     matched_classes.add(slug)
@@ -1174,14 +1225,18 @@ def _blame_commit_at(repo_root, candidate, rel_path, line_no, blame_cache):
 
 def _blame_item_class(item, candidate, commit_classes, repo_root, blame_cache):
     """Return the single unambiguous prior class whose repair commit added a line cited by `item`, else None.
-    Shared repair commits (mapping to 2+ classes) and conflicting citations across different classes return None."""
+    Shared repair commits (mapping to 2+ classes), conflicting citations across different classes, or any missing or
+    unblamable eligible citation fall back conservatively to None (keeping the item's reported slug)."""
     if not repo_root or not candidate or not commit_classes:
         return None
+    citations = _item_citations(item)
+    if not citations:
+        return None
     matched = set()
-    for rel_path, line_no in _item_citations(item):
+    for rel_path, line_no in citations:
         adding = _blame_commit_at(repo_root, candidate, rel_path, line_no, blame_cache)
         if not adding:
-            continue
+            return None  # missing file or out-of-range citation: conservative fallback to reported slug
         classes = commit_classes.get(adding)
         if classes is None:
             prefixes = [c for sha, c in commit_classes.items() if adding.startswith(sha)]
@@ -1199,12 +1254,13 @@ def _blame_item_class(item, candidate, commit_classes, repo_root, blame_cache):
     return next(iter(matched)) if len(matched) == 1 else None
 
 
-def build_ledger(text, levels, *, repo_root=None):
+def build_ledger(text, levels, *, repo_root=None, sha_cache=None, blame_cache=None):
     """`ledger_from_findings` of a findings file's text."""
-    return ledger_from_findings(read_findings(text or ""), levels, repo_root=repo_root)
+    return ledger_from_findings(read_findings(text or ""), levels, repo_root=repo_root,
+                                sha_cache=sha_cache, blame_cache=blame_cache)
 
 
-def ledger_from_findings(found, levels, *, repo_root=None, max_passes=None):
+def ledger_from_findings(found, levels, *, repo_root=None, max_passes=None, sha_cache=None, blame_cache=None):
     """The section's ledger from its findings file: the returned completion review, then each returned
     reconciliation (an incomplete attempt or an outage counts for nothing), read item by item. A class is `open` in a
     pass when any of its items is open at one of `levels`, `below` when its open items are all below them, `closed`
@@ -1221,8 +1277,8 @@ def ledger_from_findings(found, levels, *, repo_root=None, max_passes=None):
     if max_passes is not None:
         chain = chain[:max_passes]
     commit_classes = {}
-    sha_cache = {}
-    blame_cache = {}
+    shas = {} if sha_cache is None else sha_cache
+    blames = {} if blame_cache is None else blame_cache
     alias_to_effective = {}
     for idx, (name, entry) in enumerate(chain):
         kind = "completion" if name == "completion" else "reconciliation"
@@ -1232,7 +1288,7 @@ def ledger_from_findings(found, levels, *, repo_root=None, max_passes=None):
             slug, _ = item_class(item)
             effective = slug
             if item["state"] == "open" and item["severity"] in levels and repo_root and commit_classes:
-                blamed = _blame_item_class(item, entry.get("candidate"), commit_classes, repo_root, blame_cache)
+                blamed = _blame_item_class(item, entry.get("candidate"), commit_classes, repo_root, blames)
                 if blamed and blamed in ledger["classes"]:
                     effective = blamed
             elif slug and slug in alias_to_effective and slug not in ledger["classes"]:
@@ -1266,11 +1322,11 @@ def ledger_from_findings(found, levels, *, repo_root=None, max_passes=None):
                 record["closed_at"] = {"pass": name, "candidate": entry.get("candidate")}
             record["state"] = state
         next_entry = chain[idx + 1][1] if idx + 1 < len(chain) else None
-        _record_repair_commits(found, entry, next_entry, pass_items, repo_root, commit_classes, sha_cache)
+        _record_repair_commits(found, entry, next_entry, pass_items, repo_root, commit_classes, shas)
     return ledger
 
 
-def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None):
+def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None, sha_cache=None, blame_cache=None):
     """Single redesign gate shared by dispatch and `stamp`. For a pin with `finding_classes = true`, returns
     `(due, ledger, redesigned)` over the first `prefix_len` returned passes (completion + reconciliations): `due` is
     the sorted list of `(class_slug, open_in_passes)` for every currently-open blocking class with `>= 3` open passes
@@ -1284,7 +1340,8 @@ def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None):
         return [], empty_ledger(), set()
     n = len(chain) if prefix_len is None else min(prefix_len, len(chain))
     levels = schedule.get("blocking", list(review_pin.SEVERITIES))
-    ledger = ledger_from_findings(found, levels, repo_root=repo_root, max_passes=n)
+    ledger = ledger_from_findings(found, levels, repo_root=repo_root, max_passes=n,
+                                  sha_cache=sha_cache, blame_cache=blame_cache)
     stop_before = chain[n] if n < len(chain) else None
     tails = _writer_tails_between(found, chain[n - 1], stop_before=stop_before)
     redesigned = valid_redesign_notes(tails)
@@ -1294,6 +1351,23 @@ def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None):
         if rec["state"] == "open" and len(rec["open_in"]) >= 3 and slug not in redesigned
     )
     return due, ledger, redesigned
+
+
+def terminal_recurrence(schedule, chain, ledger, due_redesign, redesigned):
+    """Shared terminal recurrence check for dispatch and `stamp`: returns the stalling count when `recurrence_cap`
+    terminally stops the chain, or None when the chain may continue or still owes a redesign pass first."""
+    recurred = review_pin.recurrence_stalled(schedule, chain, ledger=ledger, redesigned_classes=redesigned)
+    if not recurred:
+        return None
+    cap = review_pin.recurrence_cap(schedule)
+    if not review_pin.finding_classes(schedule):
+        return recurred
+    if not due_redesign or (cap is not None and cap < 3) or any(
+        r["state"] == "open" and len(r["open_in"]) > (cap or 0)
+        for r in (ledger or {}).get("classes", {}).values()
+    ):
+        return recurred
+    return None
 
 
 def class_problems(review, kind, levels, ledger):
@@ -1315,7 +1389,7 @@ def class_problems(review, kind, levels, ledger):
             continue
         if slug:
             named.add(slug)
-            if slug in alias_map:
+            if slug in alias_map and slug not in ledger["classes"]:
                 named.add(alias_map[slug])
         if item["state"] == "open" and item["severity"] in levels and not slug:
             problems.append(f"item {item['number']} ({item['severity']}) has no Class line")
@@ -1934,25 +2008,15 @@ def check_three_pass_order(kind, record_path, candidate, schedule):
         due_redesign, ledger, redesigned = ([], None, set()) if unsettled else redesign_needed(
             found, schedule, repo_root=ROOT
         )
-        cap = review_pin.recurrence_cap(schedule)
-        recurred = None if unsettled else review_pin.recurrence_stalled(
-            schedule, chain, ledger=ledger, redesigned_classes=redesigned
+        recurred = None if unsettled else terminal_recurrence(
+            schedule, chain, ledger, due_redesign, redesigned
         )
-        # Under finding_classes = true with cap >= 3, reaching open_in == 3 without a redesign note fires the redesign
-        # refusal first so the writer can record a redesign and earn one post-redesign verification pass; a 4th open
-        # report (3rd reopen) or a cap < 3 fires the terminal recurrence_cap stop.
-        terminal_recur = bool(recurred) and (
-            not review_pin.finding_classes(schedule)
-            or not due_redesign
-            or (cap is not None and cap < 3)
-            or any(r["state"] == "open" and len(r["open_in"]) > (cap or 0) for r in (ledger or {}).get("classes", {}).values())
-        )
-        if terminal_recur and ships:
+        if recurred and ships:
             raise Refused(f"a finding that holds the stamp has been reported open in {recurred} passes "
                           f"(recurrence_cap {schedule['recurrence_cap']}), so the section ships (at_cap): fix the last "
                           f"pass's findings, redesigning the recurring one, rerun the gates, file what is left, and "
                           f"stamp it capped")
-        if terminal_recur:
+        if recurred:
             raise Refused(f"a finding that holds the stamp has been reported open in {recurred} passes "
                           f"(recurrence_cap {schedule['recurrence_cap']}), so repairing it again is not converging; "
                           f"the section stays blocked for a redesign")

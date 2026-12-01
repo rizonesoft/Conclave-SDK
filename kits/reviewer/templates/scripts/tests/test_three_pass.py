@@ -1781,8 +1781,11 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             ],
             recurring="none",
         ))
-        # Mutate the live working tree without committing to prove blame reads the committed candidate, not disk.
+        # Mutate the live working tree without committing and run --ledger to prove blame reads the committed candidate.
         (self.repo / "src/app/a.py").write_text("totally different working tree\n", encoding="utf-8")
+        res_mid, data_mid = self.dispatch("--ledger", str(self.record), "--json")
+        self.assertEqual(res_mid.returncode, 0, res_mid.stderr)
+        self.assertEqual(data_mid["classes"]["orig-class"]["open_in"], ["completion", "reconciliation 1"])
         rep2 = self.commit("repair 2", {"src/app/a.py": "a = 20\nb = 2\n"})
         self.resolve(rep2, f"- Implemented: gap 2 in {rep2[:8]}")
         self.ok("reconciliation", rep2, say=_class_reply(
@@ -2034,6 +2037,75 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         self.resolve(r3)
         # Legacy pin has no finding_classes, so no redesign refusal fires when reviewer marked RECURRING: none.
         self.ok("reconciliation", r3, say=legacy_recon("none", False))
+
+    def test_round1_regressions_comments_headings_citations_dispositions_aliases_and_cache(self):
+        m = self.module()
+        # Finding 1: HTML comments and indented ATX heading boundaries cannot clear the redesign gate.
+        commented = [([], ["<!--", "## Redesign: alpha", "Mechanism: hidden", "Regression: test_a", "-->"])]
+        self.assertEqual(m.valid_redesign_notes(commented), set())
+        indented = [([], ["## Redesign: alpha", "Mechanism: real", "  ## Redesign: beta", "Regression: test_b"])]
+        self.assertEqual(m.valid_redesign_notes(indented), set())
+        # Finding 2 & 9: Oversized line number never raises ValueError; extensionless Dockerfile:1 is accepted.
+        self.assertEqual(m._item_citations({"lines": ["src/test.py:" + "9" * 4301]}), [])
+        self.assertEqual(m._item_citations({"lines": ["See `Dockerfile:1` and `Makefile:12`."]}),
+                         [("Dockerfile", 1), ("Makefile", 12)])
+        # Finding 4: Closing `beta` when `beta` is both an alias of `alpha` AND its own open class does NOT account for `alpha`.
+        ledger = {
+            "passes": [],
+            "classes": {
+                "alpha": {"state": "open", "open_in": ["completion"], "reopened": 0, "closed_at": None, "aliases": ["beta"]},
+                "beta": {"state": "open", "open_in": ["reconciliation 1"], "reopened": 0, "closed_at": None},
+            },
+        }
+        review = "1. **closed.** Fixed beta.\n   Class: beta\n\nHIGHEST: none\nRECONCILIATION: complete\n"
+        probs = m.class_problems(review, "reconciliation", ["P1", "P2"], ledger)
+        self.assertTrue(any("alpha" in p for p in probs), probs)
+        # Finding 6, 7 & 10: Plural lists, explanatory historical SHAs, and multiline - Implemented: continuations.
+        old_sha = self.commit("old-intro", {"Dockerfile": "FROM scratch\n"})
+        fix_sha = self.commit("fix-commit", {"Dockerfile": "FROM alpine\n"})
+        pass_items = [
+            {"number": 1, "effective_class": "class-a"},
+            {"number": 2, "effective_class": "class-b"},
+        ]
+        found_plural = {
+            "completions": [{"writer_lines": [], "writer_raw": [
+                f"- Implemented: gaps 1 and 2 in {fix_sha[:8]}",
+            ]}],
+            "reconciliations": [],
+        }
+        cc_plural = {}
+        m._record_repair_commits(found_plural, found_plural["completions"][0], None, pass_items, self.repo, cc_plural, {})
+        self.assertEqual(cc_plural.get(fix_sha), {"class-a", "class-b"})
+
+        found_hist = {
+            "completions": [{"writer_lines": [], "writer_raw": [
+                f"- Implemented: gap 1 corrected regression from {old_sha[:8]}",
+                f"  in {fix_sha[:8]}",
+            ]}],
+            "reconciliations": [],
+        }
+        cc_hist = {}
+        m._record_repair_commits(found_hist, found_hist["completions"][0], None, pass_items, self.repo, cc_hist, {})
+        self.assertEqual(cc_hist.get(fix_sha), {"class-a"})
+        self.assertNotIn(old_sha, cc_hist)
+
+        # Finding 8 & 9: Single-class Dockerfile:1 blames to class-a; adding missing.py:1 triggers conservative fallback.
+        blames = {}
+        self.assertEqual(m._blame_item_class({"lines": ["Bug at `Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, blames),
+                         "class-a")
+        self.assertIsNone(m._blame_item_class({"lines": ["Bug at `Dockerfile:1` and `missing.py:1`."]},
+                                              fix_sha, cc_hist, self.repo, blames))
+        # Finding 12: Shared blame_cache avoids duplicate git blame launches on repeated lookups.
+        git_calls = [0]
+        real_git_in = m._git_in
+
+        def spy_git_in(*args, **kwargs):
+            git_calls[0] += 1
+            return real_git_in(*args, **kwargs)
+
+        with unittest.mock.patch.object(m, "_git_in", side_effect=spy_git_in):
+            m._blame_item_class({"lines": ["Bug at `Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, blames)
+        self.assertEqual(git_calls[0], 0, "cached blame result must not re-invoke git")
 
 
 if __name__ == "__main__":
