@@ -2614,6 +2614,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "A state machine now drives the parser and will skip change records inside fenced blocks.",
             "Replaced the parser with a state machine and made no changes to its public API.",
             "A state machine replaces the parser with no changes to its public API.",
+            "Replaced the whitelist with a clause grammar so examples like `Deferred the redesign.` are rejected.",
         ):
             due_ok, _ledger, redesigned_ok = m.redesign_needed(
                 found_with_mechanism(accepted_mech), sched_capped, repo_root=self.repo

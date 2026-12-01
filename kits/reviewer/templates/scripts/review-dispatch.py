@@ -1375,8 +1375,10 @@ _REFUSAL_CLAUSE_RE = re.compile(
 
 
 def _strip_mechanism_markup(text):
-    """Strip inline Markdown emphasis/code delimiters from a `Mechanism:` value before checking decline patterns."""
-    return re.sub(r"[*_`]+", "", (text or "")).strip()
+    """Remove inline backtick code spans (quoted examples/identifiers) and strip inline Markdown emphasis delimiters
+    from a `Mechanism:` value before checking decline patterns."""
+    without_code = re.sub(r"`[^`]*`", " ", text or "")
+    return re.sub(r"[*_]+", "", without_code).strip()
 
 
 def _is_declined_mechanism(text):
