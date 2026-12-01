@@ -4637,10 +4637,11 @@ class ThreePassStamp(Stamp):
         # distinct destinations on success;
         # Case 4: fixed in-model P3 and fenced P3 example do not force a filing;
         # Case 5: intermediate completion out-of-model P3 on a reconciled verdict refuses if unfiled and stamps when filed.
-        for mode in ("resolved-p3", "missing-dest", "blocking-p2", "mixed-round-missing-filing",
-                     "mixed-round-bad-dest", "mixed-round-same-dest", "mixed-round-restarted-one-filed",
-                     "mixed-round-two-both-filed", "mixed-round-in-model-p3", "mixed-round-fenced-p3",
-                     "intermediate-completion-unfiled", "intermediate-completion-filed", "mixed-round"):
+        for mode in ("resolved-p3", "completion-gap-list-once", "missing-dest", "blocking-p2",
+                     "mixed-round-missing-filing", "mixed-round-bad-dest", "mixed-round-same-dest",
+                     "mixed-round-restarted-one-filed", "mixed-round-two-both-filed", "mixed-round-in-model-p3",
+                     "mixed-round-fenced-p3", "intermediate-completion-unfiled", "intermediate-completion-filed",
+                     "mixed-round"):
             with self.subTest(mode=mode):
                 self.tearDown()
                 type(self).PIN_TEXT = pin
@@ -4772,6 +4773,19 @@ class ThreePassStamp(Stamp):
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
                             handle.write("\n- Filed: D99 T99 §9 (missing destination)\n")
                         self.stamp3_refuses(sha, "D99 T99 §9", verdict="filed")
+                    elif mode == "completion-gap-list-once":
+                        repeated_comp = (
+                            "## Part 1\n1. **P3.** (out-of-model) FIFO handling.\n\n"
+                            "## Gap list\n1. **P3.** (out-of-model) FIFO handling.\n"
+                            "LENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P3\nCOMPLETION: gaps"
+                        )
+                        self.passed("completion", sha, review=repeated_comp)
+                        self.stamp3_refuses(sha, "- Filed:", verdict="filed")
+                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                            handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO)\n")
+                        data = self.stamp3(sha, verdict="filed")
+                        self.assertEqual(data["completion"]["verdict"], "filed")
+                        self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
                     else:
                         self.passed("completion", sha, "P3", True)
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:

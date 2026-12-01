@@ -981,14 +981,34 @@ _P3_ITEM_HEAD = re.compile(r"^\s*(\d+)\.\s+(?:\*\*)?(?:open,\s*)?P3\.?(?:\*\*)?(
 _FENCE_LINE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 
-def _out_of_model_p3_numbers(review_text):
-    """Unfenced P3 findings in `review_text` identified as out-of-model (respecting CommonMark <=3-space fences)."""
+def _out_of_model_p3_numbers(review_text, kind=None):
+    """Unfenced P3 findings in `review_text` identified as out-of-model (respecting CommonMark <=3-space fences).
+    For `kind == "completion"`, when an unfenced `## Gap list` heading is present, counts only items under
+    `## Gap list` so findings repeated from Part 1 are counted once."""
     fence_char = None
     fence_len = 0
+    raw_lines = (review_text or "").splitlines()
+    scan_lines = raw_lines
+    if kind == "completion":
+        fc, fl = None, 0
+        gap_idx = None
+        for idx, line in enumerate(raw_lines):
+            if fc is None:
+                fm = _FENCE_LINE.match(line)
+                if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+                    fc, fl = fm.group(1)[0], len(fm.group(1))
+                    continue
+                if re.match(r"^##\s+Gap list\s*$", line, re.I):
+                    gap_idx = idx + 1
+            else:
+                if re.match(rf"^[ ]{{0,3}}{re.escape(fc)}{{{fl},}}[ \t]*$", line):
+                    fc, fl = None, 0
+        if gap_idx is not None:
+            scan_lines = raw_lines[gap_idx:]
     items = []
     cur_num = None
     cur_lines = []
-    for line in (review_text or "").splitlines():
+    for line in scan_lines:
         if fence_char is None:
             fm = _FENCE_LINE.match(line)
             if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
@@ -1016,10 +1036,10 @@ def _out_of_model_p3_numbers(review_text):
     return [num for num, body in items if _OUT_OF_MODEL_HINT.search(body)]
 
 
-def _check_out_of_model_filings(review_text, writer_lines, where, ref):
+def _check_out_of_model_filings(review_text, writer_lines, where, ref, kind=None):
     """Require one distinct resolving `- Filed: DNN TNN §N` destination per out-of-model P3 finding in
     `review_text` (even when numbering restarts under separate lenses)."""
-    oom = _out_of_model_p3_numbers(review_text)
+    oom = _out_of_model_p3_numbers(review_text, kind=kind)
     if not oom:
         return []
     targets = list(dict.fromkeys(m[1] for m in (FILED.match(line) for line in writer_lines) if m))
@@ -1145,9 +1165,10 @@ def three_pass_ok(root, data, ref, found):
     worst = dispatch.review_pin.declared_highest(chain[-1][1]["review"])
     below = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst)
     if getattr(dispatch.review_pin, "threat_model", lambda _s: False)(schedule):
-        for pass_name, pass_entry in [("completion review", completion), *[(f"reconciliation {i}", e) for i, e in enumerate(passed, 1)]]:
+        for pass_name, pass_entry, pass_kind in [("completion review", completion, "completion"),
+                                                 *[(f"reconciliation {i}", e, "reconciliation") for i, e in enumerate(passed, 1)]]:
             pass_lines = list(pass_entry.get("writer_lines", []))
-            _check_out_of_model_filings(pass_entry.get("review"), pass_lines, pass_name, ref)
+            _check_out_of_model_filings(pass_entry.get("review"), pass_lines, pass_name, ref, kind=pass_kind)
     if verdict == "capped":
         require(ships, f"completion verdict capped needs a pin that ships at the cap (its at_cap is \"hold\"): {ref}")
         rank, run = dispatch.SEVERITY_RANK, 0
