@@ -1955,7 +1955,9 @@ def _kill_process_tree(proc: subprocess.Popen, job=None, k32=None, tag: str = ""
 
 
 def _git(target: Path, *args: str, timeout: int = 600) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=target, capture_output=True, text=True, timeout=timeout)
+    done = subprocess.run(["git", *args], cwd=target, capture_output=True, timeout=timeout)
+    return subprocess.CompletedProcess(done.args, done.returncode,
+                                       _decode_console(done.stdout), _decode_console(done.stderr))
 
 
 def _kit_history_digests(source: Path, cache: dict) -> set[str]:
@@ -2135,8 +2137,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             return result("skipped", str(exc))
         plan = sources[kit_name]["plan"]
         kit_dir = str(FORGE_ROOT / "kits" / kit_name)
+        sdk_check_paths = sorted({kit_dir, *(str(s) for s in plan.values() if s)})
         sdk_head = sdk_commit()
-        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--", kit_dir)
+        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--", *sdk_check_paths)
         if dirty_proc.returncode != 0:
             why = (dirty_proc.stderr or dirty_proc.stdout).strip()[-200:]
             return result("skipped", f"could not check whether the SDK has uncommitted changes to the {kit_name} kit"
@@ -2164,9 +2167,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             for rel in merge:
                 (tree / rel).write_bytes((tree / (rel + KIT_NEW)).read_bytes())
             record_project(tree, kit_name, merged=merge)
-        # Re-verify the SDK revision and entire kit directory cleanliness (including newly created untracked files)
+        # Re-verify the SDK revision, kit directory (including newly created untracked files) and all shared inputs
         # after copying so copied bytes match `sdk_head`.
-        after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--", kit_dir)
+        after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--", *sdk_check_paths)
         if sdk_commit() != sdk_head or after_dirty.returncode != 0 or after_dirty.stdout.strip():
             return result("skipped", f"the SDK {kit_name} kit changed during update; run fleet-update again")
         tree_status = _git(tree, "status", "--porcelain")

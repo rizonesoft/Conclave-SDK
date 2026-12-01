@@ -3126,12 +3126,14 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
         before = self.head()
         real_git = forge._git
-        sdk_checks = [0]
+        sdk_checks = []
+        kit_dir = str(FORGE_ROOT / "kits" / "todo")
 
         def dirty_on_second(target, *args, **kw):
             if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain"):
-                sdk_checks[0] += 1
-                if sdk_checks[0] == 2:
+                sdk_checks.append(args)
+                # Only report the new untracked file when git status actually asks for --untracked-files=all on kit_dir.
+                if len(sdk_checks) == 2 and "--untracked-files=all" in args and kit_dir in args:
                     return subprocess.CompletedProcess([], 0, stdout="?? kits/todo/templates/new.txt\n", stderr="")
             return real_git(target, *args, **kw)
 
@@ -3140,6 +3142,77 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(result["outcome"], "skipped", result)
         self.assertIn("changed during update", result["detail"])
         self.assertEqual(self.head(), before)
+        self.assertEqual(len(sdk_checks), 2)
+
+    def test_sdk_status_check_includes_shared_base_inputs(self):
+        forge.apply_kit(self.target, "automations", agent="claude")
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(["git", "add", "-A"], cwd=self.target, check=True, capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "commit", "-qm", "install automations"], cwd=self.target, check=True,
+                       capture_output=True, creationflags=no_win)
+        seen_paths = []
+        real_git = forge._git
+
+        def spy_status(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain"):
+                seen_paths.extend(args)
+                return subprocess.CompletedProcess([], 0, stdout=" M kits/base/templates/.conclave/local.example.toml\n",
+                                                   stderr="")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=spy_status):
+            result = forge.fleet_update_project(self.target, "automations")
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn(str(FORGE_ROOT / "kits" / "automations"), seen_paths)
+        self.assertTrue(any("kits" in p and "base" in p for p in seen_paths), seen_paths)
+
+    def test_git_helper_decodes_non_utf8_receive_hook_output_without_crashing(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        hook_dir = self.target / ".git" / "hooks"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        hook = hook_dir / "post-receive"
+        hook.write_bytes(b"#!/usr/bin/env python3\nimport sys\nsys.stderr.buffer.write(b'caf\\xe9 ok\\n')\n")
+        if os.name != "nt":
+            hook.chmod(0o755)
+        result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+
+    def test_posix_run_tests_reserves_and_releases_fd_before_teardown(self):
+        events = []
+        fake_proc = type("FakeProc", (), {
+            "pid": 9999,
+            "wait": lambda self_p, timeout=None: 0,
+        })()
+
+        real_open, real_close = os.open, os.close
+
+        def fake_open(path, *args, **kwargs):
+            if path == os.devnull:
+                events.append("open")
+                return 777
+            return real_open(path, *args, **kwargs)
+
+        def fake_close(fd):
+            if fd == 777:
+                events.append("close")
+                return
+            real_close(fd)
+
+        def fake_popen(*args, **kwargs):
+            events.append("popen")
+            return fake_proc
+
+        def fake_kill(*args, **kwargs):
+            events.append("kill")
+
+        with unittest.mock.patch.object(forge.os, "name", "posix"), \
+                unittest.mock.patch.object(forge.os, "open", side_effect=fake_open), \
+                unittest.mock.patch.object(forge.os, "close", side_effect=fake_close), \
+                unittest.mock.patch.object(forge.subprocess, "Popen", side_effect=fake_popen), \
+                unittest.mock.patch.object(forge, "_kill_process_tree", side_effect=fake_kill):
+            code, _ = forge._run_tests(["true"], self.target)
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["open", "popen", "close", "kill"])
 
     def test_post_publication_log_or_cleanup_error_still_reports_committed(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
