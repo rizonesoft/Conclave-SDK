@@ -183,7 +183,9 @@ The "gap reopened twice" rule becomes a gate. Recurrence is counted from the led
 
 ## 4. Threat model fixed at plan review
 
-> **Started:** 2026-12-01T11:39:00Z
+> **Started:** 2026-12-01T12:42Z
+
+**Corrected 2026-12-01:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-01T11:39:00Z; its review chain is kept as `docs/reviews/00-reviewer/D00-T05-s4-chain1.md`.
 
 The second spiral shape is drift: each repair invites a new environment the section never claimed to support. The plan names its threat model once, the plan review accepts or widens it, and a later finding whose `Path:` falls outside it grades `P3` and is filed for its own section. The reviewer still reports it; only its grade changes, the way `D00 T01 §11` grades by likelihood.
 
