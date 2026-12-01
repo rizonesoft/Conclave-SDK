@@ -325,6 +325,7 @@ class Dispatched(ThreePass):
             "<!--\n## Gap list\n-->",
             "<pre>\n## Gap list\n1. Example step.\n</pre>\n",
             "<div>\n## Gap list\n</div>\n",
+            "\n<code>\n## Gap list\n</code>\n",
         ):
             with self.subTest(sep=sep):
                 sep_review = (
@@ -343,6 +344,22 @@ class Dispatched(ThreePass):
                 sep_items = m.finding_items(sep_review, "completion")
                 self.assertEqual([(it["number"], it["severity"]) for it in sep_items], [(1, "P2"), (2, "P3")])
                 self.assertEqual(sep_items[0]["classes"], ["sep-boundary"])
+
+        # An HTML block nested inside finding 1 (`   <div>Diagnostic</div>`) ends when the next peer finding dedents
+        # out of finding 1's list container, even without an intervening blank line.
+        nested_html = (
+            "## Gap list\n"
+            "1. **P2.** First finding.\n"
+            "   Class: nested-html\n"
+            "   <div>Diagnostic</div>\n"
+            "2. **P3.** (out-of-model) FIFO.\n"
+            "HIGHEST: P2\n"
+            "COMPLETION: gaps\n"
+        )
+        self.assertEqual(m.class_problems(nested_html, "completion", ("P1", "P2"), m.empty_ledger()), [])
+        nh_items = m.finding_items(nested_html, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in nh_items], [(1, "P2"), (2, "P3")])
+        self.assertEqual(nh_items[0]["classes"], ["nested-html"])
 
 
 if __name__ == "__main__":
