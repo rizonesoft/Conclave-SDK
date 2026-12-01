@@ -3830,6 +3830,35 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("output exceeded 8192 bytes", said)
 
+    def test_unreadable_kit_file_fails_instead_of_reporting_current_or_partial_commit(self):
+        before = self.head()
+        real_update = forge.update_project
+
+        # Clean worktree with an unreadable file left behind must fail, never report "current".
+        def unreadable_only(tree, kit_name, **kw):
+            out = real_update(tree, kit_name, **kw)
+            return {**out, "left": [*out["left"], {"path": self.STANDARD, "state": "unreadable"}]}
+
+        with unittest.mock.patch.object(forge, "update_project", side_effect=unreadable_only):
+            result = self.update()
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn("unsafe or unreadable", result["detail"])
+        self.assertEqual(self.head(), before)
+
+        # Partial update alongside an unreadable file must also fail without publishing.
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        before2 = self.head()
+
+        def partial_with_unreadable(tree, kit_name, **kw):
+            out = real_update(tree, kit_name, **kw)
+            return {**out, "left": [*out["left"], {"path": "scripts/todo-graph.py", "state": "unreadable"}]}
+
+        with unittest.mock.patch.object(forge, "update_project", side_effect=partial_with_unreadable):
+            result2 = self.update()
+        self.assertEqual(result2["outcome"], "failed", result2)
+        self.assertIn("unsafe or unreadable", result2["detail"])
+        self.assertEqual(self.head(), before2)
+
     @unittest.skipUnless(os.name == "nt", "Windows Job Object drainer-start cleanup")
     def test_win_drainer_start_failure_terminates_assigned_wrapper(self):
         spawned = []

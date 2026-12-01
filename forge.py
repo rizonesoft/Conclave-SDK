@@ -2321,6 +2321,10 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         if _sdk_dirty_lines(dirty_proc.stdout, input_roots=tuple(input_roots), input_files=input_files,
                             agents=kit_agents):
             return result("skipped", f"the SDK has uncommitted changes to the {kit_name} kit; commit them first")
+        incomplete = [item["path"] for item in report["kits"][kit_name]["files"]
+                      if item.get("state") in ("unsafe", "unreadable")]
+        if incomplete:
+            return result("failed", f"{', '.join(incomplete)} is unsafe or unreadable; the project is as it was")
         merge = []
         for item in report["kits"][kit_name]["files"]:
             if item["state"] in ("both-changed", "differs"):
@@ -2334,6 +2338,10 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             updated = update_project(tree, kit_name, kit_new=bool(merge))
         except (ValueError, OSError) as exc:
             return result("failed", f"the update did not apply ({exc}); the project is as it was")
+        left_incomplete = [item["path"] for item in updated["left"]
+                           if item.get("state") in ("unsafe", "unreadable")]
+        if left_incomplete:
+            return result("failed", f"{', '.join(left_incomplete)} is unsafe or unreadable; the project is as it was")
         held = [item["path"] for item in updated["left"] if item.get("state") == "kit-newer"]
         if held:
             return result("skipped", f"update holds {', '.join(held)} back for a caller that still needs it: "
