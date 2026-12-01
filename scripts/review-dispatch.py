@@ -940,8 +940,8 @@ CLASS_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # A class is declared on a line of its own inside the item (`   Class: ignore-matcher`), never read from prose or
 # quoted output that happens to hold the word.
 CLASS_LINE = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?Class:[ \t]*`?([^\s`]*)`?[ \t]*$", re.IGNORECASE)
-ITEM_START = re.compile(r"^(\d{1,3})[.)][ \t]+(.*)$")
-HEADING_LINE = re.compile(r"^#{1,6}[ \t]")
+ITEM_START = re.compile(r"^[ ]{0,3}(\d{1,3})[.)][ \t]+(.*)$")
+HEADING_LINE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]")
 GAP_LIST_HEADING = re.compile(r"^##[ \t]+gap[ \t]+list[ \t]*$", re.IGNORECASE)
 LABEL_SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
 LABEL_CLOSED = re.compile(r"\bclosed\b", re.IGNORECASE)
@@ -951,8 +951,8 @@ def unfenced(review):
     """A reply's lines outside fenced blocks: a fenced block quotes an example, never a finding or a heading."""
     lines, fence = [], None
     for line in (review or "").splitlines():
-        opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
-        if fence is None and opened:
+        opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence is None and opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
             fence = opened.group(1)
         elif fence is not None and re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
             fence = None

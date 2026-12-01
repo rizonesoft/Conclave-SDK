@@ -4638,10 +4638,10 @@ class ThreePassStamp(Stamp):
         # Case 4: fixed in-model P3 and fenced P3 example do not force a filing;
         # Case 5: intermediate completion out-of-model P3 on a reconciled verdict refuses if unfiled and stamps when filed.
         for mode in ("resolved-p3", "completion-gap-list-once", "missing-dest", "blocking-p2",
-                     "mixed-round-missing-filing", "mixed-round-bad-dest", "mixed-round-same-dest",
-                     "mixed-round-restarted-one-filed", "mixed-round-two-both-filed", "mixed-round-in-model-p3",
-                     "mixed-round-fenced-p3", "intermediate-completion-unfiled", "intermediate-completion-filed",
-                     "mixed-round"):
+                     "mixed-round-missing-filing", "mixed-round-indented-unfiled", "mixed-round-inline-span-unfiled",
+                     "mixed-round-bad-dest", "mixed-round-same-dest", "mixed-round-restarted-one-filed",
+                     "mixed-round-two-both-filed", "mixed-round-in-model-p3", "mixed-round-fenced-p3",
+                     "intermediate-completion-unfiled", "intermediate-completion-filed", "mixed-round"):
             with self.subTest(mode=mode):
                 self.tearDown()
                 type(self).PIN_TEXT = pin
@@ -4720,6 +4720,19 @@ class ThreePassStamp(Stamp):
                                 "~~~markdown\n    ~~~\n2. **P3.** Out-of-model example inside fence.\n~~~\n"
                                 "LENS adversarial: findings\nLENS integration: clean\nHIGHEST: P2\nOVERALL: needs-attention"
                             )
+                        elif mode == "mixed-round-indented-unfiled":
+                            review_txt = (
+                                "1. **P2.** In-model bug.\n"
+                                " 2. **P3.** (out-of-model) FIFO handling.\n"
+                                "LENS adversarial: findings\nLENS integration: clean\nHIGHEST: P2\nOVERALL: needs-attention"
+                            )
+                        elif mode == "mixed-round-inline-span-unfiled":
+                            review_txt = (
+                                "1. **P2.** In-model bug.\n"
+                                "```sample```\n"
+                                "2. **P3.** (out-of-model) FIFO handling.\n"
+                                "LENS adversarial: findings\nLENS integration: clean\nHIGHEST: P2\nOVERALL: needs-attention"
+                            )
                         else:
                             review_txt = (
                                 "1. **P2.** In-model bug.\n"
@@ -4744,7 +4757,9 @@ class ThreePassStamp(Stamp):
                                 handle.write("\n- Filed: D00 T01 §2 (concurrent writers)\n")
                         sha = self.build("fix in-model bug")
                         self.passed("completion", sha, "none", False)
-                        if mode in ("mixed-round-missing-filing", "mixed-round-same-dest", "mixed-round-restarted-one-filed"):
+                        if mode in ("mixed-round-missing-filing", "mixed-round-indented-unfiled",
+                                    "mixed-round-inline-span-unfiled", "mixed-round-same-dest",
+                                    "mixed-round-restarted-one-filed"):
                             self.stamp3_refuses(sha, "out-of-model P3 finding(s)", verdict="complete",
                                                 round_verdict="fixed")
                         elif mode == "mixed-round-bad-dest":
