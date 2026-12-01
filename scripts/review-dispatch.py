@@ -966,6 +966,12 @@ def unfenced(review):
 
 
 LIST_MARKER = re.compile(r"^([ ]{0,3})((?:[-*+]|\d{1,3}[.)])[ \t]+)")
+BLOCK_INTERRUPT = re.compile(r"^[ ]{0,3}(?:>|(?:[-*_][ \t]*){3,}$)")
+
+
+def _col(prefix):
+    """Visual column width under CommonMark's 4-space tab stops."""
+    return len(prefix.expandtabs(4))
 
 
 def finding_items(review, kind):
@@ -979,14 +985,15 @@ def finding_items(review, kind):
     gap_list_seen = False
     items, current, current_indent, list_col, prev_blank = [], None, 0, None, True
     for line in lines:
-        lead = len(line) - len(line.lstrip(" "))
+        lead = _col(line[:len(line) - len(line.lstrip(" \t"))])
         is_blank = not line.strip()
         if is_blank:
             prev_blank = True
             if current is not None:
                 current["lines"].append(line)
             continue
-        if prev_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):
+        if (list_col is not None and lead < list_col
+                and (prev_blank or BLOCK_INTERRUPT.match(line)) and not LIST_MARKER.match(line)):
             list_col = None
         prev_blank = False
         if HEADING_LINE.match(line):
@@ -1010,12 +1017,12 @@ def finding_items(review, kind):
                 continue
         if not in_scope:
             lm = LIST_MARKER.match(line)
-            if lm and (list_col is None or len(lm.group(1)) < list_col):
-                list_col = len(lm.group(1)) + len(lm.group(2))
+            if lm and (list_col is None or _col(lm.group(1)) < list_col):
+                list_col = _col(lm.group(1) + lm.group(2))
             continue
         started = ITEM_START.match(line)
         if started:
-            indent = len(started.group(1))
+            indent = _col(started.group(1))
             marker = started.group(2)
             num_str = re.match(r"\d+", marker).group(0)
             rest = started.group(3)
@@ -1037,12 +1044,12 @@ def finding_items(review, kind):
                 current = {"number": int(num_str), "state": "closed" if is_closed else "open",
                            "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
                 current_indent = indent
-                list_col = indent + len(marker)
+                list_col = _col(started.group(1) + marker)
                 items.append(current)
         elif list_col is None:
             lm = LIST_MARKER.match(line)
             if lm:
-                list_col = len(lm.group(1)) + len(lm.group(2))
+                list_col = _col(lm.group(1) + lm.group(2))
         if current is not None:
             current["lines"].append(line)
             current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]

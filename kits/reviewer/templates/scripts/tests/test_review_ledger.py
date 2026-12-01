@@ -297,6 +297,24 @@ class Dispatched(ThreePass):
         self.assertEqual(items[0]["classes"], ["wrong-result"])
         self.assertEqual(items[1]["severity"], "P3")
 
+        # A left-margin blockquote ends a prior list so a 3-space `## Gap list` is a peer heading, and a tab after
+        # `1.` places its content at column 4 under CommonMark tab stops so a 3-space `2. **P3.**` is a peer finding.
+        tab_and_quote = (
+            "## Part 1\n"
+            "1. Summary line.\n"
+            "> Quoted context that terminates the summary list.\n"
+            "   ## Gap list\n"
+            "1.\t**P2.** Tab-separated finding.\n"
+            "   Class: tab-stop\n"
+            "   2. **P3.** (out-of-model) FIFO.\n"
+            "HIGHEST: P2\n"
+            "COMPLETION: gaps\n"
+        )
+        self.assertEqual(m.class_problems(tab_and_quote, "completion", ("P1", "P2"), m.empty_ledger()), [])
+        tq_items = m.finding_items(tab_and_quote, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in tq_items], [(1, "P2"), (2, "P3")])
+        self.assertEqual(tq_items[0]["classes"], ["tab-stop"])
+
 
 if __name__ == "__main__":
     unittest.main()
