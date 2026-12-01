@@ -2856,26 +2856,95 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertNotIn(forge.file_digest(b""), digests)
         self.assertIn(forge.file_digest(self.old_standard), digests)
 
-    @unittest.skipUnless(os.name == "posix", "process groups: Linux and WSL")
     def test_tests_that_overrun_are_ended_with_every_process_they_started(self):
         pid_file = pathlib.Path(self.tmp.name) / "helper.pid"
         code = ("import subprocess, sys, time; "
-                f"h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                "h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)); "
                 f"open({str(pid_file)!r}, 'w').write(str(h.pid)); time.sleep(60)")
         with unittest.mock.patch.object(forge, "FLEET_TEST_SECONDS", 2):
             exit_code, said = forge._run_tests([sys.executable, "-c", code], self.target)
         self.assertEqual(exit_code, 1)
         self.assertIn("timed out", said)
         helper = int(pid_file.read_text())
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
+
+        def alive(pid):
+            if os.name == "nt":
+                import ctypes
+                h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                if not h:
+                    return False
+                try:
+                    code_out = ctypes.c_ulong()
+                    return bool(ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code_out))
+                                and code_out.value == 259)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(h)
             try:
-                os.kill(helper, 0)
+                os.kill(pid, 0)
+                return True
             except ProcessLookupError:
-                break
+                return False
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and alive(helper):
             time.sleep(0.1)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(helper, 0)
+        self.assertFalse(alive(helper), f"helper process {helper} survived timeout")
+
+    def test_switching_branch_during_tests_fails_without_touching_either_branch(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head()
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        def during_tests(*a, **k):
+            subprocess.run(["git", "checkout", "-qb", "side"], cwd=self.target, check=True, capture_output=True,
+                           creationflags=no_win)
+            return subprocess.CompletedProcess([], 0, stdout="OK\n", stderr="")
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["scripts.tests.test_x"]):
+            result = forge.fleet_update_project(self.target, "todo", run=during_tests)
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn("HEAD moved off main", result["detail"])
+        self.assertEqual(self.head(), before)
+        main_sha = subprocess.run(["git", "rev-parse", "main"], cwd=self.target, capture_output=True, text=True,
+                                  creationflags=no_win).stdout
+        self.assertEqual(main_sha, before)
+
+    def test_a_run_starting_during_tests_blocks_the_merge(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head()
+
+        def during_tests(*a, **k):
+            (self.target / "build").mkdir(exist_ok=True)
+            (self.target / forge.RUN_MARKER).write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess([], 0, stdout="OK\n", stderr="")
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["scripts.tests.test_x"]):
+            result = forge.fleet_update_project(self.target, "todo", run=during_tests)
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn(forge.RUN_MARKER, result["detail"])
+        self.assertEqual(self.head(), before)
+
+    def test_updating_shortcut_source_refreshes_shortcuts_in_real_checkout(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        (self.target / "build").mkdir(exist_ok=True)
+        (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
+        real_update = forge.update_project
+
+        def fake_update(tree, kit, **kw):
+            out = real_update(tree, kit, **kw)
+            return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
+
+        refreshed = []
+
+        def fake_refresh(target):
+            refreshed.append(pathlib.Path(target).resolve())
+            return {"refreshed": True, "detail": "refreshed 1 shortcut"}
+
+        with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
+                unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=fake_refresh):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertEqual(refreshed, [self.target.resolve()])
+        self.assertEqual(result["shortcuts"], {"refreshed": True, "detail": "refreshed 1 shortcut"})
 
     def test_an_up_to_date_project_is_current(self):
         self.assertEqual(self.update()["outcome"], "current")

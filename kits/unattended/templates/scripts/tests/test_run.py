@@ -1725,6 +1725,19 @@ class HeartbeatTickTest(unittest.TestCase):
     def state(self):
         return self.run.read_state(self.root, "tag-1")
 
+    def test_stop_on_another_server_marker_does_not_kill_current_servers_tmux_sessions(self):
+        for socket in (None, "/elsewhere/tmux-1000/conclave-unattended"):
+            with self.subTest(socket=socket):
+                other = {k: v for k, v in self.marker.items() if k != "tmux_socket"} if socket is None else \
+                    {**self.marker, "tmux_socket": socket}
+                (self.root / "build" / "unattended-run.json").write_text(json.dumps(other), encoding="utf-8")
+                tmux_calls = []
+                with unittest.mock.patch.object(self.run, "tmux", side_effect=lambda *a: tmux_calls.append(a)), \
+                        unittest.mock.patch.object(self.run, "end_run_processes", return_value=[]):
+                    out = __import__("io").StringIO()
+                    self.assertEqual(self.run.stop(self.root, out), 0, out.getvalue())
+                self.assertEqual(tmux_calls, [], "stop sent tmux commands to the wrong server")
+
     def test_a_dead_run_is_ended_not_restarted(self):
         self.alive = False
         with unittest.mock.patch.object(self.run, "start", side_effect=AssertionError("the run was restarted")):

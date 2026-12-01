@@ -445,9 +445,24 @@ class ClaimTest(unittest.TestCase):
                                          started="2026-11-12T10:00:00Z")
         self.assertEqual(json.loads(self.claim_path().read_text(encoding="utf-8")), written)
         self.assertEqual(written, {"session": "session-a", "tmux_session": "demo-run", "pid": 4242,
-                                   "agent": "claude", "started": "2026-11-12T10:00:00Z"})
+                                   "agent": "claude", "started": "2026-11-12T10:00:00Z",
+                                   "tmux_socket": unattended.tmux_socket_path()})
         self.assertEqual([p.name for p in self.claim_path().parent.iterdir()], ["unattended-launch.json"],
                          "the temporary file was left behind")
+
+    def test_a_claim_from_another_tmux_server_is_unknown_never_stale(self):
+        for socket in (None, "/elsewhere/tmux-1000/conclave-unattended"):
+            with self.subTest(socket=socket):
+                claim = {"session": "session-a", "tmux_session": "demo-run", "pid": 4242,
+                         "agent": "claude", "started": "2026-11-12T10:00:00Z"}
+                if socket is not None:
+                    claim["tmux_socket"] = socket
+                self.claim_path().parent.mkdir(parents=True, exist_ok=True)
+                self.claim_path().write_text(json.dumps(claim), encoding="utf-8")
+                seen, live, reason = unattended.read_claim(self.root, lambda name: False)
+                self.assertEqual(seen, claim)
+                self.assertIsNone(live)
+                self.assertIn("another tmux server", reason)
 
     def test_a_failed_write_leaves_the_old_claim_whole(self):
         self.claim()

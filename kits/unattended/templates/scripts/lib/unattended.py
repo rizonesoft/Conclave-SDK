@@ -407,10 +407,11 @@ def write_atomic(path: Path, text: str) -> None:
 
 def write_claim(root, session: str, pid: int, agent: str, tmux_session: str, started: str | None = None) -> dict:
     """Write `build/unattended-launch.json` naming the run this launch started (the agent's session id, the tmux
-    session the launcher started it in, `<name>-run` in §5, the pid, the agent and the UTC start), through a
-    temporary file and os.replace, and return it. A launch writes it while holding `launch_lock`."""
+    session the launcher started it in, `<name>-run` in §5, the pid, the agent, the UTC start and the tmux socket),
+    through a temporary file and os.replace, and return it. A launch writes it while holding `launch_lock`."""
     claim = {"session": session, "tmux_session": tmux_session, "pid": pid, "agent": agent,
-             "started": started or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+             "started": started or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "tmux_socket": tmux_socket_path()}
     write_atomic(Path(root) / CLAIM, json.dumps(claim, indent=2) + "\n")
     return claim
 
@@ -562,6 +563,10 @@ def read_claim(root, session_exists=tmux_session_exists) -> tuple[dict | None, b
         return claim, False, f"{CLAIM} lacks {', '.join(missing)}: stale"
     if not isinstance(claim["tmux_session"], str) or not claim["tmux_session"]:
         return claim, False, f"{CLAIM} names no tmux session: stale"
+    if claim.get("tmux_socket") != tmux_socket_path():
+        return claim, None, (f"session {claim['session']} in tmux session {claim['tmux_session']} lives on another "
+                             f"tmux server ({claim.get('tmux_socket') or 'the default one, from an older kit'}): "
+                             "whether it is live cannot be told")
     exists = session_exists(claim["tmux_session"])
     if exists is None:
         return claim, None, (f"whether tmux session {claim['tmux_session']} of session {claim['session']} is live "

@@ -1343,12 +1343,14 @@ def stop(root: Path, out=None) -> int:
         elif guard:
             print(f"stop: the guard belongs to session {guard.get('session_id')}, not this run's; left in place",
                   file=out)
-        if session and _alive(heartbeat):
-            # Said first, in tmux's memory: if this stop cannot record the end, the heartbeat that stays records it.
-            tmux("set-environment", "-t", f"={heartbeat}", STOPPED, session)
-        tmux("kill-session", "-t", f"={run_session}")
-        if not session:
-            tmux("kill-session", "-t", f"={heartbeat}")
+        same_server = not marker or marker.get("tmux_socket") == lib.tmux_socket_path()
+        if same_server:
+            if session and _alive(heartbeat):
+                # Said first, in tmux's memory: if this stop cannot record the end, the heartbeat that stays records it.
+                tmux("set-environment", "-t", f"={heartbeat}", STOPPED, session)
+            tmux("kill-session", "-t", f"={run_session}")
+            if not session:
+                tmux("kill-session", "-t", f"={heartbeat}")
         left = end_run_processes(session, marker["pgid"]) if marker else []
         if left:
             print(f"stop: processes {describe(left)} are still running after SIGKILL; {MARKER} and the claim are kept",
@@ -1374,7 +1376,8 @@ def stop(root: Path, out=None) -> int:
         # The marker goes either way: the run is stopped, and a later start must start fresh, not resume it.
         (root / MARKER).unlink(missing_ok=True)
         if recorded:
-            tmux("kill-session", "-t", f"={heartbeat}")
+            if same_server:
+                tmux("kill-session", "-t", f"={heartbeat}")
         else:
             # The heartbeat owns the end it could not record: it keeps trying until the disk takes it, then stops.
             _launch_heartbeat(root, heartbeat, out, stopped=session)

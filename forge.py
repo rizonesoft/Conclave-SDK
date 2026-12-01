@@ -44,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import tomllib
 import types
 import unicodedata
@@ -1692,7 +1693,66 @@ def record_project(target_root: Path, kit_name: str | None = None, *, dry_run: b
 
 # Where a project marks a live unattended run: a project with one is never updated under it.
 RUN_MARKER = "build/unattended-run.json"
+RUN_LAUNCH_LOCK = "build/unattended-launch.lock"
 FLEET_TEST_SECONDS = 3600
+
+
+@contextlib.contextmanager
+def _fleet_publish_lock(target: Path, timeout: float = 10.0):
+    """Hold the unattended kit's launch lock (`build/unattended-launch.lock`) while publishing a fleet update when
+    the project uses the unattended kit or already has that lock, so `start` cannot write a run marker under a
+    fast-forward merge. Projects without the unattended kit need no lock file created."""
+    lock_path = target / RUN_LAUNCH_LOCK
+    record = load_record(target) or {}
+    if not lock_path.exists() and "unattended" not in record.get("kits", {}):
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    locked = False
+    deadline = time.monotonic() + timeout
+    try:
+        while not locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except (BlockingIOError, PermissionError, OSError) as exc:
+                if not (isinstance(exc, (BlockingIOError, PermissionError))
+                        or getattr(exc, "errno", None) in (13, 36)):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{RUN_LAUNCH_LOCK} is held: a run launch is under way") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked and os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        handle.close()
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """End `proc` and every descendant it started, on both POSIX (process group) and Windows (`taskkill /T /F`)."""
+    if os.name != "nt":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        return
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        with contextlib.suppress(OSError):
+            proc.kill()
 
 
 def _git(target: Path, *args: str, timeout: int = 600) -> subprocess.CompletedProcess:
@@ -1731,19 +1791,17 @@ def _run_tests(argv: list[str], cwd: Path, run=None) -> tuple[int, str]:
         output = (done.stdout or "") + (done.stderr or "")
         return done.returncode, (output.strip().splitlines() or ["no output"])[-1]
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+        extra = {"start_new_session": True} if os.name != "nt" else {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        }
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, **extra)
         try:
             code = proc.wait(timeout=FLEET_TEST_SECONDS)
         except subprocess.TimeoutExpired:
-            if os.name != "nt":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
+            _kill_process_tree(proc)
             proc.wait()
             return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-        if os.name != "nt":
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)  # a helper left behind by a test that passed
+        _kill_process_tree(proc)  # a helper left behind by a test that passed
         log.seek(0)
         return code, (log.read().strip().splitlines() or ["no output"])[-1]
 
@@ -1834,11 +1892,28 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             return result("failed", f"the commit was refused ({(committed.stderr or committed.stdout).strip()[-200:]})"
                                     "; the project is as it was")
         new = _git(tree, "rev-parse", "HEAD").stdout.strip()
-        moved = _git(target, "merge", "--ff-only", "-q", new)
+        try:
+            with _fleet_publish_lock(target):
+                if _git(target, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "main":
+                    return result("failed", "HEAD moved off main while tests ran; the project is as it was")
+                if (target / RUN_MARKER).exists():
+                    return result("failed", f"a live or unended unattended run ({RUN_MARKER}) started while tests "
+                                            "ran; the project is as it was")
+                moved = _git(target, "merge", "--ff-only", "-q", new)
+        except TimeoutError as exc:
+            return result("failed", f"{exc}; the project is as it was")
         if moved.returncode != 0:
             return result("failed", f"main could not take the update ({(moved.stderr or moved.stdout).strip()[-200:]})"
                                     "; the project is as it was: run fleet-update again")
-        return result("committed", _git(target, "log", "--oneline", "-1").stdout.strip())
+        out = result("committed", _git(target, "log", "--oneline", "-1").stdout.strip())
+        changed_files = set(updated.get("written", [])) | set(merge)
+        if any(rel in changed_files for rel in SHORTCUT_SOURCES) and (
+                (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
+            shortcuts = _refresh_shortcuts(target)
+            out["shortcuts"] = shortcuts
+            if not shortcuts.get("refreshed") and shortcuts.get("detail"):
+                out["detail"] = f"{out['detail']} ({shortcuts['detail']})"
+        return out
     finally:
         _git(target, "worktree", "remove", "--force", str(tree))
         _git(target, "worktree", "prune")
