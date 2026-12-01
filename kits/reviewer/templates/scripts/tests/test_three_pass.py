@@ -2132,6 +2132,14 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                 f"expected conservative fallback for mixed citation with {bad_cite!r}",
             )
         self.assertIsNone(
+            m._blame_item_class({"lines": ["See `Dockerfile:1` and `old Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Evidence: traced C:/other/old Dockerfile:1: error"]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
             m._blame_item_class({"lines": ["See `old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
@@ -2165,12 +2173,22 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "class-a",
         )
         self.assertEqual(
+            m._blame_item_class({"lines": ["See `[ERROR] Dockerfile:1: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
             m._blame_item_class({"lines": ["When the repo lives under /tmp/foo and Dockerfile:1 runs."]},
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )
         self.assertEqual(
             m._blame_item_class({"lines": ["Under C:/work the failure is in Dockerfile:1."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["C:/work is the checkout. The failure is in Dockerfile:1."]},
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )
