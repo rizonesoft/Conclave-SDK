@@ -63,6 +63,11 @@ finding_classes = true
 # Every section fixes its Threat model at plan review; later passes grade out-of-model findings P3 (D00 T05 §4).
 # The SDK turns it on first; the kit's template pin follows in D00 T05 §7. Remove the line to switch it off.
 threat_model = true
+# Convergence caps activated on the SDK's own pin in D00 T05 §5: recurrence_cap stops a finding class that returns
+# on a third blocking pass after redesign, and replan_cap bounds kept chains per section to 2. Remove either line
+# to switch it off; the kit's template pin follows in D00 T05 §7.
+recurrence_cap = 3
+replan_cap = 2
 
 # Plan-review lens kept after the D00 T01 §10 trial: an oversized design is what feeds long repair chains.
 # Repair-diff lenses were retired after 5/5 trial sections failed shadow audits with missed P1/P2 defects.
