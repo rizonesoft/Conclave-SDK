@@ -2987,6 +2987,18 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
             result = forge.fleet_update_project(self.target, "todo", run=lambda *a, **k: huge)
         self.assertEqual(result["outcome"], "committed", result)
 
+    def test_non_utf8_commit_hook_stderr_is_preserved(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        hook_dir = self.target / ".git" / "hooks"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        hook = hook_dir / "pre-commit"
+        hook.write_bytes(b"#!/usr/bin/env python3\nimport sys\nsys.stderr.buffer.write(b'caf\\xe9 refused\\n')\nsys.exit(1)\n")
+        if os.name != "nt":
+            hook.chmod(0o755)
+        result = self.update()
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn("refused", result["detail"])
+
     def test_a_run_starting_during_tests_blocks_the_merge(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
         before = self.head()
@@ -3016,15 +3028,19 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
 
         refreshed = []
 
-        def fake_refresh(target):
-            refreshed.append(pathlib.Path(target).resolve())
+        def fake_refresh(target, *, script_root=None):
+            refreshed.append((pathlib.Path(target).resolve(),
+                              pathlib.Path(script_root).resolve() if script_root else None))
             return {"refreshed": True, "detail": "refreshed 1 shortcut"}
 
         with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
                 unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=fake_refresh):
             result = self.update()
         self.assertEqual(result["outcome"], "committed", result)
-        self.assertEqual(refreshed, [self.target.resolve()])
+        self.assertEqual(len(refreshed), 1)
+        self.assertEqual(refreshed[0][0], self.target.resolve())
+        self.assertIsNotNone(refreshed[0][1])
+        self.assertNotEqual(refreshed[0][1], self.target.resolve(), "must execute script from detached worktree")
         self.assertEqual(result["shortcuts"], {"refreshed": True, "detail": "refreshed 1 shortcut"})
 
     def test_shortcut_refresh_is_skipped_when_head_moved_off_updated_main(self):
@@ -3075,7 +3091,7 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
             sc.write_text("# shortcut\n", encoding="utf-8")
             return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
 
-        def switching_refresh(target):
+        def switching_refresh(target, *, script_root=None):
             subprocess.run(["git", "checkout", "-qb", "side-during-refresh", "HEAD~1"], cwd=target, check=True,
                            capture_output=True, creationflags=no_win)
             return {"refreshed": True, "detail": "ran on stale branch"}

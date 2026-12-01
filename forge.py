@@ -1434,11 +1434,12 @@ def _shortcut_folders(target: Path) -> tuple[list[str] | None, str, str]:
         return None, "reader", "its reader gave no answer forge can read"
 
 
-def _refresh_shortcuts(target: Path) -> dict:
+def _refresh_shortcuts(target: Path, *, script_root: Path | None = None) -> dict:
     """Write the project's unattended links again, each recorded folder's with the arguments it was written with:
     {refreshed, detail}. With no record, the script itself names links written before it kept one, with the command
     that writes them again. Only on Windows, where the links are; elsewhere the detail names the command to run
-    there."""
+    there. When `script_root` is given (a detached worktree pinned at the published commit), PowerShell executes
+    the script from `script_root` with `-ProjectRoot target` so a branch switch in `target` cannot swap the script."""
     folders, state, why = _shortcut_folders(target)
     # Each state's advice is the shortcut script's for the same file: a damaged record is moved aside, a held one is
     # tried again, and a record the reader could not answer for is kept for a restored reader.
@@ -1465,9 +1466,11 @@ def _refresh_shortcuts(target: Path) -> dict:
     refreshed, said = True, []
     if not folders:  # no record: the desktop's links; links written elsewhere need their folder named
         said.append(f"links written outside the desktop: run {SHORTCUT_REFRESH} -ShortcutDir '<folder>'")
+    script_path = (script_root or target) / "scripts/unattended-shortcut.ps1"
+    root_args = ["-ProjectRoot", str(target)] if script_root is not None else []
     for folder in folders or [None]:
-        argv = [pwsh, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/unattended-shortcut.ps1"),
-                "-Refresh", *(["-ShortcutDir", folder] if folder else [])]
+        argv = [pwsh, "-NoProfile", "-NonInteractive", "-File", str(script_path),
+                "-Refresh", *root_args, *(["-ShortcutDir", folder] if folder else [])]
         code, out, problem = _probe(argv, timeout=REFRESH_SECONDS)
         lines = "; ".join(out.strip().splitlines()[-3:])
         if code == 0:
@@ -1798,32 +1801,18 @@ def _win_job_object():
     return job, k32
 
 
-def _kill_pid_safely(pid: int) -> None:
-    """Send SIGKILL to `pid`, using pidfd_open + pidfd_send_signal when available on Linux to avoid PID-reuse races."""
-    pidfd = None
-    try:
-        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-            pidfd = os.pidfd_open(pid, 0)
-            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-            return
-    except OSError:
-        return
-    finally:
-        if pidfd is not None:
-            with contextlib.suppress(OSError):
-                os.close(pidfd)
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.kill(pid, signal.SIGKILL)
-
-
 def _kill_posix_tree(root_pid: int, tag: str) -> None:
-    """SIGKILL every process of this user descended from `root_pid`, in its process group, or descended from any
-    process whose /proc/<pid>/environ carries `CONCLAVE_FLEET_TEST=<tag>`. Walking /proc/<pid>/stat ppid chains
-    catches grandchildren that both called `start_new_session=True` (setsid) and cleared their environment."""
+    """SIGKILL every process of this user descended from `root_pid`, in any process group it or a tagged descendant
+    used, or descended from any process whose /proc/<pid>/environ carries `CONCLAVE_FLEET_TEST=<tag>`. Discovered
+    process groups accumulate across passes and are signalled with `os.killpg`, so a grandchild born between scan
+    and parent kill (and reparented after clearing its env) is still killed by its group. On Linux, `pidfd_open` is
+    opened before verifying ownership/metadata so `pidfd_send_signal` pins the verified process identity."""
     if os.name == "nt" or not os.path.isdir("/proc"):
         return
     needle = f"CONCLAVE_FLEET_TEST={tag}".encode() if tag else None
-    me, my_uid = os.getpid(), os.getuid()
+    me, my_uid, my_pgrp = os.getpid(), os.getuid(), os.getpgrp()
+    use_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+    seen_groups: set[int] = {root_pid}
     for _ in range(3):
         try:
             entries = os.listdir("/proc")
@@ -1831,48 +1820,81 @@ def _kill_posix_tree(root_pid: int, tag: str) -> None:
             return
         children: dict[int, list[int]] = {}
         pgrps: dict[int, int] = {}
+        pidfds: dict[int, int] = {}
         seeds: set[int] = {root_pid}
-        for entry in entries:
-            if not entry.isdigit():
-                continue
-            pid = int(entry)
-            if pid == me:
-                continue
-            try:
-                if os.stat(f"/proc/{entry}").st_uid != my_uid:
+        try:
+            for entry in entries:
+                if not entry.isdigit():
                     continue
-                stat_text = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="replace")
-                rest = stat_text.rsplit(")", 1)[1].split()
-                ppid, pgrp = int(rest[1]), int(rest[2])
-            except (OSError, IndexError, ValueError):
-                continue
-            children.setdefault(ppid, []).append(pid)
-            pgrps[pid] = pgrp
-            if needle is not None:
+                pid = int(entry)
+                if pid == me:
+                    continue
+                pidfd = None
                 try:
-                    raw = Path(f"/proc/{entry}/environ").read_bytes()
-                    if needle in raw.split(b"\x00"):
-                        seeds.add(pid)
-                except OSError:
-                    pass
-        seed_groups = {root_pid} | {pgrps[p] for p in seeds if p in pgrps}
-        for pid, pgrp in pgrps.items():
-            if pgrp in seed_groups:
-                seeds.add(pid)
-        targets: set[int] = set()
-        stack = list(seeds)
-        while stack:
-            cur = stack.pop()
-            if cur in targets:
-                continue
-            targets.add(cur)
-            stack.extend(children.get(cur, ()))
-        targets.discard(me)
-        targets.discard(root_pid)
-        if not targets:
-            break
-        for pid in targets:
-            _kill_pid_safely(pid)
+                    if use_pidfd:
+                        pidfd = os.pidfd_open(pid, 0)
+                    if os.stat(f"/proc/{entry}").st_uid != my_uid:
+                        if pidfd is not None:
+                            os.close(pidfd)
+                        continue
+                    stat_text = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="replace")
+                    rest = stat_text.rsplit(")", 1)[1].split()
+                    ppid, pgrp = int(rest[1]), int(rest[2])
+                except (OSError, IndexError, ValueError):
+                    if pidfd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(pidfd)
+                    continue
+                if pidfd is not None:
+                    pidfds[pid] = pidfd
+                children.setdefault(ppid, []).append(pid)
+                pgrps[pid] = pgrp
+                if needle is not None:
+                    try:
+                        raw = Path(f"/proc/{entry}/environ").read_bytes()
+                        if needle in raw.split(b"\x00"):
+                            seeds.add(pid)
+                    except OSError:
+                        pass
+            for p in list(seeds):
+                if p in pgrps:
+                    seen_groups.add(pgrps[p])
+            for pid, pgrp in pgrps.items():
+                if pgrp in seen_groups:
+                    seeds.add(pid)
+            targets: set[int] = set()
+            stack = list(seeds)
+            while stack:
+                cur = stack.pop()
+                if cur in targets:
+                    continue
+                targets.add(cur)
+                if cur in pgrps:
+                    seen_groups.add(pgrps[cur])
+                stack.extend(children.get(cur, ()))
+            targets.discard(me)
+            targets.discard(root_pid)
+            signalled = False
+            for grp in seen_groups:
+                if grp > 1 and grp != my_pgrp:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(grp, signal.SIGKILL)
+                        signalled = True
+            for pid in targets:
+                if pid in pidfds:
+                    with contextlib.suppress(OSError):
+                        signal.pidfd_send_signal(pidfds[pid], signal.SIGKILL)
+                        signalled = True
+                else:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.kill(pid, signal.SIGKILL)
+                        signalled = True
+            if not targets and not signalled:
+                break
+        finally:
+            for fd in pidfds.values():
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 def _kill_process_tree(proc: subprocess.Popen, job=None, k32=None, tag: str = "") -> None:
@@ -2105,7 +2127,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         message = (f"kits: {kit_name} from Conclave-SDK {(sdk_commit() or 'unknown')[:8]}\n\n"
                    f"Written by forge.py fleet-update. {kit_name} tests: {summary[:200]}.")
         committed = subprocess.run(["git", "commit", "-q", "-F", "-"], cwd=tree, input=message,
-                                   capture_output=True, text=True, encoding="utf-8", timeout=600)
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         if committed.returncode != 0:
             return result("failed", f"the commit was refused ({(committed.stderr or committed.stdout).strip()[-200:]})"
                                     "; the project is as it was")
@@ -2134,7 +2156,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         if any(rel in changed_files for rel in SHORTCUT_SOURCES) and (
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
             if _git(target, "rev-parse", "HEAD").stdout.strip() == new:
-                shortcuts = _refresh_shortcuts(target)
+                shortcuts = _refresh_shortcuts(target, script_root=tree)
                 if _git(target, "rev-parse", "HEAD").stdout.strip() != new:
                     shortcuts = {"refreshed": False,
                                  "detail": "HEAD moved during shortcut refresh; refresh shortcuts once back on main"}

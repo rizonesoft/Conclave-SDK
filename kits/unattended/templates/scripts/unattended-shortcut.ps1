@@ -1,4 +1,4 @@
-# Puts "<Title> <Runner> campaign" shortcuts on the Windows desktop, one per runner the run profile names (its own
+﻿# Puts "<Title> <Runner> campaign" shortcuts on the Windows desktop, one per runner the run profile names (its own
 # agent and its `runners`), each starting the unattended run in WSL on that runner and then attaching to it with
 # keyboard and mouse (a run already going is just attached to), with the project's icon and the runner's badge in its
 # corner; and "<Title> - Watch run" (attach) and "<Title> - Stop run" (asks first). The run lives in tmux, in WSL;
@@ -33,13 +33,15 @@ param(
     [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory')),
   # For the tests: a stand-in for wsl.exe, and the Python that reads the profile and renders the icons.
   [string]$Wsl = '',
-  [string]$Python = ''
+  [string]$Python = '',
+  # Optional project checkout path when the script is invoked from a detached worktree at the published revision.
+  [string]$ProjectRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 # The project this script is installed in holds the profile; -Project says where the run starts when that differs
 # (a project in WSL given by its \\wsl.localhost\<distro>\ path, or its Linux path).
-$root = Split-Path $here
+$root = if ($ProjectRoot) { $ProjectRoot } else { Split-Path $here }
 
 function Refuse([string]$why) { "unattended-shortcut: $why; nothing was written"; exit 1 }
 
