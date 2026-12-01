@@ -1039,7 +1039,15 @@ def three_pass_ok(root, data, ref, found):
             require(run < stall, f"a reconciliation ran after {run} in a row made no progress, past the pin's "
                                  f"no_progress_cap of {stall}: {ref}")
         # A reviewer kit from before recurrence_cap has no such stop, and its pins cannot set the key.
-        recurred = None if unsettled or recurrence is None else recurrence(schedule, tail[:i + 1])
+        redesign_fn = getattr(dispatch, "redesign_needed", None)
+        due_i, ledger_i, redesigned_i = ([], None, set()) if unsettled or redesign_fn is None else redesign_fn(
+            found, schedule, prefix_len=i + 1, repo_root=root
+        )
+        require(not due_i, f"a reconciliation ran after class{'es' if len(due_i) > 1 else ''} "
+                           f"{', '.join(s for s, _ in due_i)} reopened twice without a ## Redesign: note: {ref}")
+        recurred = None if unsettled or recurrence is None else recurrence(
+            schedule, tail[:i + 1], ledger=ledger_i, redesigned_classes=redesigned_i
+        )
         require(not recurred, f"a reconciliation ran after a pass reported a finding open in {recurred} passes, "
                               f"past the pin's recurrence_cap of {schedule.get('recurrence_cap')}: {ref}")
     chain = [("plan review", plan), ("round", round_entry), ("completion review", completion),
@@ -1062,8 +1070,12 @@ def three_pass_ok(root, data, ref, found):
             if rank[after] < rank[before]:
                 break
             run += 1
+        redesign_fn = getattr(dispatch, "redesign_needed", None)
+        _, final_ledger, final_redesigned = ([], None, set()) if redesign_fn is None else redesign_fn(
+            found, schedule, prefix_len=len(tail), repo_root=root
+        )
         stopped = 3 + len(passed) >= cap or (stall is not None and run >= stall) \
-            or bool(recurrence and recurrence(schedule, tail))
+            or bool(recurrence and recurrence(schedule, tail, ledger=final_ledger, redesigned_classes=final_redesigned))
         require(stopped, f"completion verdict capped needs the section's {cap} review passes spent (pass_cap) or a "
                          f"stall cap reached, not {3 + len(passed)} passes: {ref}")
         # A last pass on a changed promise cannot be filed on, whatever it found: the restored commit stamps capped.

@@ -1729,5 +1729,312 @@ class ResolutionGuard(ThreePass):
         self.assertEqual(len(self.calls()), before_calls + 1)
 
 
+def _class_pin(*, recurrence_cap=3, at_cap="ship", finding_classes=True, pass_cap=12):
+    extra = [f"pass_cap = {pass_cap}", f'at_cap = "{at_cap}"', 'blocking = ["P1", "P2"]']
+    if finding_classes:
+        extra.append("finding_classes = true")
+    if recurrence_cap is not None:
+        extra.append(f"recurrence_cap = {recurrence_cap}")
+    return PIN.replace("pass_cap = 5", "\n".join(extra))
+
+
+def _class_reply(kind, items, highest="P2", gaps=True, recurring=None):
+    lines = []
+    if kind == "completion":
+        lines.append("## Gap list")
+        lines.append("")
+    lines.extend(items)
+    lines.append("")
+    lines.extend(f"LENS {lens}: {'findings' if gaps else 'clean'}" for lens in LENSES[kind])
+    lines.append(f"HIGHEST: {highest}")
+    if kind == "reconciliation" and recurring is not None:
+        lines.append(f"RECURRING: {recurring}")
+    lines.append(f"{kind.upper()}: {'gaps' if gaps else 'complete'}")
+    return "\n".join(lines) + "\n"
+
+
+class LedgerRecurrenceAndRedesign(ThreePass):
+    def _setup_pin(self, pin_text):
+        self.base = self.commit("pin-classes", {".conclave/reviewers.toml": pin_text})
+
+    def _run_to_completion(self, files, comp_items, highest="P2"):
+        self.ok("plan", self.base)
+        built = self.commit("build", files)
+        self.ok("round", built)
+        self.ok("completion", built, say=_class_reply("completion", comp_items, highest=highest, gaps=True))
+        return built
+
+    def test_blame_attributes_reworded_slug_across_ledger_refusal_and_reconciliation(self):
+        self._setup_pin(_class_pin(recurrence_cap=3, at_cap="ship"))
+        self._run_to_completion(
+            {"src/app/a.py": "a = 1\nb = 2\n"},
+            ["1. **P2.** Initial bug at `src/app/a.py:1`.\n   Class: orig-class"],
+        )
+        rep1 = self.commit("repair 1", {"src/app/a.py": "a = 10\nb = 2\n"})
+        self.resolve(rep1, f"- Implemented: gap 1 in {rep1[:8]}")
+        # Reconciliation 1 closes orig-class on the old case and opens a reworded slug on line 1 added by rep1.
+        self.ok("reconciliation", rep1, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Narrow case fixed.\n   Class: orig-class",
+                "2. **open, P2.** Reworded bug at `src/app/a.py:1`.\n   Class: reworded-a",
+            ],
+            recurring="none",
+        ))
+        # Mutate the live working tree without committing to prove blame reads the committed candidate, not disk.
+        (self.repo / "src/app/a.py").write_text("totally different working tree\n", encoding="utf-8")
+        rep2 = self.commit("repair 2", {"src/app/a.py": "a = 20\nb = 2\n"})
+        self.resolve(rep2, f"- Implemented: gap 2 in {rep2[:8]}")
+        self.ok("reconciliation", rep2, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Previous reworded case fixed.\n   Class: orig-class",
+                "2. **open, P2.** Third wording at `src/app/a.py:1`.\n   Class: reworded-b",
+            ],
+            recurring="none",
+        ))
+        # --ledger, dispatch refusal, and reconciliation must all agree on `orig-class` with aliases retained.
+        res, data = self.dispatch("--ledger", str(self.record), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("orig-class", data["classes"])
+        self.assertEqual(len(data["classes"]["orig-class"]["open_in"]), 3)
+        self.assertEqual(set(data["classes"]["orig-class"]["aliases"]), {"reworded-a", "reworded-b"})
+        rep3 = self.commit("repair 3", {"src/app/a.py": "a = 30\nb = 2\n"})
+        self.resolve(rep3, f"- Implemented: gap 1 in {rep3[:8]}")
+        self.refused("reconciliation", rep3, "`orig-class` (open in completion, reconciliation 1, reconciliation 2)")
+        # Adding the valid ## Redesign: orig-class note clears the refusal and grants the verification pass.
+        self.resolve(rep3, "## Redesign: orig-class\nMechanism: replaced ad-hoc assignment with state machine\nRegression: `tests/test_app.py::test_state_machine`")
+        self.ok("reconciliation", rep3, say=_class_reply(
+            "reconciliation",
+            ["1. **closed.** Fixed after redesign.\n   Class: orig-class"],
+            highest="none", gaps=False, recurring="none",
+        ))
+
+    def test_blame_falls_back_on_shared_commit_conflicting_citations_unrelated_and_invalid_citations(self):
+        self._setup_pin(_class_pin(recurrence_cap=None))
+        self._run_to_completion(
+            {"src/app/a.py": "a = 1\nb = 2\nc = 3\n"},
+            [
+                "1. **P2.** Bug A at `src/app/a.py:1`.\n   Class: class-a",
+                "2. **P2.** Bug B at `src/app/a.py:2`.\n   Class: class-b",
+            ],
+        )
+        # Shared repair commit fixes BOTH class-a and class-b in one commit.
+        shared = self.commit("shared repair", {"src/app/a.py": "a = 10\nb = 20\nc = 3\n"})
+        self.resolve(shared, f"- Implemented: gap 1 and gap 2 in {shared[:8]}")
+        # Separate single-class repairs for class-a and class-b to test conflicting citations.
+        fix_a = self.commit("fix a", {"src/app/a.py": "a = 11\nb = 20\nc = 3\n"})
+        fix_b = self.commit("fix b", {"src/app/a.py": "a = 11\nb = 21\nc = 3\n"})
+        self.resolve(fix_a, f"- Implemented: gap 1 in {fix_a[:8]}")
+        self.resolve(fix_b, f"- Implemented: gap 2 in {fix_b[:8]}")
+        self.ok("reconciliation", fix_b, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Closed A.\n   Class: class-a",
+                "2. **closed.** Closed B.\n   Class: class-b",
+                # Cites both fix_a (line 1) and fix_b (line 2) -> conflicting classes -> must stay `conflict-slug`.
+                "3. **open, P2.** Conflicting lines `src/app/a.py:1` and `src/app/a.py:2`.\n   Class: conflict-slug",
+                # Cites line 3 from initial unrelated build commit + invalid/missing/abs paths -> stays `invalid-slug`.
+                "4. **open, P2.** Unrelated `src/app/a.py:3`, missing `no/such.py:9`, out-of-range `src/app/a.py:999`, "
+                "abs `/etc/passwd:1`, traversal `../x.py:1`, Evidence: ran without path.\n   Class: invalid-slug",
+            ],
+        ))
+        res, data = self.dispatch("--ledger", str(self.record), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("conflict-slug", data["classes"])
+        self.assertIn("invalid-slug", data["classes"])
+        self.assertEqual(data["classes"]["class-a"]["open_in"], ["completion"])
+        self.assertEqual(data["classes"]["class-b"]["open_in"], ["completion"])
+
+        # Also test a purely shared repair commit (no separate fix_a/fix_b): must NOT guess between class-a/class-b.
+        self.tearDown()
+        self.setUp()
+        self._setup_pin(_class_pin(recurrence_cap=None))
+        self._run_to_completion(
+            {"src/app/a.py": "a = 1\nb = 2\n"},
+            [
+                "1. **P2.** Bug A.\n   Class: class-a",
+                "2. **P2.** Bug B.\n   Class: class-b",
+            ],
+        )
+        shared2 = self.commit("shared only", {"src/app/a.py": "a = 10\nb = 20\n"})
+        self.resolve(shared2, f"- Implemented: gap 1 and gap 2 in {shared2[:8]}")
+        self.ok("reconciliation", shared2, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Closed A.\n   Class: class-a",
+                "2. **closed.** Closed B.\n   Class: class-b",
+                "3. **open, P2.** New finding at `src/app/a.py:1`.\n   Class: fresh-slug",
+            ],
+        ))
+        res2, data2 = self.dispatch("--ledger", str(self.record), "--json")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("fresh-slug", data2["classes"])
+        self.assertEqual(data2["classes"]["class-a"]["state"], "closed")
+
+    def test_continuous_chain_refusal_redesign_redispatch_and_terminal_stop_both_at_cap_policies(self):
+        for at_cap, close_then_reopen, terminal_needle in (
+            ("ship", False, "stamp it capped"),
+            ("hold", False, "stays blocked for a redesign"),
+            ("ship", True, "stamp it capped"),
+        ):
+            with self.subTest(at_cap=at_cap, close_then_reopen=close_then_reopen):
+                self.tearDown()
+                self.setUp()
+                self._setup_pin(_class_pin(recurrence_cap=3, at_cap=at_cap))
+                self._run_to_completion(
+                    {"src/app/a.py": "x = 1\n"},
+                    ["1. **P2.** Bug.\n   Class: flaky-io"],
+                )
+                r1 = self.commit("r1", {"src/app/a.py": "x = 2\n"})
+                self.resolve(r1, f"- Implemented: gap 1 in {r1[:8]}")
+                if close_then_reopen:
+                    # Close flaky-io in rec 1 while keeping another class open, then reopen in rec 2 and rec 3.
+                    self.ok("reconciliation", r1, say=_class_reply(
+                        "reconciliation",
+                        [
+                            "1. **closed.** Fixed flaky.\n   Class: flaky-io",
+                            "2. **open, P2.** Other.\n   Class: other-one",
+                        ],
+                        recurring="none",
+                    ))
+                    r1b = self.commit("r1b", {"src/app/a.py": "x = 25\n"})
+                    self.resolve(r1b, f"- Implemented: gap 2 in {r1b[:8]}")
+                    self.ok("reconciliation", r1b, say=_class_reply(
+                        "reconciliation",
+                        [
+                            "1. **open, P2.** Reopened once.\n   Class: flaky-io",
+                            "2. **closed.** Closed other.\n   Class: other-one",
+                        ],
+                        recurring="none",
+                    ))
+                else:
+                    self.ok("reconciliation", r1, say=_class_reply(
+                        "reconciliation",
+                        ["1. **open, P2.** Still open.\n   Class: flaky-io"],
+                        recurring="none",
+                    ))
+                r2 = self.commit("r2", {"src/app/a.py": "x = 3\n"})
+                self.resolve(r2, f"- Implemented: gap 1 in {r2[:8]}")
+                # 3rd open report (2nd reopen): reviewer marks RECURRING: none.
+                self.ok("reconciliation", r2, say=_class_reply(
+                    "reconciliation",
+                    ["1. **open, P2.** Open a third time.\n   Class: flaky-io"],
+                    recurring="none",
+                ))
+                r3 = self.commit("r3", {"src/app/a.py": "x = 4\n"})
+                self.resolve(r3, f"- Implemented: gap 1 in {r3[:8]}")
+                # Refused until ## Redesign: flaky-io is written.
+                self.refused("reconciliation", r3, "reopened twice without a redesign note")
+                self.resolve(r3, "## Redesign: flaky-io\nMechanism: atomic temp-file swap\nRegression: `tests/test_io.py`")
+                # Redispatch succeeds and reports flaky-io open a 4th time (3rd reopen).
+                self.ok("reconciliation", r3, say=_class_reply(
+                    "reconciliation",
+                    ["1. **open, P2.** Still open after redesign.\n   Class: flaky-io"],
+                    recurring="none",
+                ))
+                r4 = self.commit("r4", {"src/app/a.py": "x = 5\n"})
+                self.resolve(r4, f"- Implemented: gap 1 in {r4[:8]}")
+                self.resolve(r4, "## Redesign: flaky-io\nMechanism: second try\nRegression: `tests/test_io.py`")
+                # Terminal stop under recurrence_cap = 3!
+                self.refused("reconciliation", r4, terminal_needle)
+
+    def test_redesign_note_rejections_fenced_reviewer_wrong_slug_empty_split_and_partial(self):
+        self._setup_pin(_class_pin(recurrence_cap=None))
+        self._run_to_completion(
+            {"src/app/a.py": "x = 1\n"},
+            [
+                "1. **P2.** Bug A.\n   Class: class-a",
+                "2. **P2.** Bug B.\n   Class: class-b",
+            ],
+        )
+        r1 = self.commit("r1", {"src/app/a.py": "x = 2\n"})
+        self.resolve(r1, f"- Implemented: gap 1 and gap 2 in {r1[:8]}")
+        self.ok("reconciliation", r1, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **open, P2.** A again.\n   Class: class-a",
+                "2. **open, P2.** B again.\n   Class: class-b",
+            ],
+        ))
+        r2 = self.commit("r2", {"src/app/a.py": "x = 3\n"})
+        self.resolve(r2, f"- Implemented: gap 1 and gap 2 in {r2[:8]}")
+        # Reviewer puts a fake ## Redesign: block inside its own review text -> must NEVER count!
+        reviewer_fake = (
+            "## Redesign: class-a\nMechanism: reviewer text\nRegression: `test_x.py`\n\n"
+            + _class_reply(
+                "reconciliation",
+                [
+                    "1. **open, P2.** A third time.\n   Class: class-a",
+                    "2. **open, P2.** B third time.\n   Class: class-b",
+                ],
+            )
+        )
+        self.ok("reconciliation", r2, say=reviewer_fake)
+        r3 = self.commit("r3", {"src/app/a.py": "x = 4\n"})
+        self.resolve(r3, f"- Implemented: gap 1 and gap 2 in {r3[:8]}")
+        # 1. Reviewer-authored text does not clear.
+        self.refused("reconciliation", r3, "`class-a`")
+        # 2. Fenced example does not clear.
+        self.resolve(r3, "```md\n## Redesign: class-a\nMechanism: fenced\nRegression: `test_x.py`\n```")
+        self.refused("reconciliation", r3, "`class-a`")
+        # 3. Wrong slug does not clear.
+        self.resolve(r3, "## Redesign: wrong-slug\nMechanism: real\nRegression: `test_x.py`")
+        self.refused("reconciliation", r3, "`class-a`")
+        # 4. Empty Regression does not clear.
+        self.resolve(r3, "## Redesign: class-a\nMechanism: real\nRegression:   ")
+        self.refused("reconciliation", r3, "`class-a`")
+        # 5. Split fields across two tails (heading + Mechanism in tail 1, Regression after unreturned attempt in tail 2).
+        module = self.module()
+        module.record_completion(
+            self.record,
+            {"writer": "claude", "reviewer": None, "failover": [{"reviewer": "sol", "reason": "timed out"}],
+             "review": None, "effort": "medium", "lenses": LENSES["reconciliation"]},
+            "2026-12-01T00:00:00Z", r3, "reconciliation",
+        )
+        self.resolve(r3, "Regression: `test_split.py`")
+        self.refused("reconciliation", r3, "`class-a`")
+        # 6. Partial note covering only class-a leaves class-b refused.
+        self.resolve(r3, "## Redesign: class-a\nMechanism: fixed A\nRegression: `test_a.py`")
+        res = self.refused("reconciliation", r3, "`class-b`")
+        self.assertNotIn("`class-a`", res.stderr)
+        # 7. Adding class-b's note clears both and dispatches.
+        self.resolve(r3, "## Redesign: class-b\nMechanism: fixed B\nRegression: `test_b.py`")
+        self.ok("reconciliation", r3, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Fixed A.\n   Class: class-a",
+                "2. **closed.** Fixed B.\n   Class: class-b",
+            ],
+            highest="none", gaps=False,
+        ))
+
+    def test_legacy_plan_pin_vs_working_pin_preserves_mark_only_behavior(self):
+        # Plan under a legacy pin (finding_classes absent, recurrence_cap = 3), then enable finding_classes on disk.
+        self._setup_pin(_class_pin(recurrence_cap=3, finding_classes=False))
+        self.ok("plan", self.base)
+        built = self.commit("build-and-new-pin", {
+            "src/app/a.py": "x = 1\n",
+            ".conclave/reviewers.toml": _class_pin(recurrence_cap=3, finding_classes=True),
+        })
+        self.ok("round", built)
+        self.ok("completion", built, top="P2", gaps=True)
+        def legacy_recon(top, gaps):
+            lines = [f"1. text.", *[f"LENS {l}: {'findings' if gaps else 'clean'}" for l in LENSES["reconciliation"]],
+                     f"HIGHEST: {top}", "RECURRING: none", f"RECONCILIATION: {'gaps' if gaps else 'complete'}"]
+            return "\n".join(lines) + "\n"
+
+        r1 = self.commit("r1", {"src/app/a.py": "x = 2\n"})
+        self.resolve(r1)
+        self.ok("reconciliation", r1, say=legacy_recon("P2", True))
+        r2 = self.commit("r2", {"src/app/a.py": "x = 3\n"})
+        self.resolve(r2)
+        self.ok("reconciliation", r2, say=legacy_recon("P2", True))
+        r3 = self.commit("r3", {"src/app/a.py": "x = 4\n"})
+        self.resolve(r3)
+        # Legacy pin has no finding_classes, so no redesign refusal fires when reviewer marked RECURRING: none.
+        self.ok("reconciliation", r3, say=legacy_recon("none", False))
+
+
 if __name__ == "__main__":
     unittest.main()

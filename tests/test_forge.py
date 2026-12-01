@@ -1103,6 +1103,10 @@ class ForgeProvisionTests(unittest.TestCase):
                          "When two passes in a row raise opposite demands on one checked item",
                          "a finding is a checked item's own contradiction",
                          "python scripts/todo-graph.py replan '<ref>'",
+                         "## Redesign: <class>",
+                         "Mechanism:",
+                         "Regression:",
+                         "post-redesign verification pass",
                          "`D<NN>-T<NN>-s<N>-chain<k>.md`", "correct the item with a dated", "replaces the section's "
                          "`Started:` line", "commit the changed checklist with the new `Started:` in one commit",
                          "run a new plan review on it", "record the decision in the run file",

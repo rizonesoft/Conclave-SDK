@@ -4504,6 +4504,100 @@ class ThreePassStamp(Stamp):
             self.stamp3_refuses(sha, "lacks its single RECURRING line", verdict="reconciled")
         finally:
             type(self).PIN_TEXT = THREE_PASS_PIN
+
+    def _class_recon(self, items, *, highest="P2", gaps=True, recurring="none"):
+        names = self.LENSES["reconciliation"]
+        lines = [*items, "", *[f"LENS {n}: {'findings' if gaps else 'clean'}" for n in names],
+                 f"HIGHEST: {highest}"]
+        if recurring is not None:
+            lines.append(f"RECURRING: {recurring}")
+        lines.append(f"RECONCILIATION: {'gaps' if gaps else 'complete'}")
+        return "\n".join(lines)
+
+    def _class_comp(self, items, *, highest="P2"):
+        names = self.LENSES["completion"]
+        return "\n".join(["## Gap list", "", *items, "",
+                          *[f"LENS {n}: findings" for n in names], f"HIGHEST: {highest}", "COMPLETION: gaps"])
+
+    def test_stamp_redesign_gate_ordering_before_vs_after_and_partial_notes(self):
+        pin = THREE_PASS_PIN.replace("pass_cap = 45", 'pass_cap = 45\nblocking = ["P1", "P2"]\nfinding_classes = true')
+        for mode in ("before", "after", "partial"):
+            with self.subTest(mode=mode):
+                self.tearDown()
+                type(self).PIN_TEXT = pin
+                try:
+                    self.setUp()
+                    self.passed("plan", self.start)
+                    self.tick_work()
+                    sha = self.build()
+                    self.passed("round", sha)
+                    comp_items = ["1. **P2.** A.\n   Class: class-a"]
+                    if mode == "partial":
+                        comp_items.append("2. **P2.** B.\n   Class: class-b")
+                    self.passed("completion", sha, review=self._class_comp(comp_items))
+                    rec_items = ["1. **open, P2.** A.\n   Class: class-a"]
+                    if mode == "partial":
+                        rec_items.append("2. **open, P2.** B.\n   Class: class-b")
+                    for n in (1, 2):
+                        sha = self.build(f"repair {n}")
+                        self.passed("reconciliation", sha, review=self._class_recon(rec_items, recurring=None))
+                    note_a = "\n## Redesign: class-a\nMechanism: replaced state\nRegression: `tests/test_a.py`\n"
+                    if mode in ("before", "partial"):
+                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                            handle.write(note_a)
+                    sha = self.build("repair 3")
+                    close_items = ["1. **closed.** Fixed A.\n   Class: class-a"]
+                    if mode == "partial":
+                        close_items.append("2. **closed.** Fixed B.\n   Class: class-b")
+                    self.passed("reconciliation", sha, review=self._class_recon(
+                        close_items, highest="none", gaps=False, recurring=None
+                    ))
+                    if mode == "after":
+                        # Retroactive redesign note added AFTER the reconciliation must NOT authorize it.
+                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                            handle.write(note_a)
+                    if mode == "before":
+                        self.stamp3(sha, verdict="reconciled")
+                    elif mode == "after":
+                        self.stamp3_refuses(sha, "reopened twice without a ## Redesign: note", verdict="reconciled")
+                    else:
+                        self.stamp3_refuses(sha, "class-b reopened twice without a ## Redesign: note", verdict="reconciled")
+                finally:
+                    type(self).PIN_TEXT = THREE_PASS_PIN
+
+    def test_stamp_redesign_refuses_reconciliation_past_ledger_recurrence_cap(self):
+        self.tearDown()
+        type(self).PIN_TEXT = THREE_PASS_PIN.replace(
+            "pass_cap = 45", 'pass_cap = 45\nblocking = ["P1", "P2"]\nfinding_classes = true\nrecurrence_cap = 3'
+        )
+        try:
+            self.setUp()
+            self.passed("plan", self.start)
+            self.tick_work()
+            sha = self.build()
+            self.passed("round", sha)
+            self.passed("completion", sha, review=self._class_comp(["1. **P2.** A.\n   Class: class-a"]))
+            for n in (1, 2):
+                sha = self.build(f"repair {n}")
+                self.passed("reconciliation", sha, review=self._class_recon(
+                    ["1. **open, P2.** A.\n   Class: class-a"], recurring="none"
+                ))
+            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                handle.write("\n## Redesign: class-a\nMechanism: replaced\nRegression: `tests/test_a.py`\n")
+            sha = self.build("repair 3")
+            # 4th open report (3rd reopen) with RECURRING: none -> terminal stop; a 5th pass must be refused by stamp.
+            self.passed("reconciliation", sha, review=self._class_recon(
+                ["1. **open, P2.** Still open.\n   Class: class-a"], recurring="none"
+            ))
+            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                handle.write("\n## Redesign: class-a\nMechanism: second try\nRegression: `tests/test_a.py`\n")
+            sha = self.build("repair 4")
+            self.passed("reconciliation", sha, review=self._class_recon(
+                ["1. **closed.** Fixed.\n   Class: class-a"], highest="none", gaps=False, recurring="none"
+            ))
+            self.stamp3_refuses(sha, "recurrence_cap of 3", verdict="reconciled")
+        finally:
+            type(self).PIN_TEXT = THREE_PASS_PIN
     def capped_case(self, keys, notes="- Implemented: the gap in {fixed}", tops=("P2", "P2"), later=None,
                     review=None, reconciled=True):
         """A chain of plan, round, completion and one reconciliation, each with gaps, under a pin with `keys`, then a

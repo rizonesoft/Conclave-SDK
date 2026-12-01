@@ -980,9 +980,10 @@ def finding_items(review, kind):
                 else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
             severity = LABEL_SEVERITY.search(label)
             current = {"number": int(started.group(1)), "state": "closed" if LABEL_CLOSED.search(label) else "open",
-                       "severity": f"P{severity.group(1)}" if severity else None, "classes": []}
+                       "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
             items.append(current)
         if current is not None:
+            current["lines"].append(line)
             current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
     return items
 
@@ -1005,16 +1006,211 @@ def empty_ledger():
     return {"passes": [], "classes": {}}
 
 
-def build_ledger(text, levels):
+CITATION_RE = re.compile(r"(?:^|[\s`(\[,;])([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):([1-9]\d*)(?=$|[\s`)\],;.:])")
+IMPL_LINE_RE = re.compile(r"^\s*-\s+Implemented:\s*(.+)$", re.IGNORECASE)
+HEX_SHA_RE = re.compile(r"(?<![A-Za-z0-9])([0-9a-f]{7,40})(?![A-Za-z0-9])")
+GAP_NUM_RE = re.compile(r"(?:(?:^|[\s,;(\[])(?:gap|finding)\s+(\d+)\b|^\s*(\d+)\b)", re.IGNORECASE)
+REDESIGN_HEADING = re.compile(r"^##\s+Redesign:\s*(\S+)\s*$", re.IGNORECASE)
+MECHANISM_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Mechanism(?:\*\*)?:\s*(.+?)\s*$", re.IGNORECASE)
+REGRESSION_LINE = re.compile(r"^\s*(?:-\s*)?(?:\*\*)?Regression(?:\*\*)?:\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def _item_citations(item):
+    """Eligible repo-relative `(posix_path, line_no)` citations inside one finding item's own unfenced lines."""
+    found = []
+    seen = set()
+    for line in item.get("lines", ()):
+        for m in CITATION_RE.finditer(line):
+            raw_path, line_str = m.group(1), m.group(2)
+            start = m.start(1)
+            prefix = line[max(0, start - 8):start]
+            if "://" in prefix or raw_path.startswith(("/", "\\")) or ":" in raw_path:
+                continue
+            parts = raw_path.replace("\\", "/").split("/")
+            if any(p in ("", ".", "..") for p in parts):
+                continue
+            rel = "/".join(parts)
+            line_no = int(line_str)
+            if line_no <= 0:
+                continue
+            key = (rel, line_no)
+            if key not in seen:
+                seen.add(key)
+                found.append(key)
+    return found
+
+
+def _git_in(repo_root, *args, timeout=15):
+    try:
+        return subprocess.run(
+            ["git", *args], cwd=repo_root, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _writer_tails_between(found, last_returned, stop_before=None):
+    """Per-pass writer-authored `(writer_lines, writer_raw)` tails belonging to `last_returned` and any trailing
+    unreturned reconciliation attempts recorded after it, stopping before `stop_before` (a later returned pass)."""
+    def pair(entry):
+        nonblank = list(entry.get("writer_lines", []))
+        raw = list(entry.get("writer_raw", nonblank))
+        return (nonblank, raw)
+
+    tails = [pair(last_returned)]
+    recons = found.get("reconciliations", [])
+    start = next((idx + 1 for idx, entry in enumerate(recons) if entry is last_returned), 0)
+    for entry in recons[start:]:
+        if stop_before is not None and entry is stop_before:
+            break
+        if returned_one_pass(entry, "reconciliation"):
+            break
+        tails.append(pair(entry))
+    return tails
+
+
+def _has_plain_value(text):
+    cleaned = re.sub(r"[`*_~()\[\]{}<>,.;:!?\-\s]+", "", text or "")
+    return bool(cleaned)
+
+
+def valid_redesign_notes(tails):
+    """Set of valid class slugs that have a complete, unfenced `## Redesign: <slug>` block with non-empty
+    `Mechanism:` and `Regression:` lines inside the same writer-authored tail."""
+    valid = set()
+    for _nonblank, raw in tails:
+        lines = unfenced("\n".join(raw))
+        i = 0
+        while i < len(lines):
+            m = REDESIGN_HEADING.match(lines[i].strip())
+            if not m:
+                i += 1
+                continue
+            slug = m.group(1)
+            i += 1
+            body = []
+            while i < len(lines) and not HEADING_LINE.match(lines[i]):
+                body.append(lines[i])
+                i += 1
+            if not CLASS_SLUG.fullmatch(slug):
+                continue
+            has_mech = any(
+                (mm := MECHANISM_LINE.match(b)) and _has_plain_value(mm.group(1))
+                for b in body
+            )
+            has_reg = any(
+                (rm := REGRESSION_LINE.match(b)) and _has_plain_value(rm.group(1))
+                for b in body
+            )
+            if has_mech and has_reg:
+                valid.add(slug)
+    return valid
+
+
+def _resolve_commit_sha(repo_root, sha, sha_cache):
+    if sha in sha_cache:
+        return sha_cache[sha]
+    if repo_root is None:
+        sha_cache[sha] = sha
+        return sha
+    done = _git_in(repo_root, "rev-parse", "--verify", f"{sha}^{{commit}}")
+    resolved = done.stdout.strip().lower() if done and done.returncode == 0 and done.stdout.strip() else sha.lower()
+    sha_cache[sha] = resolved
+    return resolved
+
+
+def _record_repair_commits(found, entry, next_entry, pass_items, repo_root, commit_classes, sha_cache):
+    """Map `- Implemented:` commit SHAs in the writer tails after `entry` to the class(es) they repaired in `entry`."""
+    num_to_class = {}
+    known_slugs = set()
+    for item in pass_items:
+        slug = item.get("effective_class")
+        if slug:
+            num_to_class[item["number"]] = slug
+            known_slugs.add(slug)
+    if not num_to_class:
+        return
+    for nonblank, raw in _writer_tails_between(found, entry, stop_before=next_entry):
+        for line in unfenced("\n".join(raw)):
+            m = IMPL_LINE_RE.match(line)
+            if not m:
+                continue
+            body = m.group(1)
+            shas = [s.lower() for s in HEX_SHA_RE.findall(body) if repo_root is not None or not s.isdigit()]
+            if not shas:
+                continue
+            matched_classes = set()
+            for gm in GAP_NUM_RE.finditer(body):
+                num = int(gm.group(1) or gm.group(2))
+                if num in num_to_class:
+                    matched_classes.add(num_to_class[num])
+            for slug in known_slugs:
+                if re.search(rf"(?<![A-Za-z0-9-]){re.escape(slug)}(?![A-Za-z0-9-])", body):
+                    matched_classes.add(slug)
+            if not matched_classes:
+                continue
+            for raw_sha in shas:
+                full = _resolve_commit_sha(repo_root, raw_sha, sha_cache)
+                if repo_root is not None and len(full) != 40:
+                    continue
+                commit_classes.setdefault(full, set()).update(matched_classes)
+
+
+def _blame_commit_at(repo_root, candidate, rel_path, line_no, blame_cache):
+    key = (candidate, rel_path, line_no)
+    if key in blame_cache:
+        return blame_cache[key]
+    done = _git_in(repo_root, "blame", "--porcelain", "-L", f"{line_no},{line_no}", candidate, "--", rel_path)
+    sha = None
+    if done and done.returncode == 0 and done.stdout:
+        first = done.stdout.splitlines()[0].split()
+        if first and len(first[0]) == 40 and first[0] != "0" * 40:
+            sha = first[0].lower()
+    blame_cache[key] = sha
+    return sha
+
+
+def _blame_item_class(item, candidate, commit_classes, repo_root, blame_cache):
+    """Return the single unambiguous prior class whose repair commit added a line cited by `item`, else None.
+    Shared repair commits (mapping to 2+ classes) and conflicting citations across different classes return None."""
+    if not repo_root or not candidate or not commit_classes:
+        return None
+    matched = set()
+    for rel_path, line_no in _item_citations(item):
+        adding = _blame_commit_at(repo_root, candidate, rel_path, line_no, blame_cache)
+        if not adding:
+            continue
+        classes = commit_classes.get(adding)
+        if classes is None:
+            prefixes = [c for sha, c in commit_classes.items() if adding.startswith(sha)]
+            if len(prefixes) == 1:
+                classes = prefixes[0]
+            elif len(prefixes) > 1:
+                return None
+        if not classes:
+            continue
+        if len(classes) > 1:
+            return None  # shared repair commit: ambiguous, do not guess
+        matched.update(classes)
+        if len(matched) > 1:
+            return None  # conflicting citations from different repair classes
+    return next(iter(matched)) if len(matched) == 1 else None
+
+
+def build_ledger(text, levels, *, repo_root=None):
     """`ledger_from_findings` of a findings file's text."""
-    return ledger_from_findings(read_findings(text or ""), levels)
+    return ledger_from_findings(read_findings(text or ""), levels, repo_root=repo_root)
 
 
-def ledger_from_findings(found, levels):
+def ledger_from_findings(found, levels, *, repo_root=None, max_passes=None):
     """The section's ledger from its findings file: the returned completion review, then each returned
     reconciliation (an incomplete attempt or an outage counts for nothing), read item by item. A class is `open` in a
     pass when any of its items is open at one of `levels`, `below` when its open items are all below them, `closed`
-    when its items are all closed; a class a pass does not name keeps its state. Each class records the passes it was
+    when its items are all closed; a class a pass does not name keeps its state. When `repo_root` is supplied, open
+    blocking items whose eligible `file:line` citations blame unambiguously to a single-class prior repair commit are
+    attributed to that prior class (retaining the reported slug under `aliases`). Each class records the passes it was
     open in, how often it reopened after being closed, and the pass and candidate that closed it."""
     ledger = empty_ledger()
     if not found:
@@ -1022,23 +1218,45 @@ def ledger_from_findings(found, levels):
     chain = [("completion", e) for e in found["completions"] if returned_one_pass(e, "completion")][:1]
     chain += [(f"reconciliation {n}", e) for n, e in
               enumerate((e for e in found["reconciliations"] if returned_one_pass(e, "reconciliation")), 1)]
-    for name, entry in chain:
+    if max_passes is not None:
+        chain = chain[:max_passes]
+    commit_classes = {}
+    sha_cache = {}
+    blame_cache = {}
+    alias_to_effective = {}
+    for idx, (name, entry) in enumerate(chain):
         kind = "completion" if name == "completion" else "reconciliation"
         by_class = {}
-        for item in finding_items(entry.get("review"), kind):
+        pass_items = finding_items(entry.get("review"), kind)
+        for item in pass_items:
             slug, _ = item_class(item)
-            if slug:
-                by_class.setdefault(slug, []).append(item)
+            effective = slug
+            if item["state"] == "open" and item["severity"] in levels and repo_root and commit_classes:
+                blamed = _blame_item_class(item, entry.get("candidate"), commit_classes, repo_root, blame_cache)
+                if blamed and blamed in ledger["classes"]:
+                    effective = blamed
+            elif slug and slug in alias_to_effective and slug not in ledger["classes"]:
+                effective = alias_to_effective[slug]
+            item["effective_class"] = effective
+            if effective:
+                by_class.setdefault(effective, []).append((item, slug))
         ledger["passes"].append({"pass": name, "candidate": entry.get("candidate")})
-        for slug, items in sorted(by_class.items()):
+        for effective, pairs in sorted(by_class.items()):
+            items = [p[0] for p in pairs]
             if any(i["state"] == "open" and i["severity"] in levels for i in items):
                 state = "open"
             elif any(i["state"] == "open" for i in items):
                 state = "below"
             else:
                 state = "closed"
-            record = ledger["classes"].setdefault(slug, {"state": None, "open_in": [], "reopened": 0,
-                                                         "closed_at": None})
+            record = ledger["classes"].setdefault(effective, {"state": None, "open_in": [], "reopened": 0,
+                                                              "closed_at": None})
+            for _item, reported_slug in pairs:
+                if reported_slug and reported_slug != effective:
+                    aliases = record.setdefault("aliases", [])
+                    if reported_slug not in aliases:
+                        aliases.append(reported_slug)
+                    alias_to_effective[reported_slug] = effective
             if state == "open" and record["state"] == "closed":
                 record["reopened"] += 1
             if state == "open":
@@ -1047,7 +1265,35 @@ def ledger_from_findings(found, levels):
             elif state == "closed" and record["state"] != "closed":
                 record["closed_at"] = {"pass": name, "candidate": entry.get("candidate")}
             record["state"] = state
+        next_entry = chain[idx + 1][1] if idx + 1 < len(chain) else None
+        _record_repair_commits(found, entry, next_entry, pass_items, repo_root, commit_classes, sha_cache)
     return ledger
+
+
+def redesign_needed(found, schedule, *, prefix_len=None, repo_root=None):
+    """Single redesign gate shared by dispatch and `stamp`. For a pin with `finding_classes = true`, returns
+    `(due, ledger, redesigned)` over the first `prefix_len` returned passes (completion + reconciliations): `due` is
+    the sorted list of `(class_slug, open_in_passes)` for every currently-open blocking class with `>= 3` open passes
+    (2nd reopen/re-report) that lacks a valid `## Redesign: <class_slug>` note in the writer tail between that pass
+    and the next reconciliation. Returns `([], empty_ledger(), set())` when `finding_classes` is not enabled."""
+    if not found or not review_pin.finding_classes(schedule):
+        return [], empty_ledger(), set()
+    chain = [e for e in found.get("completions", []) if returned_one_pass(e, "completion")][:1]
+    chain += [e for e in found.get("reconciliations", []) if returned_one_pass(e, "reconciliation")]
+    if not chain:
+        return [], empty_ledger(), set()
+    n = len(chain) if prefix_len is None else min(prefix_len, len(chain))
+    levels = schedule.get("blocking", list(review_pin.SEVERITIES))
+    ledger = ledger_from_findings(found, levels, repo_root=repo_root, max_passes=n)
+    stop_before = chain[n] if n < len(chain) else None
+    tails = _writer_tails_between(found, chain[n - 1], stop_before=stop_before)
+    redesigned = valid_redesign_notes(tails)
+    due = sorted(
+        (slug, list(rec["open_in"]))
+        for slug, rec in ledger["classes"].items()
+        if rec["state"] == "open" and len(rec["open_in"]) >= 3 and slug not in redesigned
+    )
+    return due, ledger, redesigned
 
 
 def class_problems(review, kind, levels, ledger):
@@ -1061,6 +1307,7 @@ def class_problems(review, kind, levels, ledger):
             and declared_highest(review) in levels:
         problems.append("no ## Gap list heading for its blocking findings")
     items = finding_items(review, kind)  # read once for every check below
+    alias_map = {alias: effective for effective, r in ledger["classes"].items() for alias in r.get("aliases", ())}
     for item in items:
         slug, problem = item_class(item)
         if problem:
@@ -1068,9 +1315,12 @@ def class_problems(review, kind, levels, ledger):
             continue
         if slug:
             named.add(slug)
+            if slug in alias_map:
+                named.add(alias_map[slug])
         if item["state"] == "open" and item["severity"] in levels and not slug:
             problems.append(f"item {item['number']} ({item['severity']}) has no Class line")
-        if kind == "reconciliation" and item["state"] == "closed" and slug and slug not in ledger["classes"]:
+        if kind == "reconciliation" and item["state"] == "closed" and slug \
+                and slug not in ledger["classes"] and slug not in alias_map:
             problems.append(f"item {item['number']} closes class {slug}, which the ledger does not hold")
     # The tracked list and the HIGHEST line must agree whenever either names a blocking level: a blocking finding left
     # out of the list (in part 1, behind a lesser gap, unlabelled) escapes the ledger, and a blocking item under a
@@ -1107,7 +1357,9 @@ def ledger_lines(ledger):
         else:
             now = {"open": "open", "below": "below the blocking levels", "closed": "closed"}[r["state"]]
         reopened = f", reopened {r['reopened']} time{'s' if r['reopened'] != 1 else ''}" if r["reopened"] else ""
-        out.append(f"- `{slug}`: {now}; {where}{reopened}")
+        aliases = (f" (also reported as {', '.join(f'`{a}`' for a in r['aliases'])})"
+                   if r.get("aliases") else "")
+        out.append(f"- `{slug}`{aliases}: {now}; {where}{reopened}")
     return out
 
 
@@ -1679,16 +1931,37 @@ def check_three_pass_order(kind, record_path, candidate, schedule):
             if run >= stall:
                 raise Refused(f"the section's last {run} reconciliations made no progress (no_progress_cap {stall}); "
                               f"it stays blocked")
-        recurred = None if unsettled else review_pin.recurrence_stalled(schedule, chain)
-        if recurred and ships:
+        due_redesign, ledger, redesigned = ([], None, set()) if unsettled else redesign_needed(
+            found, schedule, repo_root=ROOT
+        )
+        cap = review_pin.recurrence_cap(schedule)
+        recurred = None if unsettled else review_pin.recurrence_stalled(
+            schedule, chain, ledger=ledger, redesigned_classes=redesigned
+        )
+        # Under finding_classes = true with cap >= 3, reaching open_in == 3 without a redesign note fires the redesign
+        # refusal first so the writer can record a redesign and earn one post-redesign verification pass; a 4th open
+        # report (3rd reopen) or a cap < 3 fires the terminal recurrence_cap stop.
+        terminal_recur = bool(recurred) and (
+            not review_pin.finding_classes(schedule)
+            or not due_redesign
+            or (cap is not None and cap < 3)
+            or any(r["state"] == "open" and len(r["open_in"]) > (cap or 0) for r in (ledger or {}).get("classes", {}).values())
+        )
+        if terminal_recur and ships:
             raise Refused(f"a finding that holds the stamp has been reported open in {recurred} passes "
                           f"(recurrence_cap {schedule['recurrence_cap']}), so the section ships (at_cap): fix the last "
                           f"pass's findings, redesigning the recurring one, rerun the gates, file what is left, and "
                           f"stamp it capped")
-        if recurred:
+        if terminal_recur:
             raise Refused(f"a finding that holds the stamp has been reported open in {recurred} passes "
                           f"(recurrence_cap {schedule['recurrence_cap']}), so repairing it again is not converging; "
                           f"the section stays blocked for a redesign")
+        if due_redesign:
+            parts = "; ".join(f"`{slug}` (open in {', '.join(passes)})" for slug, passes in due_redesign)
+            raise Refused(f"class{'es' if len(due_redesign) > 1 else ''} reopened twice without a redesign note: "
+                          f"{parts}; add a `## Redesign: <class>` writer note with `Mechanism:` (the mechanism "
+                          f"replaced) and `Regression:` (the regression test covering the class) after the last pass "
+                          f"before dispatching another reconciliation")
         if not descends(chain[-1]["candidate"], candidate):
             raise Refused(f"the reconciliation's candidate does not descend from the last pass's "
                           f"{chain[-1]['candidate']}")
@@ -3365,7 +3638,7 @@ def print_ledger(record, pin_path, as_json):
         print(json.dumps({"classified": False}, indent=2) if as_json
               else "unclassified: this chain's pin does not set finding_classes")
         return 0
-    ledger = ledger_from_findings(found, schedule.get("blocking", list(review_pin.SEVERITIES)))
+    ledger = ledger_from_findings(found, schedule.get("blocking", list(review_pin.SEVERITIES)), repo_root=ROOT)
     print(json.dumps({"classified": True, **ledger}, indent=2) if as_json else "\n".join(ledger_lines(ledger)))
     return 0
 
@@ -3496,7 +3769,7 @@ def main(argv=None):
         ledger = None
         if three_pass and review_pin.finding_classes(schedule) and args.kind == "reconciliation" and args.record:
             ledger = build_ledger(existing_findings(Path(args.record), "reconciliation"),
-                                  schedule.get("blocking", list(review_pin.SEVERITIES)))
+                                  schedule.get("blocking", list(review_pin.SEVERITIES)), repo_root=ROOT)
         result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger)
     except (Refused, Unrecorded, OSError) as exc:
         print("review-dispatch refused: " + str(exc), file=sys.stderr)

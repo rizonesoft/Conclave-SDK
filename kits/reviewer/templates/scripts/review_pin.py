@@ -838,21 +838,42 @@ def cited_recurrence(review, reconciliation):
     return best
 
 
-def recurrence_stalled(schedule, chain):
+def recurrence_stalled(schedule, chain, ledger=None, redesigned_classes=None):
     """The count when the chain's last pass (the completion review first, then each reconciliation) reports a finding
     that holds the stamp open in `recurrence_cap` passes or more, else None. The `RECURRING:` claim counts only as far
     as the pass's own marks back it, citing distinct earlier passes of the chain, so a miscount cannot stop a
-    converging section; the completion review starts the chain and a pass whose worst finding does not block never
-    stalls."""
+    converging section; under `finding_classes = true` with a `ledger`, each currently-open blocking class's open
+    pass count also counts (with reviewer marks as a lower bound), and a valid `## Redesign: <class>` note recorded
+    after the `cap`-th open report (`redesigned_classes`) grants one post-redesign verification pass before the
+    `(cap + 1)`-th open report stops the chain terminally."""
     cap = recurrence_cap(schedule)
     if cap is None or len(chain) < 2 or not blocks(schedule, declared_highest(chain[-1].get("review"))):
         return None
     review = chain[-1].get("review")
-    seen = declared_recurring(review)
-    if seen is None:
+    decl = declared_recurring(review)
+    mark_seen = min(decl, cited_recurrence(review, len(chain) - 1)) if decl is not None else 0
+    if not finding_classes(schedule) or ledger is None:
+        return mark_seen if decl is not None and mark_seen >= cap else None
+    redesigned = set(redesigned_classes or ())
+    open_counts = {
+        slug: len(rec.get("open_in", ()))
+        for slug, rec in ledger.get("classes", {}).items()
+        if rec.get("state") == "open"
+    }
+    # Every open class at exactly `cap` with a valid redesign note earns one post-redesign verification pass; any
+    # class past `cap` (the 3rd reopen at cap=3) or at `cap` without a redesign note stalls terminally.
+    unexcused = [c for slug, c in open_counts.items() if c > cap or (c == cap and slug not in redesigned)]
+    ledger_seen = max(unexcused, default=0)
+    if ledger_seen >= cap:
+        return ledger_seen
+    # If all open classes at `cap` are excused by a valid redesign note, do not let the reviewer's own `RECURRING: cap`
+    # mark from before the redesign block that one post-redesign verification pass.
+    all_at_cap_redesigned = bool(open_counts) and any(c == cap for c in open_counts.values()) and all(
+        c < cap or slug in redesigned for slug, c in open_counts.items()
+    )
+    if all_at_cap_redesigned and mark_seen <= cap:
         return None
-    seen = min(seen, cited_recurrence(review, len(chain) - 1))
-    return seen if seen >= cap else None
+    return mark_seen if mark_seen >= cap else None
 
 
 def recurrence_block(schedule):
