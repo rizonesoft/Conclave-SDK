@@ -3035,24 +3035,32 @@ def _replan_pin_schedule(root, ref, findings_file, dispatch):
     that plan candidate governs (matching `review-dispatch.py` and `three_pass_ok`); otherwise the working-tree
     `.conclave/reviewers.toml` governs (None when the repository has no reviewer pin)."""
     found = None
-    if findings_file is not None and findings_file.is_file():
+    if findings_file is not None:
         try:
-            found = dispatch.read_findings(findings_file.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, dispatch.Refused) as exc:
+            text = findings_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = None
+        except (OSError, UnicodeDecodeError) as exc:
             raise Refused(f"cannot read findings file {findings_file} to check replan_cap: {exc}: {ref}") from None
-        plans = [e for e in found.get("plans", []) if dispatch.returned_review(e) and e.get("candidate")]
-        if plans:
-            pin = committed_pin(root, plans[-1]["candidate"], ref)
-            return pin.get("schedule"), found
+        if text is not None:
+            try:
+                found = dispatch.read_findings(text)
+            except dispatch.Refused as exc:
+                raise Refused(f"cannot read findings file {findings_file} to check replan_cap: {exc}: {ref}") from None
+            plans = [e for e in found.get("plans", [])
+                     if dispatch.returned_one_pass(e, "plan") and e.get("candidate")]
+            if plans:
+                pin = committed_pin(root, plans[-1]["candidate"], ref)
+                return pin.get("schedule"), found
     pin_path = root / PIN
     try:
-        exists = pin_path.exists()
-    except OSError as exc:
-        raise Refused(f"cannot inspect reviewer pin {PIN}: {exc}: {ref}") from None
-    if not exists:
+        data = pin_path.read_bytes()
+    except FileNotFoundError:
         return None, found
+    except OSError as exc:
+        raise Refused(f"cannot read reviewer pin {PIN}: {exc}: {ref}") from None
     try:
-        pin = dispatch.load_pin(pin_path)
+        pin = dispatch.load_pin(pin_path, data=data)
     except (OSError, dispatch.Refused) as exc:
         raise Refused(f"the reviewer pin {PIN} does not load: {exc}: {ref}") from None
     return pin.get("schedule"), found
@@ -3060,21 +3068,20 @@ def _replan_pin_schedule(root, ref, findings_file, dispatch):
 
 def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, rcap, dispatch):
     """Build the refusal message when `replan_cap` is reached, naming the next valid action for the current chain."""
-    ships = dispatch.review_pin.at_cap(schedule) == "ship"
+    cap, ships = section_cap(root, schedule, "HEAD")
     if not ships:
         return (
             f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
             f"its pin sets at_cap = \"hold\", so fix the remaining gaps on the current chain or ask the operator "
             f"to raise replan_cap or switch at_cap = \"ship\""
         )
-    completions = [e for e in (found or {}).get("completions", []) if dispatch.returned_review(e)]
-    recons = [e for e in (found or {}).get("reconciliations", []) if dispatch.returned_review(e)]
+    completions = [e for e in (found or {}).get("completions", []) if dispatch.returned_one_pass(e, "completion")]
+    recons = [e for e in (found or {}).get("reconciliations", []) if dispatch.returned_one_pass(e, "reconciliation")]
     tail = [completions[-1], *recons] if completions else []
     eligible = False
     if tail:
         worst = dispatch.review_pin.declared_highest(tail[-1]["review"])
         below = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst)
-        cap = dispatch.review_pin.pass_cap(schedule)
         stall = dispatch.review_pin.no_progress_cap(schedule)
         rank, run = dispatch.SEVERITY_RANK, 0
         severities = [dispatch.review_pin.declared_highest(e["review"]) for e in tail]
@@ -3082,9 +3089,9 @@ def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, 
             if rank[after] < rank[before]:
                 break
             run += 1
-        redesign_fn = getattr(dispatch, "redesign_state", None)
-        terminal_fn = getattr(dispatch, "terminal_recurrence_stop", None)
-        recurrence = getattr(dispatch, "recurred_over", None)
+        recurrence = getattr(dispatch.review_pin, "recurrence_stalled", None)
+        redesign_fn = getattr(dispatch, "redesign_needed", None)
+        terminal_fn = getattr(dispatch, "terminal_recurrence", None)
         if redesign_fn is not None and terminal_fn is not None:
             final_due, final_ledger, final_redesigned = redesign_fn(
                 found, schedule, prefix_len=len(tail), repo_root=root

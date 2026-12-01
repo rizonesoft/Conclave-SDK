@@ -3003,6 +3003,7 @@ class ThreePassStamp(Stamp):
                 self.replan_now("2026-10-27T00:00Z")
             self.assertIn("replan_cap of 2", str(ctx.exception))
             self.assertIn("finish the current chain through completion/reconciliation", str(ctx.exception))
+            self.assertNotIn("stamp the current chain with", str(ctx.exception))
             self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
             self.assertFalse(own.with_name(f"{own.stem}-chain3.md").exists())
             # Advance chain 3 to pass_cap = 4 with open gaps -> refusal advertises --completion <findings>:capped
@@ -3016,7 +3017,8 @@ class ThreePassStamp(Stamp):
             self.passed("reconciliation", sha2, "P2", True)
             with self.assertRaises(tg.Refused) as ctx:
                 self.replan_now("2026-10-27T00:10Z")
-            self.assertIn(f"--completion {self.FILE}:capped", str(ctx.exception))
+            self.assertIn(f"stamp the current chain with --completion {self.FILE}:capped", str(ctx.exception))
+            self.assertNotIn("finish the current chain", str(ctx.exception))
             todo.write_text(todo.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
             sha3 = self.build("final post-cap fix")
             with open(own, "a", encoding="utf-8", newline="") as fh:
@@ -3024,8 +3026,9 @@ class ThreePassStamp(Stamp):
             receipt = self.stamp3(sha3, verdict="capped")
             self.assertEqual(receipt["completion"]["verdict"], "capped")
 
-            # 3. at_cap = "hold" with replan_cap = 1: refusal names at_cap = "hold".
-            todo, own, pin_file = reset_with_pin('pass_cap = 4\nat_cap = "hold"\nreplan_cap = 1')
+            # 3. at_cap = "hold" with replan_cap = 1: refusal names at_cap = "hold"; then operator commits an override
+            #    at HEAD (at_cap = "ship", pass_cap = 4) -> refusal honors section_cap and advertises :capped!
+            todo, own, pin_file = reset_with_pin('pass_cap = 10\nat_cap = "hold"\nreplan_cap = 1')
             self.passed("plan", self.start)
             self.replan_now("2026-10-25T00:00Z")
             self.start = self.commit("replan 1 hold")
@@ -3034,6 +3037,101 @@ class ThreePassStamp(Stamp):
             with self.assertRaises(tg.Refused) as ctx:
                 self.replan_now("2026-10-26T00:00Z")
             self.assertIn('at_cap = "hold"', str(ctx.exception))
+            sha_h = self.build("build hold chain")
+            self.passed("round", sha_h)
+            self.passed("completion", sha_h, "P2", True)
+            with open(own, "a", encoding="utf-8", newline="") as fh:
+                fh.write(f"\n- Implemented: gap 1 in {sha_h}\n")
+            sha_h2 = self.build("fix hold gap 1")
+            self.passed("reconciliation", sha_h2, "P2", True)
+            pin_file.write_text(
+                THREE_PASS_PIN.replace("pass_cap = 45", 'pass_cap = 4\nat_cap = "ship"\nreplan_cap = 1'),
+                encoding="utf-8",
+            )
+            self.commit("operator overrides at_cap=ship and pass_cap=4")
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now("2026-10-26T00:10Z")
+            self.assertIn(f"stamp the current chain with --completion {self.FILE}:capped", str(ctx.exception))
+            self.assertNotIn('at_cap = "hold"', str(ctx.exception))
+
+            # 3b. Terminal recurrence before pass_cap: recurrence_cap = 3 with finding_classes = true stops on pass 6
+            #     (completion + 3 reconciliations after redesign) even when pass_cap = 10, so refusal advertises :capped.
+            todo, own, pin_file = reset_with_pin(
+                "pass_cap = 10\nrecurrence_cap = 3\nfinding_classes = true\nreplan_cap = 1"
+            )
+            self.passed("plan", self.start)
+            self.replan_now("2026-10-25T00:00Z")
+            self.start = self.commit("replan 1 recurrence")
+            own.write_text("# Review findings\n", encoding="utf-8")
+            self.passed("plan", self.start)
+            sha_r = self.build("build rec chain")
+            self.passed("round", sha_r)
+            self.passed(
+                "completion",
+                sha_r,
+                "P2",
+                True,
+                review=(
+                    "## Gap list\n\n"
+                    "1. **P2.** First sighting.\n   Class: alpha-bug\n"
+                    "LENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P2\nCOMPLETION: gaps"
+                ),
+            )
+            with open(own, "a", encoding="utf-8", newline="") as fh:
+                fh.write(f"\n- Implemented: gap 1 in {sha_r}\n")
+            sha_r2 = self.build("fix rec 1")
+            self.passed(
+                "reconciliation",
+                sha_r2,
+                "P2",
+                True,
+                review=(
+                    "## Gap list\n\n"
+                    "1. **open, P2.** Second sighting.\n   Class: alpha-bug\n"
+                    "LENS adversarial: findings\nLENS integration: clean\nLENS plan-delivery: clean\nLENS record: clean\n"
+                    "HIGHEST: P2\nRECURRING: 1\nRECONCILIATION: gaps"
+                ),
+            )
+            with open(own, "a", encoding="utf-8", newline="") as fh:
+                fh.write(f"\n- Implemented: gap 1 in {sha_r2}\n")
+            sha_r3 = self.build("fix rec 2")
+            self.passed(
+                "reconciliation",
+                sha_r3,
+                "P2",
+                True,
+                review=(
+                    "## Gap list\n\n"
+                    "1. **open, P2.** Third sighting.\n   Class: alpha-bug\n"
+                    "LENS adversarial: findings\nLENS integration: clean\nLENS plan-delivery: clean\nLENS record: clean\n"
+                    "HIGHEST: P2\nRECURRING: 1\nRECONCILIATION: gaps"
+                ),
+            )
+            with open(own, "a", encoding="utf-8", newline="") as fh:
+                fh.write(
+                    "\n## Redesign: alpha-bug\n"
+                    "- Cause: ad-hoc patch loop.\n"
+                    "- Replacement: single owning helper.\n"
+                    "- Regression: test_alpha_bug_class.\n"
+                    f"- Implemented: gap 1 in {sha_r3}\n"
+                )
+            sha_r4 = self.build("fix rec 3 after redesign")
+            self.passed(
+                "reconciliation",
+                sha_r4,
+                "P2",
+                True,
+                review=(
+                    "## Gap list\n\n"
+                    "1. **open, P2.** Fourth sighting after redesign.\n   Class: alpha-bug\n"
+                    "LENS adversarial: findings\nLENS integration: clean\nLENS plan-delivery: clean\nLENS record: clean\n"
+                    "HIGHEST: P2\nRECURRING: 1\nRECONCILIATION: gaps"
+                ),
+            )
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now("2026-10-26T00:20Z")
+            self.assertIn(f"stamp the current chain with --completion {self.FILE}:capped", str(ctx.exception))
+            self.assertNotIn("finish the current chain", str(ctx.exception))
 
             # 4. Absent replan_cap: 3rd replan succeeds uninterrupted.
             todo, own, pin_file = reset_with_pin("pass_cap = 45")
@@ -3044,7 +3142,8 @@ class ThreePassStamp(Stamp):
                 self.start = self.commit(f"replan {idx}")
                 own.write_text("# Review findings\n", encoding="utf-8")
 
-            # 5. Fail-closed pin reads: malformed working pin, PermissionError on pin read, and git show failure.
+            # 5. Fail-closed pin reads: malformed working pin, PermissionError on Path.read_bytes (even if Path.exists
+            #    would return False on EACCES!), and git show failure.
             todo, own, pin_file = reset_with_pin("pass_cap = 45\nreplan_cap = 2")
             own.write_text("# Review findings\n", encoding="utf-8")  # no returned plan yet -> working pin governs
             pin_file.write_text("schema_version = 999\n", encoding="utf-8")
@@ -3055,7 +3154,18 @@ class ThreePassStamp(Stamp):
             self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
             self.assertFalse(own.with_name(f"{own.stem}-chain1.md").exists())
             pin_file.write_text(THREE_PASS_PIN, encoding="utf-8")
-            with mock.patch.object(tg.review_dispatch(), "load_pin", side_effect=PermissionError("access denied")):
+            real_exists = pathlib.Path.exists
+            real_read_bytes = pathlib.Path.read_bytes
+            def hide_pin_exists(p):
+                if p.name == "reviewers.toml":
+                    return False
+                return real_exists(p)
+            def deny_pin_read(p):
+                if p.name == "reviewers.toml":
+                    raise PermissionError("access denied")
+                return real_read_bytes(p)
+            with mock.patch.object(pathlib.Path, "exists", hide_pin_exists), \
+                 mock.patch.object(pathlib.Path, "read_bytes", deny_pin_read):
                 with self.assertRaises(tg.Refused) as ctx:
                     self.replan_now("2026-10-25T00:00Z")
                 self.assertIn("access denied", str(ctx.exception))
