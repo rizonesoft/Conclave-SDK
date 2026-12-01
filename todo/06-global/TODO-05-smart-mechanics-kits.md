@@ -92,10 +92,10 @@ A repair chain spirals when a defect class keeps returning in the lines the prev
 
 **Build order:**
 
-1. Blame each blocking finding's cited lines on the candidate in `kits/reviewer/templates/scripts/review-dispatch.py`. Done when: a finding is marked as in-last-fix when its lines came from the section's previous fix commit.
+1. Read `D00 T05 §3`'s blame attribution in `kits/reviewer/templates/scripts/review-dispatch.py`. Done when: the spiral detector consumes the existing blame-to-class mapping without re-implementing `git blame`.
 2. Ask the judge which earlier finding class each new one repeats, and refuse the next `round` on a repeat in last-fix lines once the use may act. Done when: the refusal names the class, its occurrences and lines, and asks for a redesign pass.
 
-- [ ] Parse each blocking finding's `Path:` lines and run `git blame --porcelain` on the candidate in `review-dispatch.py` (source: Impossible OS Part 2 use 1). Done when: findings carry the commit that added their lines. Cheaper substitute: a text diff of finding titles.
+- [ ] Consume `D00 T05 §3`'s blame attribution in `review-dispatch.py` for each blocking finding's cited lines (source: Impossible OS Part 2 use 1). Done when: the spiral detector reads the blamed repair commit/class from `D00 T05 §3` without a duplicate `git blame` pass. Cheaper substitute: a text diff of finding titles.
 - [ ] Build the `spiral-detector` request from this pass's findings and the section's earlier findings in its findings file, excerpts only. Done when: a test asserts no request holds a whole file.
 - [ ] Refuse the next `round` when a class repeats in last-fix lines and `may_act("spiral-detector")`, else `report_only`. Done when: the refusal message names class, occurrences and lines; the pass itself is still recorded as it is today. Cheaper substitute: lowering a finding's severity.
 - [ ] Never write a review receipt, count toward `pass_cap` or reorder findings from a judge answer. Done when: a test diffs the findings file with and without the judge and finds only the refusal line.
