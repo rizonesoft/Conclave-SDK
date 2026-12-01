@@ -2494,11 +2494,20 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                                     repo_root=self.repo, candidate=wf_sha),
             ([("docs/Example /forge.py", 7)], False),
         )
-        with unittest.mock.patch.object(Path, "resolve", side_effect=PermissionError("no access")):
+        # Zero live filesystem probes during quoted-path normalization (including symlink-spelled checkout roots).
+        with unittest.mock.patch.object(Path, "resolve", side_effect=AssertionError("must not call Path.resolve")):
             cites_p, inv_p = m._parse_item_citations(
                 {"lines": ['See "C:/backup/O\'Brien archive/old forge.py:7".']}, repo_root=self.repo, candidate=wf_sha
             )
             self.assertEqual((cites_p, inv_p), ([], True))
+            fake_link = self.repo.parent / "symlink-spelling-checkout"
+            fake_link_posix = str(fake_link).replace("\\", "/")
+            cites_sym, inv_sym = m._parse_item_citations(
+                {"lines": [f'Evidence: traced "{fake_link_posix}, .github/workflows/tests.yml:1"']},
+                repo_root=fake_link,
+                candidate=wf_sha,
+            )
+            self.assertEqual((cites_sym, inv_sym), ([(".github/workflows/tests.yml", 1)], False))
         ls_calls = [0]
         real_run = m.subprocess.run
         def count_ls(*args, **kwargs):
@@ -2577,6 +2586,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "We deferred the redesign to the next section.",
             "We will defer the redesign until the next pass.",
             "We decided to leave the mechanism unchanged.",
+            "We made no changes.",
             "Deferred to D00 T05 §9 follow-up.",
             "No mechanism change; existing tests pass.",
             "Code freeze; leaving parser unchanged.",
@@ -2595,6 +2605,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "Frozen-set lookup replaced the mutable class cache.",
             "Replaced the code-freeze flag with a revision comparison.",
             "Code-freeze flag now gates writes by revision.",
+            "Replaced the parser with a state machine that will skip fenced blocks.",
         ):
             due_ok, _ledger, redesigned_ok = m.redesign_needed(
                 found_with_mechanism(accepted_mech), sched_capped, repo_root=self.repo

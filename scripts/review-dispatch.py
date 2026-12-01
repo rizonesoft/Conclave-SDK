@@ -1350,8 +1350,12 @@ DECLINED_MECHANISM_RE = re.compile(
     r"|^\s*(?:code[- ]freeze\b(?!\s+(?:flag|check|guard|rule|mode|setting|option|gate|handler|test|logic|path|branch|filter|pattern|regex|detector|rejection)\b)"
     r"|no\s+(?:code\s+|mechanism\s+|further\s+)?(?:change|changes|redesign|edit|edits|fix|fixes)\b"
     r"|unchanged\b|none\b|n/a\b)"
+    r"|\b(?:made|make|making|did|do|doing)\s+no\s+(?:code\s+|mechanism\s+|further\s+)?(?:change|changes|redesign|edit|edits|fix|fixes)\b"
+    r"|\bno\s+(?:code\s+|mechanism\s+|further\s+)?(?:change|changes|redesign|edit|edits|fix|fixes)\s+(?:was|were|are|is)\s+(?:made|applied|needed|required|done)\b"
     r"|\b(?:will|shall|going\s+to|plan(?:ned)?\s+to|decided\s+to|chose\s+to|opted\s+to)\s+"
-    r"(?:defer|postpone|skip|waive|decline|freeze|leave\s+(?:the\s+)?(?:code|mechanism|implementation|parser|gate|it)\s+(?:unchanged|frozen|as\s+is))\b"
+    r"(?:(?:defer|postpone|skip|waive|decline|freeze)(?:\s+(?:the|this|any|further))?\s+(?:redesign|change|changes|fix|fixes|mechanism|rewrite|refactor|work|it)\b"
+    r"|(?:defer|postpone|skip|waive|decline|freeze)(?=$|[.,;])"
+    r"|leave\s+(?:the\s+)?(?:code|mechanism|implementation|parser|gate|it)\s+(?:unchanged|frozen|as\s+is)\b)"
     r"|\b(?:leave|leaving|keep|keeping)\s+(?:the\s+)?(?:code|mechanism|implementation|parser|gate|it)\s+(?:unchanged|frozen|as\s+is)\b"
     r"|\b(?:frozen\s+(?:at|for|on)\b|declined\s+(?:to\s+redesign|redesign|further\b)"
     r"|deferred\s+(?:the\s+)?redesign\b|no\s+(?:mechanism|code)\s+change\b)",
@@ -1365,11 +1369,8 @@ def _strip_mechanism_markup(text):
 
 
 def _norm_dir(path):
-    try:
-        resolved = str(Path(path).resolve())
-    except OSError:
-        resolved = os.path.abspath(str(path))
-    return os.path.normcase(resolved).replace("\\", "/").rstrip("/")
+    """Lexical normalization of a checkout root path with zero live filesystem probes, preserving symlink spellings."""
+    return os.path.normcase(os.path.abspath(str(path))).replace("\\", "/").rstrip("/")
 
 
 def _valid_contained_rel_path(raw_path):
