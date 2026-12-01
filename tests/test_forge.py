@@ -2753,7 +2753,8 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         result = self.update()
         self.assertEqual(result["outcome"], "committed", result)
         kit = forge._diff_kits(self.target, "todo", patch=False)[1]["todo"]["plan"][self.STANDARD]
-        self.assertEqual((self.target / self.STANDARD).read_bytes(), pathlib.Path(kit).read_bytes())
+        self.assertEqual((self.target / self.STANDARD).read_bytes().replace(b"\r\n", b"\n"),
+                         pathlib.Path(kit).read_bytes().replace(b"\r\n", b"\n"))
         self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.target, capture_output=True,
                                         text=True).stdout, "")
         self.assertFalse(list(self.target.rglob("*" + forge.KIT_NEW)))

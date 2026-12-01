@@ -644,6 +644,14 @@ class ClaimTest(unittest.TestCase):
                          f"{os.path.realpath(folder.name)}/{label}")
         self.assertEqual(unattended.tmux_socket_path({}), f"{os.path.realpath('/tmp')}/{label}")
 
+    def test_tmux_socket_path_works_without_os_getuid(self):
+        # On Windows os.getuid does not exist; tmux_socket_path must still return a deterministic socket path
+        # so cross-OS heartbeat tests and marker checks work without crashing.
+        fake_os = type("FakeOS", (), {"environ": {}, "path": os.path})()
+        with unittest.mock.patch.object(unattended, "os", fake_os):
+            path = unattended.tmux_socket_path({"TMUX_TMPDIR": "/tmp"})
+        self.assertEqual(path, os.path.join(os.path.realpath("/tmp"), "tmux-0", unattended.TMUX_SOCKET))
+
     @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed here (the WSL run has it)")
     def test_a_real_tmux_session_is_live_and_a_prefix_is_not(self):
         # A private server: a test never touches the operator's own tmux server or its socket.

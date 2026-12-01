@@ -442,7 +442,8 @@ def tmux_socket_path(environ=None) -> str:
     """The socket `tmux -L TMUX_SOCKET` uses, resolved as tmux resolves it: the real path of $TMUX_TMPDIR (or /tmp),
     then tmux-<uid>/<label>. $TMUX does not apply to a server named with -L."""
     environ = os.environ if environ is None else environ
-    return os.path.join(os.path.realpath(environ.get("TMUX_TMPDIR") or "/tmp"), f"tmux-{os.getuid()}", TMUX_SOCKET)
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return os.path.join(os.path.realpath(environ.get("TMUX_TMPDIR") or "/tmp"), f"tmux-{uid}", TMUX_SOCKET)
 
 
 def tmux_session_exists(name: str) -> bool | None:
