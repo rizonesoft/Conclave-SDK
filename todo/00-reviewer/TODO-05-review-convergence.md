@@ -319,25 +319,29 @@ The fix is done when every repository runs it. Each repository keeps its own pin
 
 ## 9. Blame citation and redesign-note edge-case follow-up
 
+> **Started:** 2026-12-01T19:42Z
+
 Closes the three remaining edge-case gaps filed when `D00 T05 §3` capped at `pass_cap = 33` (`docs/reviews/00-reviewer/D00-T05-s3.md`): quoted sibling archive paths with spaces before a slash (`invalid-citation-fallback`), comma-separated `<repo_root>, relative/path:line` pairs without an intervening verb (`external-path-prose-overmatch`), and rejecting explicit code-freeze/decline text in `valid_redesign_notes` (`declined-redesign-credit`). Scheduled after §5 so the section runs under the fixed threat model and convergence caps.
 
 **Phase:** 0
 **Depends:** D00 T05 §5
 **Needs:** none
 **Surface:** no
-**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in a git repository; reviewer replies and writer notes are untrusted Markdown text; `git blame` runs read-only on committed candidate revisions; unquoted natural-language prose without backticks or quotes is out of scope beyond whitespace tokens.
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in a git repository; reviewer replies and writer notes are untrusted Markdown text; `git blame` runs read-only on committed candidate revisions; unquoted natural-language prose without backticks or quotes is out of scope beyond whitespace tokens; no hostile symlinks or junctions beyond contained repository paths.
 
 **Build order:**
 
-1. Tighten `_starts_with_repo_root` and `_parse_item_citations` in `kits/reviewer/templates/scripts/review-dispatch.py` for the two quoted sibling/relative citation edge cases. Done when: regressions cover both `<repo_root>, December archive/old Dockerfile:1` returning `None` and `<repo_root>, .github/workflows/tests.yml:1` blaming cleanly.
-2. Add a check in `valid_redesign_notes` (`kits/reviewer/templates/scripts/review-dispatch.py`) so a `Mechanism:` line that explicitly records a freeze or decline without a mechanism change is rejected, while keeping historical compatibility for already-stamped chains. Done when: unit tests verify a freeze/decline note is refused while a real mechanism change passes.
+1. Tighten `_starts_with_repo_root` in `kits/reviewer/templates/scripts/review-dispatch.py` so a comma/semicolon-separated tail after `repo_root` containing `/` or `\` is treated as an in-repo checkout mention only when the relative path resolves to an existing file contained inside `repo_root` (rejecting sibling/external archive paths with spaces before `/` while allowing real tracked relative citations like `.github/workflows/tests.yml:1` and `scripts/review-dispatch.py:7` to reach Git blame). Done when: `test_three_pass.py` verifies both `<repo_root>, December archive/old forge.py:7` returning `None` (invalid external citation) and `<repo_root>, scripts/review-dispatch.py:7` blaming cleanly against real Git blame.
+2. Add a freeze/decline rejection check in `valid_redesign_notes` (`kits/reviewer/templates/scripts/review-dispatch.py`) so a `Mechanism:` line stating a code freeze, declined/deferred redesign, or no mechanism change is rejected, without false-positiving on legitimate mechanism descriptions (e.g. `frozen-set`) or breaking already-stamped records. Done when: `test_three_pass.py` verifies rejection of freeze/decline notes (including `D00 T05 §3`'s verbatim freeze text) and acceptance of real redesign notes.
 
-- [ ] Tighten `_starts_with_repo_root` in `kits/reviewer/templates/scripts/review-dispatch.py` so `<repo_root>, <dir with spaces>/<file>:line` returns `None` while `<repo_root>, <tracked-relative-path>:line` blames cleanly. Done when: `test_three_pass.py` verifies both cases against real Git blame.
-- [ ] Teach `valid_redesign_notes` in `kits/reviewer/templates/scripts/review-dispatch.py` to reject explicit code-freeze or declined-redesign text in `Mechanism:` for new passes without breaking already-stamped records. Done when: `test_three_pass.py` verifies rejection of freeze/decline text and acceptance of real redesign notes.
-- [ ] Run `python forge.py self-sync`. Done when: the self-sync test passes.
+- [ ] Tighten `_starts_with_repo_root` in `kits/reviewer/templates/scripts/review-dispatch.py` so a comma/semicolon-separated path tail containing `/` or `\` returns `True` only when it resolves to an existing contained file inside `repo_root` (so `<repo_root>, December archive/old forge.py:7` sets `has_invalid=True` and blames `None`, while `<repo_root>, scripts/review-dispatch.py:7` blames cleanly). Done when: `test_three_pass.py` verifies both cases against real Git blame.
+- [ ] Teach `valid_redesign_notes` in `kits/reviewer/templates/scripts/review-dispatch.py` to reject explicit code-freeze, declined/deferred redesign, or no-mechanism-change text in `Mechanism:` without false-positiving on legitimate mechanism descriptions or breaking already-stamped records. Done when: `test_three_pass.py` verifies rejection of freeze/decline text and acceptance of real redesign notes.
+- [ ] Run `python forge.py self-sync`. Done when: `tests/test_forge.py -k self_sync` passes.
 - [ ] Commit: `reviewer: close capped D00 T05 s3 citation and redesign-note edge cases`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes.
+
+**Corrected 2026-12-01:** before the plan review, added `> **Started:**`, specified contained-file resolution in `_starts_with_repo_root` (replacing the non-space-before-slash regex that caused both `invalid-citation-fallback` and `external-path-prose-overmatch`), and specified freeze/decline rejection rules in `valid_redesign_notes` without false positives.
 
 ## Verification
 
