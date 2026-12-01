@@ -391,6 +391,29 @@ class Dispatched(ThreePass):
         self.assertEqual(sf_items[0]["classes"], ["setext-fence"])
         self.assertIn("Path: (out-of-model) FIFO.", "\n".join(sf_items[2]["lines"]))
 
+        # Bare `-` bullet containing `  ## Gap list`, nested bullet containing a 5-col/7-col fence before
+        # `Path: (out-of-model)`, and a trailing Setext `Notes\n-----` heading ending the gap list.
+        container_stack = (
+            "## Part 1\n"
+            "-\n"
+            "  ## Gap list\n\n"
+            "## Gap list\n"
+            "1. **P3.** Nested bullet fence.\n"
+            "   - Diagnostic:\n"
+            "     ```\n"
+            "     quoted\n"
+            "       ```\n"
+            "   Path: (out-of-model) FIFO.\n\n"
+            "Notes\n"
+            "-----\n"
+            "1. **P3.** (out-of-model) Trailing note item that must not be extracted.\n"
+            "HIGHEST: P3\n"
+            "COMPLETION: gaps\n"
+        )
+        cs_items = m.finding_items(container_stack, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in cs_items], [(1, "P3")])
+        self.assertIn("Path: (out-of-model) FIFO.", "\n".join(cs_items[0]["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()

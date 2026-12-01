@@ -965,196 +965,154 @@ def unfenced(review):
     return lines
 
 
-LIST_MARKER = re.compile(r"^([ ]{0,3})((?:[-*+]|\d{1,3}[.)])[ \t]+)")
-THEMATIC_BREAK = re.compile(r"^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
-SETEXT_UNDERLINE = re.compile(r"^[ ]{0,3}(?:=+|-+)[ \t]*$")
-BLOCK_QUOTE = re.compile(r"^[ ]{0,3}>")
-FENCE_OPEN_STRIPPED = re.compile(r"^(`{3,}|~{3,})(.*)$")
-_HTML_BLOCK_TAGS = (
-    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|"
-    "fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|"
-    "main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|"
-    "title|tr|track|ul"
-)
-_HTML_BLOCKS = (
-    (re.compile(r"^<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I),
-     re.compile(r"</(?:pre|script|style|textarea)>", re.I)),
-    (re.compile(r"^<!--"), re.compile(r"-->")),
-    (re.compile(r"^<\?"), re.compile(r"\?>")),
-    (re.compile(r"^<![A-Za-z]"), re.compile(r">")),
-    (re.compile(r"^<!\[CDATA\["), re.compile(r"]]>")),
-    (re.compile(rf"^</?(?:{_HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.I), None),
-)
-_HTML_TYPE7 = re.compile(
-    r"^(?:<[A-Za-z][A-Za-z0-9-]*"
-    r"(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
-    r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$"
-)
-
-
-def _col(prefix):
-    """Visual column width under CommonMark's 4-space tab stops."""
-    return len(prefix.expandtabs(4))
-
-
 def finding_items(review, kind):
     """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
     `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
-    `Class:` value in the item. An item runs from a numbered line to the next peer item or peer heading; fenced
-    blocks and CommonMark §4.6 HTML blocks (Types 1 to 7) are skipped through their end conditions (or until an
-    enclosing list container dedents) while preserving their indentation as list-interrupting boundaries. In a
-    completion review only the items under its top-level `## Gap list` heading count: once that section ends at a
-    peer heading, scanning stops so trailing notes can never alter or clear collected gaps."""
+    `Class:` value in the item. Reuses the module's CommonMark §2.2/§4/§5 container and leaf-block helpers
+    (`_match_containers`, `_strip_containers`, `_fence_step`, `_html_block_start`) so nested lists, blockquotes,
+    fenced code blocks, HTML blocks (Types 1 to 7), thematic breaks, and ATX/Setext headings follow one parser. In
+    a completion review only the items under its top-level `## Gap list` heading count: once that section ends at
+    a peer ATX or Setext heading, scanning stops so trailing notes never alter collected gaps."""
     in_scope = kind != "completion"
     gap_list_seen = False
-    items, current, current_indent, list_col, prev_blank = [], None, 0, None, True
-    fence, fence_col, html_end, html_col, at_block_start = None, None, None, None, True
+    items, current = [], None
+    containers, in_para = [], False
+    fence, fence_containers = None, []
+    html_end, html_containers = None, []
     for line in (review or "").splitlines():
-        is_blank = not line.strip()
-        stripped = line.lstrip(" \t")
-        lead = _col(line[:len(line) - len(stripped)])
         if fence is not None:
-            if not is_blank and fence_col is not None and lead < fence_col:
-                fence, fence_col = None, None
-                list_col, current, at_block_start = None, None, True
+            matched, inner, inner_col, _ = _match_containers(line, fence_containers, allow_thematic_exit=False)
+            if matched < len(fence_containers):
+                fence = None
+                in_para = False
             else:
-                rel = lead - (fence_col or 0)
-                if 0 <= rel <= 3 and re.match(rf"^{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", stripped):
-                    fence, fence_col = None, None
-                    at_block_start = True
-                continue
+                fence, inside = _fence_step(inner, fence, inner_col)
+                if inside:
+                    for frame in containers[:matched]:
+                        if frame[0] == "list":
+                            frame[2] = False
+                    in_para = False
+                    continue
         if html_end is not None:
-            if not is_blank and html_col is not None and lead < html_col:
-                html_end, html_col = None, None
-                list_col, current, at_block_start = None, None, True
-            else:
-                if html_end == "blank":
-                    if is_blank:
-                        html_end, html_col = None, None
-                        prev_blank, at_block_start = True, True
-                elif html_end.search(line):
-                    html_end, html_col = None, None
-                    at_block_start = True
+            matched, inner, _, blank_at = _match_containers(line, html_containers, allow_thematic_exit=False)
+            if matched < len(html_containers):
+                html_end = None
+                in_para = False
+            elif html_end == "blank":
+                if blank_at is not None or not inner.strip(" \t"):
+                    html_end = None
+                    in_para = False
+                    continue
+                for frame in containers[:matched]:
+                    if frame[0] == "list":
+                        frame[2] = False
+                in_para = False
                 continue
-        max_block_lead = (list_col + 3) if (list_col is not None and lead >= list_col) else 3
-        opened = FENCE_OPEN_STRIPPED.match(stripped) if lead <= max_block_lead else None
-        if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
-            if list_col is not None and lead < list_col:
-                list_col = None
-                current = None
-                fence_col = None
             else:
-                fence_col = list_col if (list_col is not None and lead >= list_col) else None
-            fence = opened.group(1)
-            prev_blank, at_block_start = False, False
+                for frame in containers[:matched]:
+                    if frame[0] == "list":
+                        frame[2] = False
+                in_para = False
+                if html_end(inner):
+                    html_end = None
+                continue
+        matched, base_text, base_col, blank_at = _match_containers(line, containers)
+        if blank_at is not None:
+            containers = containers[:matched]
+            while containers and containers[-1][0] == "list" and containers[-1][2]:
+                containers.pop()
+            if current is not None and containers:
+                current["lines"].append(line)
+            in_para = False
             continue
-        if is_blank:
-            prev_blank, at_block_start = True, True
+        if matched < len(containers) and in_para:
+            exp = _expand_leading_tabs(base_text, base_col)
+            interrupts = bool(
+                BLOCKQUOTE_ONE.match(exp) or ATX_HEADING.match(exp) or THEMATIC_BREAK.match(exp)
+                or SETEXT_UNDERLINE.match(exp) or _fence_step(exp, None, base_col)[1]
+                or _html_block_start(exp, True)[0] or LIST_PARA_INTERRUPT.match(exp)
+                or (containers[matched][0] == "list" and LIST_ITEM_ONE.match(exp))
+            )
+            if not interrupts:
+                if current is not None:
+                    current["lines"].append(line)
+                    current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
+                continue
+        containers = containers[:matched]
+        if not containers:
+            current = None
+        for frame in containers:
+            if frame[0] == "list":
+                frame[2] = False
+        exp_base = _expand_leading_tabs(base_text, base_col)
+        if not containers and in_scope and not THEMATIC_BREAK.match(exp_base):
+            started = ITEM_START.match(base_text)
+            if started:
+                marker = started.group(2)
+                num_str = re.match(r"\d+", marker).group(0)
+                rest = started.group(3)
+                bold_end = rest.find("**", 2) if rest.startswith("**") else -1
+                bold_span = rest[2:bold_end].strip() if bold_end > 2 else None
+                label = bold_span if bold_span is not None else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
+                severity = LABEL_SEVERITY.search(label)
+                is_closed = bool(LABEL_CLOSED.search(label))
+                current = {"number": int(num_str), "state": "closed" if is_closed else "open",
+                           "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
+                items.append(current)
+        content, content_col, opened = _strip_containers(base_text, base_col)
+        if opened:
+            containers.extend(opened)
+            in_para = False
+        if not content.strip(" \t"):
             if current is not None:
                 current["lines"].append(line)
+            in_para = False
             continue
-        if THEMATIC_BREAK.match(line) or BLOCK_QUOTE.match(line):
-            if list_col is None or lead < list_col:
-                list_col = None
-                current = None
-            prev_blank, at_block_start = False, True
+        new_fence, inside = _fence_step(content, None, content_col)
+        if inside:
+            fence, fence_containers = new_fence, [list(f) for f in containers]
+            in_para = False
             continue
-        if not at_block_start and SETEXT_UNDERLINE.match(line):
-            if list_col is None or lead < list_col:
-                list_col = None
-                current = None
-            prev_blank, at_block_start = False, True
+        html_started, next_html_end = _html_block_start(content, in_para)
+        if html_started:
+            html_end, html_containers = next_html_end, [list(f) for f in containers]
+            in_para = False
             continue
-        html_matched = False
-        if lead <= max_block_lead:
-            for start_re, end_re in _HTML_BLOCKS:
-                if start_re.match(stripped):
-                    if list_col is None or lead < list_col:
-                        list_col = None
-                        current = None
-                        html_col = None
-                    else:
-                        html_col = list_col
-                    if end_re is None:
-                        html_end = "blank"
-                    elif not end_re.search(line):
-                        html_end = end_re
-                    else:
-                        html_col = None
-                    prev_blank, at_block_start = False, (html_end is None)
-                    html_matched = True
-                    break
-            if not html_matched and at_block_start and _HTML_TYPE7.match(stripped):
-                if list_col is None or lead < list_col:
-                    list_col = None
-                    current = None
-                    html_col = None
-                else:
-                    html_col = list_col
-                html_end = "blank"
-                prev_blank, at_block_start = False, False
-                html_matched = True
-        if html_matched:
-            continue
-        if prev_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):
-            list_col = None
-        prev_blank = False
-        if HEADING_LINE.match(line):
-            is_peer = list_col is None or lead < list_col
-            if is_peer:
-                list_col = None
-                at_block_start = True
+        if ATX_HEADING.match(content):
+            if not containers:
                 if kind == "completion":
-                    if GAP_LIST_HEADING.match(line):
+                    if GAP_LIST_HEADING.match(content):
                         if gap_list_seen:
                             break
                         in_scope = True
                         gap_list_seen = True
                         current = None
+                        in_para = False
                         continue
-                    if re.match(r"^[ ]{0,3}#{1,2}[ \t]", line):
+                    if re.match(r"^[ ]{0,3}#{1,2}[ \t]", content):
                         if in_scope:
                             break
                         current = None
+                        in_para = False
                         continue
                 current = None
-                continue
-        at_block_start = False
-        if not in_scope:
-            lm = LIST_MARKER.match(line)
-            if lm and (list_col is None or _col(lm.group(1)) < list_col):
-                list_col = _col(lm.group(1) + lm.group(2))
+            in_para = False
             continue
-        started = ITEM_START.match(line)
-        if started:
-            indent = _col(started.group(1))
-            marker = started.group(2)
-            num_str = re.match(r"\d+", marker).group(0)
-            rest = started.group(3)
-            bold_end = rest.find("**", 2) if rest.startswith("**") else -1
-            bold_span = rest[2:bold_end].strip() if bold_end > 2 else None
-            label = bold_span if bold_span is not None else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
-            severity = LABEL_SEVERITY.search(label)
-            is_closed = bool(LABEL_CLOSED.search(label))
-            has_bold_label = bool(bold_span is not None and EXACT_BOLD_LABEL.fullmatch(bold_span))
-            # A numbered line indented to or past the current item's content column (`list_col`) is a nested
-            # sub-item, never a peer finding. Deeper indentation below `list_col` only starts a peer finding when it
-            # carries an exact bold finding label (so accidental 1-space indents still start findings while nested
-            # unbolded evidence steps stay attached to their parent).
-            is_nested = current is not None and (
-                (list_col is not None and indent >= list_col)
-                or (indent > current_indent and not has_bold_label)
-            )
-            if not is_nested:
-                current = {"number": int(num_str), "state": "closed" if is_closed else "open",
-                           "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
-                current_indent = indent
-                list_col = _col(started.group(1) + marker)
-                items.append(current)
-        elif list_col is None:
-            lm = LIST_MARKER.match(line)
-            if lm:
-                list_col = _col(lm.group(1) + lm.group(2))
+        if in_para and SETEXT_UNDERLINE.match(content):
+            if not containers:
+                if kind == "completion" and in_scope:
+                    break
+                current = None
+            in_para = False
+            continue
+        if THEMATIC_BREAK.match(content):
+            if not containers:
+                current = None
+            in_para = False
+            continue
+        if len(content) - len(content.lstrip(" ")) >= 4 and not in_para:
+            continue
+        in_para = True
         if current is not None:
             current["lines"].append(line)
             current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
