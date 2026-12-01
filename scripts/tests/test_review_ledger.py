@@ -482,6 +482,23 @@ class Dispatched(ThreePass):
         self.assertNotIn("(out-of-model)", "\n".join(reb_items[1]["lines"]))
         self.assertIn("(out-of-model)", "\n".join(reb_items[2]["lines"]))
 
+        # An unterminated next-line link title inside finding 1 must stop at peer finding 2 rather than scanning
+        # across finding 2 to a later quote.
+        unterminated_title = (
+            "## Gap list\n"
+            "1. **P2.** First finding.\n"
+            "   Class: unterminated-title\n\n"
+            "   [log]: https://example.com/log\n"
+            '   "Build log\n'
+            '2. **P3.** (out-of-model) FIFO with trailing quote "\n'
+            "HIGHEST: P2\n"
+            "COMPLETION: gaps\n"
+        )
+        self.assertEqual(m.class_problems(unterminated_title, "completion", ("P1", "P2"), m.empty_ledger()), [])
+        ut_items = m.finding_items(unterminated_title, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in ut_items], [(1, "P2"), (2, "P3")])
+        self.assertIn("(out-of-model)", "\n".join(ut_items[1]["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()

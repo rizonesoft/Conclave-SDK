@@ -2730,7 +2730,8 @@ def _read_ref_continuation(line, containers):
     exp = _expand_leading_tabs(rest, col)
     if not exp.strip(" \t") or BLOCKQUOTE_ONE.match(exp) or _fence_step(exp, None, col)[1] \
             or _html_block_start(exp, True)[0] or ATX_HEADING.match(exp) or THEMATIC_BREAK.match(exp) \
-            or SETEXT_UNDERLINE.match(exp) or LIST_PARA_INTERRUPT.match(exp):
+            or SETEXT_UNDERLINE.match(exp) or LIST_PARA_INTERRUPT.match(exp) \
+            or (matched < len(containers) and containers[matched][0] == "list" and LIST_ITEM_ONE.match(exp)):
         return None
     return exp
 
