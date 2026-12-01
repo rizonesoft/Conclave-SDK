@@ -969,25 +969,33 @@ def finding_items(review, kind):
     lines = unfenced(review)
     if kind == "completion":
         # Only the gap list counts: from its heading (at <=3 leading spaces, never an indented code block) to the
-        # next heading of its level or above, and nothing when the reply has none.
+        # next peer heading at the same or lesser indentation, and nothing when the reply has none.
         start = max((i for i, line in enumerate(lines) if GAP_LIST_HEADING.match(line)), default=None)
         if start is None:
             return []
-        end = next((i for i in range(start + 1, len(lines)) if re.match(r"^[ ]{0,3}#{1,2}[ \t]", lines[i])), len(lines))
+        gap_indent = len(lines[start]) - len(lines[start].lstrip(" "))
+        end = next(
+            (i for i in range(start + 1, len(lines))
+             if re.match(r"^[ ]{0,3}#{1,2}[ \t]", lines[i]) and (len(lines[i]) - len(lines[i].lstrip(" "))) <= gap_indent),
+            len(lines),
+        )
         lines = lines[start + 1:end]
     items, current, current_indent = [], None, 0
     for line in lines:
-        if HEADING_LINE.match(line):
+        if HEADING_LINE.match(line) and (current is None or (len(line) - len(line.lstrip(" "))) <= current_indent):
             current = None
         started = ITEM_START.match(line)
         if started:
             indent = len(started.group(1))
             rest = started.group(3)
-            label = rest[2:rest.find("**", 2)] if rest.startswith("**") and rest.find("**", 2) > 0 \
-                else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
+            bold_label = rest.startswith("**") and rest.find("**", 2) > 0
+            label = rest[2:rest.find("**", 2)] if bold_label else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
             severity = LABEL_SEVERITY.search(label)
             is_closed = bool(LABEL_CLOSED.search(label))
-            has_label = bool(severity or is_closed)
+            has_label = bool(
+                (bold_label and (severity or is_closed))
+                or re.match(r"^(?:open|closed|P[123])(?:\b|[.,:])", rest.strip(), re.I)
+            )
             # An indented numbered step inside an open item (deeper indentation and no finding label) stays part of
             # the current finding instead of detaching its Class: line.
             if current is None or indent <= current_indent or has_label:

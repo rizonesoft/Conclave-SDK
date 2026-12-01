@@ -271,18 +271,20 @@ class Dispatched(ThreePass):
         review = (
             "## Gap list\n"
             "1. **P2.** Wrong result on retry.\n"
-            "   Evidence:\n"
-            "   1. Run command once.\n"
-            "   2. Inspect receipt.\n"
+            "   ## Evidence\n"
+            "   1. Verify the closed receipt.\n"
+            "   2. Inspect it.\n"
             "   Class: wrong-result\n"
             "        ## Gap list\n"
+            "2. **P3.** (out-of-model) FIFO handling.\n"
             "HIGHEST: P2\n"
             "COMPLETION: gaps\n"
         )
         self.assertEqual(m.class_problems(review, "completion", ("P1", "P2"), m.empty_ledger()), [])
         items = m.finding_items(review, "completion")
-        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items), 2)
         self.assertEqual(items[0]["classes"], ["wrong-result"])
+        self.assertEqual(items[1]["severity"], "P3")
 
 
 if __name__ == "__main__":
