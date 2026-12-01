@@ -3092,19 +3092,54 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         icon_dir = pathlib.Path(self.tmp.name) / "icons"
         icon_dir.mkdir()
         icon_png = detached / "brand.png"
-        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        done = subprocess.run(
-            [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File",
-             str(detached / "scripts/unattended-shortcut.ps1"),
-             "-Distro", "FakeDistro", "-Icon", str(icon_png), "-IconDir", str(icon_dir),
-             "-Project", "/mnt/d/demo", "-ProjectRoot", str(live),
-             "-ShortcutDir", str(out_dir), "-Wsl", str(fake_wsl), "-Python", sys.executable],
-            capture_output=True, text=True, timeout=60, creationflags=no_win,
-        )
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with unittest.mock.patch.object(forge, "FLEET_TEST_SECONDS", 60):
+            rc, said = forge._run_tests(
+                [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File",
+                 str(detached / "scripts/unattended-shortcut.ps1"),
+                 "-Distro", "FakeDistro", "-Icon", str(icon_png), "-IconDir", str(icon_dir),
+                 "-Project", "/mnt/d/demo", "-ProjectRoot", str(live),
+                 "-ShortcutDir", str(out_dir), "-Wsl", str(fake_wsl), "-Python", sys.executable],
+                detached,
+            )
+        self.assertEqual(rc, 0, said)
         names = sorted(p.name for p in out_dir.glob("*.lnk"))
         self.assertTrue(any("Published Title" in n and "Claude" in n for n in names), names)
         self.assertFalse(any("Switched Title" in n or "Codex" in n for n in names), names)
+
+    def test_push_timeout_after_main_advances_still_reports_committed(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        real_git = forge._git
+
+        def timeout_after_push(target, *args, **kw):
+            if args[:1] == ("push",):
+                done = real_git(target, *args, **kw)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                raise subprocess.TimeoutExpired(cmd=["git", "push"], timeout=600)
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=timeout_after_push):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertIn("push exited after advancing main", result["detail"])
+
+    def test_new_untracked_sdk_file_during_copy_skips_publication(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head()
+        real_git = forge._git
+        sdk_checks = [0]
+
+        def dirty_on_second(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain"):
+                sdk_checks[0] += 1
+                if sdk_checks[0] == 2:
+                    return subprocess.CompletedProcess([], 0, stdout="?? kits/todo/templates/new.txt\n", stderr="")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=dirty_on_second):
+            result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("changed during update", result["detail"])
+        self.assertEqual(self.head(), before)
 
     def test_post_publication_log_or_cleanup_error_still_reports_committed(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")

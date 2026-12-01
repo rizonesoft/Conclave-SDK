@@ -2050,25 +2050,45 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
                 k32.CloseHandle(job)
         tag = f"{os.getpid()}-{time.monotonic_ns()}"
         posix_env = {**(os.environ if env is None else env), "CONCLAVE_FLEET_TEST": tag}
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=posix_env,
-                                start_new_session=True)
+        # Reserve one file descriptor before spawning so teardown can release it right before scanning /proc,
+        # ensuring opendir("/proc") and per-PID stat/environ reads have a free slot even under EMFILE pressure.
+        reserve_fd = None
+        with contextlib.suppress(OSError):
+            reserve_fd = os.open(os.devnull, os.O_RDONLY)
+        proc = None
         cleaned = False
+
+        def _release_and_kill():
+            nonlocal reserve_fd
+            if reserve_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(reserve_fd)
+                reserve_fd = None
+            if proc is not None:
+                _kill_process_tree(proc, tag=tag)
+
         try:
+            proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=posix_env,
+                                    start_new_session=True)
             try:
                 code = proc.wait(timeout=FLEET_TEST_SECONDS)
             except subprocess.TimeoutExpired:
-                _kill_process_tree(proc, tag=tag)
+                _release_and_kill()
                 cleaned = True
                 proc.wait()
                 return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-            _kill_process_tree(proc, tag=tag)
+            _release_and_kill()
             cleaned = True
             return code, _log_last_line(log)
         finally:
             if not cleaned:
-                _kill_process_tree(proc, tag=tag)
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                proc.wait(timeout=10)
+                _release_and_kill()
+            elif reserve_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(reserve_fd)
+            if proc is not None:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=10)
 
 
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
@@ -2114,9 +2134,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         except ValueError as exc:
             return result("skipped", str(exc))
         plan = sources[kit_name]["plan"]
-        plan_paths = [str(s) for s in plan.values() if s]
+        kit_dir = str(FORGE_ROOT / "kits" / kit_name)
         sdk_head = sdk_commit()
-        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--", *plan_paths)
+        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--", kit_dir)
         if dirty_proc.returncode != 0:
             why = (dirty_proc.stderr or dirty_proc.stdout).strip()[-200:]
             return result("skipped", f"could not check whether the SDK has uncommitted changes to the {kit_name} kit"
@@ -2144,8 +2164,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             for rel in merge:
                 (tree / rel).write_bytes((tree / (rel + KIT_NEW)).read_bytes())
             record_project(tree, kit_name, merged=merge)
-        # Re-verify the SDK revision and kit cleanliness after copying so copied bytes match `sdk_head`.
-        after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--", *plan_paths)
+        # Re-verify the SDK revision and entire kit directory cleanliness (including newly created untracked files)
+        # after copying so copied bytes match `sdk_head`.
+        after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--", kit_dir)
         if sdk_commit() != sdk_head or after_dirty.returncode != 0 or after_dirty.stdout.strip():
             return result("skipped", f"the SDK {kit_name} kit changed during update; run fleet-update again")
         tree_status = _git(tree, "status", "--porcelain")
@@ -2186,6 +2207,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             diag = (_decode_console(committed.stderr) or _decode_console(committed.stdout)).strip()[-200:]
             return result("failed", f"the commit was refused ({diag}); the project is as it was")
         new = _git(tree, "rev-parse", "HEAD").stdout.strip()
+        push_note = ""
         try:
             with _fleet_publish_lock(target):
                 if _git(target, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "main":
@@ -2195,12 +2217,23 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                                             "ran; the project is as it was")
                 # Push directly to refs/heads/main with updateInstead and a lease on `base`: git atomically checks
                 # refs/heads/main == base and rejects dirty tracked edits, and can never advance any other branch.
-                moved = _git(
-                    tree, "push",
-                    "--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack",
-                    f"--force-with-lease=refs/heads/main:{base}",
-                    str(target), f"{new}:refs/heads/main",
-                )
+                try:
+                    moved = _git(
+                        tree, "push",
+                        "--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack",
+                        f"--force-with-lease=refs/heads/main:{base}",
+                        str(target), f"{new}:refs/heads/main",
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    # A post-receive hook can time out after refs/heads/main already advanced; read back the ref so we
+                    # never emit a false "project is as it was" failure receipt after publication succeeded.
+                    landed = False
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        landed = _git(target, "rev-parse", "refs/heads/main").stdout.strip() == new
+                    if not landed:
+                        return result("failed", f"main could not take the update ({exc}); the project is as it was")
+                    moved = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+                    push_note = f" (push exited after advancing main: {exc})"
         except TimeoutError as exc:
             return result("failed", f"{exc}; the project is as it was")
         if moved.returncode != 0:
@@ -2210,7 +2243,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             detail = _git(target, "log", "--oneline", "-1", new).stdout.strip() or new[:8]
         except (OSError, subprocess.SubprocessError):
             detail = new[:8]
-        out = result("committed", detail)
+        out = result("committed", detail + push_note)
         if any(rel in changed_files for rel in SHORTCUT_SOURCES) and (
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
             try:
