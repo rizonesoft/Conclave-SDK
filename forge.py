@@ -400,11 +400,14 @@ class RootedPin:
         self.seed = seed
         self.app_root = app_root
 
-    def read_bytes(self) -> bytes:
-        data = json.loads(self.seed.read_text(encoding="utf-8"))
+    def format_bytes(self, raw: bytes) -> bytes:
+        data = json.loads(raw.decode("utf-8"))
         rooted = {"schema_version": data["schema_version"], "root": self.app_root,
                   **{key: value for key, value in data.items() if key != "schema_version"}}
         return (json.dumps(rooted, indent=2) + "\n").encode("utf-8")
+
+    def read_bytes(self) -> bytes:
+        return self.format_bytes(self.seed.read_bytes())
 
 
 RECORD = ".conclave/kits.json"
@@ -1960,20 +1963,78 @@ def _git(target: Path, *args: str, timeout: int = 600) -> subprocess.CompletedPr
                                        _decode_console(done.stdout), _decode_console(done.stderr))
 
 
-def _kit_history_digests(source: Path, cache: dict) -> set[str]:
-    """The digest of every committed version of the SDK file `source` that git could read, so a project copy holding
-    one of them is known to carry no edit of its own. A commit whose blob cannot be read (one that deleted the file)
-    adds nothing."""
-    if source not in cache:
-        rel = source.resolve().relative_to(FORGE_ROOT).as_posix()
+def _kit_history_digests(source: Path | RootedPin, cache: dict) -> set[str]:
+    """The digest of every committed version of the SDK file `source` (including `RootedPin` seeds transformed for
+    their project's `app_root`) that git could read, so a project copy holding one of them is known to carry no edit of
+    its own. A commit whose blob cannot be read (one that deleted the file) adds nothing."""
+    key = (source.seed, source.app_root) if isinstance(source, RootedPin) else source
+    if key not in cache:
+        seed = source.seed if isinstance(source, RootedPin) else source
+        rel = Path(seed).resolve().relative_to(FORGE_ROOT).as_posix()
         commits = _git(FORGE_ROOT, "log", "--format=%H", "--", rel).stdout.split()
         digests = set()
         for commit in commits:
             shown = subprocess.run(["git", "show", f"{commit}:{rel}"], cwd=FORGE_ROOT, capture_output=True, timeout=60)
             if shown.returncode == 0:
-                digests.add(file_digest(shown.stdout))
-        cache[source] = digests
-    return cache[source]
+                data = shown.stdout
+                if isinstance(source, RootedPin):
+                    try:
+                        data = source.format_bytes(data)
+                    except (UnicodeDecodeError, json.JSONDecodeError, KeyError):
+                        continue
+                digests.add(file_digest(data))
+        cache[key] = digests
+    return cache[key]
+
+
+def _sdk_dirty_lines(status_stdout: str) -> list[str]:
+    """Return porcelain status lines that represent real SDK working-tree dirt, ignoring Python/pytest cache dirs
+    that `kit_plan` already excludes from every kit."""
+    dirty = []
+    for line in status_stdout.splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("!! "):
+            raw_path = line[3:].strip()
+            if len(raw_path) >= 2 and raw_path[0] == '"' and raw_path[-1] == '"':
+                raw_path = raw_path[1:-1]
+            if CACHE_DIRS.intersection(raw_path.replace("\\", "/").split("/")):
+                continue
+        dirty.append(line)
+    return dirty
+
+
+def _verify_written_against_sdk_head(tree: Path, changed_files: list[str], plan: dict,
+                                     sdk_head: str | None) -> str | None:
+    """Verify that every non-generated file written or merged into `tree` matches the exact blob committed at
+    `sdk_head` in `FORGE_ROOT`. Returns an error description on mismatch, or None when all files match."""
+    if not sdk_head:
+        return "could not determine the SDK commit"
+    for rel in changed_files:
+        if rel not in plan:
+            return f"{rel} is not in the {sdk_head[:8]} kit plan"
+        source = plan[rel]
+        if source is None:
+            continue
+        seed = source.seed if isinstance(source, RootedPin) else Path(source)
+        try:
+            sdk_rel = seed.resolve().relative_to(FORGE_ROOT).as_posix()
+        except ValueError:
+            return f"{rel} source is outside the SDK repository"
+        shown = subprocess.run(["git", "show", f"{sdk_head}:{sdk_rel}"], cwd=FORGE_ROOT,
+                               capture_output=True, timeout=60)
+        if shown.returncode != 0:
+            return f"{rel} is not present in SDK commit {sdk_head[:8]}"
+        expected = shown.stdout
+        if isinstance(source, RootedPin):
+            try:
+                expected = source.format_bytes(expected)
+            except (UnicodeDecodeError, json.JSONDecodeError, KeyError):
+                return f"{rel} could not be rendered from SDK commit {sdk_head[:8]}"
+        actual = (tree / rel).read_bytes()
+        if file_digest(actual) != file_digest(expected):
+            return f"{rel} bytes do not match SDK commit {sdk_head[:8]}"
+    return None
 
 
 def _kit_tests(target: Path, kit_name: str) -> list[str]:
@@ -2137,21 +2198,25 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             return result("skipped", str(exc))
         plan = sources[kit_name]["plan"]
         kit_dir = str(FORGE_ROOT / "kits" / kit_name)
-        sdk_check_paths = sorted({kit_dir, *(str(s) for s in plan.values() if s)})
+        sdk_check_paths = sorted({
+            kit_dir,
+            *(str(s.seed if isinstance(s, RootedPin) else s) for s in plan.values() if s),
+        })
         sdk_head = sdk_commit()
-        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--", *sdk_check_paths)
+        dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--ignored",
+                          "--", *sdk_check_paths)
         if dirty_proc.returncode != 0:
             why = (dirty_proc.stderr or dirty_proc.stdout).strip()[-200:]
             return result("skipped", f"could not check whether the SDK has uncommitted changes to the {kit_name} kit"
                                      + (f" ({why})" if why else ""))
-        if dirty_proc.stdout.strip():
+        if _sdk_dirty_lines(dirty_proc.stdout):
             return result("skipped", f"the SDK has uncommitted changes to the {kit_name} kit; commit them first")
         merge = []
         for item in report["kits"][kit_name]["files"]:
             if item["state"] in ("both-changed", "differs"):
                 source = plan.get(item["path"])
                 digest = file_digest((tree / item["path"]).read_bytes())
-                if source is None or digest not in _kit_history_digests(Path(source), cache):
+                if source is None or digest not in _kit_history_digests(source, cache):
                     return result("skipped", f"{item['path']} holds the project's own edits: merge it by hand "
                                              f"(forge.py update --kit-new, then record --merged)")
                 merge.append(item["path"])
@@ -2167,10 +2232,11 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             for rel in merge:
                 (tree / rel).write_bytes((tree / (rel + KIT_NEW)).read_bytes())
             record_project(tree, kit_name, merged=merge)
-        # Re-verify the SDK revision, kit directory (including newly created untracked files) and all shared inputs
-        # after copying so copied bytes match `sdk_head`.
-        after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--", *sdk_check_paths)
-        if sdk_commit() != sdk_head or after_dirty.returncode != 0 or after_dirty.stdout.strip():
+        # Re-verify the SDK revision, kit directory (including untracked and git-ignored files) and all shared inputs
+        # after copying, and verify every written/merged file byte-for-byte against `sdk_head`.
+        after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--ignored",
+                           "--", *sdk_check_paths)
+        if sdk_commit() != sdk_head or after_dirty.returncode != 0 or _sdk_dirty_lines(after_dirty.stdout):
             return result("skipped", f"the SDK {kit_name} kit changed during update; run fleet-update again")
         tree_status = _git(tree, "status", "--porcelain")
         if tree_status.returncode != 0:
@@ -2183,6 +2249,10 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         # skipped by .gitignore so .conclave/kits.json never records a file omitted from the commit.
         _git(tree, "add", "-A")
         changed_files = sorted(set(updated.get("written", [])) | set(merge))
+        mismatch = _verify_written_against_sdk_head(tree, changed_files, plan, sdk_head)
+        if mismatch:
+            return result("skipped", f"the SDK {kit_name} kit changed during update ({mismatch}); "
+                                     "run fleet-update again")
         if changed_files:
             staged = set(_git(tree, "ls-files", "--", *changed_files).stdout.splitlines())
             omitted = [rel for rel in changed_files if rel not in staged]

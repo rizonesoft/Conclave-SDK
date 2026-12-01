@@ -3027,16 +3027,7 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
         (self.target / "build").mkdir(exist_ok=True)
         (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
-        real_update = forge.update_project
-
-        def fake_update(tree, kit, **kw):
-            out = real_update(tree, kit, **kw)
-            sc = pathlib.Path(tree) / forge.SHORTCUT_SOURCES[0]
-            sc.parent.mkdir(parents=True, exist_ok=True)
-            sc.write_text("# shortcut\n", encoding="utf-8")
-            return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
-
-        with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
+        with unittest.mock.patch.object(forge, "SHORTCUT_SOURCES", (self.STANDARD,)), \
                 unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=OSError("pwsh launch failed")):
             result = self.update()
         self.assertEqual(result["outcome"], "committed", result)
@@ -3294,15 +3285,6 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
         (self.target / "build").mkdir(exist_ok=True)
         (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
-        real_update = forge.update_project
-
-        def fake_update(tree, kit, **kw):
-            out = real_update(tree, kit, **kw)
-            sc = pathlib.Path(tree) / forge.SHORTCUT_SOURCES[0]
-            sc.parent.mkdir(parents=True, exist_ok=True)
-            sc.write_text("# shortcut\n", encoding="utf-8")
-            return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
-
         refreshed = []
 
         def fake_refresh(target, *, script_root=None):
@@ -3310,7 +3292,7 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
                               pathlib.Path(script_root).resolve() if script_root else None))
             return {"refreshed": True, "detail": "refreshed 1 shortcut"}
 
-        with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
+        with unittest.mock.patch.object(forge, "SHORTCUT_SOURCES", (self.STANDARD,)), \
                 unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=fake_refresh):
             result = self.update()
         self.assertEqual(result["outcome"], "committed", result)
@@ -3325,16 +3307,8 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         (self.target / "build").mkdir(exist_ok=True)
         (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        real_update = forge.update_project
         real_git = forge._git
         head_checks = [0]
-
-        def fake_update(tree, kit, **kw):
-            out = real_update(tree, kit, **kw)
-            sc = pathlib.Path(tree) / forge.SHORTCUT_SOURCES[0]
-            sc.parent.mkdir(parents=True, exist_ok=True)
-            sc.write_text("# shortcut\n", encoding="utf-8")
-            return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
 
         def racing_git(target, *args, **kw):
             done = real_git(target, *args, **kw)
@@ -3345,7 +3319,7 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
                                    capture_output=True, creationflags=no_win)
             return done
 
-        with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
+        with unittest.mock.patch.object(forge, "SHORTCUT_SOURCES", (self.STANDARD,)), \
                 unittest.mock.patch.object(forge, "_git", side_effect=racing_git), \
                 unittest.mock.patch.object(forge, "_refresh_shortcuts",
                                            side_effect=AssertionError("refreshed against wrong branch")):
@@ -3359,21 +3333,13 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         (self.target / "build").mkdir(exist_ok=True)
         (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        real_update = forge.update_project
-
-        def fake_update(tree, kit, **kw):
-            out = real_update(tree, kit, **kw)
-            sc = pathlib.Path(tree) / forge.SHORTCUT_SOURCES[0]
-            sc.parent.mkdir(parents=True, exist_ok=True)
-            sc.write_text("# shortcut\n", encoding="utf-8")
-            return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
 
         def switching_refresh(target, *, script_root=None):
             subprocess.run(["git", "checkout", "-qb", "side-during-refresh", "HEAD~1"], cwd=target, check=True,
                            capture_output=True, creationflags=no_win)
             return {"refreshed": True, "detail": "ran on stale branch"}
 
-        with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
+        with unittest.mock.patch.object(forge, "SHORTCUT_SOURCES", (self.STANDARD,)), \
                 unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=switching_refresh):
             result = self.update()
         self.assertEqual(result["outcome"], "committed", result)
@@ -3532,6 +3498,88 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         ).stdout.splitlines()
         self.assertNotIn("test-artifact.txt", committed)
         self.assertFalse(any("__pycache__" in line for line in committed), committed)
+
+    def test_git_ignored_sdk_file_skips_publication_while_cache_dirs_pass(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head()
+        real_git = forge._git
+        seen_args = []
+
+        def ignored_env_status(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain"):
+                seen_args.append(args)
+                if "--ignored" in args:
+                    return subprocess.CompletedProcess([], 0, stdout="!! kits/todo/templates/sample.env\n", stderr="")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=ignored_env_status):
+            result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("uncommitted changes", result["detail"])
+        self.assertEqual(self.head(), before)
+        self.assertTrue(any("--ignored" in a for a in seen_args), seen_args)
+        self.assertEqual(
+            forge._sdk_dirty_lines("!! kits/todo/templates/scripts/__pycache__/ci_status.cpython-314.pyc\n"),
+            [],
+        )
+        self.assertEqual(
+            forge._sdk_dirty_lines("!! kits/todo/templates/sample.env\n"),
+            ["!! kits/todo/templates/sample.env"],
+        )
+
+    def test_written_bytes_mismatching_sdk_head_skips_publication(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        before = self.head()
+        real_update = forge.update_project
+
+        def tamper_written(tree, kit_name, **kw):
+            out = real_update(tree, kit_name, **kw)
+            (pathlib.Path(tree) / self.STANDARD).write_bytes(b"uncommitted working-tree bytes\n")
+            return out
+
+        with unittest.mock.patch.object(forge, "update_project", side_effect=tamper_written):
+            result = self.update()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("do not match SDK commit", result["detail"])
+        self.assertEqual(self.head(), before)
+
+    def test_nested_web_app_rooted_pin_history_lookup_handles_custom_and_standard_edits(self):
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        app_dir = self.target / "web"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        (app_dir / "package.json").write_text('{"name": "nested"}\n', encoding="utf-8")
+        forge.apply_kit(self.target, "toolchain-web", agent="claude")
+        pin_rel = forge.TOOLCHAIN_PINS["toolchain-web"]
+        pin_path = self.target / pin_rel
+        original_pin = pin_path.read_bytes()
+        # Verify history digests include the rooted pin bytes without raising TypeError.
+        seed = FORGE_ROOT / "kits" / "toolchain-web" / "templates" / pin_rel
+        rooted = forge.RootedPin(seed, "web")
+        digests = forge._kit_history_digests(rooted, {})
+        self.assertIn(forge.file_digest(original_pin), digests)
+        # Simulate a both-changed pin carrying custom project edits: must return skipped, never TypeError.
+        custom = json.loads(original_pin.decode("utf-8"))
+        custom["custom_note"] = "project override"
+        pin_path.write_text(json.dumps(custom, indent=2) + "\n", encoding="utf-8")
+        rec = self.loaded()
+        rec["files"][pin_rel]["sha256"] = "0" * 64
+        (self.target / forge.RECORD).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=self.target, check=True, capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "commit", "-qm", "custom nested pin"], cwd=self.target, check=True,
+                       capture_output=True, creationflags=no_win)
+        seen_paths = []
+        real_git = forge._git
+
+        def spy_status(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain"):
+                seen_paths.extend(args)
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=spy_status):
+            result = forge.fleet_update_project(self.target, "toolchain-web", test=False)
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("holds the project's own edits", result["detail"])
+        self.assertFalse(any("RootedPin" in p for p in seen_paths), seen_paths)
 
     def test_an_up_to_date_project_is_current(self):
         self.assertEqual(self.update()["outcome"], "current")
