@@ -1173,14 +1173,18 @@ def _starts_with_repo_root(path, repo_root):
         rest = rest[1:]
     if not rest:
         return True
+    if rest[0] in (" ", "\t"):
+        pm = re.match(r"^\s*\([^)\r\n]+\)\s*(.*)$", rest)
+        if pm:
+            rest = pm.group(1)
+            if not rest:
+                return True
+        else:
+            return bool(PROSE_COPULA_RE.match(rest))
     if rest[0] in (",", ";"):
-        return not bool(re.match(r"^[,;]\s*[^,;\r\n]*[/\\]", rest))
+        return not bool(re.match(r"^[,;]\s*[^\s,;\r\n]*[/\\]", rest))
     if rest[0] == "." and (len(rest) == 1 or rest[1].isspace()):
         return True
-    if rest[0] in (" ", "\t"):
-        if re.match(r"^\s*\([^)\r\n]+\)\s*(?:[,;.]|$)", rest):
-            return True
-        return bool(PROSE_COPULA_RE.match(rest))
     return False
 
 

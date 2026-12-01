@@ -2285,12 +2285,21 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )
+        self.assertEqual(
+            m._blame_item_class({"lines": [f'Evidence: traced "{repo_posix}, revisit .github/workflows/tests.yml:1"']},
+                                wf_sha, cc_wf, self.repo, {}),
+            "ci-class",
+        )
         self.assertIsNone(
             m._blame_item_class({"lines": [f'The diagnostic cites "{repo_posix} - Copy/old Dockerfile:1".']},
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
             m._blame_item_class({"lines": [f'The diagnostic cites "{repo_posix}, backup/old Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": [f'The diagnostic cites "{repo_posix} (archive), backup/old Dockerfile:1".']},
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertEqual(
