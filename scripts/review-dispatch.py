@@ -1150,45 +1150,63 @@ def _iter_citation_tokens(line):
                 yield tok, False
 
 
-CLAUSE_PUNCT_RE = re.compile(r"[.?!,;]\s")
+INSTRUCTION_AFTER_COMMA_RE = re.compile(
+    r"[,;]\s+(?:inspect|check|see|open|fix|run|edit|read|review|trace|verify|look|compare|test)\s+",
+    re.IGNORECASE,
+)
+PROSE_COPULA_RE = re.compile(r"\s+(?:is|are|was|were|contains|holds|has|have)\s+", re.IGNORECASE)
 
 
-def _path_has_prose_clause(path):
-    """True when clause punctuation (`[.?!,;]\\s`) closes a shallow root mention (`C:/work, ...` or
-    `C:/work is the checkout, ...`, <= 1 path separator before the punctuation), while preserving commas inside
-    deeper external paths (`C:/backup/December 2026, copy of forge.py`, `C:/backup/Smith, John/...`)."""
-    m = CLAUSE_PUNCT_RE.search(path)
-    if not m:
+def _norm_dir(path):
+    return os.path.normcase(str(Path(path).resolve()).replace("\\", "/").rstrip("/"))
+
+
+def _starts_with_repo_root(path, repo_root):
+    if not repo_root:
         return False
-    prefix = path[:m.start()]
-    return (prefix.count("/") + prefix.count("\\")) < 2
+    norm_root = _norm_dir(repo_root)
+    cand = os.path.normcase(path.replace("\\", "/"))
+    if not cand.startswith(norm_root):
+        return False
+    rest = cand[len(norm_root):]
+    return not rest or rest[0] in (" ", "\t", ",", ";", ".")
 
 
-def _has_external_citation(line):
+def _path_has_prose_clause(path, repo_root=None):
+    """True when a matched external-root span is actually a prose checkout mention rather than a single external file
+    path: either it names `repo_root` itself as a directory, contains a copula/clause verb (`is`, `contains`, ...), or
+    follows a comma/semicolon with an inspection/action verb (`inspect`, `check`, `see`, ...)."""
+    if _starts_with_repo_root(path, repo_root):
+        return True
+    if PROSE_COPULA_RE.search(path) or INSTRUCTION_AFTER_COMMA_RE.search(path):
+        return True
+    return False
+
+
+def _has_external_citation(line, repo_root=None):
     if EXTERNAL_TOKEN_RE.search(line):
         return True
     lm = LINE_EXTERNAL_DIAG_RE.match(line)
-    if lm and not _path_has_prose_clause(lm.group(0)):
+    if lm and not _path_has_prose_clause(lm.group(0), repo_root=repo_root):
         return True
     for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
-        if not _path_has_prose_clause(qm.group(1)):
+        if not _path_has_prose_clause(qm.group(1), repo_root=repo_root):
             return True
     return False
 
 
-def _parse_item_citations(item):
+def _parse_item_citations(item, repo_root=None):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
     Uses unambiguous delimiters only: inline code spans (`...`) preserve spaces, parentheses, and commas inside
     filenames (splitting lists only after `:digits`, and stripping only recognized severity prefixes plus following
     bracketed tags), double-quoted external paths (`"C:/dir/file:line"`) and non-whitespace external tokens
-    (`../outside.py:2`, `C:/outside/foo.py:2`, `/etc/passwd:1`) set `has_invalid=True`, and unquoted plain text is
-    whitespace-tokenized without cross-space heuristics (which are formally ambiguous between space-containing
-    external filenames and prose mentioning a checkout directory before a local citation)."""
+    (`../outside.py:2`, `C:/outside/foo.py:2`, `/etc/passwd:1`) set `has_invalid=True` unless the span names
+    `repo_root` itself or is a prose clause, and unquoted plain text is whitespace-tokenized."""
     found = []
     seen = set()
     has_invalid = False
     for line in item.get("lines", ()):
-        if _has_external_citation(line):
+        if _has_external_citation(line, repo_root=repo_root):
             has_invalid = True
         for raw_tok, from_code_span in _iter_citation_tokens(line):
             if not raw_tok or "://" in raw_tok:
@@ -1422,7 +1440,7 @@ def _blame_item_class(item, candidate, commit_classes, repo_root, blame_cache):
     unblamable eligible citation fall back conservatively to None (keeping the item's reported slug)."""
     if not repo_root or not candidate or not commit_classes:
         return None
-    citations, has_invalid = _parse_item_citations(item)
+    citations, has_invalid = _parse_item_citations(item, repo_root=repo_root)
     if has_invalid or not citations:
         return None
     matched = set()
