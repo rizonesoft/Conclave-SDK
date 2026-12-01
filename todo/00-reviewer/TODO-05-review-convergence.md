@@ -49,7 +49,7 @@ title: "TODO-05 -- Review chains that converge"
 | 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [ ] |
 | 7 | §7 | Kit defaults: template pin, README and section template | §6 | [ ] |
 | 8 | §8 | Hand merges and census after the reviewer kit update | §7 | [ ] |
-| 9 | §9 | Blame citation and redesign-note edge-case follow-up | §5 | [ ] |
+| 9 | §9 | Blame citation and redesign-note edge-case follow-up | §5 | [x] |
 
 ## 1. Review chain census across repositories
 
@@ -339,13 +339,16 @@ Closes the three remaining edge-case gaps filed when `D00 T05 §3` capped at `pa
 - [x] Give quoted spans (`QUOTED_EXTERNAL_CITE_RE`) one authoritative interpretation in `kits/reviewer/templates/scripts/review-dispatch.py` without live filesystem probes: parse `<repo_root>` comma/semicolon-separated tails as a single contained relative path (preserving spaces and optional leading verb, suppressing re-tokenization inside the span) for candidate-scoped `git blame`, and tighten `_path_has_prose_clause` so non-`repo_root` paths containing `is`/`inspect` inside directory segments stay invalid (`has_invalid = True`). Done when: `test_three_pass.py` proves invalid/None blame on `December archive/old forge.py:7` and `December is archived/old forge.py:7` (with `forge.py:7` mapped to a prior class), exact full-path blame on `folder name/old forge.py:7` vs `forge.py:7`, semicolon/backslash and tracked relative forms, historical replay after rename, and Git/OS blame failure preserving the reported slug.
 - [x] Teach `valid_redesign_notes` in `kits/reviewer/templates/scripts/review-dispatch.py` to reject explicit code-freeze, declined (including `Declined further heuristic edits`), deferred, or no-mechanism-change `Mechanism:` lines without false-positiving on legitimate mechanism descriptions (e.g. `frozen-set`) or breaking already-stamped records. Done when: `test_three_pass.py` proves those shapes stay due at `redesign_needed` while a `frozen-set` mechanism clears it, and `python scripts/todo-graph.py validate` passes.
 - [x] Run `python forge.py self-sync` and verify byte equality between the changed `kits/reviewer/templates/scripts/` files and their installed `scripts/` copies. Done when: `tests/test_forge.py -k self_sync` passes and direct SHA-256 / byte comparison matches on `review-dispatch.py` and `test_three_pass.py`.
-- [ ] Commit: `reviewer: close capped D00 T05 s3 citation and redesign-note edge cases`
+- [x] Commit: `reviewer: close capped D00 T05 s3 citation and redesign-note edge cases`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes.
 
 **Corrected 2026-12-01 (plan review):** addressed all 5 plan-review findings (`docs/reviews/00-reviewer/D00-T05-s9.md`): (1) removed the live worktree filesystem probe in favor of single authoritative span parsing passed directly to candidate-scoped `git blame` (preserving historical replay after rename and Git/OS failure fallback); (2) tightened `_path_has_prose_clause` so `is`/`inspect` inside directory segments cannot rescue external paths; (3) suppressed re-tokenization of parsed quoted spans so full paths with spaces never fall back to basenames; (4) moved redesign assertions to the shared `redesign_needed` gate covering freeze, decline (`Declined further heuristic edits`), deferral, no-change, `frozen-set`, and `todo-graph.py validate`; (5) added direct byte-equality verification between kit and installed copies after `self-sync`.
 
 **Corrected 2026-12-01:** before the plan review, added `> **Started:**`, specified contained-file resolution in `_starts_with_repo_root` (replacing the non-space-before-slash regex that caused both `invalid-citation-fallback` and `external-path-prose-overmatch`), and specified freeze/decline rejection rules in `valid_redesign_notes` without false positives.
+
+> **Verified:** 2026-12-01 | §9 | e80fe4e5782f377f08ec3b08885fb706cd1dd0e1
+> **Review:** `docs/reviews/d00-t05-s9.json`
 
 ## Verification
 
