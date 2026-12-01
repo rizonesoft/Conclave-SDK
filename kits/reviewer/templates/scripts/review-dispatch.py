@@ -1007,7 +1007,6 @@ def empty_ledger():
 
 
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
-CODE_SPAN_LIST_SPLIT_RE = re.compile(r"(?<=:\d)[,;]\s*")
 _SEV_WORD = r"(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)"
 CODE_SPAN_LOG_PREFIX_RE = re.compile(
     rf"^(?:"
@@ -1016,8 +1015,12 @@ CODE_SPAN_LOG_PREFIX_RE = re.compile(
     rf"|(?i:{_SEV_WORD}):\s+"
     rf")(?:\[[^\]\r\n]+\]\s+)*"
 )
+CODE_SPAN_DIAG_TAIL_RE = re.compile(r":\d+(?::\d+)?:\s+\S")
 CODE_SPAN_CITE_RE = re.compile(
     r"^(.+?):(\d+)(?::(\d+))?(?=$|[\s.:?!*\"'~>_])"
+)
+LINE_EXTERNAL_DIAG_RE = re.compile(
+    r"^\s*(?:[-*>]+\s*)?(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?:(\d+)(?::(\d+))?:\s+\S"
 )
 EXTERNAL_TOKEN_RE = re.compile(
     r"(?:^|[\s`(\[,;*\"'~<_])"
@@ -1027,6 +1030,7 @@ EXTERNAL_TOKEN_RE = re.compile(
 QUOTED_EXTERNAL_CITE_RE = re.compile(
     r"\"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\"\r\n:]+?:(\d+)(?::(\d+))?(?=[\" \t.:?!])"
 )
+SENTENCE_BOUNDARY_RE = re.compile(r"[.?!]\s")
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
 PATH_LINE_RE = re.compile(r"^(.+):(\d+)$")
@@ -1053,20 +1057,37 @@ def _strip_citation_wrappers(tok):
     return tok
 
 
+def _split_code_span_list(text):
+    """Split a code span on `,` or `;` only after a `:digits` citation boundary (any digit count), so
+    `forge.py:12, forge.py:7` splits into two citations while `C:/backup/archive,forge.py:7` stays one path."""
+    parts = []
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in (",", ";") and re.search(r":\d+$", text[start:i].rstrip()):
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
 def _iter_citation_tokens(line):
     """Yield `(token, from_code_span)` pairs from a single line.
-    Inside inline Markdown code spans, split on list separators (`,` and `;`), strip leading bracketed log tags
-    (`[ERROR] [parser]`) or ALL-CAPS severity labels followed by whitespace/colon (never hyphenated filenames like
-    `debug-forge.py`), and keep any leading `path:line[:col]` prefix atomic (including spaces and parentheses), then
-    tokenize any trailing text after the prefix."""
+    Inside inline Markdown code spans, split lists only after `:digits`, strip leading severity/component prefixes
+    only when the span carries a `: <message>` diagnostic tail (never on standalone filenames like `[ERROR] forge.py:7`
+    or `debug-forge.py:1`), and keep any leading `path:line[:col]` prefix atomic (including spaces and parentheses),
+    then tokenize any trailing text after the prefix."""
     pos = 0
     for m in CODE_SPAN_RE.finditer(line):
         if m.start() > pos:
             for tok in TOKEN_SPLIT_RE.split(line[pos:m.start()]):
                 if tok:
                     yield tok, False
-        for part in CODE_SPAN_LIST_SPLIT_RE.split(m.group(2)):
-            chunk = CODE_SPAN_LOG_PREFIX_RE.sub("", part.strip())
+        for part in _split_code_span_list(m.group(2)):
+            raw_chunk = part.strip()
+            if not raw_chunk:
+                continue
+            chunk = (CODE_SPAN_LOG_PREFIX_RE.sub("", raw_chunk)
+                     if CODE_SPAN_DIAG_TAIL_RE.search(raw_chunk) else raw_chunk)
             if not chunk:
                 continue
             dm = CODE_SPAN_CITE_RE.match(chunk)
@@ -1088,7 +1109,15 @@ def _iter_citation_tokens(line):
 
 
 def _has_external_citation(line):
-    return bool(EXTERNAL_TOKEN_RE.search(line) or QUOTED_EXTERNAL_CITE_RE.search(line))
+    if EXTERNAL_TOKEN_RE.search(line):
+        return True
+    lm = LINE_EXTERNAL_DIAG_RE.match(line)
+    if lm and not SENTENCE_BOUNDARY_RE.search(lm.group(0)):
+        return True
+    for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
+        if not SENTENCE_BOUNDARY_RE.search(qm.group(0)):
+            return True
+    return False
 
 
 def _parse_item_citations(item):

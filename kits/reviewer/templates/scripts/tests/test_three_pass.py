@@ -2151,7 +2151,11 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             m._blame_item_class({"lines": ["See `old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
-            m._blame_item_class({"lines": ['"/tmp/old Dockerfile:1: error"']}, fix_sha, cc_hist, self.repo, {}),
+            m._blame_item_class({"lines": ["/tmp/old Dockerfile:1: error"]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["C:/other/old Dockerfile:1: error: invalid option"]},
+                                fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
             m._blame_item_class({"lines": ["See `C:/Program Files (x86)/old Dockerfile:1`."]},
@@ -2173,6 +2177,10 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         self.assertIsNone(
             m._blame_item_class({"lines": ["See `[archive] Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `[ERROR] Dockerfile:1`."]},
                                 fix_sha, cc_hist, self.repo, {}),
         )
         self.assertEqual(
@@ -2225,8 +2233,13 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "class-a",
         )
         self.assertEqual(
-            m._parse_item_citations({"lines": ["Both `Dockerfile:1, .github/workflows/tests.yml:1` fail."]}),
-            ([("Dockerfile", 1), (".github/workflows/tests.yml", 1)], False),
+            m._blame_item_class({"lines": ['The reviewer wrote "C:/work is the checkout. Inspect Dockerfile:1."']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["Both `Dockerfile:12, .github/workflows/tests.yml:1` fail."]}),
+            ([("Dockerfile", 12), (".github/workflows/tests.yml", 1)], False),
         )
         self.assertEqual(
             m._blame_item_class({"lines": ["See `Dockerfile:1, Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
