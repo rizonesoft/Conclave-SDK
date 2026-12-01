@@ -3810,13 +3810,22 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
                          "overrun must trigger immediately via read1 while writer still holds pipe, not on timeout")
 
     def test_run_tests_catches_overrun_discovered_after_zero_exit(self):
-        def ok_then_overrun(proc, over_budget, timeout):
-            proc.wait(timeout=timeout)
-            over_budget.set()
-            return "ok", 0
+        real_start = forge._start_output_drainer
+
+        def drainer_sets_overrun_on_join(pipe, max_bytes, max_tail=65536):
+            thread, over_budget, get_tail = real_start(pipe, max_bytes, max_tail=max_tail)
+            if thread is None:
+                return thread, over_budget, get_tail
+
+            class _JoinSignalsOverrun:
+                def join(self_j, timeout=None):
+                    thread.join(timeout=timeout)
+                    over_budget.set()
+
+            return _JoinSignalsOverrun(), over_budget, get_tail
 
         with unittest.mock.patch.object(forge, "FLEET_TEST_MAX_BYTES", 8192), \
-                unittest.mock.patch.object(forge, "_wait_proc_bounded", side_effect=ok_then_overrun):
+                unittest.mock.patch.object(forge, "_start_output_drainer", side_effect=drainer_sets_overrun_on_join):
             code, said = forge._run_tests([sys.executable, "-c", "print('ok')"], self.target)
         self.assertEqual(code, 1)
         self.assertIn("output exceeded 8192 bytes", said)
