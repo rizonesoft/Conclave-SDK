@@ -985,34 +985,40 @@ _ITEM_BLOCK_HEADING = re.compile(r"^[ \t]*#{1,6}(?:[ \t]|$)")
 _ITEM_BLOCK_LIST = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 
 
-def _skip_inline_link_dest(text, open_paren):
-    """If `open_paren` begins a CommonMark §6.3 inline link destination/title `(...)`, return the index right after
-    the closing `)`, else -1."""
-    i, n, depth = open_paren + 1, len(text), 1
-    in_quote = None
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
-            i += 2
-            continue
-        if in_quote is not None:
-            if ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch in "\"'":
-            in_quote = ch
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return i + 1
+def _skip_inline_link_dest(text, open_paren, dispatch):
+    """If `open_paren` begins a CommonMark §6.3 inline link `(dest "title")`, return the index right after the
+    closing `)`, else -1. Uses `dispatch._parse_link_dest` so apostrophes/quotes inside URLs never open a title."""
+    i, n = open_paren + 1, len(text)
+    while i < n and text[i] in " \t\n":
         i += 1
-    return -1
+    if i < n and text[i] == ")":
+        return i + 1
+    dest_end = dispatch._parse_link_dest(text, i)
+    if dest_end is None:
+        return -1
+    j = dest_end
+    while j < n and text[j] in " \t\n":
+        j += 1
+    if j < n and text[j] == ")":
+        return j + 1
+    if j == dest_end or j >= n or text[j] not in "\"'(":
+        return -1
+    opener = text[j]
+    closer = ")" if opener == "(" else opener
+    k = j + 1
+    while k < n and text[k] != closer:
+        if opener == "(" and text[k] == "(":
+            return -1
+        k += 2 if text[k] == "\\" and k + 1 < n and text[k + 1] in _ASCII_PUNCT else 1
+    if k >= n or text[k] != closer:
+        return -1
+    k += 1
+    while k < n and text[k] in " \t\n":
+        k += 1
+    return k + 1 if k < n and text[k] == ")" else -1
 
 
-def _strip_inline_code_spans(text):
+def _strip_inline_code_spans(text, dispatch):
     """Single-pass left-to-right removal of CommonMark §6.1 backtick code spans (respecting §2.4 backslash escapes
     outside code spans), inline HTML `<code>`/`<kbd>`/`<samp>` spans, and inline link `(dest "title")` tails from a
     single leaf block, so earliest opener wins (`<code>`</code>` never pairs its literal backtick with a later code
@@ -1055,7 +1061,7 @@ def _strip_inline_code_spans(text):
             i = j
             continue
         if text[i] == "]" and i + 1 < n and text[i + 1] == "(":
-            end = _skip_inline_link_dest(text, i + 1)
+            end = _skip_inline_link_dest(text, i + 1, dispatch)
             if end != -1:
                 out.append("] ")
                 i = end
@@ -1107,7 +1113,10 @@ def _out_of_model_p3_numbers(review_text, kind=None):
         str(item["number"])
         for item in items
         if item["state"] == "open" and item["severity"] == "P3"
-        and any(_OUT_OF_MODEL_HINT.search(_strip_inline_code_spans(blk)) for blk in _item_leaf_blocks(item["lines"]))
+        and any(
+            _OUT_OF_MODEL_HINT.search(_strip_inline_code_spans(blk, dispatch))
+            for blk in _item_leaf_blocks(item["lines"])
+        )
     ]
 
 

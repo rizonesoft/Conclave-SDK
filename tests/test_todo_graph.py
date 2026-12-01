@@ -4793,7 +4793,7 @@ class ThreePassStamp(Stamp):
                             "## Part 1\n1. **P3.** (out-of-model) FIFO handling.\n\n"
                             "## Gap list\n"
                             "1. **P3.** Minor wording.\n"
-                            '**Evidence:** The help text displays `(out-of-model)`, <code>(out-of-model)</code>, and [log](https://example.org "(out-of-model)").\n'
+                            '**Evidence:** The help text displays `(out-of-model)`, <code>(out-of-model)</code>, and [log](https://example.org/worker\'s-log "(out-of-model)").\n'
                             "   ## Evidence\n"
                             "   ## Gap list\n"
                             "   1. Open the receipt.\n"
@@ -4819,6 +4819,7 @@ class ThreePassStamp(Stamp):
                             ("html-code-backtick", "1. **P3.** FIFO.\n   Evidence: ends in <code>`</code>.\n   Path: (out-of-model) `mkfifo`.\n"),
                             ("quoted-heading-boundary", "1. **P3.** FIFO.\n   Diagnostic ends in `.\n   > ### Example\n   Path: (out-of-model) `mkfifo`.\n"),
                             ("empty-blockquote-boundary", "1. **P3.** FIFO.\n   Diagnostic ends in `.\n   >\n   Path: (out-of-model) `mkfifo`.\n"),
+                            ("apostrophe-urls-around-path", "1. **P3.** FIFO.\n   See [first log](https://example.org/worker's-log).\n   Path: (out-of-model) FIFO. See [second log](https://example.org/worker's-trace).\n"),
                         ):
                             with self.subTest(edge=edge_label):
                                 self.assertEqual(
