@@ -100,7 +100,9 @@ Cross-check against source records: `gemini` post-approval audits = `3 / 5` (`60
 
 ## 2. Exact writer model on every receipt
 
-> **Started:** 2026-12-01T22:55Z
+> **Started:** 2026-12-01T23:38Z
+
+**Corrected 2026-12-02:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-01T22:55Z; its review chain is kept as `docs/reviews/00-reviewer/D00-T06-s2-chain1.md`.
 
 Only 30% of Claude's receipts and 2% of Gemini's name the writer model, so a writer's numbers blend models (Gemini ran three in 8 days). The dispatcher takes the writer model with the writer, and `stamp` refuses a receipt without it.
 
