@@ -1490,7 +1490,7 @@ def _refresh_shortcuts(target: Path, *, script_root: Path | None = None) -> dict
 
 
 def update_project(target_root: Path, kit_name: str | None = None, *, only=(), dry_run: bool = False,
-                   no_scripts: bool = False, kit_new: bool = False) -> dict:
+                   no_scripts: bool = False, kit_new: bool = False, refresh_shortcuts: bool = True) -> dict:
     """`update`: write the kit files that are `missing` or `kit-newer` (and a `project-removed` one only when `only`
     names it or its folder), never one the project changed, and list every other differing file under `left` with
     its state and patch. Every refusal (a bad `only`, an unsafe destination in the selection) comes from a read-only
@@ -1604,7 +1604,7 @@ def update_project(target_root: Path, kit_name: str | None = None, *, only=(), d
     # with the command that writes them and the record again). Off Windows the result names the command to run there.
     replaced = {item["path"] for kit in report["kits"].values() for item in kit["files"]
                 if item["state"] == "kit-newer"}
-    if not dry_run and any(rel in written for rel in SHORTCUT_SOURCES) and (
+    if not dry_run and refresh_shortcuts and any(rel in written for rel in SHORTCUT_SOURCES) and (
             (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in replaced):
         result["shortcuts"] = _refresh_shortcuts(target)
     if kit_new:
@@ -1874,16 +1874,11 @@ def _kill_posix_tree(root_pid: int, tag: str) -> None:
     needle = f"CONCLAVE_FLEET_TEST={tag}".encode() if tag else None
     me, my_uid, my_pgrp = os.getpid(), os.getuid(), os.getpgrp()
     use_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
-    seen_groups: set[int] = {root_pid}
+    seen_group_members: dict[int, set[tuple[int, str]]] = {}
     for _ in range(3):
         try:
             entries = os.listdir("/proc")
         except OSError:
-            # Descriptor exhaustion prevents scanning /proc; still signal any already-known process groups.
-            for grp in seen_groups:
-                if grp > 1 and grp != my_pgrp:
-                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                        os.killpg(grp, signal.SIGKILL)
             return
         children: dict[int, list[int]] = {}
         pgrps: dict[int, int] = {}
@@ -1913,13 +1908,23 @@ def _kill_posix_tree(root_pid: int, tag: str) -> None:
                         seeds.add(pid)
                 except OSError:
                     pass
+        current_group_members: dict[int, set[tuple[int, str]]] = {}
+        for pid, pgrp in pgrps.items():
+            current_group_members.setdefault(pgrp, set()).add((pid, starttimes[pid]))
+        # Retain a previously seen group only if at least one identical (pid, starttime) member is still alive,
+        # proving continuity of membership and preventing a recycled PGID from matching an unrelated process.
+        still_live: dict[int, set[tuple[int, str]]] = {}
+        for grp, prev_members in seen_group_members.items():
+            live = current_group_members.get(grp, set())
+            if prev_members & live:
+                still_live[grp] = live
+        seen_group_members = still_live
         for p in list(seeds):
             if p in pgrps:
-                seen_groups.add(pgrps[p])
-        active_groups = set(pgrps.values())
-        seen_groups &= active_groups  # never retain a group ID once every member has exited (prevents PGID-reuse kill)
+                grp = pgrps[p]
+                seen_group_members[grp] = current_group_members.get(grp, set())
         for pid, pgrp in pgrps.items():
-            if pgrp in seen_groups:
+            if pgrp in seen_group_members:
                 seeds.add(pid)
         targets: set[int] = set()
         stack = list(seeds)
@@ -1929,7 +1934,8 @@ def _kill_posix_tree(root_pid: int, tag: str) -> None:
                 continue
             targets.add(cur)
             if cur in pgrps:
-                seen_groups.add(pgrps[cur])
+                grp = pgrps[cur]
+                seen_group_members[grp] = current_group_members.get(grp, set())
             stack.extend(children.get(cur, ()))
         targets.discard(me)
         targets.discard(root_pid)
@@ -2118,8 +2124,9 @@ def _start_output_drainer(pipe, max_bytes: int, max_tail: int = 65536):
 
 
 def _wait_proc_bounded(proc: subprocess.Popen, over_budget: threading.Event, timeout: float):
-    """Wait for `proc` to exit while watching `over_budget` and `timeout`. Returns ('ok', code), ('budget', None),
-    or ('timeout', None)."""
+    """Wait for `proc` to exit while watching `over_budget` and `timeout`. Uses `proc.wait` in short slices so
+    `KeyboardInterrupt` propagates immediately and budget overruns are caught promptly. Returns ('ok', code),
+    ('budget', None), or ('timeout', None)."""
     if not hasattr(proc, "poll"):
         try:
             return "ok", proc.wait(timeout=timeout)
@@ -2129,13 +2136,13 @@ def _wait_proc_bounded(proc: subprocess.Popen, over_budget: threading.Event, tim
     while True:
         if over_budget.is_set():
             return "budget", None
-        code = proc.poll()
-        if code is not None:
-            return "ok", code
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return "timeout", None
-        over_budget.wait(min(0.05, remaining))
+        try:
+            return "ok", proc.wait(timeout=min(0.05, remaining))
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None = None) -> tuple[int, str]:
@@ -2335,7 +2342,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                                              f"(forge.py update --kit-new, then record --merged)")
                 merge.append(item["path"])
         try:
-            updated = update_project(tree, kit_name, kit_new=bool(merge))
+            updated = update_project(tree, kit_name, kit_new=bool(merge), refresh_shortcuts=False)
         except (ValueError, OSError) as exc:
             return result("failed", f"the update did not apply ({exc}); the project is as it was")
         left_incomplete = [item["path"] for item in updated["left"]
@@ -2471,8 +2478,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
             try:
                 if _git(target, "rev-parse", "HEAD").stdout.strip() == new:
-                    reset_proc = _git(tree, "reset", "--hard", new)
-                    clean_proc = _git(tree, "clean", "-fd") if reset_proc.returncode == 0 else None
+                    reset_proc = _git(tree, "-c", "core.hooksPath=", "reset", "--hard", new)
+                    clean_proc = (_git(tree, "-c", "core.hooksPath=", "clean", "-fd")
+                                  if reset_proc.returncode == 0 else None)
                     if reset_proc.returncode != 0 or clean_proc is None or clean_proc.returncode != 0:
                         shortcuts = {"refreshed": False,
                                      "detail": f"could not restore published worktree before shortcut refresh; "

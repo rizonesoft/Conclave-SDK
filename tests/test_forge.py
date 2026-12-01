@@ -3869,7 +3869,10 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
             (pathlib.Path(cwd) / self.STANDARD).write_bytes(b"unstaged test mutation\n")
             return subprocess.CompletedProcess([], 0, stdout="OK\n", stderr="")
 
+        calls = []
+
         def capture_refresh(target, *, script_root=None):
+            calls.append(script_root)
             if script_root is not None:
                 observed.append((pathlib.Path(script_root) / self.STANDARD).read_bytes())
             return {"refreshed": True, "detail": "refreshed 1 shortcut"}
@@ -3879,6 +3882,8 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
                 unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=capture_refresh):
             result = forge.fleet_update_project(self.target, "todo", run=tamper_worktree_during_tests)
         self.assertEqual(result["outcome"], "committed", result)
+        self.assertEqual(len(calls), 1, f"shortcut refresh must run only post-publication, got {calls}")
+        self.assertIsNotNone(calls[0])
         self.assertEqual(len(observed), 1)
         self.assertNotIn(b"unstaged test mutation", observed[0])
         self.assertEqual(forge.file_digest(observed[0]),
