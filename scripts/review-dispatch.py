@@ -1150,14 +1150,18 @@ def _iter_citation_tokens(line):
                 yield tok, False
 
 
-PROSE_CLAUSE_PUNCT_RE = re.compile(r"\s\S+[.?!,;]\s")
+CLAUSE_PUNCT_RE = re.compile(r"[.?!,;]\s")
 
 
 def _path_has_prose_clause(path):
-    """True when clause punctuation (`[.?!,;]\\s`) closes a whitespace-separated word (`C:/work is the checkout, ...`),
-    while allowing commas inside path components attached to a slash (`C:/backup/Smith, John/...`,
-    `C:/backup/archived, copy of forge.py`)."""
-    return bool(PROSE_CLAUSE_PUNCT_RE.search(path))
+    """True when clause punctuation (`[.?!,;]\\s`) closes a shallow root mention (`C:/work, ...` or
+    `C:/work is the checkout, ...`, <= 1 path separator before the punctuation), while preserving commas inside
+    deeper external paths (`C:/backup/December 2026, copy of forge.py`, `C:/backup/Smith, John/...`)."""
+    m = CLAUSE_PUNCT_RE.search(path)
+    if not m:
+        return False
+    prefix = path[:m.start()]
+    return (prefix.count("/") + prefix.count("\\")) < 2
 
 
 def _has_external_citation(line):
