@@ -2232,11 +2232,31 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Evidence: traced C:/backup/copy of Dockerfile:1"]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Evidence: traced C:/backup/copy of Dockerfile:1: error"]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `In file included from Dockerfile:1:`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
         self.assertEqual(
             m._blame_item_class({"lines": ['The reviewer wrote "C:/work is the checkout. Inspect Dockerfile:1."']},
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )
+        self.assertEqual(
+            m._blame_item_class({"lines": ['The reviewer wrote "C:/work is the checkout, inspect Dockerfile:1."']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        # Gap 12 (Reconciliation 11): _split_code_span_list must stay O(n) on comma-heavy spans.
+        self.assertEqual(len(m._split_code_span_list("," * 20000)), 1)
         self.assertEqual(
             m._parse_item_citations({"lines": ["Both `Dockerfile:12, .github/workflows/tests.yml:1` fail."]}),
             ([("Dockerfile", 12), (".github/workflows/tests.yml", 1)], False),

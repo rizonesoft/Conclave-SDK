@@ -1010,17 +1010,22 @@ CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 _SEV_WORD = r"(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)"
 CODE_SPAN_LOG_PREFIX_RE = re.compile(
     rf"^(?:"
+    rf"(?:In file included from|from)\s+"
+    rf"|(?:"
     rf"[\[(]\s*(?i:{_SEV_WORD})\s*[\])]\s+"
     rf"|{_SEV_WORD}\s+"
     rf"|(?i:{_SEV_WORD}):\s+"
     rf")(?:\[[^\]\r\n]+\]\s+)*"
+    rf")"
 )
-CODE_SPAN_DIAG_TAIL_RE = re.compile(r":\d+(?::\d+)?:\s+\S")
+CODE_SPAN_DIAG_TAIL_RE = re.compile(r":\d+(?::\d+)?:(?:\s+\S|$)")
 CODE_SPAN_CITE_RE = re.compile(
     r"^(.+?):(\d+)(?::(\d+))?(?=$|[\s.:?!*\"'~>_])"
 )
 LINE_EXTERNAL_DIAG_RE = re.compile(
-    r"^\s*(?:[-*>]+\s*)?(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?:(\d+)(?::(\d+))?:\s+\S"
+    r"^\s*(?:[-*>]+\s*)?(?:(?:Path|Evidence|Location|File)\s*:\s*(?:(?:traced|at|in|from|see)\s+)?)?"
+    r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?:(\d+)(?::(\d+))?(?=$|:\s+\S)",
+    re.IGNORECASE,
 )
 EXTERNAL_TOKEN_RE = re.compile(
     r"(?:^|[\s`(\[,;*\"'~<_])"
@@ -1030,7 +1035,7 @@ EXTERNAL_TOKEN_RE = re.compile(
 QUOTED_EXTERNAL_CITE_RE = re.compile(
     r"\"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\"\r\n:]+?:(\d+)(?::(\d+))?(?=[\" \t.:?!])"
 )
-SENTENCE_BOUNDARY_RE = re.compile(r"[.?!]\s")
+CLAUSE_BOUNDARY_RE = re.compile(r"[.?!,;]\s")
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
 PATH_LINE_RE = re.compile(r"^(.+):(\d+)$")
@@ -1058,12 +1063,21 @@ def _strip_citation_wrappers(tok):
 
 
 def _split_code_span_list(text):
-    """Split a code span on `,` or `;` only after a `:digits` citation boundary (any digit count), so
-    `forge.py:12, forge.py:7` splits into two citations while `C:/backup/archive,forge.py:7` stays one path."""
+    """Split a code span on `,` or `;` only after a `:digits` citation boundary (any digit count), in O(n) time
+    without slicing the prefix on every separator, so `forge.py:12, forge.py:7` splits into two citations while
+    `C:/backup/archive,forge.py:7` stays one path."""
     parts = []
     start = 0
     for i, ch in enumerate(text):
-        if ch in (",", ";") and re.search(r":\d+$", text[start:i].rstrip()):
+        if ch not in (",", ";"):
+            continue
+        j = i - 1
+        while j >= start and text[j].isspace():
+            j -= 1
+        digit_end = j
+        while j >= start and text[j].isdigit():
+            j -= 1
+        if j < digit_end and j >= start and text[j] == ":":
             parts.append(text[start:i])
             start = i + 1
     parts.append(text[start:])
@@ -1112,10 +1126,10 @@ def _has_external_citation(line):
     if EXTERNAL_TOKEN_RE.search(line):
         return True
     lm = LINE_EXTERNAL_DIAG_RE.match(line)
-    if lm and not SENTENCE_BOUNDARY_RE.search(lm.group(0)):
+    if lm and not CLAUSE_BOUNDARY_RE.search(lm.group(0)):
         return True
     for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
-        if not SENTENCE_BOUNDARY_RE.search(qm.group(0)):
+        if not CLAUSE_BOUNDARY_RE.search(qm.group(0)):
             return True
     return False
 
