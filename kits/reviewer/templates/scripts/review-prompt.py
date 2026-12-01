@@ -109,58 +109,35 @@ def resolve_todo(ref: str, resolved: tuple[dict, int] | None = None) -> str:
     return path
 
 
+def _require_layout():
+    layout = _load_beside("review_layout")
+    if layout is None:
+        raise Refused("review_layout.py is not beside this script")
+    return layout
+
+
 def section_field(body: str, name: str) -> str | None:
     """The one non-empty value of a `**Name:** value` line of a section (delegates to review_layout.py)."""
-    layout = _load_beside("review_layout")
-    if layout is not None:
-        return layout.section_field(body, name)
-    matches = re.findall(r"^(?:> )?\*\*" + re.escape(name) + r":\*\*(?:[ \t]*(.*))?$", body, re.M)
-    if len(matches) != 1:
-        return None
-    value = matches[0].strip()
-    return value if value else None
+    return _require_layout().section_field(body, name)
 
 
 def section_field_values(body: str, name: str) -> list[str]:
     """Every raw value of a `**Name:** value` line in a section body (delegates to review_layout.py)."""
-    layout = _load_beside("review_layout")
-    if layout is not None:
-        return layout.section_field_values(body, name)
-    return [m.strip() for m in re.findall(r"^(?:> )?\*\*" + re.escape(name) + r":\*\*(?:[ \t]*(.*))?$", body, re.M)]
+    return _require_layout().section_field_values(body, name)
 
 
 def _extract_section_body(text: str, number: int) -> str | None:
     """Body of `## <number>. ...` up to the next `##` heading (delegates to review_layout.py)."""
-    layout = _load_beside("review_layout")
-    if layout is not None:
-        return layout.extract_section_body(text, number)
-    m = re.search(rf"^## {number}\. [^\n]*\n(.*?)(?=^##(?:\s|$)|\Z)", text, re.M | re.S)
-    return m.group(1) if m else None
+    return _require_layout().extract_section_body(text, number)
 
 
 def _find_todo_at_commit(root: Path, candidate: str, ref: str) -> str | None:
     """Locate `ref`'s TODO file inside `candidate` when the file was renamed after `candidate`."""
-    layout = _load_beside("review_layout")
-    if layout is not None:
-        try:
-            return layout.find_todo_at_commit(root, candidate, ref)
-        except layout.LayoutError as error:
-            raise Refused(f"--fidelity is needed: {error}") from None
-    m = re.fullmatch(r"D(\d{2}) T(\d{2}) §([1-9]\d*)", ref)
-    if not m:
-        return None
+    layout = _require_layout()
     try:
-        listed = subprocess.run(
-            ["git", "-C", str(root), "ls-tree", "-r", "--name-only", candidate, "--", "todo/"],
-            capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace",
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise Refused(f"--fidelity is needed: listing todo/ at candidate {candidate} failed ({error})")
-    if listed.returncode != 0:
-        return None
-    pat = re.compile(rf"^todo/{m[1]}-[^/]+/TODO-{m[2]}-[^/]+\.md$")
-    matches = sorted(line.strip() for line in listed.stdout.splitlines() if pat.fullmatch(line.strip()))
-    return matches[0] if len(matches) == 1 else None
+        return layout.find_todo_at_commit(root, candidate, ref)
+    except layout.LayoutError as error:
+        raise Refused(f"--fidelity is needed: {error}") from None
 
 
 _GIT_STORE_ENV_VARS = (
@@ -322,28 +299,54 @@ def resolve_fidelity(ref: str, candidate: str | None = None, resolved: tuple[dic
 
 
 def _pin_requires_threat_model(root: Path, candidate: str | None) -> bool:
-    """True when the reviewer pin at `candidate` (or in the working tree) enables `threat_model = true`."""
+    """True when the reviewer pin at `candidate` (or in the working tree when outside git) enables
+    `threat_model = true`. Refuses instead of returning False when the authoritative pin cannot be read or fails
+    to load."""
     pin_mod = _load_beside("review_pin")
     if pin_mod is None:
         return False
     pin_path = root / ".conclave" / "reviewers.toml"
     data = None
+    in_git = False
     if candidate:
+        c_env = {**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
         try:
-            shown = subprocess.run(
-                ["git", "-C", str(root), "show", f"{candidate}:.conclave/reviewers.toml"],
-                capture_output=True, timeout=60,
+            probe = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--git-dir"],
+                capture_output=True, text=True, timeout=60, env=c_env,
             )
-            if shown.returncode == 0 and shown.stdout:
+        except (OSError, subprocess.SubprocessError) as error:
+            raise Refused(f"cannot check git repository to read .conclave/reviewers.toml at {candidate}: {error}") from None
+        if probe.returncode == 0:
+            in_git = True
+            try:
+                shown = subprocess.run(
+                    ["git", "-C", str(root), "show", f"{candidate}:.conclave/reviewers.toml"],
+                    capture_output=True, timeout=60, env=c_env,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                raise Refused(f"cannot read .conclave/reviewers.toml at {candidate}: {error}") from None
+            if shown.returncode == 0:
                 data = shown.stdout
-        except (OSError, subprocess.SubprocessError):
-            data = None
-    if data is None and not pin_path.is_file():
+            else:
+                err = shown.stderr.decode("utf-8", errors="replace").strip()
+                missing = ("does not exist in" in err.lower() or "exists on disk, but not in" in err.lower()
+                           or "path '.conclave/reviewers.toml' does not exist" in err.lower())
+                if not missing:
+                    raise Refused(f"cannot read .conclave/reviewers.toml at {candidate}: {err or f'exit {shown.returncode}'}")
+    if data is None and not in_git:
+        if not pin_path.exists():
+            return False
+        try:
+            data = pin_path.read_bytes()
+        except OSError as error:
+            raise Refused(f"cannot read {pin_path}: {error.strerror or error}") from None
+    if data is None:
         return False
     try:
         pin = pin_mod.load_pin(pin_path, data=data)
-    except Exception:
-        return False
+    except Exception as error:
+        raise Refused(f"cannot load reviewer pin .conclave/reviewers.toml: {error}") from None
     return bool(pin_mod.threat_model(pin.get("schedule", {})))
 
 
@@ -373,17 +376,12 @@ def _accepted_plan_candidate(root: Path, findings_rel: str | None) -> str | None
 
 def resolve_threat_model(ref: str, candidate: str | None = None, resolved: tuple[dict, int] | None = None,
                          explicit_todo: str | None = None, given: str | None = None,
-                         kind: str = "plan", findings: str | None = None) -> str | None:
-    """Resolve `**Threat model:**` for `--ref`: reads from the returned plan review's candidate on `round` /
-    `completion` / `reconciliation` when a findings file holds one, else from `candidate`. Checks opt-in
-    `threat_model = true` first: default-pin projects without opt-in are never refused for missing, blank, or
-    duplicate fields, while opted-in projects refuse them; a contradicting `--threat-model` is always refused."""
-    if not GRAPH.is_file():
-        return given
-    data, _code = resolved if resolved is not None else resolve_section(ref, "--threat-model")
-    graph_body = data.get("body")
-    if not isinstance(graph_body, str) or not graph_body.strip():
-        return given
+                         kind: str = "plan", findings: str | None = None) -> tuple[str | None, bool]:
+    """Resolve `(threat_model_text, tm_enabled)` for `--ref`: reads from the returned plan review's candidate on
+    `round` / `completion` / `reconciliation` when a findings file holds one, else from `candidate`. Resolves from
+    Git at `lookup_sha` first so a section removed from the working tree still resolves from the committed revision.
+    Default-pin projects without `threat_model = true` are never refused for missing, blank, duplicate, or template
+    placeholder fields; opted-in projects refuse them; a contradicting `--threat-model` is always refused."""
     root = Path(__file__).resolve().parent.parent
     lookup_sha = candidate
     if kind in ("round", "completion", "reconciliation"):
@@ -391,25 +389,35 @@ def resolve_threat_model(ref: str, candidate: str | None = None, resolved: tuple
         if accepted:
             lookup_sha = accepted
     tm_enabled = _pin_requires_threat_model(root, lookup_sha)
+    data = None
+    if GRAPH.is_file():
+        data, _code = resolved if resolved is not None else resolve_section(ref, "--threat-model")
+    rel_path = data.get("path") if isinstance(data, dict) else None
     body = None
     if lookup_sha:
-        body = _section_body_at_commit(root, lookup_sha, data.get("path"), ref, explicit_todo=explicit_todo)
+        body = _section_body_at_commit(root, lookup_sha, rel_path, ref, explicit_todo=explicit_todo)
+    if body is None and isinstance(data, dict):
+        graph_body = data.get("body")
+        if isinstance(graph_body, str) and graph_body.strip():
+            body = graph_body
     if body is None:
-        body = graph_body
+        return given, tm_enabled
     vals = section_field_values(body, "Threat model")
-    if len(vals) == 1 and vals[0]:
+    if len(vals) == 1 and vals[0] and not vals[0].upper().startswith("CHANGEME"):
         found = vals[0]
         if given is not None and " ".join(given.split()) != " ".join(found.split()):
             raise Refused(f"--threat-model contradicts {ref}'s committed **Threat model:** line")
-        return found
+        return found, tm_enabled
     if not tm_enabled:
         if given is not None:
             raise Refused(f"--threat-model cannot override {ref}, which has no single non-empty **Threat model:** line")
-        return None
+        return None, False
     if len(vals) > 1:
         raise Refused(f"{ref} has {len(vals)} **Threat model:** lines; keep exactly one")
     if len(vals) == 1 and not vals[0]:
         raise Refused(f"{ref} has a blank **Threat model:** line")
+    if len(vals) == 1 and vals[0].upper().startswith("CHANGEME"):
+        raise Refused(f"{ref} still has the untouched CHANGEME placeholder in **Threat model:**")
     raise Refused(f"{ref} has no **Threat model:** line")
 
 
@@ -441,7 +449,8 @@ def fence(content: str) -> str:
     return f"{ticks}\n{content}\n{ticks}"
 
 
-def fill(body: str, args: argparse.Namespace, todo: str | None, gates: str | None) -> tuple[str, set[str], list[str]]:
+def fill(body: str, args: argparse.Namespace, todo: str | None, gates: str | None,
+         tm_enabled: bool = False) -> tuple[str, set[str], list[str]]:
     """Returns the filled prompt, the options whose values landed, and the placeholders left without a value."""
     used: set[str] = set()
     unresolved: list[str] = []
@@ -526,7 +535,7 @@ def fill(body: str, args: argparse.Namespace, todo: str | None, gates: str | Non
                 continue
             used.add("--threat-model")
             line = line.replace(THREAT_MODEL_SPAN, threat_model_val)
-        if not threat_model_val and line.startswith("- Threat model: accept the section's proposed "):
+        if not tm_enabled and line.startswith("- Threat model: accept the section's proposed "):
             continue
         gate_hit[0] = False
         line = SPAN.sub(span, line)
@@ -609,10 +618,11 @@ def run(args: argparse.Namespace) -> Path:
     given_threat_model = args.threat_model
     if args.threat_model is not None and not one_line(args.threat_model):
         raise Refused("--threat-model must not be blank")
+    tm_enabled = False
     if args.ref and THREAT_MODEL_SPAN in body:
         if resolved is None and GRAPH.is_file():
             resolved = resolve_section(args.ref, "--threat-model")
-        args.threat_model = resolve_threat_model(
+        args.threat_model, tm_enabled = resolve_threat_model(
             args.ref, args.candidate, resolved=resolved, explicit_todo=explicit_todo,
             given=one_line(given_threat_model), kind=args.kind, findings=args.findings,
         )
@@ -624,7 +634,7 @@ def run(args: argparse.Namespace) -> Path:
             raise Refused(f"--gates {args.gates} cannot be read: {getattr(error, 'strerror', None) or error}")
         if not gates.strip():
             raise Refused(f"--gates {args.gates} is empty")
-    text, used, unresolved = fill(body, args, todo, gates)
+    text, used, unresolved = fill(body, args, todo, gates, tm_enabled=tm_enabled)
     if unresolved:
         raise Refused("no value for " + "; ".join(unresolved))
     given = {"--base": args.base, "--ref": args.ref, "--todo": args.todo, "--fidelity": given_fidelity,

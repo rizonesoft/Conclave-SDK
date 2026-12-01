@@ -878,6 +878,27 @@ class ThreatModelPromptTests(Filler):
     """)
 
     def test_all_four_kinds_carry_threat_model_verbatim_and_plan_asks_adequacy(self):
+        shutil.copy(SCRIPTS / "review_pin.py", self.root / "scripts" / "review_pin.py")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text(textwrap.dedent("""\
+            schema_version = 1
+            [reviewers.sol]
+            cli = "codex"
+            model = "gpt-6.1-sol"
+            [routes]
+            claude = ["sol"]
+            [schedule]
+            policy = "three-pass"
+            threat_model = true
+            [schedule.plan]
+            lenses = ["plan"]
+            [[schedule.rounds]]
+            lenses = ["adversarial"]
+            [schedule.completion]
+            lenses = ["plan-delivery"]
+            [schedule.reconciliation]
+            lenses = ["adversarial", "plan-delivery"]
+        """), encoding="utf-8")
         for kind in KINDS:
             text = self.ok(kind, "--ref", REF)
             with self.subTest(kind=kind):
@@ -885,6 +906,65 @@ class ThreatModelPromptTests(Filler):
                 if kind == "plan":
                     self.assertIn("accept the section's proposed `**Threat model:**`", text)
                     self.assertIn("name what it must add as a `P1` or `P2` gap", text)
+
+    def test_default_or_disabled_pin_with_populated_model_omits_mandatory_plan_grading_instruction(self):
+        # Absent pin: carries the populated Threat model line, but omits mandatory P1/P2 adequacy grading.
+        absent = self.ok("plan", "--ref", REF)
+        self.assertIn(f"- Threat model: {self.TM}", absent)
+        self.assertNotIn("accept the section's proposed", absent)
+        # Explicit threat_model = false pin: also omits mandatory P1/P2 adequacy grading.
+        shutil.copy(SCRIPTS / "review_pin.py", self.root / "scripts" / "review_pin.py")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text(textwrap.dedent("""\
+            schema_version = 1
+            [reviewers.sol]
+            cli = "codex"
+            model = "gpt-6.1-sol"
+            [routes]
+            claude = ["sol"]
+            [schedule]
+            policy = "three-pass"
+            threat_model = false
+            [schedule.plan]
+            lenses = ["plan"]
+            [[schedule.rounds]]
+            lenses = ["adversarial"]
+            [schedule.completion]
+            lenses = ["plan-delivery"]
+            [schedule.reconciliation]
+            lenses = ["adversarial", "plan-delivery"]
+        """), encoding="utf-8")
+        disabled = self.ok("plan", "--ref", REF)
+        self.assertIn(f"- Threat model: {self.TM}", disabled)
+        self.assertNotIn("accept the section's proposed", disabled)
+
+    def test_corrupt_pin_refuses_and_preserves_prior_output(self):
+        shutil.copy(SCRIPTS / "review_pin.py", self.root / "scripts" / "review_pin.py")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text("schema_version = [broken\n", encoding="utf-8")
+        self.refused("plan", "cannot load reviewer pin", "--ref", REF)
+
+    def test_committed_section_only_in_git_resolves_and_refuses_contradiction(self):
+        # Initialize a git repo with the section committed, then remove it from working tree and have graph return empty body.
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.root, check=True)
+        todo_p = self.root / TODO
+        todo_p.parent.mkdir(parents=True, exist_ok=True)
+        todo_p.write_text(f"## 7. Example\n\n**Surface:** no\n**Threat model:** {self.TM}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=self.root, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        todo_p.unlink()
+        (self.root / "scripts" / "todo-graph.py").write_text(textwrap.dedent(f"""\
+            import json
+            print(json.dumps({{"ref": {REF!r}, "path": {TODO!r}, "number": 7, "body": "", "exit": 0}}))
+        """), encoding="utf-8")
+        text = self.ok("round", "--candidate", sha, "--ref", REF, "--fidelity", "none (Surface: no)",
+                       "--purpose", "Test.", "--governing", "docs/plan.md", common=False)
+        self.assertIn(f"- Threat model: {self.TM}", text)
+        self.refused("round", "contradicts", "--candidate", sha, "--ref", REF, "--fidelity", "none (Surface: no)",
+                     "--threat-model", "Linux only.", "--purpose", "Test.", "--governing", "docs/plan.md", common=False)
 
     def test_standalone_with_and_without_explicit_threat_model(self):
         without = self.ok("reconciliation")

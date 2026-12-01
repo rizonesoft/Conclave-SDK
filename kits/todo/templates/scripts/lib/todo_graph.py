@@ -972,6 +972,14 @@ def section_cap(root, schedule, sha):
     return rule(schedule, current)
 
 
+def round_filed_refs(dispatch, found, round_entry, ref):
+    """Deduplicated `- Filed: DNN TNN §N` targets recorded in the writer tail directly after `round_entry`."""
+    lines = list(round_entry.get("writer_lines", []))
+    filed = list(dict.fromkeys(m[1] for m in (FILED.match(line) for line in lines) if m))
+    require(ref not in filed, f"{ref} cannot file a round finding to itself: {ref}")
+    return filed
+
+
 def three_pass_ok(root, data, ref, found):
     """The three-pass chain: one plan review, exactly one returned round naming its candidate, one completion review,
     then reconciliations up to the section pin's `pass_cap` returned passes in all, each run after the pass before on
@@ -991,6 +999,15 @@ def three_pass_ok(root, data, ref, found):
             and claimed[0]["verdict"] in ("clean", "fixed"),
             f"the three-pass receipt names its one round, clean or fixed: {ref}")
     require(round_entry.get("candidate") is not None, f"the three-pass round recorded no --candidate: {ref}")
+    if getattr(dispatch.review_pin, "threat_model", lambda _s: False)(schedule):
+        r_filed = round_filed_refs(dispatch, found, round_entry, ref)
+        has_p3 = bool(re.search(r"^\s*\d+\.\s+\*\*P3\.\*\*", round_entry.get("review") or "", re.M))
+        require(not has_p3 or bool(r_filed),
+                f"round 1 reported a P3 finding under threat_model = true without a '- Filed: DNN TNN §N' line "
+                f"under the round: {ref}")
+        if r_filed:
+            require(claimed[0].get("filed") == r_filed,
+                    f"receipt round 1 filed destinations {claimed[0].get('filed')!r} do not match {r_filed!r}: {ref}")
     (plan,) = [e for e in found["plans"] if dispatch.returned_one_pass(e, "plan")]
     (completion,) = [e for e in found["completions"] if dispatch.returned_one_pass(e, "completion")]
     passed = [e for e in found["reconciliations"] if dispatch.returned_one_pass(e, "reconciliation")]
@@ -1634,7 +1651,8 @@ def _graph(root=ROOT, faults=None):
                     data = FAILED if head_commits is FAILED else attempt(
                         ref, lambda: receipt_ok(root, receipt, ref, m[1], head_commits, surface=surface == "yes"))
                     if data is not FAILED and "completion" in data:
-                        filed_gaps[ref] = data["completion"]["filed"]
+                        r_filed = [t for rv in data.get("reviews", []) for t in rv.get("filed", [])]
+                        filed_gaps[ref] = list(dict.fromkeys([*data["completion"]["filed"], *r_filed]))
             if row is None or not front_ok or not (phase_ok and deps_ok):
                 incomplete.add(relative)
                 unregistered[ref] = section_body  # its deferrals are still checked below
@@ -3083,6 +3101,13 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
     if data["schedule"].get("policy") == dispatch.THREE_PASS:
         # A three-pass section's cap counts every returned pass: plan, round, completion and each reconciliation.
         held = dispatch.read_findings((root / data["plan"]["report"]).read_bytes().decode("utf-8"))
+        round_entries = [e for e in held["rounds"] if dispatch.returned_review(e)]
+        if len(round_entries) == 1:
+            r_filed = round_filed_refs(dispatch, held, round_entries[0], ref)
+            for target in r_filed:
+                require(target in rows, f"round finding filed as {target}, which does not resolve: {ref}")
+            if r_filed and data["reviews"]:
+                data["reviews"][0]["filed"] = r_filed
         data["passes_spent"] = 3 + sum(1 for e in held["reconciliations"]
                                        if dispatch.returned_one_pass(e, "reconciliation"))
         data["pass_cap"] = section_cap(root, data["schedule"], sha)[0] if data["completion"]["verdict"] == "capped" \

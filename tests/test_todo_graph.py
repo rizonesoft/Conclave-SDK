@@ -4632,8 +4632,10 @@ class ThreePassStamp(Stamp):
         )
         # Case 1: out-of-model P3 with resolving - Filed: destination stamps cleanly; unresolved destination refuses;
         # Case 2: in-model P2 still blocks stamp under verdict="filed";
-        # Case 3: mixed round (in-model finding fixed + out-of-model P3 filed to a resolving section) stamps cleanly.
-        for mode in ("resolved-p3", "missing-dest", "blocking-p2", "mixed-round"):
+        # Case 3: mixed round (in-model P2 fixed + out-of-model P3): refuses missing filing and nonexistent
+        # destination, and reads back the resolved destination on success.
+        for mode in ("resolved-p3", "missing-dest", "blocking-p2", "mixed-round-missing-filing",
+                     "mixed-round-bad-dest", "mixed-round"):
             with self.subTest(mode=mode):
                 self.tearDown()
                 type(self).PIN_TEXT = pin
@@ -4642,15 +4644,26 @@ class ThreePassStamp(Stamp):
                     self.passed("plan", self.start)
                     self.tick_work()
                     sha = self.build()
-                    if mode == "mixed-round":
+                    if mode.startswith("mixed-round"):
                         self.passed("round", sha, review="1. **P2.** In-model bug.\n2. **P3.** Out-of-model FIFO.\n"
                                     "LENS adversarial: findings\nLENS integration: clean\nHIGHEST: P2\nOVERALL: needs-attention")
-                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                            handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO finding)\n")
+                        if mode == "mixed-round-bad-dest":
+                            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                                handle.write("\n- Filed: D99 T99 §9 (nonexistent destination)\n")
+                        elif mode == "mixed-round":
+                            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                                handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO finding)\n")
                         sha = self.build("fix in-model bug")
                         self.passed("completion", sha, "none", False)
-                        data = self.stamp3(sha, verdict="complete", round_verdict="fixed")
-                        self.assertEqual(data["completion"]["verdict"], "complete")
+                        if mode == "mixed-round-missing-filing":
+                            self.stamp3_refuses(sha, "without a '- Filed: DNN TNN §N' line", verdict="complete",
+                                                round_verdict="fixed")
+                        elif mode == "mixed-round-bad-dest":
+                            self.stamp3_refuses(sha, "D99 T99 §9", verdict="complete", round_verdict="fixed")
+                        else:
+                            data = self.stamp3(sha, verdict="complete", round_verdict="fixed")
+                            self.assertEqual(data["completion"]["verdict"], "complete")
+                            self.assertEqual(data["reviews"][0]["filed"], ["D00 T01 §2"])
                         continue
                     self.passed("round", sha)
                     if mode == "blocking-p2":

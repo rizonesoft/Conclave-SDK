@@ -890,6 +890,10 @@ def _read_findings(text):
             i = tail_end
             found[PASSES[kind][2]].append(entry)
         else:
+            tail_end = next((j for j in range(i, len(lines)) if lines[j].startswith(RESERVED)), len(lines))
+            entry["writer_raw"] = lines[i:tail_end]
+            entry["writer_lines"] = [line for line in lines[i:tail_end] if line.strip()]
+            i = tail_end
             found["rounds"].append(entry)
     return found, None
 
@@ -2211,6 +2215,9 @@ def _read_committed_threat_model(candidate, ref, kind):
     if not vals[0]:
         raise Refused(f"{ref} has a blank **Threat model:** line at {candidate}: name platforms and interpreter "
                       f"versions, concurrent writers, hostile or special filesystem objects, and input origin")
+    if vals[0].upper().startswith("CHANGEME"):
+        raise Refused(f"{ref} still has the untouched CHANGEME placeholder in **Threat model:** at {candidate}: "
+                      f"replace it with the section's real threat model before --kind {kind}")
     return vals[0]
 
 

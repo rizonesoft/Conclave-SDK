@@ -2449,6 +2449,7 @@ class ThreatModelDispatchTests(ThreePass):
         cases = {
             "missing": self._todo_with(""),
             "blank": self._todo_with("**Threat model:**   \n"),
+            "placeholder": self._todo_with("**Threat model:** CHANGEME: platforms and interpreter versions; concurrent writers; hostile or special filesystem objects; input origin.\n"),
             "duplicate": self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n**Threat model:** {self.TM_WIDENED}\n"),
             "sibling-only": self._todo_with("", f"**Threat model:** {self.TM_INITIAL}\n"),
         }
