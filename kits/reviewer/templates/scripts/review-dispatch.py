@@ -967,8 +967,9 @@ def unfenced(review):
 
 LIST_MARKER = re.compile(r"^([ ]{0,3})((?:[-*+]|\d{1,3}[.)])[ \t]+)")
 THEMATIC_BREAK = re.compile(r"^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+SETEXT_UNDERLINE = re.compile(r"^[ ]{0,3}(?:=+|-+)[ \t]*$")
 BLOCK_QUOTE = re.compile(r"^[ ]{0,3}>")
-FENCE_OPEN = re.compile(r"^([ ]{0,3})(`{3,}|~{3,})(.*)$")
+FENCE_OPEN_STRIPPED = re.compile(r"^(`{3,}|~{3,})(.*)$")
 _HTML_BLOCK_TAGS = (
     "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|"
     "fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|"
@@ -976,16 +977,16 @@ _HTML_BLOCK_TAGS = (
     "title|tr|track|ul"
 )
 _HTML_BLOCKS = (
-    (re.compile(r"^[ ]{0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I),
+    (re.compile(r"^<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I),
      re.compile(r"</(?:pre|script|style|textarea)>", re.I)),
-    (re.compile(r"^[ ]{0,3}<!--"), re.compile(r"-->")),
-    (re.compile(r"^[ ]{0,3}<\?"), re.compile(r"\?>")),
-    (re.compile(r"^[ ]{0,3}<![A-Za-z]"), re.compile(r">")),
-    (re.compile(r"^[ ]{0,3}<!\[CDATA\["), re.compile(r"]]>")),
-    (re.compile(rf"^[ ]{{0,3}}</?(?:{_HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.I), None),
+    (re.compile(r"^<!--"), re.compile(r"-->")),
+    (re.compile(r"^<\?"), re.compile(r"\?>")),
+    (re.compile(r"^<![A-Za-z]"), re.compile(r">")),
+    (re.compile(r"^<!\[CDATA\["), re.compile(r"]]>")),
+    (re.compile(rf"^</?(?:{_HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.I), None),
 )
 _HTML_TYPE7 = re.compile(
-    r"^[ ]{0,3}(?:<[A-Za-z][A-Za-z0-9-]*"
+    r"^(?:<[A-Za-z][A-Za-z0-9-]*"
     r"(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
     r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$"
 )
@@ -1010,18 +1011,22 @@ def finding_items(review, kind):
     fence, fence_col, html_end, html_col, at_block_start = None, None, None, None, True
     for line in (review or "").splitlines():
         is_blank = not line.strip()
-        lead = _col(line[:len(line) - len(line.lstrip(" \t"))])
+        stripped = line.lstrip(" \t")
+        lead = _col(line[:len(line) - len(stripped)])
         if fence is not None:
             if not is_blank and fence_col is not None and lead < fence_col:
                 fence, fence_col = None, None
+                list_col, current, at_block_start = None, None, True
             else:
-                if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
+                rel = lead - (fence_col or 0)
+                if 0 <= rel <= 3 and re.match(rf"^{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", stripped):
                     fence, fence_col = None, None
                     at_block_start = True
                 continue
         if html_end is not None:
             if not is_blank and html_col is not None and lead < html_col:
                 html_end, html_col = None, None
+                list_col, current, at_block_start = None, None, True
             else:
                 if html_end == "blank":
                     if is_blank:
@@ -1031,15 +1036,16 @@ def finding_items(review, kind):
                     html_end, html_col = None, None
                     at_block_start = True
                 continue
-        opened = FENCE_OPEN.match(line)
-        if opened and not (opened.group(2)[0] == "`" and "`" in opened.group(3)):
+        max_block_lead = (list_col + 3) if (list_col is not None and lead >= list_col) else 3
+        opened = FENCE_OPEN_STRIPPED.match(stripped) if lead <= max_block_lead else None
+        if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
             if list_col is not None and lead < list_col:
                 list_col = None
                 current = None
                 fence_col = None
             else:
                 fence_col = list_col if (list_col is not None and lead >= list_col) else None
-            fence = opened.group(2)
+            fence = opened.group(1)
             prev_blank, at_block_start = False, False
             continue
         if is_blank:
@@ -1053,34 +1059,41 @@ def finding_items(review, kind):
                 current = None
             prev_blank, at_block_start = False, True
             continue
+        if not at_block_start and SETEXT_UNDERLINE.match(line):
+            if list_col is None or lead < list_col:
+                list_col = None
+                current = None
+            prev_blank, at_block_start = False, True
+            continue
         html_matched = False
-        for start_re, end_re in _HTML_BLOCKS:
-            if start_re.match(line):
+        if lead <= max_block_lead:
+            for start_re, end_re in _HTML_BLOCKS:
+                if start_re.match(stripped):
+                    if list_col is None or lead < list_col:
+                        list_col = None
+                        current = None
+                        html_col = None
+                    else:
+                        html_col = list_col
+                    if end_re is None:
+                        html_end = "blank"
+                    elif not end_re.search(line):
+                        html_end = end_re
+                    else:
+                        html_col = None
+                    prev_blank, at_block_start = False, (html_end is None)
+                    html_matched = True
+                    break
+            if not html_matched and at_block_start and _HTML_TYPE7.match(stripped):
                 if list_col is None or lead < list_col:
                     list_col = None
                     current = None
                     html_col = None
                 else:
                     html_col = list_col
-                if end_re is None:
-                    html_end = "blank"
-                elif not end_re.search(line):
-                    html_end = end_re
-                else:
-                    html_col = None
-                prev_blank, at_block_start = False, (html_end is None)
+                html_end = "blank"
+                prev_blank, at_block_start = False, False
                 html_matched = True
-                break
-        if not html_matched and at_block_start and _HTML_TYPE7.match(line):
-            if list_col is None or lead < list_col:
-                list_col = None
-                current = None
-                html_col = None
-            else:
-                html_col = list_col
-            html_end = "blank"
-            prev_blank, at_block_start = False, False
-            html_matched = True
         if html_matched:
             continue
         if prev_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):

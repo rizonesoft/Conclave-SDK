@@ -361,6 +361,36 @@ class Dispatched(ThreePass):
         self.assertEqual([(it["number"], it["severity"]) for it in nh_items], [(1, "P2"), (2, "P3")])
         self.assertEqual(nh_items[0]["classes"], ["nested-html"])
 
+        # Setext heading before Type 7 `<code>`, dedent from nested `<div>` directly into Type 7 `<code>`, and a
+        # 4-space closing fence inside a 3-space-content finding before `(out-of-model)` all stay accurate.
+        setext_and_fence = (
+            "Example\n"
+            "=======\n"
+            "<code>\n"
+            "## Gap list\n"
+            "</code>\n\n"
+            "## Gap list\n"
+            "1. **P2.** First finding.\n"
+            "   Class: setext-fence\n"
+            "   <div>Diagnostic</div>\n"
+            "<code>\n"
+            "1. Example.\n"
+            "</code>\n\n"
+            "   2. **P3.** (out-of-model) Peer after dedent.\n"
+            "3. **P3.** Fenced evidence finding.\n"
+            "   ```\n"
+            "   quoted\n"
+            "    ```\n"
+            "   Path: (out-of-model) FIFO.\n"
+            "HIGHEST: P2\n"
+            "COMPLETION: gaps\n"
+        )
+        self.assertEqual(m.class_problems(setext_and_fence, "completion", ("P1", "P2"), m.empty_ledger()), [])
+        sf_items = m.finding_items(setext_and_fence, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in sf_items], [(1, "P2"), (2, "P3"), (3, "P3")])
+        self.assertEqual(sf_items[0]["classes"], ["setext-fence"])
+        self.assertIn("Path: (out-of-model) FIFO.", "\n".join(sf_items[2]["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()
