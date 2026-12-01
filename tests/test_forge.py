@@ -3705,6 +3705,79 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertIn("could not inspect staged files", result2["detail"])
         self.assertNotIn(".gitignore", result2["detail"])
 
+    def test_push_nonzero_exit_after_advancing_main_still_reports_committed(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        real_git = forge._git
+
+        def nonzero_after_push(target, *args, **kw):
+            if args[:1] == ("push",):
+                done = real_git(target, *args, **kw)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                return subprocess.CompletedProcess(done.args, 1, stdout="", stderr="fatal: remote end hung up\n")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=nonzero_after_push):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertIn("push exited after advancing main", result["detail"])
+
+    def test_wordpress_wpcom_ignores_pressable_host_metadata(self):
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        wp_repo = pathlib.Path(self.tmp.name) / "wpcom-site"
+        wp_repo.mkdir()
+        subprocess.run(["git", "init", "-qb", "main"], cwd=wp_repo, check=True, capture_output=True,
+                       creationflags=no_win)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=wp_repo, check=True,
+                       capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=wp_repo, check=True, capture_output=True,
+                       creationflags=no_win)
+        forge.apply_kit(wp_repo, "wordpress", agent="claude", host="wpcom")
+        subprocess.run(["git", "add", "-A"], cwd=wp_repo, check=True, capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "commit", "-qm", "install wpcom"], cwd=wp_repo, check=True,
+                       capture_output=True, creationflags=no_win)
+        real_git = forge._git
+
+        def pressable_ds_store(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain") and "--ignored" in args:
+                return subprocess.CompletedProcess(
+                    [], 0, stdout="!! kits/wordpress/hosts/pressable/templates/.DS_Store\n", stderr=""
+                )
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=pressable_ds_store):
+            result = forge.fleet_update_project(wp_repo, "wordpress", test=False)
+        self.assertEqual(result["outcome"], "current", result)
+
+    def test_ls_files_uses_nul_delimited_output_for_non_ascii_paths(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        seen_ls = []
+        real_git = forge._git
+
+        def spy_ls(target, *args, **kw):
+            if pathlib.Path(target) != FORGE_ROOT and args[:1] == ("ls-files",):
+                seen_ls.append(args)
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=spy_ls):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertTrue(seen_ls and "-z" in seen_ls[0], seen_ls)
+
+    def test_commit_tree_read_failure_reports_read_error_not_hook_mutation(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        real_git = forge._git
+
+        def failing_tree_read(target, *args, **kw):
+            if pathlib.Path(target) != FORGE_ROOT and args[:1] == ("rev-parse",) and len(args) == 2 and args[1].endswith("^{tree}"):
+                return subprocess.CompletedProcess([], 128, stdout="", stderr="fatal: bad object\n")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=failing_tree_read):
+            result = self.update()
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn("could not read the committed tree", result["detail"])
+        self.assertNotIn("commit hook altered", result["detail"])
+
     def test_laravel_ignored_metadata_inside_templates_does_not_skip_update(self):
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         (self.target / "artisan").write_text("#!/usr/bin/env php\n", encoding="utf-8")

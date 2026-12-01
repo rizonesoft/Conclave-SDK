@@ -2222,7 +2222,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         sdk_check_paths = sorted({kit_dir, *(str(p) for p in plan_seeds)})
         input_roots = [] if kit_name == "laravel" else [f"kits/{kit_name}/templates"]
         if kit_name == "wordpress":
-            wp_host = report["kits"][kit_name].get("host") or "pressable"
+            wp_host = sources[kit_name].get("host") or "pressable"
             input_roots.append(f"kits/wordpress/hosts/{wp_host}/templates")
         input_files = set()
         for seed in plan_seeds:
@@ -2282,11 +2282,11 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             return result("failed", f"could not stage the update ({why}); the project is as it was")
         changed_files = sorted(set(updated.get("written", [])) | set(merge))
         if changed_files:
-            ls_proc = _git(tree, "ls-files", "--", *changed_files)
+            ls_proc = _git(tree, "ls-files", "-z", "--", *changed_files)
             if ls_proc.returncode != 0:
                 why = (ls_proc.stderr or ls_proc.stdout).strip()[-200:]
                 return result("failed", f"could not inspect staged files ({why}); the project is as it was")
-            staged = set(ls_proc.stdout.splitlines())
+            staged = {p for p in ls_proc.stdout.split("\0") if p}
             omitted = [rel for rel in changed_files if rel not in staged]
             if omitted:
                 return result("skipped", f"{', '.join(omitted)} is ignored by the project's .gitignore; update by hand")
@@ -2320,9 +2320,16 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         if committed.returncode != 0:
             diag = (_decode_console(committed.stderr) or _decode_console(committed.stdout)).strip()[-200:]
             return result("failed", f"the commit was refused ({diag}); the project is as it was")
-        new = _git(tree, "rev-parse", "HEAD").stdout.strip()
+        head_proc = _git(tree, "rev-parse", "HEAD")
+        if head_proc.returncode != 0 or not head_proc.stdout.strip():
+            why = (head_proc.stderr or head_proc.stdout).strip()[-200:]
+            return result("failed", f"could not read the committed HEAD ({why}); the project is as it was")
+        new = head_proc.stdout.strip()
         post_tree_proc = _git(tree, "rev-parse", f"{new}^{{tree}}")
-        if post_tree_proc.returncode != 0 or post_tree_proc.stdout.strip() != pre_tree:
+        if post_tree_proc.returncode != 0 or not post_tree_proc.stdout.strip():
+            why = (post_tree_proc.stderr or post_tree_proc.stdout).strip()[-200:]
+            return result("failed", f"could not read the committed tree ({why}); the project is as it was")
+        if post_tree_proc.stdout.strip() != pre_tree:
             return result("failed", "a commit hook altered the staged tree; the project is as it was")
         push_note = ""
         try:
@@ -2334,6 +2341,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                                             "ran; the project is as it was")
                 # Push directly to refs/heads/main with updateInstead and a lease on `base`: git atomically checks
                 # refs/heads/main == base and rejects dirty tracked edits, and can never advance any other branch.
+                push_err = None
                 try:
                     moved = _git(
                         tree, "push",
@@ -2341,9 +2349,13 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                         f"--force-with-lease=refs/heads/main:{base}",
                         str(target), f"{new}:refs/heads/main",
                     )
+                    if moved.returncode != 0:
+                        push_err = (moved.stderr or moved.stdout).strip()[-200:]
                 except (OSError, subprocess.SubprocessError) as exc:
-                    # A post-receive hook can time out after refs/heads/main already advanced (and another commit may
-                    # even land on top before readback); check ancestry so we never report a false failure after
+                    push_err = str(exc)
+                if push_err is not None:
+                    # A push can exit nonzero or time out after refs/heads/main already advanced (and another commit
+                    # may even land on top before readback); check ancestry so we never report a false failure after
                     # publication succeeded, and never claim "project is as it was" if readback itself fails.
                     anc = None
                     try:
@@ -2351,18 +2363,15 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                     except (OSError, subprocess.SubprocessError):
                         anc = None
                     if anc is not None and anc.returncode == 0:
-                        moved = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-                        push_note = f" (push exited after advancing main: {exc})"
+                        push_note = f" (push exited after advancing main: {push_err})"
                     elif anc is not None and anc.returncode == 1:
-                        return result("failed", f"main could not take the update ({exc}); the project is as it was")
+                        return result("failed", f"main could not take the update ({push_err})"
+                                                "; the project is as it was: run fleet-update again")
                     else:
-                        return result("failed", f"push exited abnormally ({exc}) and refs/heads/main could not be "
-                                                "verified; inspect main before retrying")
+                        return result("failed", f"push exited abnormally ({push_err}) and refs/heads/main could not "
+                                                "be verified; inspect main before retrying")
         except TimeoutError as exc:
             return result("failed", f"{exc}; the project is as it was")
-        if moved.returncode != 0:
-            return result("failed", f"main could not take the update ({(moved.stderr or moved.stdout).strip()[-200:]})"
-                                    "; the project is as it was: run fleet-update again")
         try:
             detail = _git(target, "log", "--oneline", "-1", new).stdout.strip() or new[:8]
         except (OSError, subprocess.SubprocessError):
