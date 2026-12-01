@@ -2982,7 +2982,7 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
 
     def test_long_test_output_line_still_commits_cleanly(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
-        huge = subprocess.CompletedProcess([], 0, stdout="x" * 80000 + "\n", stderr="")
+        huge = subprocess.CompletedProcess([], 0, stdout="\u2713 " + "x" * 80000 + "\n", stderr="")
         with unittest.mock.patch.object(forge, "_kit_tests", return_value=["test_x"]):
             result = forge.fleet_update_project(self.target, "todo", run=lambda *a, **k: huge)
         self.assertEqual(result["outcome"], "committed", result)
@@ -3060,6 +3060,32 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(result["outcome"], "committed", result)
         self.assertFalse(result["shortcuts"]["refreshed"])
         self.assertIn("refresh shortcuts once back on main", result["detail"])
+
+    def test_shortcut_refresh_marks_unverified_if_head_moves_during_refresh(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        (self.target / "build").mkdir(exist_ok=True)
+        (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        real_update = forge.update_project
+
+        def fake_update(tree, kit, **kw):
+            out = real_update(tree, kit, **kw)
+            sc = pathlib.Path(tree) / forge.SHORTCUT_SOURCES[0]
+            sc.parent.mkdir(parents=True, exist_ok=True)
+            sc.write_text("# shortcut\n", encoding="utf-8")
+            return {**out, "written": [*out.get("written", []), forge.SHORTCUT_SOURCES[0]]}
+
+        def switching_refresh(target):
+            subprocess.run(["git", "checkout", "-qb", "side-during-refresh", "HEAD~1"], cwd=target, check=True,
+                           capture_output=True, creationflags=no_win)
+            return {"refreshed": True, "detail": "ran on stale branch"}
+
+        with unittest.mock.patch.object(forge, "update_project", side_effect=fake_update), \
+                unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=switching_refresh):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertFalse(result["shortcuts"]["refreshed"])
+        self.assertIn("HEAD moved during shortcut refresh", result["detail"])
 
     def test_a_helper_left_by_a_passing_test_is_ended_on_normal_exit(self):
         pid_file = pathlib.Path(self.tmp.name) / "normal-helper.pid"
@@ -3160,11 +3186,21 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
             })()
             return job, fake
 
-        with unittest.mock.patch.object(forge, "_win_job_object", side_effect=failing_job):
+        seen_argv = []
+        real_popen = subprocess.Popen
+
+        def spy_popen(argv, *args, **kwargs):
+            seen_argv.append(list(argv))
+            return real_popen(argv, *args, **kwargs)
+
+        with unittest.mock.patch.object(forge, "_win_job_object", side_effect=failing_job), \
+                unittest.mock.patch.object(subprocess, "Popen", side_effect=spy_popen):
             code, said = forge._run_tests(
                 [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], self.target, env=env)
         self.assertEqual(code, 1)
         self.assertIn("refused to run tests unguarded", said)
+        self.assertTrue(seen_argv and "-I" in seen_argv[0] and "-S" in seen_argv[0] and "-B" in seen_argv[0],
+                        f"wrapper missing -I/-S/-B isolation flags: {seen_argv}")
         self.assertFalse(startup_marker.exists(), "sitecustomize ran before Job Object assignment (wrapper not isolated)")
         self.assertFalse(marker.exists(), "test command executed despite Job Object assignment failure")
 

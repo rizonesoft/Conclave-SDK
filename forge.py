@@ -1798,42 +1798,90 @@ def _win_job_object():
     return job, k32
 
 
-def _kill_tagged_posix(tag: str) -> None:
-    """SIGKILL every process of this user whose /proc/<pid>/environ carries `CONCLAVE_FLEET_TEST=<tag>`, catching
-    descendants that called `start_new_session=True` (setsid) and left the original process group."""
-    if os.name == "nt" or not tag or not os.path.isdir("/proc"):
-        return
-    needle = f"CONCLAVE_FLEET_TEST={tag}".encode()
-    me, my_uid = os.getpid(), os.getuid()
+def _kill_pid_safely(pid: int) -> None:
+    """Send SIGKILL to `pid`, using pidfd_open + pidfd_send_signal when available on Linux to avoid PID-reuse races."""
+    pidfd = None
     try:
-        entries = os.listdir("/proc")
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            pidfd = os.pidfd_open(pid, 0)
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            return
     except OSError:
         return
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == me:
-            continue
+    finally:
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.kill(pid, signal.SIGKILL)
+
+
+def _kill_posix_tree(root_pid: int, tag: str) -> None:
+    """SIGKILL every process of this user descended from `root_pid`, in its process group, or descended from any
+    process whose /proc/<pid>/environ carries `CONCLAVE_FLEET_TEST=<tag>`. Walking /proc/<pid>/stat ppid chains
+    catches grandchildren that both called `start_new_session=True` (setsid) and cleared their environment."""
+    if os.name == "nt" or not os.path.isdir("/proc"):
+        return
+    needle = f"CONCLAVE_FLEET_TEST={tag}".encode() if tag else None
+    me, my_uid = os.getpid(), os.getuid()
+    for _ in range(3):
         try:
-            if os.stat(f"/proc/{entry}").st_uid != my_uid:
-                continue
-            raw = Path(f"/proc/{entry}/environ").read_bytes()
+            entries = os.listdir("/proc")
         except OSError:
-            continue
-        if needle in raw.split(b"\x00"):
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.kill(pid, signal.SIGKILL)
+            return
+        children: dict[int, list[int]] = {}
+        pgrps: dict[int, int] = {}
+        seeds: set[int] = {root_pid}
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == me:
+                continue
+            try:
+                if os.stat(f"/proc/{entry}").st_uid != my_uid:
+                    continue
+                stat_text = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="replace")
+                rest = stat_text.rsplit(")", 1)[1].split()
+                ppid, pgrp = int(rest[1]), int(rest[2])
+            except (OSError, IndexError, ValueError):
+                continue
+            children.setdefault(ppid, []).append(pid)
+            pgrps[pid] = pgrp
+            if needle is not None:
+                try:
+                    raw = Path(f"/proc/{entry}/environ").read_bytes()
+                    if needle in raw.split(b"\x00"):
+                        seeds.add(pid)
+                except OSError:
+                    pass
+        seed_groups = {root_pid} | {pgrps[p] for p in seeds if p in pgrps}
+        for pid, pgrp in pgrps.items():
+            if pgrp in seed_groups:
+                seeds.add(pid)
+        targets: set[int] = set()
+        stack = list(seeds)
+        while stack:
+            cur = stack.pop()
+            if cur in targets:
+                continue
+            targets.add(cur)
+            stack.extend(children.get(cur, ()))
+        targets.discard(me)
+        targets.discard(root_pid)
+        if not targets:
+            break
+        for pid in targets:
+            _kill_pid_safely(pid)
 
 
 def _kill_process_tree(proc: subprocess.Popen, job=None, k32=None, tag: str = "") -> None:
-    """End `proc` and every descendant it started, on both POSIX (process group plus tagged /proc scan for
-    new-session children) and Windows (Job Object with `taskkill /T /F` fallback)."""
+    """End `proc` and every descendant it started, on both POSIX (process group plus /proc tree and tagged scan)
+    and Windows (Job Object with `taskkill /T /F` fallback)."""
     if os.name != "nt":
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        if tag:
-            _kill_tagged_posix(tag)
+        _kill_posix_tree(proc.pid, tag)
         return
     if job and k32 is not None:
         k32.TerminateJobObject(job, 1)
@@ -2057,7 +2105,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         message = (f"kits: {kit_name} from Conclave-SDK {(sdk_commit() or 'unknown')[:8]}\n\n"
                    f"Written by forge.py fleet-update. {kit_name} tests: {summary[:200]}.")
         committed = subprocess.run(["git", "commit", "-q", "-F", "-"], cwd=tree, input=message,
-                                   capture_output=True, text=True, timeout=600)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=600)
         if committed.returncode != 0:
             return result("failed", f"the commit was refused ({(committed.stderr or committed.stdout).strip()[-200:]})"
                                     "; the project is as it was")
@@ -2087,6 +2135,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
             if _git(target, "rev-parse", "HEAD").stdout.strip() == new:
                 shortcuts = _refresh_shortcuts(target)
+                if _git(target, "rev-parse", "HEAD").stdout.strip() != new:
+                    shortcuts = {"refreshed": False,
+                                 "detail": "HEAD moved during shortcut refresh; refresh shortcuts once back on main"}
             else:
                 shortcuts = {"refreshed": False,
                              "detail": "HEAD is not at the updated main commit; refresh shortcuts once back on main"}
