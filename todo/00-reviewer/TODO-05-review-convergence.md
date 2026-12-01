@@ -155,6 +155,7 @@ The "gap reopened twice" rule becomes a gate. Recurrence is counted from the led
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in a git repository; single writer per findings file; reviewer replies and writer notes are untrusted Markdown text that may contain fenced examples, reworded slugs, or invalid/out-of-repo `file:line` citations; `git blame` runs read-only on committed candidate revisions and tolerates missing files or non-git fixtures.
 
 **Build order:**
 
@@ -170,6 +171,8 @@ The "gap reopened twice" rule becomes a gate. Recurrence is counted from the led
 - [ ] Commit: `reviewer: a class reopened twice forces a redesign before another pass`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes, and removing the blame attribution makes the reworded-class test fail.
+
+**Corrected 2026-12-01:** added `**Threat model:**` before plan review; pinned the `## Redesign: <class>` note format to require a `Mechanism:` line (mechanism replaced) and a `Regression:` line (test file/symbol covering the class) in the writer tail after the second reopen; gated ledger/blame recurrence and forced-redesign checks on pins with `finding_classes = true` so pre-opt-in chains stay valid.
 
 ## 4. Threat model fixed at plan review
 
