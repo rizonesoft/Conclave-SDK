@@ -357,6 +357,8 @@ def faults(path=PIN, data=None):
             into(per["recurrence_cap"], check_recurrence_cap, schedule)
         elif type(recur) is not int or recur < 2:
             per["recurrence_cap"].append("[schedule] recurrence_cap needs a whole number of passes from 2 to pass_cap")
+    if "replan_cap" in schedule:
+        into(per["replan_cap"], check_replan_cap, schedule)
     if "at_cap" in schedule:
         into(per["at_cap"], check_at_cap, schedule)
     if "blocking" in schedule:
@@ -438,8 +440,8 @@ SURFACE_GATED = {"round": ("design",)}
 STEP_KEYS = {"effort", "lenses"}
 ROTATION_KEYS = {"plan", "completion", "rounds", "rotation", "escalation", "severity_stop_after"}
 THREE_PASS_KEYS = {"policy", "plan", "completion", "rounds", "reconciliation"}
-THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "blocking", "lenses", "conditional",
-                       "finding_classes", "threat_model"}
+THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "replan_cap", "blocking", "lenses",
+                       "conditional", "finding_classes", "threat_model"}
 CONDITIONAL_KEYS = {"lenses", "passes", "paths"}
 
 
@@ -623,6 +625,12 @@ def check_recurrence_cap(schedule):
                       f"({pass_cap(schedule)})")
 
 
+def check_replan_cap(schedule):
+    cap = schedule["replan_cap"]
+    if type(cap) is not int or not 1 <= cap <= MAX_PASS_CAP:
+        raise Refused(f"[schedule] replan_cap needs a whole number of replans from 1 to {MAX_PASS_CAP}")
+
+
 def check_blocking(schedule):
     levels = schedule["blocking"]
     if not isinstance(levels, list) or not all(_one_of(level, SEVERITIES) for level in levels) \
@@ -749,6 +757,8 @@ def check_three_pass(schedule, efforts):
         check_no_progress_cap(schedule)
     if "recurrence_cap" in schedule:
         check_recurrence_cap(schedule)
+    if "replan_cap" in schedule:
+        check_replan_cap(schedule)
     if "at_cap" in schedule:
         check_at_cap(schedule)
     if "blocking" in schedule:
@@ -815,6 +825,12 @@ def recurrence_cap(schedule):
     """The most passes of a section's completion chain one finding that holds the stamp may be reported open in
     before the chain stops, or None when the pin sets no such limit."""
     return schedule.get("recurrence_cap")
+
+
+def replan_cap(schedule):
+    """The most replans (kept earlier chains) a three-pass section may spend before `replan` refuses, or None when
+    the pin sets no such limit."""
+    return schedule.get("replan_cap")
 
 
 # A finding the writer's repairs keep bringing back is a chain's real dead end. New findings at the same severity are
@@ -1148,6 +1164,7 @@ def main(argv=None):
             print(f"at_cap {at_cap(schedule)}")
             print(f"no_progress_cap {no_progress_cap(schedule) or 'none'}")
             print(f"recurrence_cap {recurrence_cap(schedule) or 'none'}")
+            print(f"replan_cap {replan_cap(schedule) or 'none'}")
     except Refused as exc:
         print(f"review-pin refused: {exc}", file=sys.stderr)
         return 2

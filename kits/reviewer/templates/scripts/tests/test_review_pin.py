@@ -856,10 +856,34 @@ class CommandLine(unittest.TestCase):
                 text = THREE_PASS.replace("pass_cap = 45", f"pass_cap = 45\nrecurrence_cap = {value}")
                 done = self.run_cli(text, "--caps")
                 if ok:
-                    self.assertEqual(done.stdout, f"pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap {value}\n")
+                    self.assertEqual(done.stdout, f"pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap {value}\nreplan_cap none\n")
                 else:
                     self.assertEqual(done.returncode, 2)
                     self.assertIn("recurrence_cap needs a whole number of passes from 2 to pass_cap", done.stderr)
+
+    def test_replan_cap_is_checked_and_printed(self):
+        for value, ok in (("1", True), ("2", True), ("999", True), ("0", False), ("-1", False), ("1000", False),
+                          ("1.5", False), ('"2"', False), ("true", False)):
+            with self.subTest(value=value):
+                text = THREE_PASS.replace("pass_cap = 45", f"pass_cap = 45\nreplan_cap = {value}")
+                done = self.run_cli(text, "--caps")
+                all_check = self.run_cli(text, "--check", "--all")
+                if ok:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(
+                        done.stdout,
+                        f"pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap none\nreplan_cap {value}\n",
+                    )
+                    self.assertEqual(all_check.returncode, 0, all_check.stderr)
+                    self.assertEqual(all_check.stdout.strip(), "ok")
+                else:
+                    self.assertEqual(done.returncode, 2)
+                    self.assertIn("replan_cap needs a whole number of replans from 1 to 999", done.stderr)
+                    self.assertEqual(all_check.returncode, 2)
+                    self.assertIn("replan_cap needs a whole number of replans from 1 to 999", all_check.stderr)
+        schedule = tomllib.loads(THREE_PASS)["schedule"]
+        self.assertIsNone(review_pin.replan_cap(schedule))
+        self.assertEqual(review_pin.replan_cap({**schedule, "replan_cap": 2}), 2)
 
     def test_finding_classes_is_a_boolean_and_off_when_absent(self):
         for value, ok in (("true", True), ("false", True), ("1", False), ('"yes"', False)):
@@ -895,8 +919,8 @@ class CommandLine(unittest.TestCase):
                 self.assertIsNone(review_pin.recurrence_stalled(schedule, chain(review)))
         self.assertIsNone(review_pin.recurrence_stalled({}, chain(cited)))
     def test_caps_prints_the_configured_caps(self):
-        self.assertEqual(self.run_cli(THREE_PASS, "--caps").stdout, "pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap none\n")
-        self.assertEqual(self.run_cli(EARLIER_THREE_PASS, "--caps").stdout, "pass_cap 33\nat_cap ship\nno_progress_cap none\nrecurrence_cap none\n")
+        self.assertEqual(self.run_cli(THREE_PASS, "--caps").stdout, "pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap none\nreplan_cap none\n")
+        self.assertEqual(self.run_cli(EARLIER_THREE_PASS, "--caps").stdout, "pass_cap 33\nat_cap ship\nno_progress_cap none\nrecurrence_cap none\nreplan_cap none\n")
         rotation = self.run_cli(ROTATION, "--caps")
         self.assertEqual(rotation.returncode, 2)
         self.assertIn("three-pass", rotation.stderr)

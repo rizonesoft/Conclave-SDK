@@ -3029,6 +3029,84 @@ def _acquire_repo_lock(dispatch, root, action="update", wait_seconds=None):
     return _acquire_todo_lock(dispatch, Path(root) / "todo", "todo/", action=action, wait_seconds=wait_seconds)
 
 
+def _replan_pin_schedule(root, ref, findings_file, dispatch):
+    """Return `(schedule, found)` governing `replan` for `ref`, failing closed on unreadable/malformed pins or git
+    errors. When `findings_file` exists and holds a returned plan review with a candidate SHA, the committed pin at
+    that plan candidate governs (matching `review-dispatch.py` and `three_pass_ok`); otherwise the working-tree
+    `.conclave/reviewers.toml` governs (None when the repository has no reviewer pin)."""
+    found = None
+    if findings_file is not None and findings_file.is_file():
+        try:
+            found = dispatch.read_findings(findings_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, dispatch.Refused) as exc:
+            raise Refused(f"cannot read findings file {findings_file} to check replan_cap: {exc}: {ref}") from None
+        plans = [e for e in found.get("plans", []) if dispatch.returned_review(e) and e.get("candidate")]
+        if plans:
+            pin = committed_pin(root, plans[-1]["candidate"], ref)
+            return pin.get("schedule"), found
+    pin_path = root / PIN
+    try:
+        exists = pin_path.exists()
+    except OSError as exc:
+        raise Refused(f"cannot inspect reviewer pin {PIN}: {exc}: {ref}") from None
+    if not exists:
+        return None, found
+    try:
+        pin = dispatch.load_pin(pin_path)
+    except (OSError, dispatch.Refused) as exc:
+        raise Refused(f"the reviewer pin {PIN} does not load: {exc}: {ref}") from None
+    return pin.get("schedule"), found
+
+
+def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, rcap, dispatch):
+    """Build the refusal message when `replan_cap` is reached, naming the next valid action for the current chain."""
+    ships = dispatch.review_pin.at_cap(schedule) == "ship"
+    if not ships:
+        return (
+            f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
+            f"its pin sets at_cap = \"hold\", so fix the remaining gaps on the current chain or ask the operator "
+            f"to raise replan_cap or switch at_cap = \"ship\""
+        )
+    completions = [e for e in (found or {}).get("completions", []) if dispatch.returned_review(e)]
+    recons = [e for e in (found or {}).get("reconciliations", []) if dispatch.returned_review(e)]
+    tail = [completions[-1], *recons] if completions else []
+    eligible = False
+    if tail:
+        worst = dispatch.review_pin.declared_highest(tail[-1]["review"])
+        below = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst)
+        cap = dispatch.review_pin.pass_cap(schedule)
+        stall = dispatch.review_pin.no_progress_cap(schedule)
+        rank, run = dispatch.SEVERITY_RANK, 0
+        severities = [dispatch.review_pin.declared_highest(e["review"]) for e in tail]
+        for before, after in reversed(list(zip(severities, severities[1:]))):
+            if rank[after] < rank[before]:
+                break
+            run += 1
+        redesign_fn = getattr(dispatch, "redesign_state", None)
+        terminal_fn = getattr(dispatch, "terminal_recurrence_stop", None)
+        recurrence = getattr(dispatch, "recurred_over", None)
+        if redesign_fn is not None and terminal_fn is not None:
+            final_due, final_ledger, final_redesigned = redesign_fn(
+                found, schedule, prefix_len=len(tail), repo_root=root
+            )
+            final_recurred = bool(terminal_fn(schedule, tail, final_ledger, final_due, final_redesigned))
+        else:
+            final_recurred = bool(recurrence and recurrence(schedule, tail))
+        stopped = 3 + len(recons) >= cap or (stall is not None and run >= stall) or final_recurred
+        eligible = stopped and not below
+    if eligible:
+        return (
+            f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
+            f"stamp the current chain with --completion {findings_rel}:capped after fixing or filing the last "
+            f"pass's findings"
+        )
+    return (
+        f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
+        f"finish the current chain through completion/reconciliation (where --completion {findings_rel}:capped "
+        f"applies if a cap stops it with open gaps) instead of re-planning again"
+    )
+
+
 def replan(root, ref, date, now):
     """Re-plan a section whose review chain cannot settle (D00 T01 §9): keep its findings file as the next unused
     `-chain<k>.md` beside it (never over a kept one), then replace its `Started:` line with `now` and keep the old
@@ -3070,6 +3148,13 @@ def replan(root, ref, date, now):
             moved = None
             moved_rel = None
             if own.exists():
+                schedule, found = _replan_pin_schedule(root, ref, own, dispatch)
+                if schedule is not None and schedule.get("policy") == dispatch.THREE_PASS:
+                    rcap = getattr(dispatch.review_pin, "replan_cap", lambda _s: None)(schedule)
+                    if rcap is not None and len(chains) >= rcap:
+                        raise Refused(
+                            _replan_cap_message(root, ref, findings_rel, schedule, found, len(chains), rcap, dispatch)
+                        )
                 number = max([int(KEPT_CHAIN.search(p.name)[1]) for p in chains], default=0) + 1
                 moved = own.with_name(f"{own.stem}-chain{number}.md")
                 moved_rel = moved.relative_to(root).as_posix()
@@ -3083,6 +3168,14 @@ def replan(root, ref, date, now):
             kept_rel = kept.relative_to(root).as_posix()
             if REPLANNED.search(fresh_row.body) and any(m == kept_rel for m in REPLANNED.findall(fresh_row.body)):
                 return {"kept": kept_rel, "started": fresh_started.group(0), "done": "already"}
+            if not own.exists():
+                schedule, found = _replan_pin_schedule(root, ref, kept, dispatch)
+                if schedule is not None and schedule.get("policy") == dispatch.THREE_PASS:
+                    rcap = getattr(dispatch.review_pin, "replan_cap", lambda _s: None)(schedule)
+                    if rcap is not None and len(chains) > rcap:
+                        raise Refused(
+                            _replan_cap_message(root, ref, findings_rel, schedule, found, len(chains), rcap, dispatch)
+                        )
             old = fresh_started.group(0)[len("> **Started:** "):]
             body = fresh_row.body.replace(
                 fresh_started.group(0),

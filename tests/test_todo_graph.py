@@ -2946,6 +2946,138 @@ class ThreePassStamp(Stamp):
         self.assertEqual(self.replan_now("2026-10-27T00:05Z")["done"], "already")
         self.assertEqual((third.read_bytes(), todo.read_bytes()), (third_bytes, todo_after_noted))
 
+    def test_replan_cap_enforced_with_limits_1_2_absent_retry_and_routes(self):
+        todo = self.root / "todo/00-workspace/TODO-01-a.md"
+        own = self.root / self.FILE
+        pin_file = self.root / ".conclave/reviewers.toml"
+
+        def reset_with_pin(extra_keys):
+            self.tearDown()
+            type(self).PIN_TEXT = THREE_PASS_PIN.replace("pass_cap = 45", extra_keys)
+            self.setUp()
+            return self.root / "todo/00-workspace/TODO-01-a.md", self.root / self.FILE, self.root / ".conclave/reviewers.toml"
+
+        try:
+            # 1. replan_cap = 1: first replan succeeds, second is refused with unchanged bytes and no -chain2.md.
+            todo, own, pin_file = reset_with_pin("pass_cap = 45\nreplan_cap = 1")
+            self.passed("plan", self.start)
+            self.replan_now("2026-10-25T00:00Z")
+            self.start = self.commit("replan 1")
+            own.write_text("# Review findings\n", encoding="utf-8")
+            self.passed("plan", self.start)
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now("2026-10-26T00:00Z")
+            self.assertIn("replan_cap of 1", str(ctx.exception))
+            self.assertIn("finish the current chain through completion/reconciliation", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
+
+            # 2. replan_cap = 2: first two succeed, interrupted retry at exact cap finishes TODO + second retry is
+            #    "already", then third replan is refused for: (a) early chain, (b) eligible capped chain stamped
+            #    through receipt read-back, (c) at_cap = "hold", and (d) committed plan pin overrides looser working pin.
+            todo, own, pin_file = reset_with_pin("pass_cap = 4\nreplan_cap = 2")
+            self.passed("plan", self.start)
+            self.replan_now("2026-10-25T00:00Z")
+            self.start = self.commit("replan 1")
+            own.write_text("# Review findings\n", encoding="utf-8")
+            self.passed("plan", self.start)
+            # Simulate interrupted second replan (own already moved to -chain2.md, TODO not yet updated).
+            chain2 = own.with_name(f"{own.stem}-chain2.md")
+            own.rename(chain2)
+            retried = self.replan_now("2026-10-26T00:00Z")
+            self.assertEqual(retried["kept"], chain2.relative_to(self.root).as_posix())
+            self.assertEqual(retried["done"], "noted")
+            todo_after_retry, chain2_bytes = todo.read_bytes(), chain2.read_bytes()
+            again = self.replan_now("2026-10-26T00:05Z")
+            self.assertEqual(again["done"], "already")
+            self.assertEqual((todo.read_bytes(), chain2.read_bytes()), (todo_after_retry, chain2_bytes))
+            self.start = self.commit("replan 2")
+            own.write_text("# Review findings\n", encoding="utf-8")
+            self.passed("plan", self.start)
+            # Loosen working-tree pin to replan_cap = 5: committed plan pin (replan_cap = 2) must still govern!
+            pin_file.write_text(pin_file.read_text(encoding="utf-8").replace("replan_cap = 2", "replan_cap = 5"),
+                                encoding="utf-8")
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now("2026-10-27T00:00Z")
+            self.assertIn("replan_cap of 2", str(ctx.exception))
+            self.assertIn("finish the current chain through completion/reconciliation", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain3.md").exists())
+            # Advance chain 3 to pass_cap = 4 with open gaps -> refusal advertises --completion <findings>:capped
+            # and stamping with that exact route succeeds through receipt read-back!
+            sha = self.build("build chain 3")
+            self.passed("round", sha)
+            self.passed("completion", sha, "P2", True)
+            with open(own, "a", encoding="utf-8", newline="") as fh:
+                fh.write(f"\n- Implemented: gap 1 in {sha}\n")
+            sha2 = self.build("fix gap 1")
+            self.passed("reconciliation", sha2, "P2", True)
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now("2026-10-27T00:10Z")
+            self.assertIn(f"--completion {self.FILE}:capped", str(ctx.exception))
+            todo.write_text(todo.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+            sha3 = self.build("final post-cap fix")
+            with open(own, "a", encoding="utf-8", newline="") as fh:
+                fh.write(f"\n- Implemented: gap 1 in {sha3}\n")
+            receipt = self.stamp3(sha3, verdict="capped")
+            self.assertEqual(receipt["completion"]["verdict"], "capped")
+
+            # 3. at_cap = "hold" with replan_cap = 1: refusal names at_cap = "hold".
+            todo, own, pin_file = reset_with_pin('pass_cap = 4\nat_cap = "hold"\nreplan_cap = 1')
+            self.passed("plan", self.start)
+            self.replan_now("2026-10-25T00:00Z")
+            self.start = self.commit("replan 1 hold")
+            own.write_text("# Review findings\n", encoding="utf-8")
+            self.passed("plan", self.start)
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now("2026-10-26T00:00Z")
+            self.assertIn('at_cap = "hold"', str(ctx.exception))
+
+            # 4. Absent replan_cap: 3rd replan succeeds uninterrupted.
+            todo, own, pin_file = reset_with_pin("pass_cap = 45")
+            for idx, ts in enumerate(("2026-10-25T00:00Z", "2026-10-26T00:00Z", "2026-10-27T00:00Z"), 1):
+                self.passed("plan", self.start)
+                res = self.replan_now(ts)
+                self.assertEqual(res["kept"], f"docs/reviews/00-workspace/D00-T01-s1-chain{idx}.md")
+                self.start = self.commit(f"replan {idx}")
+                own.write_text("# Review findings\n", encoding="utf-8")
+
+            # 5. Fail-closed pin reads: malformed working pin, PermissionError on pin read, and git show failure.
+            todo, own, pin_file = reset_with_pin("pass_cap = 45\nreplan_cap = 2")
+            own.write_text("# Review findings\n", encoding="utf-8")  # no returned plan yet -> working pin governs
+            pin_file.write_text("schema_version = 999\n", encoding="utf-8")
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now("2026-10-25T00:00Z")
+            self.assertIn("does not load", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain1.md").exists())
+            pin_file.write_text(THREE_PASS_PIN, encoding="utf-8")
+            with mock.patch.object(tg.review_dispatch(), "load_pin", side_effect=PermissionError("access denied")):
+                with self.assertRaises(tg.Refused) as ctx:
+                    self.replan_now("2026-10-25T00:00Z")
+                self.assertIn("access denied", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain1.md").exists())
+            # Git show failure when a returned plan candidate exists must also fail closed.
+            self.passed("plan", self.start)
+            before_own, before_todo = own.read_bytes(), todo.read_bytes()
+            real_git = tg._git
+            def fail_show(r, *args):
+                if args and args[0] == "show":
+                    return types.SimpleNamespace(returncode=128, stdout=b"", stderr=b"fatal: bad object")
+                return real_git(r, *args)
+            with mock.patch.object(tg, "_git", side_effect=fail_show):
+                with self.assertRaises(tg.Refused) as ctx:
+                    self.replan_now("2026-10-25T00:00Z")
+                self.assertIn("no reviewer pin", str(ctx.exception))
+            self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+            self.assertFalse(own.with_name(f"{own.stem}-chain1.md").exists())
+        finally:
+            type(self).PIN_TEXT = THREE_PASS_PIN
+
     def test_query_rounds_lists_each_kept_chain_with_its_returned_passes(self):
         self.chain(completion=("P2", True))  # plan, round, completion: 3 returned
         self.replan_now()
