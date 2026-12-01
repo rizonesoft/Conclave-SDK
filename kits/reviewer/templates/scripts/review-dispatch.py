@@ -1033,6 +1033,8 @@ def finding_items(review, kind):
                     current["lines"].append(line)
                     current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
                 continue
+        if matched < len(containers):
+            in_para = False
         containers = containers[:matched]
         if not containers:
             current = None
@@ -1091,6 +1093,8 @@ def finding_items(review, kind):
                         in_para = False
                         continue
                 current = None
+            elif current is not None:
+                current["lines"].append(line)
             in_para = False
             continue
         if in_para and SETEXT_UNDERLINE.match(content):

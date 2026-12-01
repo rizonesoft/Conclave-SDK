@@ -436,6 +436,25 @@ class Dispatched(ThreePass):
         self.assertEqual(nsh_items[0]["classes"], ["nested-setext"])
         self.assertIn("Path: (out-of-model) FIFO.", "\n".join(nsh_items[1]["lines"]))
 
+        # A left-margin `---` immediately after finding 1 is a thematic break (not a Setext underline of finding 1)
+        # so finding 2 is preserved, and a nested ATX heading (`   ### Path (out-of-model)`) stays in finding 2's body.
+        hr_and_nested_heading = (
+            "## Gap list\n"
+            "1. **P2.** First finding.\n"
+            "   Class: hr-sep\n"
+            "---\n"
+            "2. **P3.** FIFO handling.\n"
+            "   ### Path (out-of-model)\n"
+            "   Details.\n"
+            "HIGHEST: P2\n"
+            "COMPLETION: gaps\n"
+        )
+        self.assertEqual(m.class_problems(hr_and_nested_heading, "completion", ("P1", "P2"), m.empty_ledger()), [])
+        hnh_items = m.finding_items(hr_and_nested_heading, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in hnh_items], [(1, "P2"), (2, "P3")])
+        self.assertEqual(hnh_items[0]["classes"], ["hr-sep"])
+        self.assertIn("### Path (out-of-model)", "\n".join(hnh_items[1]["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()
