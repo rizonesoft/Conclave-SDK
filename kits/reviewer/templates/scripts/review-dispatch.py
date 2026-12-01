@@ -1008,27 +1008,26 @@ def empty_ledger():
 
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 CODE_SPAN_LIST_SPLIT_RE = re.compile(r"[,;]+")
-SEVERITY_PREFIX_RE = re.compile(
-    r"^(?:[\[(]?\s*(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)\s*[\])]?[:\-\s]+)+",
-    re.IGNORECASE,
+CODE_SPAN_LOG_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"\[[^\]\r\n]+\]\s+"
+    r"|(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)\s+"
+    r"|(?i:error|warn(?:ing)?|info|debug|trace|note|hint|fatal|fail|critical):\s+"
+    r")+"
 )
 CODE_SPAN_CITE_RE = re.compile(
     r"^(.+?):(\d+)(?::(\d+))?(?=$|[\s.:?!*\"'~>_])"
 )
 SENTENCE_SPLIT_RE = re.compile(r"[.?!]+\s+")
-PROSE_CLAUSE_RE = re.compile(
-    r"\s+(?:is|are|was|were|the|a|an|that|this|which|in|at|on|of|to|from|with|and|or|for|but|if|when|while|then|also|still|as|by)\s+",
-    re.IGNORECASE,
-)
 EXTERNAL_TOKEN_RE = re.compile(
     r"(?:^|[\s`(\[,;*\"'~<_])"
     r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
     r":(\d+)(?::(\d+))?(?=$|[\s`)\],;.:?!*\"'~>_])"
 )
-EXTERNAL_SPACE_CITE_RE = re.compile(
+EXTERNAL_SPACE_DIAG_RE = re.compile(
     r"(?:^|[\s`(\[,;*\"'~<_])"
     r"((?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^`\[\],;<>:\r\n]+?)"
-    r":(\d+)(?::(\d+))?(?=$|[\s`)\],;.:?!*\"'~>_])"
+    r":(\d+)(?::(\d+))?:\s"
 )
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
 PATH_LINE_COL_RE = re.compile(r"^(.+):(\d+):(\d+)$")
@@ -1058,9 +1057,10 @@ def _strip_citation_wrappers(tok):
 
 def _iter_citation_tokens(line):
     """Yield `(token, from_code_span)` pairs from a single line.
-    Inside inline Markdown code spans, split on list separators (`,` and `;`), strip any leading log/severity label
-    (`ERROR`, `[ERROR]`, `(WARNING)`, etc.), and keep any leading `path:line[:col]` prefix atomic (including spaces
-    and parentheses inside filenames/paths), then tokenize any trailing text after the prefix."""
+    Inside inline Markdown code spans, split on list separators (`,` and `;`), strip leading bracketed log tags
+    (`[ERROR] [parser]`) or ALL-CAPS severity labels followed by whitespace/colon (never hyphenated filenames like
+    `debug-forge.py`), and keep any leading `path:line[:col]` prefix atomic (including spaces and parentheses), then
+    tokenize any trailing text after the prefix."""
     pos = 0
     for m in CODE_SPAN_RE.finditer(line):
         if m.start() > pos:
@@ -1068,7 +1068,7 @@ def _iter_citation_tokens(line):
                 if tok:
                     yield tok, False
         for part in CODE_SPAN_LIST_SPLIT_RE.split(m.group(2)):
-            chunk = SEVERITY_PREFIX_RE.sub("", part.strip())
+            chunk = CODE_SPAN_LOG_PREFIX_RE.sub("", part.strip())
             if not chunk:
                 continue
             dm = CODE_SPAN_CITE_RE.match(chunk)
@@ -1093,20 +1093,18 @@ def _has_external_citation(line):
     if EXTERNAL_TOKEN_RE.search(line):
         return True
     for sentence in SENTENCE_SPLIT_RE.split(line):
-        for m in EXTERNAL_SPACE_CITE_RE.finditer(sentence):
-            path = m.group(1)
-            if not PROSE_CLAUSE_RE.search(path):
-                return True
+        if EXTERNAL_SPACE_DIAG_RE.search(sentence):
+            return True
     return False
 
 
 def _parse_item_citations(item):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
-    Detects external/out-of-repo citations (non-whitespace tokens anywhere, and space-containing external diagnostics
-    within a single sentence without prose clause words), preserves atomic backticked paths (including spaces and
-    parens) after stripping bare/bracketed severity prefixes, right-parses `path:line[:col]`, caps line numbers to
-    9 digits, and flags `has_invalid=True` whenever any path-like `path:digits` token is out-of-repo, contains control
-    characters (including NUL), or has an invalid or oversized line number."""
+    Detects external/out-of-repo citations (non-whitespace tokens anywhere, and space-containing compiler diagnostics
+    ending in `:line[:col]: ` within a single sentence, without any prose-word heuristics), preserves atomic backticked
+    paths (including spaces and parentheses) after stripping bracketed/log-level prefixes, right-parses
+    `path:line[:col]`, caps line numbers to 9 digits, and flags `has_invalid=True` whenever any path-like `path:digits`
+    token is out-of-repo, contains control characters (including NUL), or has an invalid or oversized line number."""
     found = []
     seen = set()
     has_invalid = False
@@ -1130,10 +1128,10 @@ def _parse_item_citations(item):
                 has_invalid = True
                 continue
             # Check if this token looks like a path/file citation (contains `/`, `\`, `.`, is a valid identifier, or
-            # is an atomic code-span filename with spaces like `old Dockerfile:1`).
-            is_path_like = ("/" in raw_path or "\\" in raw_path or "." in raw_path
-                            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", raw_path) is not None
-                            or (from_code_span and re.fullmatch(r"[A-Za-z0-9_.-]+(?: [A-Za-z0-9_.-]+)+", raw_path) is not None))
+            # is an atomic code-span path/filename such as `old (backup) Dockerfile:1`).
+            is_path_like = (from_code_span
+                            or "/" in raw_path or "\\" in raw_path or "." in raw_path
+                            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", raw_path) is not None)
             if not is_path_like:
                 continue
             if (raw_path.startswith(("/", "\\")) or ":" in raw_path
