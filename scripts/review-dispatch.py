@@ -1008,9 +1008,10 @@ def empty_ledger():
 
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 _SEV_WORD = r"(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)"
+CODE_SPAN_INCLUDE_PREFIX_RE = re.compile(r"^In file included from\s+")
 CODE_SPAN_LOG_PREFIX_RE = re.compile(
     rf"^(?:"
-    rf"(?:In file included from|from)\s+"
+    rf"from\s+"
     rf"|(?:"
     rf"[\[(]\s*(?i:{_SEV_WORD})\s*[\])]\s+"
     rf"|{_SEV_WORD}\s+"
@@ -1024,16 +1025,13 @@ CODE_SPAN_CITE_RE = re.compile(
 )
 LINE_EXTERNAL_DIAG_RE = re.compile(
     r"^\s*(?:[-*>]+\s*)?(?:(?:Path|Evidence|Location|File)\s*:\s*(?:(?:traced|at|in|from|see)\s+)?)?"
-    r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?:(\d+)(?::(\d+))?(?=$|:\s+\S)",
+    r"(?P<q>\"?)(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?:(\d+)(?::(\d+))?(?P=q)(?=$|:\s+\S)",
     re.IGNORECASE,
 )
 EXTERNAL_TOKEN_RE = re.compile(
     r"(?:^|[\s`(\[,;*\"'~<_])"
     r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
     r":(\d+)(?::(\d+))?(?=$|[\s`)\],;.:?!*\"'~>_])"
-)
-QUOTED_EXTERNAL_CITE_RE = re.compile(
-    r"\"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\"\r\n:]+?:(\d+)(?::(\d+))?(?=[\" \t.:?!])"
 )
 CLAUSE_BOUNDARY_RE = re.compile(r"[.?!,;]\s")
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
@@ -1100,8 +1098,9 @@ def _iter_citation_tokens(line):
             raw_chunk = part.strip()
             if not raw_chunk:
                 continue
-            chunk = (CODE_SPAN_LOG_PREFIX_RE.sub("", raw_chunk)
-                     if CODE_SPAN_DIAG_TAIL_RE.search(raw_chunk) else raw_chunk)
+            chunk = CODE_SPAN_INCLUDE_PREFIX_RE.sub("", raw_chunk)
+            if CODE_SPAN_DIAG_TAIL_RE.search(chunk):
+                chunk = CODE_SPAN_LOG_PREFIX_RE.sub("", chunk)
             if not chunk:
                 continue
             dm = CODE_SPAN_CITE_RE.match(chunk)
@@ -1126,11 +1125,8 @@ def _has_external_citation(line):
     if EXTERNAL_TOKEN_RE.search(line):
         return True
     lm = LINE_EXTERNAL_DIAG_RE.match(line)
-    if lm and not CLAUSE_BOUNDARY_RE.search(lm.group(0)):
+    if lm and (lm.group("q") or not CLAUSE_BOUNDARY_RE.search(lm.group(0))):
         return True
-    for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
-        if not CLAUSE_BOUNDARY_RE.search(qm.group(0)):
-            return True
     return False
 
 
