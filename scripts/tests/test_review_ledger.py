@@ -455,6 +455,29 @@ class Dispatched(ThreePass):
         self.assertEqual(hnh_items[0]["classes"], ["hr-sep"])
         self.assertIn("### Path (out-of-model)", "\n".join(hnh_items[1]["lines"]))
 
+        # Link reference definition before `---`, empty `##` heading ending the gap list, and quoted
+        # `   > ### Previous diagnosis (out-of-model)` inside an in-model finding.
+        ref_empty_bq = (
+            "## Gap list\n"
+            "1. **P2.** First finding.\n"
+            "   Class: ref-def\n\n"
+            "[log]: https://example.com/log\n"
+            "---\n"
+            "2. **P3.** In-model wording defect.\n"
+            "   > ### Previous diagnosis (out-of-model)\n"
+            "   Fix the wording.\n"
+            "3. **P3.** (out-of-model) FIFO.\n"
+            "##\n"
+            "1. **P3.** (out-of-model) Trailing note after empty heading.\n"
+            "HIGHEST: P2\n"
+            "COMPLETION: gaps\n"
+        )
+        self.assertEqual(m.class_problems(ref_empty_bq, "completion", ("P1", "P2"), m.empty_ledger()), [])
+        reb_items = m.finding_items(ref_empty_bq, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in reb_items], [(1, "P2"), (2, "P3"), (3, "P3")])
+        self.assertNotIn("(out-of-model)", "\n".join(reb_items[1]["lines"]))
+        self.assertIn("(out-of-model)", "\n".join(reb_items[2]["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()

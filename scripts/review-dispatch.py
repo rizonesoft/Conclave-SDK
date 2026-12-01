@@ -974,7 +974,10 @@ def finding_items(review, kind):
     containers, in_para = [], False
     fence, fence_containers = None, []
     html_end, html_containers = None, []
-    for line in (review or "").splitlines():
+    lines = (review or "").splitlines()
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
         if fence is not None:
             matched, inner, inner_col, _ = _match_containers(line, fence_containers, allow_thematic_exit=False)
             if matched < len(fence_containers):
@@ -987,6 +990,7 @@ def finding_items(review, kind):
                         if frame[0] == "list":
                             frame[2] = False
                     in_para = False
+                    i += 1
                     continue
         if html_end is not None:
             matched, inner, _, blank_at = _match_containers(line, html_containers, allow_thematic_exit=False)
@@ -997,11 +1001,13 @@ def finding_items(review, kind):
                 if blank_at is not None or not inner.strip(" \t"):
                     html_end = None
                     in_para = False
+                    i += 1
                     continue
                 for frame in containers[:matched]:
                     if frame[0] == "list":
                         frame[2] = False
                 in_para = False
+                i += 1
                 continue
             else:
                 for frame in containers[:matched]:
@@ -1010,15 +1016,17 @@ def finding_items(review, kind):
                 in_para = False
                 if html_end(inner):
                     html_end = None
+                i += 1
                 continue
         matched, base_text, base_col, blank_at = _match_containers(line, containers, allow_thematic_exit=False)
         if blank_at is not None:
             containers = containers[:matched]
             while containers and containers[-1][0] == "list" and containers[-1][2]:
                 containers.pop()
-            if current is not None and containers:
+            if current is not None and containers and not any(f[0] == "bq" for f in containers):
                 current["lines"].append(line)
             in_para = False
+            i += 1
             continue
         if matched < len(containers) and in_para:
             exp = _expand_leading_tabs(base_text, base_col)
@@ -1029,9 +1037,10 @@ def finding_items(review, kind):
                 or (containers[matched][0] == "list" and LIST_ITEM_ONE.match(exp))
             )
             if not interrupts:
-                if current is not None:
+                if current is not None and not any(f[0] == "bq" for f in containers):
                     current["lines"].append(line)
                     current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
+                i += 1
                 continue
         if matched < len(containers):
             in_para = False
@@ -1060,20 +1069,24 @@ def finding_items(review, kind):
         if opened:
             containers.extend(opened)
             in_para = False
+        in_bq = any(f[0] == "bq" for f in containers)
         if not content.strip(" \t"):
-            if current is not None:
+            if current is not None and not in_bq:
                 current["lines"].append(line)
             in_para = False
+            i += 1
             continue
         new_fence, inside = _fence_step(content, None, content_col)
         if inside:
             fence, fence_containers = new_fence, [list(f) for f in containers]
             in_para = False
+            i += 1
             continue
         html_started, next_html_end = _html_block_start(content, in_para)
         if html_started:
             html_end, html_containers = next_html_end, [list(f) for f in containers]
             in_para = False
+            i += 1
             continue
         if ATX_HEADING.match(content):
             if not containers:
@@ -1085,17 +1098,20 @@ def finding_items(review, kind):
                         gap_list_seen = True
                         current = None
                         in_para = False
+                        i += 1
                         continue
-                    if re.match(r"^[ ]{0,3}#{1,2}[ \t]", content):
+                    if re.match(r"^[ ]{0,3}#{1,2}(?:[ \t]|$)", content):
                         if in_scope:
                             break
                         current = None
                         in_para = False
+                        i += 1
                         continue
                 current = None
-            elif current is not None:
+            elif current is not None and not in_bq:
                 current["lines"].append(line)
             in_para = False
+            i += 1
             continue
         if in_para and SETEXT_UNDERLINE.match(content):
             if not containers:
@@ -1103,18 +1119,28 @@ def finding_items(review, kind):
                     break
                 current = None
             in_para = False
+            i += 1
             continue
         if THEMATIC_BREAK.match(content):
             if not containers:
                 current = None
             in_para = False
+            i += 1
             continue
         if len(content) - len(content.lstrip(" ")) >= 4 and not in_para:
+            i += 1
             continue
+        if not in_para:
+            ref_label, next_i = _consume_ref_def(lines, i, content, containers)
+            if ref_label is not None:
+                in_para = False
+                i = next_i
+                continue
         in_para = True
-        if current is not None:
+        if current is not None and not in_bq:
             current["lines"].append(line)
             current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
+        i += 1
     return items
 
 
@@ -2799,6 +2825,39 @@ def _scan_ref_label(raw_lines, start_line, content, containers):
         text, pos = next_exp, 0
 
 
+def _consume_ref_def(raw_lines, i, content, containers):
+    """If a CommonMark §4.7 link reference definition starts at `(i, content)` inside `containers`, return
+    `(normalized_label, next_line_index)`; otherwise return `(None, i)`."""
+    n = len(raw_lines)
+    scanned = _scan_ref_label(raw_lines, i, content, containers)
+    if scanned is None:
+        return None, i
+    label, label_end, rest = scanned
+    start = label_end
+    if not rest:
+        if label_end + 1 >= n:
+            return None, i
+        next_exp = _read_ref_continuation(raw_lines[label_end + 1], containers)
+        if next_exp is None:
+            return None, i
+        start = label_end + 1
+        rest = next_exp.lstrip(" \t")
+    dest_end = _parse_link_dest(rest, 0)
+    if dest_end is None:
+        return None, i
+    if rest[dest_end:].strip(" \t") == "":
+        return _norm_ref_label(label), start + 1
+    j = dest_end
+    while j < len(rest) and rest[j] in " \t":
+        j += 1
+    if j == dest_end or rest[j] not in "\"'(":
+        return None, i
+    end_line = _scan_multiline_title(raw_lines, start, rest, j, containers)
+    if end_line is not None:
+        return _norm_ref_label(label), end_line + 1
+    return None, i
+
+
 def _collect_ref_defs(raw_lines):
     """Collect valid CommonMark link reference definitions from `raw_lines` in linear time, skipping fenced code
     blocks, all seven CommonMark §4.6 HTML block types, and open paragraphs per CommonMark §4.7 (tracking the exact
@@ -2894,47 +2953,11 @@ def _collect_ref_defs(raw_lines):
         if in_para:
             i += 1
             continue
-        scanned = _scan_ref_label(raw_lines, i, content, containers)
-        if scanned is None:
-            in_para = True
-            i += 1
-            continue
-        label, label_end, rest = scanned
-        start = label_end
-        if not rest:
-            if label_end + 1 >= n:
-                in_para = True
-                i += 1
-                continue
-            next_exp = _read_ref_continuation(raw_lines[label_end + 1], containers)
-            if next_exp is None:
-                in_para = True
-                i += 1
-                continue
-            start = label_end + 1
-            rest = next_exp.lstrip(" \t")
-        dest_end = _parse_link_dest(rest, 0)
-        if dest_end is None:
-            in_para = True
-            i += 1
-            continue
-        if rest[dest_end:].strip(" \t") == "":
-            defs.add(_norm_ref_label(label))
+        ref_label, next_i = _consume_ref_def(raw_lines, i, content, containers)
+        if ref_label is not None:
+            defs.add(ref_label)
             in_para = False
-            i = start + 1
-            continue
-        j = dest_end
-        while j < len(rest) and rest[j] in " \t":
-            j += 1
-        if j == dest_end or rest[j] not in "\"'(":
-            in_para = True
-            i += 1
-            continue
-        end_line = _scan_multiline_title(raw_lines, start, rest, j, containers)
-        if end_line is not None:
-            defs.add(_norm_ref_label(label))
-            in_para = False
-            i = end_line + 1
+            i = next_i
             continue
         in_para = True
         i += 1
