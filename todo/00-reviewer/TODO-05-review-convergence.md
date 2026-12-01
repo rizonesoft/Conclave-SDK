@@ -42,7 +42,7 @@ title: "TODO-05 -- Review chains that converge"
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Review chain census across repositories | -- | [x] |
-| 2 | §2 | Finding ledger with a class per blocking finding | §1 | [ ] |
+| 2 | §2 | Finding ledger with a class per blocking finding | §1 | [x] |
 | 3 | §3 | Recurrence counted from the ledger and forced redesign | §2 | [ ] |
 | 4 | §4 | Threat model fixed at plan review | §2 | [ ] |
 | 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [ ] |
@@ -138,12 +138,15 @@ Recurrence today is whatever the reviewer chooses to mark. Each blocking finding
 - [x] Report each chain's classes opened, reopened and closed in `review-census.py` through `build_ledger` with that chain's blocking levels, and a chain under a pin without `finding_classes` as unclassified. Done when: the census fixture reports one reopened class, and a default-install chain and an in-flight chain planned before the key read as unclassified.
 - [x] Set `finding_classes = true` in the SDK's `.conclave/reviewers.toml` only, in a commit of its own, after this section's tests pass. Done when: `python scripts/review_pin.py --check` prints `ok` and `kits/reviewer/templates/.conclave/reviewers.toml` is unchanged.
 - [x] Run `python forge.py self-sync`. Done when: the self-sync test passes and the installed scripts and prompt templates match the kit.
-- [ ] Commit: `reviewer: every blocking finding carries a class the dispatcher tracks`
+- [x] Commit: `reviewer: every blocking finding carries a class the dispatcher tracks`
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_ledger.py"` (a new file, at least one end-to-end dispatch), `-p "test_review_pin.py"`, `-p "test_review_prompt.py"` and `-p "test_review_census.py"` pass.
 
 **Corrected 2026-11-30 (plan review):** the plan review (`docs/reviews/00-reviewer/D00-T05-s2.md`) found a kept ledger file can go stale and a class can close while open; the checklist is rewritten: no ledger file (the items to write it atomically and rebuild it are removed), `build_ledger` from returned passes only and by class per pass, the pin's blocking levels, one class per item with its place and syntax, accounting for every open class in a reconciliation, activation by the `finding_classes` pin key (SDK first), a read-only `--ledger` command, a named ledger test file in the checkpoint, and no `skill-copies` (no skill changes).
 
 **Corrected 2026-11-30:** before the plan review: a `**Threat model:**` line; the incomplete-reply item names the canonical label and its exceptions; a new item has closed gaps carry their class so the ledger can close one; the ledger is derived wholly from the findings file instead of kept beside it; the census derives it without writing.
+
+> **Verified:** 2026-12-01 | §2 | dfdaf9fd04b02ae7fefe05bd90c1faa27efd236b
+> **Review:** `docs/reviews/d00-t05-s2.json`
 
 ## 3. Recurrence counted from the ledger and forced redesign
 

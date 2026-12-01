@@ -1,0 +1,88 @@
+{
+  "ref": "D00 T05 \u00a72",
+  "title": "Finding ledger with a class per blocking finding",
+  "implementation_sha": "dfdaf9fd04b02ae7fefe05bd90c1faa27efd236b",
+  "date": "2026-12-01",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/00-reviewer/D00-T05-s2.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "CI tests.yml green at dfdaf9fd04b0 (https://github.com/rizonesoft/Conclave-SDK/actions/runs/46580733509) and local kit-reviewer 321 tests passed"
+  ],
+  "completion": {
+    "report": "docs/reviews/00-reviewer/D00-T05-s2.md",
+    "verdict": "capped",
+    "candidate": "5bcaf267a5ac55faaa8af15cf61a177152511154",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": []
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/00-reviewer/D00-T05-s2.md",
+    "candidate": "e6239e31ab9af8542f7abb87662696cfa0167d9a",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ]
+  },
+  "schedule_sha": "e6239e31ab9af8542f7abb87662696cfa0167d9a",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 33,
+  "pass_cap": 33
+}
