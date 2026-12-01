@@ -4633,26 +4633,79 @@ class ThreePassStamp(Stamp):
         # Case 1: out-of-model P3 with resolving - Filed: destination stamps cleanly; unresolved destination refuses;
         # Case 2: in-model P2 still blocks stamp under verdict="filed";
         # Case 3: mixed round (in-model P2 fixed + out-of-model P3): refuses missing filing, nonexistent destination,
-        # and omitting the second of two out-of-model findings; reads back both destinations on success;
-        # Case 4: fixed in-model P3 and fenced P3 example do not force a filing.
+        # same destination reused for two findings, restarted lens numbering with only one filing, and reads back both
+        # distinct destinations on success;
+        # Case 4: fixed in-model P3 and fenced P3 example do not force a filing;
+        # Case 5: intermediate completion out-of-model P3 on a reconciled verdict refuses if unfiled and stamps when filed.
         for mode in ("resolved-p3", "missing-dest", "blocking-p2", "mixed-round-missing-filing",
-                     "mixed-round-bad-dest", "mixed-round-two-missing-second", "mixed-round-two-both-filed",
-                     "mixed-round-in-model-p3", "mixed-round-fenced-p3", "mixed-round"):
+                     "mixed-round-bad-dest", "mixed-round-same-dest", "mixed-round-restarted-one-filed",
+                     "mixed-round-two-both-filed", "mixed-round-in-model-p3", "mixed-round-fenced-p3",
+                     "intermediate-completion-unfiled", "intermediate-completion-filed", "mixed-round"):
             with self.subTest(mode=mode):
                 self.tearDown()
                 type(self).PIN_TEXT = pin
                 try:
                     self.setUp()
+                    # Add a third section D00 T01 §3 so two distinct filing destinations can be tested.
+                    todo_file = next((self.root / "todo/00-workspace").glob("TODO-01-*.md"))
+                    raw_todo = todo_file.read_text(encoding="utf-8")
+                    if "| 3 | §3 |" not in raw_todo:
+                        lines = raw_todo.splitlines()
+                        out_lines = []
+                        inserted_row = False
+                        for ln in lines:
+                            out_lines.append(ln)
+                            if not inserted_row and ln.startswith("| 2 | §2 |"):
+                                out_lines.append("| 3 | §3 | Third target | -- | [ ] |")
+                                inserted_row = True
+                        raw_todo = "\n".join(out_lines) + "\n"
+                        raw_todo = raw_todo.replace(
+                            "## Verification\n",
+                            "## 3. Third target\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+                            "**Build order:**\n\n1. Step. Done when: ok.\n\n- [ ] Work.\n- [ ] Commit: `x: third`\n\n"
+                            "**Test checkpoint:** `true` exits 0.\n\n## Verification\n",
+                            1,
+                        )
+                        todo_file.write_text(raw_todo, encoding="utf-8")
+                        self.build("add section 3")
                     self.passed("plan", self.start)
                     self.tick_work()
                     sha = self.build()
+                    if mode.startswith("intermediate-completion-"):
+                        self.passed("round", sha)
+                        self.passed(
+                            "completion", sha,
+                            review="1. **P2.** In-model bug.\n2. **P3.** Concurrent writers lose updates. "
+                                   "Path: requires two writers, which the accepted model excludes.\n"
+                                   "LENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P2\nCOMPLETION: gaps",
+                        )
+                        repair = self.build("fix in-model bug")
+                        if mode == "intermediate-completion-filed":
+                            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                                handle.write(f"\n- Implemented: fixed P2 in {repair[:8]}\n- Filed: D00 T01 §2 (concurrent writers)\n")
+                        else:
+                            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                                handle.write(f"\n- Implemented: fixed P2 in {repair[:8]}\n")
+                        self.passed("reconciliation", repair, "none", False)
+                        if mode == "intermediate-completion-unfiled":
+                            self.stamp3_refuses(repair, "out-of-model P3 finding(s)", verdict="reconciled")
+                        else:
+                            data = self.stamp3(repair, verdict="reconciled")
+                            self.assertEqual(data["completion"]["verdict"], "reconciled")
+                        continue
                     if mode.startswith("mixed-round"):
-                        if mode in ("mixed-round-two-missing-second", "mixed-round-two-both-filed"):
+                        if mode in ("mixed-round-same-dest", "mixed-round-two-both-filed"):
                             review_txt = (
                                 "1. **P2.** In-model bug.\n"
                                 "2. **P3.** Out-of-model FIFO handling.\n"
                                 "3. **P3.** Outside the accepted threat model junction.\n"
                                 "LENS adversarial: findings\nLENS integration: clean\nHIGHEST: P2\nOVERALL: needs-attention"
+                            )
+                        elif mode == "mixed-round-restarted-one-filed":
+                            review_txt = (
+                                "### adversarial\n1. **P3.** (out-of-model) FIFO handling.\n"
+                                "### integration\n1. **P3.** (out-of-model) junction handling.\n"
+                                "LENS adversarial: findings\nLENS integration: findings\nHIGHEST: P3\nOVERALL: needs-attention"
                             )
                         elif mode == "mixed-round-in-model-p3":
                             review_txt = (
@@ -4663,44 +4716,46 @@ class ThreePassStamp(Stamp):
                         elif mode == "mixed-round-fenced-p3":
                             review_txt = (
                                 "1. **P2.** In-model bug.\n"
-                                "```markdown\n2. **P3.** Out-of-model example inside fence.\n```\n"
+                                "~~~markdown\n    ~~~\n2. **P3.** Out-of-model example inside fence.\n~~~\n"
                                 "LENS adversarial: findings\nLENS integration: clean\nHIGHEST: P2\nOVERALL: needs-attention"
                             )
                         else:
                             review_txt = (
                                 "1. **P2.** In-model bug.\n"
-                                "2. **P3.** Out-of-model FIFO.\n"
+                                "2. **P3.** Concurrent writers lose updates. Path: requires two writers, which the accepted model excludes.\n"
                                 "LENS adversarial: findings\nLENS integration: clean\nHIGHEST: P2\nOVERALL: needs-attention"
                             )
                         self.passed("round", sha, review=review_txt)
                         if mode == "mixed-round-bad-dest":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
                                 handle.write("\n- Filed: D99 T99 §9 (nonexistent destination)\n")
-                        elif mode == "mixed-round-two-missing-second":
+                        elif mode == "mixed-round-same-dest":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write("\n- Filed: D00 T01 §2 (finding 2: out-of-model FIFO)\n")
+                                handle.write("\n- Filed: D00 T01 §2 (FIFO)\n- Filed: D00 T01 §2 (junction)\n")
+                        elif mode == "mixed-round-restarted-one-filed":
+                            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                                handle.write("\n- Filed: D00 T01 §2 (FIFO)\n")
                         elif mode == "mixed-round-two-both-filed":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write(
-                                    "\n- Filed: D00 T01 §2 (finding 2: out-of-model FIFO)\n"
-                                    "- Filed: D00 T01 §2 (finding 3: out-of-model junction)\n"
-                                )
+                                handle.write("\n- Filed: D00 T01 §2 (FIFO)\n- Filed: D00 T01 §3 (junction)\n")
                         elif mode == "mixed-round":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO finding)\n")
+                                handle.write("\n- Filed: D00 T01 §2 (concurrent writers)\n")
                         sha = self.build("fix in-model bug")
                         self.passed("completion", sha, "none", False)
-                        if mode == "mixed-round-missing-filing":
-                            self.stamp3_refuses(sha, "without a '- Filed: DNN TNN §N' line", verdict="complete",
+                        if mode in ("mixed-round-missing-filing", "mixed-round-same-dest", "mixed-round-restarted-one-filed"):
+                            self.stamp3_refuses(sha, "out-of-model P3 finding(s)", verdict="complete",
                                                 round_verdict="fixed")
                         elif mode == "mixed-round-bad-dest":
                             self.stamp3_refuses(sha, "D99 T99 §9", verdict="complete", round_verdict="fixed")
-                        elif mode == "mixed-round-two-missing-second":
-                            self.stamp3_refuses(sha, "finding(s) 3", verdict="complete", round_verdict="fixed")
                         elif mode in ("mixed-round-in-model-p3", "mixed-round-fenced-p3"):
                             data = self.stamp3(sha, verdict="complete", round_verdict="fixed")
                             self.assertEqual(data["completion"]["verdict"], "complete")
                             self.assertNotIn("filed", data["reviews"][0])
+                        elif mode == "mixed-round-two-both-filed":
+                            data = self.stamp3(sha, verdict="complete", round_verdict="fixed")
+                            self.assertEqual(data["completion"]["verdict"], "complete")
+                            self.assertEqual(data["reviews"][0]["filed"], ["D00 T01 §2", "D00 T01 §3"])
                         else:
                             data = self.stamp3(sha, verdict="complete", round_verdict="fixed")
                             self.assertEqual(data["completion"]["verdict"], "complete")

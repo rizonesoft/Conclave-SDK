@@ -2451,6 +2451,7 @@ class ThreatModelDispatchTests(ThreePass):
             "blank": self._todo_with("**Threat model:**   \n"),
             "placeholder": self._todo_with("**Threat model:** CHANGEME: platforms and interpreter versions; concurrent writers; hostile or special filesystem objects; input origin.\n"),
             "fenced-only": self._todo_with("```markdown\n**Threat model:** Windows and Linux.\n```\n"),
+            "fenced-indented-close": self._todo_with("~~~markdown\n    ~~~\n**Threat model:** example\n~~~\n"),
             "duplicate": self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n**Threat model:** {self.TM_WIDENED}\n"),
             "sibling-only": self._todo_with("", f"**Threat model:** {self.TM_INITIAL}\n"),
         }

@@ -1055,8 +1055,9 @@ THREAT_MODEL_RUBRIC = (
     "proposed `**Threat model:**` against the governing contract and real use first (an omitted supported platform, "
     "common OS or disk failure, or attempt to exclude external hostile input is a `P1` or `P2` plan gap, never "
     "excused as `P3` by the proposed model itself). On later passes (round, completion, reconciliation), a finding "
-    "whose `Path:` needs a condition outside the section's accepted threat model is `P3`, reported in full and filed "
-    "as its own section; hostile input from outside the project stays in every model and cannot be excluded.\n"
+    "whose `Path:` needs a condition outside the section's accepted threat model is `P3`, reported in full, tagged "
+    "`(out-of-model)`, and filed as its own section; hostile input from outside the project stays in every model and "
+    "cannot be excluded.\n"
 )
 
 

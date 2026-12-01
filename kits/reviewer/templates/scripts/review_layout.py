@@ -99,26 +99,26 @@ def receipts_folder(root):
     return receipts
 
 
-FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+FENCE_OPEN = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 
 def _strip_fenced_lines(text: str) -> list[str]:
-    """Return lines with lines inside Markdown fenced code blocks replaced by empty strings, preserving line indices."""
+    """Return lines with lines inside CommonMark fenced code blocks replaced by empty strings, preserving indices.
+    Opening and closing fences allow at most 3 leading spaces (4+ spaces is indented content, not a fence)."""
     out = []
     fence_char = None
     fence_len = 0
     for line in text.splitlines():
         if fence_char is None:
             m = FENCE_OPEN.match(line)
-            if m:
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
                 fence_char = m.group(1)[0]
                 fence_len = len(m.group(1))
                 out.append("")
                 continue
             out.append(line)
         else:
-            stripped = line.lstrip(" \t")
-            if stripped.startswith(fence_char * fence_len) and stripped.rstrip(" \t") == fence_char * len(stripped.rstrip(" \t")):
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
                 fence_char = None
                 fence_len = 0
             out.append("")

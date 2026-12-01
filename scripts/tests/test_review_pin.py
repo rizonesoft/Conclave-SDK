@@ -937,7 +937,7 @@ class CommandLine(unittest.TestCase):
             "at plan review, grade the adequacy",
             "never excused as `P3` by the proposed model itself",
             "outside the section's accepted threat model is `P3`",
-            "reported in full and filed as its own section",
+            "tagged `(out-of-model)`, and filed as its own section",
             "hostile input from outside the project stays in every model and cannot be excluded",
         ):
             self.assertIn(needle, rubric, needle)

@@ -972,13 +972,17 @@ def section_cap(root, schedule, sha):
     return rule(schedule, current)
 
 
-_OUT_OF_MODEL_HINT = re.compile(r"\b(?:out[- ]of[- ]model|outside (?:the )?(?:accepted )?threat model)\b", re.I)
+_OUT_OF_MODEL_HINT = re.compile(
+    r"\b(?:out[- ]of[- ]model|outside (?:the )?(?:accepted )?(?:threat )?model|"
+    r"(?:accepted|threat) model excludes|excluded by (?:the )?(?:accepted )?(?:threat )?model)\b",
+    re.I,
+)
 _P3_ITEM_HEAD = re.compile(r"^\s*(\d+)\.\s+(?:\*\*)?(?:open,\s*)?P3\.?(?:\*\*)?(?:\s|$)", re.I)
-_FENCE_LINE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_FENCE_LINE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 
 def _out_of_model_p3_numbers(review_text):
-    """Numbers of unfenced P3 findings in `review_text` identified as out-of-model."""
+    """Unfenced P3 findings in `review_text` identified as out-of-model (respecting CommonMark <=3-space fences)."""
     fence_char = None
     fence_len = 0
     items = []
@@ -987,12 +991,11 @@ def _out_of_model_p3_numbers(review_text):
     for line in (review_text or "").splitlines():
         if fence_char is None:
             fm = _FENCE_LINE.match(line)
-            if fm:
+            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
                 fence_char, fence_len = fm.group(1)[0], len(fm.group(1))
                 continue
         else:
-            stripped = line.lstrip(" \t")
-            if stripped.startswith(fence_char * fence_len) and stripped.rstrip(" \t") == fence_char * len(stripped.rstrip(" \t")):
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
                 fence_char, fence_len = None, 0
             continue
         hm = _P3_ITEM_HEAD.match(line)
@@ -1002,7 +1005,7 @@ def _out_of_model_p3_numbers(review_text):
             cur_num = hm.group(1)
             cur_lines = [line]
         elif cur_num is not None:
-            if re.match(r"^\s*(?:\d+\.\s+|##\s|LENS |HIGHEST:|OVERALL:|COMPLETION:|RECONCILIATION:)", line):
+            if re.match(r"^\s*(?:\d+\.\s+|##\s|###\s|LENS |HIGHEST:|OVERALL:|COMPLETION:|RECONCILIATION:)", line):
                 items.append((cur_num, "\n".join(cur_lines)))
                 cur_num = None
                 cur_lines = []
@@ -1014,23 +1017,17 @@ def _out_of_model_p3_numbers(review_text):
 
 
 def _check_out_of_model_filings(review_text, writer_lines, where, ref):
-    """Require each out-of-model P3 finding in `review_text` to have a `- Filed: DNN TNN §N` disposition in
-    `writer_lines` (when 2+ exist, each finding number must be named as `finding <N>`, `gap <N>`, or `#<N>`)."""
+    """Require one distinct resolving `- Filed: DNN TNN §N` destination per out-of-model P3 finding in
+    `review_text` (even when numbering restarts under separate lenses)."""
     oom = _out_of_model_p3_numbers(review_text)
     if not oom:
-        return
-    filed_lines = [line for line in writer_lines if FILED.match(line)]
-    require(bool(filed_lines),
-            f"{where} reported out-of-model P3 finding(s) ({', '.join(oom)}) under threat_model = true without a "
-            f"'- Filed: DNN TNN §N' line: {ref}")
-    if len(oom) > 1:
-        missing = [
-            n for n in oom
-            if not any(re.search(rf"(?:finding|gap)\s+{n}\b|#{n}\b", line, re.I) for line in filed_lines)
-        ]
-        require(not missing,
-                f"{where} reported multiple out-of-model P3 findings under threat_model = true without a "
-                f"'- Filed: DNN TNN §N' disposition for finding(s) {', '.join(missing)}: {ref}")
+        return []
+    targets = list(dict.fromkeys(m[1] for m in (FILED.match(line) for line in writer_lines) if m))
+    require(ref not in targets, f"{ref} cannot file an out-of-model finding to itself: {ref}")
+    require(len(targets) >= len(oom),
+            f"{where} reported {len(oom)} out-of-model P3 finding(s) under threat_model = true, but only "
+            f"{len(targets)} distinct '- Filed: DNN TNN §N' destination(s) were recorded under {where}: {ref}")
+    return targets
 
 
 def round_filed_refs(dispatch, found, round_entry, ref):
@@ -1147,9 +1144,10 @@ def three_pass_ok(root, data, ref, found):
                              f"{want[0]} ({want[2]} via {want[1]}) the section's pin routes {writer!r} to: {ref}")
     worst = dispatch.review_pin.declared_highest(chain[-1][1]["review"])
     below = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst)
-    if verdict == "filed" and getattr(dispatch.review_pin, "threat_model", lambda _s: False)(schedule):
-        final_lines = [line for t, _ in dispatch._writer_tails_after(found, chain[-1][1]) for line in t]
-        _check_out_of_model_filings(chain[-1][1].get("review"), final_lines, chain[-1][0], ref)
+    if getattr(dispatch.review_pin, "threat_model", lambda _s: False)(schedule):
+        for pass_name, pass_entry in [("completion review", completion), *[(f"reconciliation {i}", e) for i, e in enumerate(passed, 1)]]:
+            pass_lines = list(pass_entry.get("writer_lines", []))
+            _check_out_of_model_filings(pass_entry.get("review"), pass_lines, pass_name, ref)
     if verdict == "capped":
         require(ships, f"completion verdict capped needs a pin that ships at the cap (its at_cap is \"hold\"): {ref}")
         rank, run = dispatch.SEVERITY_RANK, 0
