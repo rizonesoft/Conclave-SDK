@@ -717,6 +717,7 @@ REF_LABEL_START = re.compile(r"^[ ]{0,3}\[")
 FENCE_OPEN = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 BLOCKQUOTE_ONE = re.compile(r"^[ ]{0,3}>")
 LIST_ITEM_ONE = re.compile(r"^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])")
+LIST_ITEM_START = re.compile(r"^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 LIST_PARA_INTERRUPT = re.compile(r"^[ ]{0,3}(?:[-*+]|0{0,8}1[.)])(?:[ \t]+[^ \t].*)$")
 THEMATIC_BREAK = re.compile(r"^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 SETEXT_UNDERLINE = re.compile(r"^[ ]{0,3}(?:=+|-+)[ \t]*$")
@@ -1034,7 +1035,7 @@ def finding_items(review, kind):
                 BLOCKQUOTE_ONE.match(exp) or ATX_HEADING.match(exp) or THEMATIC_BREAK.match(exp)
                 or SETEXT_UNDERLINE.match(exp) or _fence_step(exp, None, base_col)[1]
                 or _html_block_start(exp, True)[0] or LIST_PARA_INTERRUPT.match(exp)
-                or (containers[matched][0] == "list" and LIST_ITEM_ONE.match(exp))
+                or (containers[matched][0] == "list" and LIST_ITEM_START.match(exp))
             )
             if not interrupts:
                 if current is not None and not any(f[0] == "bq" for f in containers):
@@ -2731,7 +2732,7 @@ def _read_ref_continuation(line, containers):
     if not exp.strip(" \t") or BLOCKQUOTE_ONE.match(exp) or _fence_step(exp, None, col)[1] \
             or _html_block_start(exp, True)[0] or ATX_HEADING.match(exp) or THEMATIC_BREAK.match(exp) \
             or SETEXT_UNDERLINE.match(exp) or LIST_PARA_INTERRUPT.match(exp) \
-            or (matched < len(containers) and containers[matched][0] == "list" and LIST_ITEM_ONE.match(exp)):
+            or (matched < len(containers) and containers[matched][0] == "list" and LIST_ITEM_START.match(exp)):
         return None
     return exp
 

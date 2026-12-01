@@ -499,6 +499,24 @@ class Dispatched(ThreePass):
         self.assertEqual([(it["number"], it["severity"]) for it in ut_items], [(1, "P2"), (2, "P3")])
         self.assertIn("(out-of-model)", "\n".join(ut_items[1]["lines"]))
 
+        # Bold `**Path:**` at column 0 continues a finding paragraph (not a `*` bullet), and `*Windows*` at column 0
+        # continues a multiline link title (not a `*` bullet) so an in-model link title stays excluded.
+        bold_and_italic_cont = (
+            "## Gap list\n"
+            "1. **P3.** FIFO handling.\n"
+            "**Path:** (out-of-model) A FIFO replaces the file.\n"
+            "2. **P3.** In-model wording.\n\n"
+            "   [log]: https://example.com/log\n"
+            '   "Prior diagnosis (out-of-model) on\n'
+            '*Windows* only"\n'
+            "HIGHEST: P3\n"
+            "COMPLETION: gaps\n"
+        )
+        bi_items = m.finding_items(bold_and_italic_cont, "completion")
+        self.assertEqual([(it["number"], it["severity"]) for it in bi_items], [(1, "P3"), (2, "P3")])
+        self.assertIn("(out-of-model)", "\n".join(bi_items[0]["lines"]))
+        self.assertNotIn("(out-of-model)", "\n".join(bi_items[1]["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()
