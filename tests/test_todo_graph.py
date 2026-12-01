@@ -4793,7 +4793,8 @@ class ThreePassStamp(Stamp):
                             "## Part 1\n1. **P3.** (out-of-model) FIFO handling.\n\n"
                             "## Gap list\n"
                             "1. **P3.** Minor wording.\n"
-                            '**Evidence:** The help text displays `(out-of-model)`, <code>(out-of-model)</code>, [log](https://example.org/worker\'s-log "(out-of-model)"), [the classification guide][out-of-model], and <a href="https://example.org" title="(out-of-model)">anchor</a>.\n\n'
+                            '**Evidence:** The help text displays `(out-of-model)`, <code>(out-of-model)</code>, [log](https://example.org/worker\'s-log "(out-of-model)"), [the classification guide][out-of-model], and <a href="https://example.org"\n'
+                            '   title="(out-of-model)">anchor</a>.\n\n'
                             "   [out-of-model]: https://example.org/guide\n"
                             "   ## Evidence\n"
                             "   ## Gap list\n"
@@ -4822,6 +4823,7 @@ class ThreePassStamp(Stamp):
                             ("empty-blockquote-boundary", "1. **P3.** FIFO.\n   Diagnostic ends in `.\n   >\n   Path: (out-of-model) `mkfifo`.\n"),
                             ("apostrophe-urls-around-path", "1. **P3.** FIFO.\n   See [first log](https://example.org/worker's-log).\n   Path: (out-of-model) FIFO. See [second log](https://example.org/worker's-trace).\n"),
                             ("ref-link-before-parenthetical", "1. **P3.** FIFO.\n   See [the FIFO case][fifo](out-of-model).\n\n[fifo]: https://example.org/fifo\n"),
+                            ("multiline-html-attr-backtick", '1. **P3.** FIFO. See <a href="/guide"\n   title="literal `">guide</a>. Path: (out-of-model) `mkfifo`.\n'),
                         ):
                             with self.subTest(edge=edge_label):
                                 self.assertEqual(

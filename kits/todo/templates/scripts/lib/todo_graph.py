@@ -1003,7 +1003,7 @@ def _visible_block_prose(text, ref_defs, dispatch):
                 out.append(" ")
                 i = hm.end()
                 continue
-            tm = dispatch.HTML_INLINE_TAG.match(unwrapped, i)
+            tm = dispatch.CM_HTML_TAG.match(unwrapped, i)
             if tm:
                 out.append(" ")
                 i = tm.end()
