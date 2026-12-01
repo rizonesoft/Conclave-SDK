@@ -2909,6 +2909,55 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
                                   creationflags=no_win).stdout
         self.assertEqual(main_sha, before)
 
+    def test_switching_branch_after_final_branch_check_never_advances_side_branch(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head().strip()
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        real_git = forge._git
+        head_checks = [0]
+
+        def racing_git(target, *args, **kw):
+            done = real_git(target, *args, **kw)
+            if pathlib.Path(target).resolve() == self.target.resolve() and args == ("rev-parse", "--abbrev-ref", "HEAD"):
+                head_checks[0] += 1
+                if head_checks[0] == 2:
+                    # Switch to a same-base side branch AFTER the final branch check, right before publication.
+                    subprocess.run(["git", "checkout", "-qb", "side"], cwd=self.target, check=True,
+                                   capture_output=True, creationflags=no_win)
+            return done
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=racing_git):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        side_sha = subprocess.run(["git", "rev-parse", "refs/heads/side"], cwd=self.target, capture_output=True,
+                                  text=True, creationflags=no_win).stdout.strip()
+        main_sha = subprocess.run(["git", "rev-parse", "refs/heads/main"], cwd=self.target, capture_output=True,
+                                  text=True, creationflags=no_win).stdout.strip()
+        self.assertEqual(side_sha, before, "publication advanced the operator's side branch")
+        self.assertNotEqual(main_sha, before)
+        self.assertTrue(result["detail"].startswith(main_sha[:7]), result["detail"])
+
+    def test_process_tree_is_ended_before_reading_bounded_log_tail(self):
+        order = []
+        real_kill = forge._kill_process_tree
+        real_tail = forge._log_last_line
+
+        def tracked_kill(*args, **kwargs):
+            order.append("kill")
+            return real_kill(*args, **kwargs)
+
+        def tracked_tail(log, max_bytes=65536):
+            order.append("read")
+            return real_tail(log, max_bytes=max_bytes)
+
+        with unittest.mock.patch.object(forge, "_kill_process_tree", side_effect=tracked_kill), \
+                unittest.mock.patch.object(forge, "_log_last_line", side_effect=tracked_tail):
+            code, said = forge._run_tests([sys.executable, "-c", "print('x' * 80000); print('FINAL_LINE')"],
+                                          self.target)
+        self.assertEqual(code, 0)
+        self.assertEqual(said, "FINAL_LINE")
+        self.assertEqual(order, ["kill", "read"])
+
     def test_a_run_starting_during_tests_blocks_the_merge(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
         before = self.head()

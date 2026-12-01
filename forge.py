@@ -1844,16 +1844,27 @@ def _kit_tests(target: Path, kit_name: str) -> list[str]:
                   and (target / rel).is_file())
 
 
+def _log_last_line(log, max_bytes: int = 65536) -> str:
+    """The last non-empty line from the bounded tail of a test log file, never reading the whole file into memory."""
+    log.seek(0, os.SEEK_END)
+    end = log.tell()
+    log.seek(max(0, end - max_bytes))
+    data = log.read()
+    text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+    return (text.strip().splitlines() or ["no output"])[-1]
+
+
 def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None = None) -> tuple[int, str]:
     """Run a kit's tests in a process group (POSIX) or Job Object (Windows) of their own, ended whole on timeout,
-    interrupt, and normal exit: a helper a test starts never outlives it or keeps writing. On Windows the child
-    blocks on a 1-byte stdin gate until it is assigned to the Job Object (refusing if assignment fails), so no
-    descendant can start outside the job. Returns (exit code, the output's last line)."""
+    interrupt, and normal exit before reading a bounded tail of the log: a helper a test starts never outlives it or
+    keeps writing. On Windows an isolated no-site wrapper (`-I -S -B`) blocks on a 1-byte stdin gate until it is
+    assigned to the Job Object (refusing if assignment fails), so no project or site startup code runs outside the
+    job. Returns (exit code, the output's last line)."""
     if run is not None:
         done = run(argv, cwd=cwd, capture_output=True, text=True, timeout=FLEET_TEST_SECONDS)
         output = (done.stdout or "") + (done.stderr or "")
         return done.returncode, (output.strip().splitlines() or ["no output"])[-1]
-    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
+    with tempfile.TemporaryFile("w+b") as log:
         if os.name == "nt":
             job, k32 = _win_job_object()
             if not job:
@@ -1861,10 +1872,11 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
             gate = ("import subprocess, sys; "
                     "sys.exit(1) if sys.stdin.buffer.read(1) != b'1' else sys.exit(subprocess.call(sys.argv[1:]))")
             proc = subprocess.Popen(
-                [sys.executable, "-B", "-c", gate, *argv], cwd=cwd, stdin=subprocess.PIPE,
+                [sys.executable, "-I", "-S", "-B", "-c", gate, *argv], cwd=cwd, stdin=subprocess.PIPE,
                 stdout=log, stderr=subprocess.STDOUT, env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            cleaned = False
             try:
                 if not k32.AssignProcessToJobObject(job, int(proc._handle)):
                     with contextlib.suppress(OSError):
@@ -1882,27 +1894,34 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
                     code = proc.wait(timeout=FLEET_TEST_SECONDS)
                 except subprocess.TimeoutExpired:
                     _kill_process_tree(proc, job, k32)
+                    cleaned = True
                     proc.wait()
                     return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-                log.seek(0)
-                return code, (log.read().strip().splitlines() or ["no output"])[-1]
-            finally:
                 _kill_process_tree(proc, job, k32)
+                cleaned = True
+                return code, _log_last_line(log)
+            finally:
+                if not cleaned:
+                    _kill_process_tree(proc, job, k32)
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.wait(timeout=10)
                 k32.CloseHandle(job)
         proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        cleaned = False
         try:
             try:
                 code = proc.wait(timeout=FLEET_TEST_SECONDS)
             except subprocess.TimeoutExpired:
                 _kill_process_tree(proc)
+                cleaned = True
                 proc.wait()
                 return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-            log.seek(0)
-            return code, (log.read().strip().splitlines() or ["no output"])[-1]
-        finally:
             _kill_process_tree(proc)
+            cleaned = True
+            return code, _log_last_line(log)
+        finally:
+            if not cleaned:
+                _kill_process_tree(proc)
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=10)
 
@@ -2027,7 +2046,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         if moved.returncode != 0:
             return result("failed", f"main could not take the update ({(moved.stderr or moved.stdout).strip()[-200:]})"
                                     "; the project is as it was: run fleet-update again")
-        out = result("committed", _git(target, "log", "--oneline", "-1").stdout.strip())
+        out = result("committed", _git(target, "log", "--oneline", "-1", new).stdout.strip())
         if any(rel in changed_files for rel in SHORTCUT_SOURCES) and (
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
             shortcuts = _refresh_shortcuts(target)
