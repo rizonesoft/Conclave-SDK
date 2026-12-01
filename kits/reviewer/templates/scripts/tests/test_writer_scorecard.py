@@ -391,15 +391,47 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertEqual(_tree_snapshot(good), before_good)
             self.assertEqual(_tree_snapshot(bad_layout), before_bad)
 
-            # In-process write-interception check: scorecard must never open any file for writing.
+            # In-process write-interception check: scorecard must never open any file for writing
+            # (covering builtins.open, io.open, Path.open, and os.open write flags).
             real_open = builtins.open
+            real_io_open = io.open
+            real_path_open = Path.open
+            real_os_open = os.open
+            write_flags = (
+                getattr(os, "O_WRONLY", 0)
+                | getattr(os, "O_RDWR", 0)
+                | getattr(os, "O_CREAT", 0)
+                | getattr(os, "O_TRUNC", 0)
+                | getattr(os, "O_APPEND", 0)
+            )
+
+            def _check_mode(file, mode):
+                if any(ch in str(mode) for ch in ("w", "a", "x", "+")):
+                    raise AssertionError(f"unexpected write open({file!r}, {mode!r})")
 
             def guarded_open(file, mode="r", *args, **kwargs):
-                if any(ch in mode for ch in ("w", "a", "x", "+")):
-                    raise AssertionError(f"unexpected write open({file!r}, {mode!r})")
+                _check_mode(file, mode)
                 return real_open(file, mode, *args, **kwargs)
 
-            with mock.patch("builtins.open", side_effect=guarded_open):
+            def guarded_io_open(file, mode="r", *args, **kwargs):
+                _check_mode(file, mode)
+                return real_io_open(file, mode, *args, **kwargs)
+
+            def guarded_path_open(self_path, mode="r", *args, **kwargs):
+                _check_mode(self_path, mode)
+                return real_path_open(self_path, mode, *args, **kwargs)
+
+            def guarded_os_open(path, flags, *args, **kwargs):
+                if flags & write_flags:
+                    raise AssertionError(f"unexpected write os.open({path!r}, {flags!r})")
+                return real_os_open(path, flags, *args, **kwargs)
+
+            with (
+                mock.patch("builtins.open", side_effect=guarded_open),
+                mock.patch("io.open", side_effect=guarded_io_open),
+                mock.patch.object(Path, "open", guarded_path_open),
+                mock.patch("os.open", side_effect=guarded_os_open),
+            ):
                 rc_ro, _, _ = self._run_cli("--repo", str(good), "--json")
             self.assertEqual(rc_ro, 2)
 
@@ -481,7 +513,8 @@ class WriterScorecardTests(unittest.TestCase):
             # Peer heading `## Notes` must not leak a P1 into completion_p1_gap_share!
             self.assertEqual(d_h2["writers"]["gemini"]["completion_p1_gap_share"], 0.0)
 
-            # 4. Filed findings on a pass with resolved writer_model populate the exact-model bucket too.
+            # 4. Filed findings on a pass with resolved writer_model populate the exact-model bucket too,
+            # and format_table renders the exact writer-model table when present.
             fm_repo = Path(td) / "filed_model"
             _write(fm_repo / "docs" / "reviews" / "d00-t01-s1.json", json.dumps({
                 "ref": "D00 T01 §1", "date": "2026-11-15", "writer": "claude", "writer_model": "claude-opus-4-6",
@@ -500,6 +533,19 @@ class WriterScorecardTests(unittest.TestCase):
             d_fm = json.loads(out_fm)
             self.assertEqual(d_fm["writers"]["claude"]["filed_findings"], 1)
             self.assertEqual(d_fm["writer_models"]["claude:claude-opus-4-6"]["filed_findings"], 1)
+
+            rc_fmt, out_fmt, err_fmt = self._run_cli("--repo", str(fm_repo))
+            self.assertEqual(rc_fmt, 0, err_fmt)
+            self.assertIn("By writer model:", out_fmt)
+            self.assertIn("claude:claude-opus-4-6", out_fmt)
+
+            # --matched includes a handoff repo where both claude and gemini have qualifying passes
+            # even when only gemini owns the single section.
+            rc_hm, out_hm, err_hm = self._run_cli("--repo", str(ho), "--matched", "--json")
+            self.assertEqual(rc_hm, 0, err_hm)
+            d_hm = json.loads(out_hm)
+            self.assertEqual(len(d_hm["repos"]), 1)
+            self.assertEqual(d_hm["excluded_by_matched"], [])
 
             # 5. Default --repo uses Path.cwd(), not SCRIPT's parent repo.
             with mock.patch.object(Path, "cwd", return_value=fm_repo):

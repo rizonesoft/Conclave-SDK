@@ -769,6 +769,25 @@ def _fmt_num(val):
     return "--" if val is None else f"{val:.2f}"
 
 
+def _format_table_block(label_header, label_width, buckets):
+    cols = (
+        f"{label_header:<{label_width}} {'Sec':>4} {'Pass':>5} {'PlanF':>6} {'PlanP1':>7} {'R1F':>6} {'R1P1':>7} "
+        f"{'CompP1':>7} {'1stPass':>8} {'Cycles':>6} {'Back2x':>7} {'Filed':>7} {'EvAny':>7} {'EvAll3':>7} {'MedHr':>6}"
+    )
+    out = [cols, "-" * len(cols)]
+    for name, s in sorted(buckets.items()):
+        out.append(
+            f"{name:<{label_width}} {s['sections']:>4} {s['passes']:>5} "
+            f"{_fmt_num(s['plan_findings_per_pass']):>6} {_fmt_rate(s['plan_p1_share']):>7} "
+            f"{_fmt_num(s['round1_findings_per_pass']):>6} {_fmt_rate(s['round1_p1_share']):>7} "
+            f"{_fmt_rate(s['completion_p1_gap_share']):>7} {_fmt_rate(s['completion_first_time_pass_share']):>8} "
+            f"{_fmt_num(s['fix_cycles_per_section']):>6} {_fmt_rate(s['gap_back_twice_share']):>7} "
+            f"{_fmt_rate(s['filed_findings_share']):>7} {_fmt_rate(s['evidence_any_share']):>7} "
+            f"{_fmt_rate(s['evidence_all_three_share']):>7} {_fmt_num(s['median_hours']):>6}"
+        )
+    return out
+
+
 def format_table(report):
     """Render the aggregate scorecard table (matching JSON values)."""
     lines = []
@@ -786,24 +805,14 @@ def format_table(report):
     lines.append(
         f"Repos included: {len(report['repos'])}, excluded by --matched: {len(report['excluded_by_matched'])}"
     )
-    cols = (
-        f"{'Writer':<10} {'Sec':>4} {'Pass':>5} {'PlanF':>6} {'PlanP1':>7} {'R1F':>6} {'R1P1':>7} "
-        f"{'CompP1':>7} {'1stPass':>8} {'Cycles':>6} {'Back2x':>7} {'Filed':>7} {'EvAny':>7} {'EvAll3':>7} {'MedHr':>6}"
-    )
-    lines.append(cols)
-    lines.append("-" * len(cols))
-    for writer, s in sorted(report["writers"].items()):
-        lines.append(
-            f"{writer:<10} {s['sections']:>4} {s['passes']:>5} "
-            f"{_fmt_num(s['plan_findings_per_pass']):>6} {_fmt_rate(s['plan_p1_share']):>7} "
-            f"{_fmt_num(s['round1_findings_per_pass']):>6} {_fmt_rate(s['round1_p1_share']):>7} "
-            f"{_fmt_rate(s['completion_p1_gap_share']):>7} {_fmt_rate(s['completion_first_time_pass_share']):>8} "
-            f"{_fmt_num(s['fix_cycles_per_section']):>6} {_fmt_rate(s['gap_back_twice_share']):>7} "
-            f"{_fmt_rate(s['filed_findings_share']):>7} {_fmt_rate(s['evidence_any_share']):>7} "
-            f"{_fmt_rate(s['evidence_all_three_share']):>7} {_fmt_num(s['median_hours']):>6}"
-        )
+    lines.extend(_format_table_block("Writer", 10, report["writers"]))
     if not report["writers"]:
         lines.append("(no matching passes)")
+    if report.get("writer_models"):
+        model_w = max([len("Model")] + [len(k) for k in report["writer_models"]])
+        lines.append("")
+        lines.append("By writer model:")
+        lines.extend(_format_table_block("Model", model_w, report["writer_models"]))
     return "\n".join(lines)
 
 
@@ -844,8 +853,8 @@ def build_report(repos, *, reviewer_model=None, since=None, until=None, matched=
         if matched:
             w_raw = res["writers_raw"]
             has_both = (
-                w_raw.get("claude", {}).get("sections", 0) > 0
-                and w_raw.get("gemini", {}).get("sections", 0) > 0
+                w_raw.get("claude", {}).get("passes", 0) > 0
+                and w_raw.get("gemini", {}).get("passes", 0) > 0
             )
             if not has_both:
                 excluded_by_matched.append(res["repo"])
