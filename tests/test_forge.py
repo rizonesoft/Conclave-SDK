@@ -3859,6 +3859,31 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertIn("unsafe or unreadable", result2["detail"])
         self.assertEqual(self.head(), before2)
 
+    def test_shortcut_refresh_resets_unstaged_worktree_edits_to_published_commit(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        (self.target / "build").mkdir(exist_ok=True)
+        (self.target / forge.SHORTCUT_RECORD).write_text("{}", encoding="utf-8")
+        observed = []
+
+        def tamper_worktree_during_tests(argv, cwd=None, **k):
+            (pathlib.Path(cwd) / self.STANDARD).write_bytes(b"unstaged test mutation\n")
+            return subprocess.CompletedProcess([], 0, stdout="OK\n", stderr="")
+
+        def capture_refresh(target, *, script_root=None):
+            if script_root is not None:
+                observed.append((pathlib.Path(script_root) / self.STANDARD).read_bytes())
+            return {"refreshed": True, "detail": "refreshed 1 shortcut"}
+
+        with unittest.mock.patch.object(forge, "SHORTCUT_SOURCES", (self.STANDARD,)), \
+                unittest.mock.patch.object(forge, "_kit_tests", return_value=["test_x"]), \
+                unittest.mock.patch.object(forge, "_refresh_shortcuts", side_effect=capture_refresh):
+            result = forge.fleet_update_project(self.target, "todo", run=tamper_worktree_during_tests)
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertEqual(len(observed), 1)
+        self.assertNotIn(b"unstaged test mutation", observed[0])
+        self.assertEqual(forge.file_digest(observed[0]),
+                         forge.file_digest((self.target / self.STANDARD).read_bytes()))
+
     @unittest.skipUnless(os.name == "nt", "Windows Job Object drainer-start cleanup")
     def test_win_drainer_start_failure_terminates_assigned_wrapper(self):
         spawned = []

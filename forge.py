@@ -2471,10 +2471,18 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                 (target / SHORTCUT_RECORD).is_file() or SHORTCUT_SOURCES[0] in changed_files):
             try:
                 if _git(target, "rev-parse", "HEAD").stdout.strip() == new:
-                    shortcuts = _refresh_shortcuts(target, script_root=tree)
-                    if _git(target, "rev-parse", "HEAD").stdout.strip() != new:
+                    reset_proc = _git(tree, "reset", "--hard", new)
+                    clean_proc = _git(tree, "clean", "-fd") if reset_proc.returncode == 0 else None
+                    if reset_proc.returncode != 0 or clean_proc is None or clean_proc.returncode != 0:
                         shortcuts = {"refreshed": False,
-                                     "detail": "HEAD moved during shortcut refresh; refresh shortcuts once back on main"}
+                                     "detail": f"could not restore published worktree before shortcut refresh; "
+                                               f"run {SHORTCUT_REFRESH} on Windows"}
+                    else:
+                        shortcuts = _refresh_shortcuts(target, script_root=tree)
+                        if _git(target, "rev-parse", "HEAD").stdout.strip() != new:
+                            shortcuts = {"refreshed": False,
+                                         "detail": "HEAD moved during shortcut refresh; "
+                                                   "refresh shortcuts once back on main"}
                 else:
                     shortcuts = {"refreshed": False,
                                  "detail": "HEAD is not at the updated main commit; refresh shortcuts once back on main"}
