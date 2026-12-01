@@ -1342,27 +1342,34 @@ PROSE_ROOT_CLAUSE_RE = re.compile(
     r"|[,;]\s+(?:inspect|check|see|open|fix|run|edit|read|review|trace|verify|look|compare|test)\s+)",
     re.IGNORECASE,
 )
-AFFIRMATIVE_CHANGE_RE = re.compile(
-    r"\b(?:(?:not|never|without|no|hardly|scarcely|n't)\s+)?"
-    r"(?P<verb>replaced|rewrote|rewritten|refactored|redesigned|removed|eliminated|deleted|moved|extracted|"
-    r"consolidated|unified|delegated|switched|converted|migrated|introduced|added|tightened|narrowed|widened|"
-    r"fixed|changed|updated|simplified|split|merged|rebuilt|restructured|reimplemented|extended|scoped|bounded|"
-    r"stripped|preserved|recorded|guarded|taught|wired|enforced|validated|normalized|filtered|masked|parsed|"
-    r"resolved|cached|tracked|handled|checked|rejected|accepted|propagated|surfaced|distinguished|compared|"
-    r"restricted|isolated|separated|aligned|reordered|retargeted|"
-    r"now\s+(?:uses|gates|enforces|parses|checks|validates|rejects|accepts|handles|delegates|resolves|"
-    r"compares|tracks|caches|strips|normalizes|reads|writes|returns|emits|computes|runs))\b",
-    re.IGNORECASE,
+_REFUSAL_FEATURE_NOUN = (
+    r"(?:flag|check|guard|rule|mode|setting|option|gate|handler|test|logic|"
+    r"path|branch|filter|pattern|regex|detector|rejection)"
 )
-DECLINED_SIGNAL_RE = re.compile(
-    r"^\s*(?:skipped|waived|none|n/a)\b"
-    r"|\b(?:frozen(?![-])|freeze(?![-\s]+(?:flag|check|guard|rule|mode|setting|option|gate|handler|test|logic|"
-    r"path|branch|filter|pattern|regex|detector|rejection)\b)|declin(?:e|ed|ing)|defer(?:red|ring)?|"
-    r"postpon(?:e|ed|ing)|waiv(?:e|ed|ing)|unchanged|"
-    r"skip(?:ped|ping)?(?:\s+(?:the|this|any|further))?\s+(?:redesign|change|changes|fix|fixes|mechanism|rewrite|refactor|work)\b|"
-    r"no\s+(?:\w+\s+){0,2}(?:change|changes|redesign|edit|edits|fix|fixes)|"
-    r"(?:did|do|does|will|would|could|should|have|has|had)\s+not\s+(?:change|modify|redesign|edit|fix|update|replace)|"
-    r"not\s+(?:changed|modified|redesigned|fixed|updated|replaced)|kept\s+as\s+is)\b",
+_REFUSAL_CLAUSE_RE = re.compile(
+    r"^\s*(?:(?:we|i|writer|author)\s+)?(?:(?:have|had|will|shall|going\s+to|plan(?:ned)?\s+to|"
+    r"decided\s+to|chose\s+to|opted\s+to)\s+)?"
+    r"(?:frozen(?![-])|code[- ]freeze\b(?!\s+" + _REFUSAL_FEATURE_NOUN + r"\b)"
+    r"|declin(?:e|ed|ing)\b|defer(?:red|ring)?\b|postpon(?:e|ed|ing)\b|waiv(?:e|ed|ing)\b"
+    r"|(?:skipped|unchanged|none|n/a)(?=$|[.,;]))"
+    r"|\b(?:the\s+)?(?:code|mechanism|implementation|fix|redesign|branch|candidate)\s+(?:is|remains|was)\s+"
+    r"(?:frozen(?![-])|declined|deferred|waived|skipped|unchanged|kept\s+as\s+is)\b"
+    r"|\bfrozen\s+(?:at|for|on)\b"
+    r"|\b(?:declin(?:e|ed|ing)|defer(?:red|ring)?|postpon(?:e|ed|ing)|waiv(?:e|ed|ing))\s+"
+    r"(?:to\s+(?:redesign|change|fix|edit)\b|(?:the|this|any|further)\s+"
+    r"(?:redesign|heuristic|edit|edits|change|changes|fix|fixes|mechanism|rewrite|refactor|work)\b)"
+    r"|\bskip(?:ped|ping)?(?:\s+(?:the|this|any|further))?\s+"
+    r"(?:redesign|change|changes|fix|fixes|mechanism|rewrite|refactor|work)"
+    r"(?=$|[.,;]|\s+(?:for|until|in|on|to|here|now)\b)"
+    r"|\b(?:leave|leaving|keep|keeping|kept)\s+(?:(?:the|existing)\s+)?"
+    r"(?:code|mechanism|implementation|parser|gate|it|[a-z_][a-z0-9_]*)\s+(?:unchanged|frozen|as\s+is)\b"
+    r"|\b(?:did|do|does|will|would|could|should|have|has|had)\s+not\s+"
+    r"(?:change|changed|modify|modified|redesign|redesigned|edit|edited|fix|fixed|update|updated|replace|replaced)\s+"
+    r"(?:the\s+)?(?:code|mechanism|implementation|parser|gate|it)\b"
+    r"|(?:^\s*|\b(?:made|make|making|did|do|doing)\s+)no\s+(?:code\s+|mechanism\s+|further\s+)?"
+    r"(?:change|changes|redesign|edit|edits|fix|fixes)"
+    r"(?=$|[.,;]|\s+(?:was|were|are|is)\s+(?:made|applied|needed|required|done)\b"
+    r"|\s+to\s+(?:the\s+)?(?:code|mechanism|implementation|parser|gate)\b)",
     re.IGNORECASE,
 )
 
@@ -1373,18 +1380,14 @@ def _strip_mechanism_markup(text):
 
 
 def _is_declined_mechanism(text):
-    """True when a `Mechanism:` value records a freeze, decline, deferral, or no-change decision without stating an
-    affirmative mechanism replacement/change."""
+    """True when any clause of a `Mechanism:` value states a freeze, decline, deferral, or no-change decision for the
+    mechanism/redesign (without false-positiving on parser behavior descriptions like `skip change records` or
+    compatibility notes like `no changes to its public API`)."""
     cleaned = _strip_mechanism_markup(text)
     if not cleaned:
         return True
-    has_affirmative = any(
-        m.group(0).lower().startswith(m.group("verb").lower())
-        for m in AFFIRMATIVE_CHANGE_RE.finditer(cleaned)
-    )
-    if has_affirmative:
-        return False
-    return bool(DECLINED_SIGNAL_RE.search(cleaned))
+    clauses = [c.strip() for c in re.split(r"[.;\n]+", cleaned) if c.strip()]
+    return any(_REFUSAL_CLAUSE_RE.search(clause) for clause in clauses)
 
 
 def _norm_dir(path):
