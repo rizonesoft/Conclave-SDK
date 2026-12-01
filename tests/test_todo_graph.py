@@ -3184,6 +3184,38 @@ class ThreePassStamp(Stamp):
             self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
             self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
 
+            # 3d. Ready-to-stamp footers distinguish :complete, :reconciled, and :filed.
+            for label, kind, top, gaps, expected_verdict in (
+                ("clean completion", "completion", "none", False, "complete"),
+                ("below-blocking gaps", "completion", "P3", True, "filed"),
+                ("clean reconciliation", "reconciliation", "none", False, "reconciled"),
+            ):
+                todo, own, pin_file = reset_with_pin('pass_cap = 10\nblocking = ["P1", "P2"]\nreplan_cap = 1')
+                self.passed("plan", self.start)
+                self.replan_now("2026-10-25T00:00Z")
+                self.start = self.commit(f"replan 1 {label}")
+                own.write_text("# Review findings\n", encoding="utf-8")
+                self.passed("plan", self.start)
+                sha_s = self.build(f"build {label}")
+                self.passed("round", sha_s)
+                if kind == "completion":
+                    self.passed("completion", sha_s, top, gaps)
+                else:
+                    self.passed("completion", sha_s, "P2", True)
+                    with open(own, "a", encoding="utf-8", newline="") as fh:
+                        fh.write(f"\n- Implemented: gap 1 in {sha_s}\n")
+                    sha_s2 = self.build(f"fix {label}")
+                    self.passed("reconciliation", sha_s2, top, gaps)
+                before_own, before_todo = own.read_bytes(), todo.read_bytes()
+                with self.assertRaises(tg.Refused) as ctx:
+                    self.replan_now("2026-10-26T00:40Z")
+                self.assertIn(f"stamp the current chain with --completion {self.FILE}:{expected_verdict}",
+                              str(ctx.exception))
+                if expected_verdict != "filed":
+                    self.assertNotIn(":filed", str(ctx.exception))
+                self.assertEqual((own.read_bytes(), todo.read_bytes()), (before_own, before_todo))
+                self.assertFalse(own.with_name(f"{own.stem}-chain2.md").exists())
+
             # 4. Absent replan_cap: 3rd replan succeeds uninterrupted.
             todo, own, pin_file = reset_with_pin("pass_cap = 45")
             for idx, ts in enumerate(("2026-10-25T00:00Z", "2026-10-26T00:00Z", "2026-10-27T00:00Z"), 1):

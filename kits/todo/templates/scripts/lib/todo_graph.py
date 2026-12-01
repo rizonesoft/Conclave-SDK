@@ -3068,6 +3068,42 @@ def _replan_pin_schedule(root, ref, findings_file, dispatch):
 
 def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, rcap, dispatch):
     """Build the refusal message when `replan_cap` is reached, naming the next valid action for the current chain."""
+    completions = [e for e in (found or {}).get("completions", []) if dispatch.returned_one_pass(e, "completion")]
+    recons = [e for e in (found or {}).get("reconciliations", []) if dispatch.returned_one_pass(e, "reconciliation")]
+    tail = [completions[-1], *recons] if completions else []
+    worst = below = holds = ended_gaps = ended_complete = None
+    kept = True
+    if tail:
+        non_empty = [x.strip() for x in tail[-1]["review"].splitlines() if x.strip()]
+        last_line = non_empty[-1] if non_empty else ""
+        ended_gaps = last_line.endswith(": gaps")
+        ended_complete = last_line.endswith(": complete")
+        worst = dispatch.review_pin.declared_highest(tail[-1]["review"])
+        below = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst)
+        holds = dispatch.review_pin.blocks(schedule, worst) if worst is not None else "blocking" in schedule
+        if (ended_complete or below) and len(tail) > 1 and tail[-1].get("candidate") and completions[-1].get("candidate"):
+            try:
+                kept = (
+                    section_contract(root, tail[-1]["candidate"], ref)
+                    == section_contract(root, completions[-1]["candidate"], ref)
+                )
+            except Refused as exc:
+                raise Refused(
+                    f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
+                    f"could not read the section contract to determine the stamp route for {findings_rel}: {exc}"
+                ) from None
+        if ended_complete and kept and (worst == "none" or not holds):
+            verdict = "complete" if len(tail) == 1 else "reconciled"
+            return (
+                f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
+                f"stamp the current chain with --completion {findings_rel}:{verdict}"
+            )
+        if ended_gaps and below and kept:
+            return (
+                f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
+                f"stamp the current chain with --completion {findings_rel}:filed after filing the last "
+                f"pass's below-blocking findings"
+            )
     cap, ships = section_cap(root, schedule, "HEAD")
     if not ships:
         plan_governed = any(
@@ -3085,14 +3121,8 @@ def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, 
             f"its pin sets at_cap = \"hold\", so fix the remaining gaps on the current chain or ask the operator "
             f"to raise replan_cap or switch at_cap = \"ship\""
         )
-    completions = [e for e in (found or {}).get("completions", []) if dispatch.returned_one_pass(e, "completion")]
-    recons = [e for e in (found or {}).get("reconciliations", []) if dispatch.returned_one_pass(e, "reconciliation")]
-    tail = [completions[-1], *recons] if completions else []
     eligible_capped = False
-    eligible_filed = False
     if tail:
-        worst = dispatch.review_pin.declared_highest(tail[-1]["review"])
-        below = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst)
         stall = dispatch.review_pin.no_progress_cap(schedule)
         rank, run = dispatch.SEVERITY_RANK, 0
         severities = [dispatch.review_pin.declared_highest(e["review"]) for e in tail]
@@ -3111,32 +3141,12 @@ def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, 
         else:
             final_recurred = bool(recurrence and recurrence(schedule, tail))
         stopped = 3 + len(recons) >= cap or (stall is not None and run >= stall) or final_recurred
-        kept = True
-        if below and len(tail) > 1 and tail[-1].get("candidate") and completions[-1].get("candidate"):
-            try:
-                kept = (
-                    section_contract(root, tail[-1]["candidate"], ref)
-                    == section_contract(root, completions[-1]["candidate"], ref)
-                )
-            except Refused as exc:
-                raise Refused(
-                    f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
-                    f"could not read the section contract to determine whether --completion {findings_rel}:capped "
-                    f"or --completion {findings_rel}:filed applies: {exc}"
-                ) from None
         eligible_capped = stopped and (not below or not kept)
-        eligible_filed = below and kept
     if eligible_capped:
         return (
             f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
             f"stamp the current chain with --completion {findings_rel}:capped after fixing or filing the last "
             f"pass's findings"
-        )
-    if eligible_filed:
-        return (
-            f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
-            f"stamp the current chain with --completion {findings_rel}:filed after filing the last "
-            f"pass's below-blocking findings"
         )
     return (
         f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
