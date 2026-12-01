@@ -975,10 +975,14 @@ _HTML_BLOCK_TAGS = (
     "main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|"
     "title|tr|track|ul"
 )
-HTML_BLOCK_START = re.compile(
-    rf"^[ ]{{0,3}}(?:<!--|<\?|<![A-Za-z]|<!\[CDATA\[|<(?:pre|script|style|textarea)(?:[ \t>]|$)|"
-    rf"</?(?:{_HTML_BLOCK_TAGS})(?:[ \t>]|/>|$))",
-    re.IGNORECASE,
+_HTML_BLOCKS = (
+    (re.compile(r"^[ ]{0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I),
+     re.compile(r"</(?:pre|script|style|textarea)>", re.I)),
+    (re.compile(r"^[ ]{0,3}<!--"), re.compile(r"-->")),
+    (re.compile(r"^[ ]{0,3}<\?"), re.compile(r"\?>")),
+    (re.compile(r"^[ ]{0,3}<![A-Za-z]"), re.compile(r">")),
+    (re.compile(r"^[ ]{0,3}<!\[CDATA\["), re.compile(r"]]>")),
+    (re.compile(rf"^[ ]{{0,3}}</?(?:{_HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.I), None),
 )
 
 
@@ -991,21 +995,26 @@ def finding_items(review, kind):
     """The numbered items of one reply, as dicts: `number`, `state` (`open` or `closed`), `severity` (`P1`, `P2`,
     `P3` or None) read from the item's bold label (`**open, P2.**`, `**closed.**`, `**P2.**`), and `classes`, every
     `Class:` value in the item. An item runs from a numbered line to the next peer item or peer heading; fenced
-    blocks and HTML comments are skipped while preserving their indentation as list-interrupting boundaries. In a
-    completion review only the items under its top-level `## Gap list` heading count: once that section ends at a
-    peer heading, scanning stops so trailing notes can never alter or clear collected gaps."""
+    blocks and CommonMark §4.6 HTML blocks (Types 1 to 6) are skipped through their end conditions while preserving
+    their indentation as list-interrupting boundaries. In a completion review only the items under its top-level
+    `## Gap list` heading count: once that section ends at a peer heading, scanning stops so trailing notes can
+    never alter or clear collected gaps."""
     in_scope = kind != "completion"
     gap_list_seen = False
     items, current, current_indent, list_col, prev_blank = [], None, 0, None, True
-    fence, in_html_comment = None, False
+    fence, html_end = None, None
     for line in (review or "").splitlines():
         if fence is not None:
             if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
                 fence = None
             continue
-        if in_html_comment:
-            if "-->" in line:
-                in_html_comment = False
+        if html_end is not None:
+            if html_end == "blank":
+                if not line.strip():
+                    html_end = None
+                    prev_blank = True
+            elif html_end.search(line):
+                html_end = None
             continue
         lead = _col(line[:len(line) - len(line.lstrip(" \t"))])
         opened = FENCE_OPEN.match(line)
@@ -1022,13 +1031,26 @@ def finding_items(review, kind):
             if current is not None:
                 current["lines"].append(line)
             continue
-        if THEMATIC_BREAK.match(line) or BLOCK_QUOTE.match(line) or HTML_BLOCK_START.match(line):
+        if THEMATIC_BREAK.match(line) or BLOCK_QUOTE.match(line):
             if list_col is None or lead < list_col:
                 list_col = None
                 current = None
-            if re.match(r"^[ ]{0,3}<!--", line) and "-->" not in line:
-                in_html_comment = True
             prev_blank = False
+            continue
+        html_matched = False
+        for start_re, end_re in _HTML_BLOCKS:
+            if start_re.match(line):
+                if list_col is None or lead < list_col:
+                    list_col = None
+                    current = None
+                if end_re is None:
+                    html_end = "blank"
+                elif not end_re.search(line):
+                    html_end = end_re
+                prev_blank = False
+                html_matched = True
+                break
+        if html_matched:
             continue
         if prev_blank and list_col is not None and lead < list_col and not LIST_MARKER.match(line):
             list_col = None

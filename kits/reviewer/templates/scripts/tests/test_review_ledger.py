@@ -315,9 +315,17 @@ class Dispatched(ThreePass):
         self.assertEqual([(it["number"], it["severity"]) for it in tq_items], [(1, "P2"), (2, "P3")])
         self.assertEqual(tq_items[0]["classes"], ["tab-stop"])
 
-        # Left-margin thematic breaks (`- - -`), fenced blocks, and CommonMark §4.6 HTML blocks/comments terminate
-        # prior lists both before `## Gap list` and between peer findings inside `## Gap list`.
-        for sep in ("- - -", "```\nexample\n```", "<!-- reviewer note -->", "<!--\n## Gap list\n-->", "<div>note</div>"):
+        # Left-margin thematic breaks (`- - -`), fenced blocks, and CommonMark §4.6 HTML blocks (Types 1 to 6,
+        # including `<pre>`, comments, and block tags) terminate prior lists and skip quoted headings/items through
+        # their end conditions both before `## Gap list` and between peer findings inside `## Gap list`.
+        for sep in (
+            "- - -",
+            "```\nexample\n```",
+            "<!-- reviewer note -->",
+            "<!--\n## Gap list\n-->",
+            "<pre>\n## Gap list\n1. Example step.\n</pre>\n",
+            "<div>\n## Gap list\n</div>\n",
+        ):
             with self.subTest(sep=sep):
                 sep_review = (
                     "## Part 1\n"
