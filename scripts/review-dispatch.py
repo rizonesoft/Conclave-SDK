@@ -1158,18 +1158,24 @@ PROSE_COPULA_RE = re.compile(r"\s+(?:is|are|was|were|contains|holds|has|have)\s+
 
 
 def _norm_dir(path):
-    return os.path.normcase(str(Path(path).resolve()).replace("\\", "/").rstrip("/"))
+    return os.path.normcase(str(Path(path).resolve())).replace("\\", "/").rstrip("/")
 
 
 def _starts_with_repo_root(path, repo_root):
     if not repo_root:
         return False
     norm_root = _norm_dir(repo_root)
-    cand = os.path.normcase(path.replace("\\", "/"))
+    cand = os.path.normcase(path).replace("\\", "/")
     if not cand.startswith(norm_root):
         return False
     rest = cand[len(norm_root):]
-    return not rest or rest[0] in (" ", "\t", ",", ";") or (rest[0] == "." and (len(rest) == 1 or rest[1].isspace()))
+    if rest.startswith("/") and (len(rest) == 1 or rest[1] in (" ", "\t", ",", ";")):
+        rest = rest[1:]
+    if not rest or rest[0] in (",", ";") or (rest[0] == "." and (len(rest) == 1 or rest[1].isspace())):
+        return True
+    if rest[0] in (" ", "\t"):
+        return bool(PROSE_COPULA_RE.match(rest))
+    return False
 
 
 def _path_has_prose_clause(path, repo_root=None):
