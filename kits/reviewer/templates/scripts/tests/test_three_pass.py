@@ -2132,6 +2132,16 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                 f"expected conservative fallback for mixed citation with {bad_cite!r}",
             )
         self.assertIsNone(
+            m._blame_item_class({"lines": ["See `old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["/tmp/old Dockerfile:1: error"]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `C:/Program Files (x86)/old Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
             m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
         )
         self.assertIsNone(
@@ -2156,6 +2166,11 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         self.assertEqual(
             m._blame_item_class({"lines": ["When the repo lives under /tmp/foo and Dockerfile:1 runs."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Under C:/work the failure is in Dockerfile:1."]},
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
         )

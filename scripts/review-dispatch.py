@@ -1008,15 +1008,22 @@ def empty_ledger():
 
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 CODE_SPAN_LIST_SPLIT_RE = re.compile(r"[,;]+")
-CODE_SPAN_DIR_CITE_RE = re.compile(
-    r"^[^:\s]*[/\\][^:]*?:(\d+)(?::(\d+))?(?=$|[\s.:?!*\"'~>_])"
+SEVERITY_PREFIX_RE = re.compile(
+    r"^(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)\b[:\s]+",
+    re.IGNORECASE,
 )
-EXTERNAL_CITE_RE = re.compile(
+CODE_SPAN_CITE_RE = re.compile(
+    r"^(.+?):(\d+)(?::(\d+))?(?=$|[\s.:?!*\"'~>_])"
+)
+LINE_EXTERNAL_DIAG_RE = re.compile(
+    r"^\s*(?:[-*>]+\s*)?(?:(?:Path|Evidence|Location|File|At|See|In|From)\s*:\s*)?"
+    r"(?:(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTE|HINT|FATAL|FAIL|CRITICAL)\b[:\s]+)?"
+    r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?:(\d+)(?::(\d+))?(?=$|[\s.:?!*\"'~>_])",
+    re.IGNORECASE,
+)
+EXTERNAL_TOKEN_RE = re.compile(
     r"(?:^|[\s`(\[,;*\"'~<_])"
-    r"(?:"
-    r"[A-Za-z]:[/\\][^`()\[\],;<>:\r\n]+?"
-    r"|(?:(?:\.\.[/\\])|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
-    r")"
+    r"(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^\s`()\[\],;<>:\r\n]+"
     r":(\d+)(?::(\d+))?(?=$|[\s`)\],;.:?!*\"'~>_])"
 )
 TOKEN_SPLIT_RE = re.compile(r"[\s`()\[\],;<>]+")
@@ -1047,10 +1054,9 @@ def _strip_citation_wrappers(tok):
 
 def _iter_citation_tokens(line):
     """Yield candidate citation tokens from a single line.
-    Inside inline Markdown code spans, split on list separators (`,` and `;`) and keep any leading directory-path
-    `dir/file:line[:col]` prefix atomic (so spaces inside backticked paths cannot leak their trailing word even when
-    followed by a compiler message or trailing punctuation, while severity labels like `ERROR forge.py:7` still
-    tokenize normally), then tokenize any trailing text after the prefix."""
+    Inside inline Markdown code spans, split on list separators (`,` and `;`), strip any leading log/severity label
+    (`ERROR`, `WARNING`, etc.), and keep any leading `path:line[:col]` prefix atomic (including spaces and
+    parentheses inside filenames/paths), then tokenize any trailing text after the prefix."""
     pos = 0
     for m in CODE_SPAN_RE.finditer(line):
         if m.start() > pos:
@@ -1058,10 +1064,10 @@ def _iter_citation_tokens(line):
                 if tok:
                     yield tok
         for part in CODE_SPAN_LIST_SPLIT_RE.split(m.group(2)):
-            chunk = part.strip()
+            chunk = SEVERITY_PREFIX_RE.sub("", part.strip())
             if not chunk:
                 continue
-            dm = CODE_SPAN_DIR_CITE_RE.match(chunk)
+            dm = CODE_SPAN_CITE_RE.match(chunk)
             if dm and "://" not in dm.group(0):
                 yield dm.group(0)
                 rest = chunk[dm.end():]
@@ -1081,16 +1087,16 @@ def _iter_citation_tokens(line):
 
 def _parse_item_citations(item):
     """Return `(citations, has_invalid)` for one finding item's own unfenced lines.
-    Detects external/out-of-repo citations (drive paths with or without spaces, root-slash, and `..` traversal) across
-    both plain text and inline code spans, preserves directory-prefixed code spans while keeping severity-prefixed
-    diagnostics (`ERROR forge.py:7`) intact, right-parses `path:line[:col]`, caps line numbers to 9 digits, and flags
-    `has_invalid=True` whenever any path-like `path:digits` token is out-of-repo, contains control characters
-    (including NUL), or has an invalid or oversized line number."""
+    Detects external/out-of-repo diagnostics (at line start with spaces, or mid-line as non-whitespace tokens, without
+    overmatching prose directory mentions like `Under C:/work the failure is in forge.py:7`), preserves atomic
+    backticked paths (including spaces and parens) after stripping severity prefixes, right-parses `path:line[:col]`,
+    caps line numbers to 9 digits, and flags `has_invalid=True` whenever any path-like `path:digits` token is
+    out-of-repo, contains control characters (including NUL), or has an invalid or oversized line number."""
     found = []
     seen = set()
     has_invalid = False
     for line in item.get("lines", ()):
-        if EXTERNAL_CITE_RE.search(line):
+        if LINE_EXTERNAL_DIAG_RE.match(line) or EXTERNAL_TOKEN_RE.search(line):
             has_invalid = True
         for raw_tok in _iter_citation_tokens(line):
             if not raw_tok or "://" in raw_tok:
