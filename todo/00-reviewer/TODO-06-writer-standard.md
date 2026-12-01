@@ -53,28 +53,33 @@ title: "TODO-06 -- One standard for both writers"
 
 ## 1. Writer scorecard over receipts and findings
 
+> **Started:** 2026-12-01T21:25Z
+
 The comparison that started this file was assembled by hand. A script makes it repeatable, so every later section is measured the same way and the rollout can show its effect. It must compare the writers under one reviewer model, because the stricter reviewer saw most of Gemini's work.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in git repositories; strictly read-only over scanned repositories (`sys.dont_write_bytecode = True`, read-only git env from `review-census.py`, never creating/modifying files inside any scanned repo); refuses symlinked/unreadable repositories or malformed JSON/findings cleanly with exit 2 and stderr diagnostics while still reporting readable rows; inputs are receipt JSON files (`docs/reviews/*.json`), findings files (`docs/reviews/**/D*-T*-s*.md`), TODO `> **Started:**` lines, and CLI flags (`--repo`, `--reviewer-model`, `--since`, `--matched`, `--json`); no hostile symlinks or junctions beyond `review_layout.is_link` refusal.
 
 **Build order:**
 
-1. Write `kits/reviewer/templates/scripts/writer-scorecard.py` on the census parser of `D00 T05 §1`. Done when: it prints the measures of the comparison table per writer for one repository.
-2. Add `--repo` (repeatable), `--reviewer-model`, `--since` and `--json`. Done when: a run over two fixture repositories filtered to one reviewer model prints the expected rows.
+1. Write `kits/reviewer/templates/scripts/writer-scorecard.py` reusing `review-census.py` and `review-dispatch.py` via `_load_beside` to scan receipts, findings files, and TODO `Started:` timestamps per repository without writing inside scanned trees. Done when: it computes and prints all comparison metrics per writer (and per writer model when present) as a table or `--json`.
+2. Add `--repo` (repeatable), `--reviewer-model`, `--since` (`YYYY-MM-DD`), `--matched`, and `--json`, write unit/fixture tests in `kits/reviewer/templates/scripts/tests/test_writer_scorecard.py`, run `python forge.py self-sync`, and record the SDK's `gpt-6.2-astra` baseline table here. Done when: all fixture tests pass (including a mutation check where an off-by-one cycle count fails and a byte-identical scanned-tree check) and the SDK baseline table is recorded in this section.
 
-- [ ] Read each receipt's `writer`, writer model (when §2 has recorded it) and the reviewer model of each pass in `writer-scorecard.py`. Done when: a fixture receipt set yields the writer and reviewer per pass.
-- [ ] Compute plan-review findings per pass and `P1` share, round-1 findings and `P1` share, completion `P1` gap and first-time pass share. Done when: a fixture with known counts prints them exactly.
-- [ ] Compute fix cycles per section, the share of sections with a gap back twice, and the share of findings filed for a later section. Done when: the fixture's numbers match.
-- [ ] Compute the share of `- Implemented:` lines citing a commit, a `file:line` or a check, and the median hours from `Started:` to stamp. Done when: the fixture's numbers match.
-- [ ] Restrict to repositories where both writers worked with `--matched`. Done when: a fixture with a single-writer repository leaves it out.
-- [ ] Never write inside a scanned repository. Done when: a test proves the scanned trees are byte-identical after a run.
-- [ ] Test in `kits/reviewer/templates/scripts/tests/test_writer_scorecard.py`, then run `python forge.py self-sync`. Done when: the tests pass and fail when the cycle count is off by one.
-- [ ] Record the SDK's baseline here. Done when: this section holds the SDK's table under `gpt-6.2-astra`.
+- [ ] Read each receipt's `writer`, writer model (when §2 has recorded it) and the reviewer model of each pass in `kits/reviewer/templates/scripts/writer-scorecard.py` (falling back to the findings file's pass metadata when a receipt predates `writer`/`writer_model`). Done when: a fixture receipt set yields the writer, writer model, and reviewer model per pass.
+- [ ] Compute plan-review findings per pass and `P1` share, round-1 findings per pass and `P1` share, completion `P1` gap share and first-time pass share (using `review-census.py`'s finding parser and severity counter). Done when: a fixture with known counts prints them exactly.
+- [ ] Compute fix cycles per section (returned reconciliations), the share of sections with a gap back twice (class or recurring finding open across 3+ passes, or `>= 2` reconciliations with `RECURRING >= 1` / open blocking findings), and the share of findings filed for a later section (`- Filed:` lines and receipt `filed` lists). Done when: the fixture's numbers match.
+- [ ] Compute the share of `- Implemented:` lines citing a commit SHA, a `file:line`, or a check command/result, and the median hours from `> **Started:**` in the section's TODO file to the last pass's `Run:` timestamp (or stamp date when no `Run:` timestamp exists). Done when: the fixture's numbers match.
+- [ ] Support `--repo` (repeatable), `--reviewer-model`, `--since` (`YYYY-MM-DD`, inclusive on pass/receipt date), `--matched` (restricting to repositories where at least two writers have counted sections after filters), and `--json`. Done when: a fixture with two repositories (one single-writer, one two-writer) verifies filtering by `--reviewer-model`, `--since`, and `--matched`.
+- [ ] Never write inside a scanned repository (`sys.dont_write_bytecode = True`, read-only git env, symlink refusal via `review_layout.is_link`). Done when: a test proves every scanned repository tree is byte-identical after a run and symlinked/unreadable repos exit 2 with refusal diagnostics.
+- [ ] Test in `kits/reviewer/templates/scripts/tests/test_writer_scorecard.py`, then run `python forge.py self-sync`. Done when: the tests pass, an off-by-one cycle count fails the test, and installed `scripts/writer-scorecard.py` and `scripts/tests/test_writer_scorecard.py` match the kit sources byte-for-byte.
+- [ ] Record the SDK's baseline here under `gpt-6.2-astra`. Done when: this section holds the SDK's baseline table from `python scripts/writer-scorecard.py --reviewer-model gpt-6.2-astra`.
 - [ ] Commit: `reviewer: writer-scorecard.py compares writers under one reviewer`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_writer_scorecard.py"` passes, and `python scripts/writer-scorecard.py --reviewer-model gpt-6.2-astra` prints a row per writer.
+
+**Corrected 2026-12-01:** before the plan review, added `> **Started:**` and `**Threat model:**`, specified fallback to findings pass metadata for receipts predating `writer`/`writer_model`, defined exact `--since`/`--matched` semantics and read-only refusal behavior, and added byte-equality verification after `self-sync`.
 
 ## 2. Exact writer model on every receipt
 
