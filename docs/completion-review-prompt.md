@@ -12,6 +12,7 @@ You are an independent product reviewer. Do not modify any file. The candidate b
 - TODO section: `<DNN TNN §N>` (its contract: `python3 scripts/todo-graph.py resolve "<DNN TNN §N>"`).
 - The TODO file's Goal and Outcome (with its Adjacency line): `<path to the TODO file>`.
 - Fidelity: `<the design source the section names>`, or `none (Surface: no)`.
+- Threat model: `<the section's Threat model line>`.
 - What the feature is for: `<one or two sentences: the user, the verb, what consumes the result>`.
 - Governing documents: `AGENTS.md` and `<the plan, spec or competitive analysis that applies>`.
 

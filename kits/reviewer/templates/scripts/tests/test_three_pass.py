@@ -2418,5 +2418,98 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         self.assertEqual(git_calls[0], 0, "cached blame result must not re-invoke git")
 
 
+class ThreatModelDispatchTests(ThreePass):
+    TM_PIN = PIN.replace('policy = "three-pass"', 'policy = "three-pass"\nblocking = ["P1", "P2"]\nthreat_model = true')
+    TODO_PATH = "todo/00-core/TODO-01-core.md"
+    TM_INITIAL = "Windows and Linux Python 3.11+; single writer; normal repo files; CLI and repo TODO inputs."
+    TM_WIDENED = "Windows and Linux Python 3.11+; single writer; atomic temp writes; normal repo files; CLI and untrusted Markdown replies."
+    TM_NARROWED = "Linux only."
+
+    def _todo_with(self, s1_extra="", s2_extra=""):
+        return TODO_FILE.replace(
+            "**Surface:** no\n",
+            f"**Surface:** no\n{s1_extra}",
+            1,
+        ) + f"\n## 2. Sibling\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n{s2_extra}\n"
+
+    def test_default_pin_allows_model_free_section(self):
+        sha = self.commit("model-free", {self.TODO_PATH: TODO_FILE})
+        self.ok("plan", sha)
+        sent = self.calls()[-1]["stdin"]
+        self.assertNotIn("Threat model rule", sent)
+        self.assertNotIn("## Accepted threat model", sent)
+
+    def test_enabled_pin_refuses_missing_blank_duplicate_sibling_and_working_tree_only_before_launch(self):
+        cases = {
+            "missing": self._todo_with(""),
+            "blank": self._todo_with("**Threat model:**   \n"),
+            "duplicate": self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n**Threat model:** {self.TM_WIDENED}\n"),
+            "sibling-only": self._todo_with("", f"**Threat model:** {self.TM_INITIAL}\n"),
+        }
+        for label, content in cases.items():
+            with self.subTest(case=label):
+                sha = self.commit(f"case-{label}", {".conclave/reviewers.toml": self.TM_PIN, self.TODO_PATH: content})
+                self.refused("plan", sha, "Threat model")
+        # Working-tree-only Threat model (committed file lacks it) must refuse before launch.
+        sha = self.commit("wt-only", {".conclave/reviewers.toml": self.TM_PIN, self.TODO_PATH: self._todo_with("")})
+        (self.repo / self.TODO_PATH).write_text(self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"), encoding="utf-8")
+        self.refused("plan", sha, "Threat model")
+        # Committed Threat model removed in working tree must still succeed (reads committed candidate).
+        sha_good = self.commit("committed-tm", {".conclave/reviewers.toml": self.TM_PIN,
+                                                self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n")})
+        (self.repo / self.TODO_PATH).write_text(self._todo_with(""), encoding="utf-8")
+        self.ok("plan", sha_good)
+        sent = self.calls()[-1]["stdin"]
+        self.assertIn("at plan review, grade the adequacy", sent)
+        self.assertIn("hostile input from outside the project stays in every model", sent)
+
+    def test_plan_locked_across_round_completion_reconciliation_direct_prompt_and_replan(self):
+        plan_sha = self.commit("plan-tm", {".conclave/reviewers.toml": self.TM_PIN,
+                                           self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n")})
+        self.ok("plan", plan_sha)
+        # Narrowing or altering threat model before round must be refused before launching reviewer.
+        narrowed_round = self.commit("narrowed-round", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_NARROWED}\n"),
+                                                        "src.py": "x = 1\n"})
+        self.refused("round", narrowed_round, "differs from the plan-reviewed threat model")
+        # Restoring plan-reviewed threat model succeeds on round; direct --prompt with contradicting text still gets
+        # authoritative accepted threat model appended.
+        round_sha = self.commit("round-tm", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"),
+                                             "src.py": "x = 1\n"})
+        bad_prompt = self.scratch / "direct.md"
+        bad_prompt.write_text("Review this.\n- Threat model: Linux only.\n", encoding="utf-8")
+        res, _ = self.dispatch("--writer", "claude", "--prompt", str(bad_prompt), "--kind", "round",
+                               "--candidate", round_sha, "--record", str(self.record),
+                               codex="say", say=reply("round", LENSES["round"], "none", False))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        sent_round = self.calls()[-1]["stdin"]
+        self.assertIn("## Accepted threat model", sent_round)
+        self.assertIn(self.TM_INITIAL, sent_round)
+        self.assertIn("outside the section's accepted threat model is `P3`", sent_round)
+        self.assertIn("hostile input from outside the project stays in every model", sent_round)
+        # Narrowing threat model before completion must be refused before launching reviewer.
+        narrowed_sha = self.commit("narrowed", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_NARROWED}\n"),
+                                                "src.py": "x = 2\n"})
+        self.refused("completion", narrowed_sha, "differs from the plan-reviewed threat model")
+        # Restoring accepted threat model succeeds on completion (returning gaps) and reconciliation.
+        comp_sha = self.commit("comp-tm", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"),
+                                           "src.py": "x = 3\n"})
+        self.ok("completion", comp_sha, top="P2", gaps=True)
+        sent_comp = self.calls()[-1]["stdin"]
+        self.assertIn(self.TM_INITIAL, sent_comp)
+        # Narrowing during repair before reconciliation is also refused.
+        bad_repair = self.commit("bad-repair", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_NARROWED}\n"),
+                                                "src.py": "x = 4\n"})
+        with self.record.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n- Implemented: fixed bug in {bad_repair}\n")
+        self.refused("reconciliation", bad_repair, "differs from the plan-reviewed threat model")
+        # Permitted replan (moving findings file to -chain1.md) accepts a widened threat model via a new plan review.
+        self.record.rename(self.record.with_name("D00-T01-s1-chain1.md"))
+        replan_sha = self.commit("replan-tm", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_WIDENED}\n")})
+        self.ok("plan", replan_sha)
+        replan_round = self.commit("replan-round", {"src.py": "x = 5\n"})
+        self.ok("round", replan_round)
+        self.assertIn(self.TM_WIDENED, self.calls()[-1]["stdin"])
+
+
 if __name__ == "__main__":
     unittest.main()

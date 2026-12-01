@@ -75,6 +75,8 @@ Ground each answer: `python scripts/todo-graph.py validate`, searches over `src/
 
 A section that writes, moves or deletes files outside the repository (links, icons, caches, a user's data) is not sufficient until it states, before its plan review, the lock that keeps a second run out, the durable record of a change in progress, the ownership check before a file is replaced or deleted, and when that record may be removed, and how a failure and a stop are recovered from that record. Planned after the build, each of these comes back one review pass at a time (`D07 T01 §7` spent 19 passes on them).
 
+Every section also states its `**Threat model:**` line before its plan review, covering four parts: platforms and interpreter versions, concurrent writers, hostile or special filesystem objects, and input origin. The plan review accepts or widens that threat model (grading its adequacy against the governing contract and real use first); later passes treat a finding whose `Path:` requires a condition outside the accepted model as `P3` (reported in full and filed as its own section), while hostile input from outside the project stays in every model.
+
 Anything unclear becomes a question answered from the source. Where the source is silent, take the industry-standard option, record that it is a default with the cost of changing it, and carry on.
 
 ### 3. Correct the section when validation fails

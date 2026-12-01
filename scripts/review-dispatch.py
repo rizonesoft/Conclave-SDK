@@ -529,7 +529,7 @@ def run(argv, stdin_text, timeout, watched):
     return process.returncode, None
 
 
-def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=None):
+def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=None, threat_model_text=None):
     """Run the writer's one reviewer. Returns the summary dict: `reviewer` is None when no review came back, and
     `failover` then names the reviewer and why (there is no fallback). `plan` is the scheduled step (see `scheduled`):
     its effort replaces the reviewer's, and its lenses are appended to the prompt and recorded.
@@ -575,9 +575,11 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
         prompt = prompt.rstrip("\n") + review_pin.class_rule(schedule)
         if kind == "reconciliation":
             prompt = prompt.rstrip("\n") + ledger_block(ledger or empty_ledger())
-    # Every dispatched pass receives the single likelihood-weighted severity rubric and the finding label rule once,
-    # outside the schedule gate.
-    prompt = prompt.rstrip("\n") + review_pin.APPENDED_TO_EVERY_PASS
+    if kind in ("round", "completion", "reconciliation") and threat_model_text:
+        prompt = prompt.rstrip("\n") + review_pin.threat_model_block(threat_model_text)
+    # Every dispatched pass receives the single likelihood-weighted severity rubric (with the threat-model rule when
+    # enabled on the pin) and the finding label rule once, outside the schedule gate.
+    prompt = prompt.rstrip("\n") + review_pin.severity_rubric(schedule) + review_pin.FINDING_LABEL
     scheduled_fields = {"effort": effort, "lenses": lenses} if plan else {}
 
     def none(reason):
@@ -2192,6 +2194,52 @@ def contract_changed(record_path, before, after):
         # The library's refusal (a section it cannot find, a commit without the file) or one that does not load: no
         # contract to compare, so the order stands as the findings file alone says.
         return False
+
+
+def _read_committed_threat_model(candidate, ref, kind):
+    """Read the single non-empty `**Threat model:**` line of `ref` at committed `candidate`, or raise Refused."""
+    try:
+        body = review_layout.read_section_at_commit(ROOT, candidate, ref)
+    except review_layout.LayoutError as exc:
+        raise Refused(f"{ref}: cannot read **Threat model:** at {candidate}: {exc}") from None
+    vals = review_layout.section_field_values(body, "Threat model")
+    if not vals:
+        raise Refused(f"{ref} has no **Threat model:** line at {candidate}: name platforms and interpreter versions, "
+                      f"concurrent writers, hostile or special filesystem objects, and input origin before --kind {kind}")
+    if len(vals) > 1:
+        raise Refused(f"{ref} has {len(vals)} **Threat model:** lines at {candidate}; keep exactly one")
+    if not vals[0]:
+        raise Refused(f"{ref} has a blank **Threat model:** line at {candidate}: name platforms and interpreter "
+                      f"versions, concurrent writers, hostile or special filesystem objects, and input origin")
+    return vals[0]
+
+
+def check_section_threat_model(kind, record_path, candidate, schedule):
+    """Enforce `**Threat model:**` under pins with `threat_model = true` for section reviews (`section_record`):
+    - `plan`: require a single non-empty committed `**Threat model:**` at `candidate` before any reviewer runs.
+    - `round` / `completion` / `reconciliation`: verify `candidate` still holds the accepted `**Threat model:**` from
+      the returned `plan` review's candidate, refusing any unreviewed narrowing or edit (a changed threat model needs
+      `todo-graph.py replan` and a new plan review), and return the accepted text so the dispatcher appends it
+      authoritatively even on direct `--prompt` invocations."""
+    if not review_pin.threat_model(schedule) or not section_record(record_path):
+        return None
+    ref = section_ref(record_path)
+    if not ref or not candidate:
+        return None
+    current = _read_committed_threat_model(candidate, ref, kind)
+    if kind == "plan":
+        return None
+    raw_text = existing_findings(Path(record_path), f"{kind} review")
+    found = read_findings(raw_text) or {"plans": []}
+    plans = [e for e in found.get("plans", []) if returned_one_pass(e, "plan") and e.get("candidate")]
+    accepted_sha = plans[0]["candidate"] if plans else None
+    if not accepted_sha:
+        return current
+    accepted = _read_committed_threat_model(accepted_sha, ref, kind)
+    if " ".join(current.split()) != " ".join(accepted.split()):
+        raise Refused(f"{ref}: **Threat model:** at {candidate} differs from the plan-reviewed threat model at "
+                      f"{accepted_sha}; keep the accepted threat model unchanged or run todo-graph.py replan")
+    return accepted
 
 
 def check_three_pass_order(kind, record_path, candidate, schedule):
@@ -3981,6 +4029,9 @@ def print_ledger(record, pin_path, as_json):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--writer", choices=WRITERS, help="The agent whose work is under review")
     parser.add_argument("--prompt", help="File holding the review prompt")
@@ -4107,7 +4158,9 @@ def main(argv=None):
         if three_pass and review_pin.finding_classes(schedule) and args.kind == "reconciliation" and args.record:
             ledger = build_ledger(existing_findings(Path(args.record), "reconciliation"),
                                   schedule.get("blocking", list(review_pin.SEVERITIES)), repo_root=ROOT)
-        result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger)
+        threat_model_text = check_section_threat_model(args.kind, args.record, args.candidate, schedule) if three_pass else None
+        result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger,
+                        threat_model_text=threat_model_text)
     except (Refused, Unrecorded, OSError) as exc:
         print("review-dispatch refused: " + str(exc), file=sys.stderr)
         return 2

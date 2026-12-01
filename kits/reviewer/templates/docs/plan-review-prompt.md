@@ -12,11 +12,13 @@ You are an independent plan reviewer. Do not modify any file. The candidate belo
 - TODO section: `<DNN TNN §N>` (its contract: `python3 scripts/todo-graph.py resolve "<DNN TNN §N>"`).
 - The TODO file's Goal and Outcome (with its Adjacency line): `<path to the TODO file>`.
 - Fidelity: `<the design source the section names>`, or `none (Surface: no)`.
+- Threat model: `<the section's Threat model line>`.
 - Governing documents: `AGENTS.md` and `<the spec or plan that applies>`.
 
 ## What to check
 
 - Completeness: every control, menu item, toolbar entry, keyboard shortcut and command palette entry, dialog and state (empty, loading, partial, error, disabled with its reason), setting and the code that reads it, error and refusal path, undo or reverse path, and persisted value with its read-back that the feature needs. Name each one the section does not build and does not defer to a named section.
+- Threat model: accept the section's proposed `**Threat model:**` or name what it must add as a `P1` or `P2` gap (grading its adequacy against the governing contract and real use first, never excusing an omitted supported platform, common OS or disk failure, or attempt to exclude external hostile input as `P3`).
 - Proof: every `Done when:` and the Test checkpoint must be able to fail when the behaviour is wrong. Name each one that would pass on a stub, a partial build or a test that does not exercise the behaviour.
 - Facts: every path, symbol, command, prerequisite and spec reference the section names must exist or be created by an earlier step. Name each one that is wrong at the candidate.
 - Order: every step must be buildable from the steps before it and the section's Needs. Name each step that depends on later work or on work no section owns.

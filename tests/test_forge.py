@@ -1087,7 +1087,12 @@ class ForgeProvisionTests(unittest.TestCase):
             for part in ("writes, moves or deletes files outside the repository", "the lock that keeps a second run out",
                          "the durable record of a change in progress", "the ownership check before a file is replaced",
                          "when that record may be removed",
-                         "how a failure and a stop are recovered from that record"):
+                         "how a failure and a stop are recovered from that record",
+                         "**Threat model:**",
+                         "platforms and interpreter versions",
+                         "concurrent writers",
+                         "hostile or special filesystem objects",
+                         "input origin"):
                 self.assertIn(part, pts_text, (agent_dir, part))
             step4_heading = "### 4. Build the corrected contract\n\n"
             self.assertIn(step4_heading, pts_text, (agent_dir, "step 4 heading"))
@@ -1110,11 +1115,22 @@ class ForgeProvisionTests(unittest.TestCase):
                          "`D<NN>-T<NN>-s<N>-chain<k>.md`", "correct the item with a dated", "replaces the section's "
                          "`Started:` line", "commit the changed checklist with the new `Started:` in one commit",
                          "run a new plan review on it", "record the decision in the run file",
-                         "**A gap reopened twice.**"):
+                         "**A gap reopened twice.**",
+                         "within the section's accepted threat model",
+                         "file any out-of-model `P3` finding as its own resolving section"):
                 self.assertIn(part, rts_text, (agent_dir, part))
             groom_text = (self.target / agent_dir / "skills/groom-plan/SKILL.md").read_text(encoding="utf-8")
             self.assertIn("100% complete, shippable product", groom_text)
             self.assertIn("five-part rule", groom_text)
+        template_text = (self.target / "todo/templates/TODO-template.md").read_text(encoding="utf-8")
+        for heading in ("## 1. ", "## 2. "):
+            self.assertIn(heading, template_text)
+            section_body = template_text.split(heading, 1)[1].split("\n## ", 1)[0]
+            for part in ("**Threat model:**", "platforms and interpreter versions", "concurrent writers",
+                         "hostile or special filesystem objects", "input origin"):
+                self.assertIn(part, section_body, (heading, part))
+        template_pin = (ROOT / "kits/reviewer/templates/.conclave/reviewers.toml").read_text(encoding="utf-8")
+        self.assertNotIn("threat_model", template_pin)
         agy_rule = (self.target / ".agents/rules/agy-output-and-safety.md").read_text(encoding="utf-8")
         self.assertIn("gemini-4-neon-medium", agy_rule)
         self.assertIn("plan and build one TODO section at a time in one session", agy_rule)

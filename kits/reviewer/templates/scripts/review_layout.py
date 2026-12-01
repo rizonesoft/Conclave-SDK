@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 
 PLAN_CONFIG = "todo/plan.json"
@@ -96,6 +97,90 @@ def receipts_folder(root):
         raise LayoutError(f"{PLAN_CONFIG}: layout receipts must be a folder inside the repository reached through no "
                           f"link, its names (letters, digits, _ . -) separated by /")
     return receipts
+
+
+def section_field_values(body: str, name: str) -> list[str]:
+    """Every raw value of a `**Name:** value` line in a section body (including blank values)."""
+    return [m.strip() for m in re.findall(r"^(?:> )?\*\*" + re.escape(name) + r":\*\*(?:[ \t]*(.*))?$", body, re.M)]
+
+
+def section_field(body: str, name: str) -> str | None:
+    """The one non-empty value of a `**Name:** value` line of a section (empty or duplicate occurrences return None)."""
+    matches = section_field_values(body, name)
+    if len(matches) != 1:
+        return None
+    return matches[0] or None
+
+
+def extract_section_body(text: str, number: int) -> str | None:
+    """Body of `## <number>. ...` up to the next `##` heading (matching todo_graph.section_text)."""
+    m = re.search(rf"^## {number}\. [^\n]*\n(.*?)(?=^##(?:\s|$)|\Z)", text, re.M | re.S)
+    return m.group(1) if m else None
+
+
+def find_todo_at_commit(root: Path, candidate: str, ref: str) -> str | None:
+    """Locate `ref`'s TODO file inside `candidate` via `git ls-tree`."""
+    m = re.fullmatch(r"D(\d{2}) T(\d{2}) §([1-9]\d*)", ref)
+    if not m:
+        return None
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "-r", "--name-only", candidate, "--", "todo/"],
+            capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LayoutError(f"listing todo/ at candidate {candidate} failed ({error})") from None
+    if listed.returncode != 0:
+        return None
+    pat = re.compile(rf"^todo/{m[1]}-[^/]+/TODO-{m[2]}-[^/]+\.md$")
+    matches = sorted(line.strip() for line in listed.stdout.splitlines() if pat.fullmatch(line.strip()))
+    return matches[0] if len(matches) == 1 else None
+
+
+def read_section_at_commit(root: Path, candidate: str, ref: str, rel_paths=()) -> str:
+    """Read `ref`'s section body from committed revision `candidate` in `root` (raising LayoutError on failure)."""
+    num_match = re.search(r"§([1-9]\d*)$", ref)
+    if not num_match:
+        raise LayoutError(f"cannot parse section number from {ref!r}")
+    candidates_to_try = []
+    for p in rel_paths:
+        if isinstance(p, str) and p and p not in candidates_to_try:
+            candidates_to_try.append(p)
+    shown = None
+    used_path = None
+    for p in candidates_to_try:
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(root), "show", f"{candidate}:{p}"],
+                capture_output=True, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise LayoutError(f"reading {p} at {candidate} failed ({error})") from None
+        if res.returncode == 0:
+            shown = res
+            used_path = p
+            break
+    if shown is None:
+        historical = find_todo_at_commit(root, candidate, ref)
+        if historical:
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(root), "show", f"{candidate}:{historical}"],
+                    capture_output=True, timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                raise LayoutError(f"reading {historical} at {candidate} failed ({error})") from None
+            if res.returncode == 0:
+                shown = res
+                used_path = historical
+    if shown is None:
+        named = candidates_to_try[0] if candidates_to_try else ref
+        raise LayoutError(f"{named} is not in candidate {candidate}")
+    body = extract_section_body(shown.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+                                int(num_match.group(1)))
+    if body is None:
+        raise LayoutError(f"{ref} is not in {used_path} at candidate {candidate}")
+    return body
 
 
 if __name__ == "__main__":

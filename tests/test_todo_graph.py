@@ -4624,6 +4624,54 @@ class ThreePassStamp(Stamp):
             self.stamp3_refuses(fixed, "stall cap reached", verdict="capped")
         finally:
             type(self).PIN_TEXT = THREE_PASS_PIN
+
+    def test_stamp_threat_model_out_of_model_filing_blocking_and_mixed_round(self):
+        pin = THREE_PASS_PIN.replace(
+            "pass_cap = 45",
+            'pass_cap = 45\nblocking = ["P1", "P2"]\nthreat_model = true',
+        )
+        # Case 1: out-of-model P3 with resolving - Filed: destination stamps cleanly; unresolved destination refuses;
+        # Case 2: in-model P2 still blocks stamp under verdict="filed";
+        # Case 3: mixed round (in-model finding fixed + out-of-model P3 filed to a resolving section) stamps cleanly.
+        for mode in ("resolved-p3", "missing-dest", "blocking-p2", "mixed-round"):
+            with self.subTest(mode=mode):
+                self.tearDown()
+                type(self).PIN_TEXT = pin
+                try:
+                    self.setUp()
+                    self.passed("plan", self.start)
+                    self.tick_work()
+                    sha = self.build()
+                    if mode == "mixed-round":
+                        self.passed("round", sha, review="1. **P2.** In-model bug.\n2. **P3.** Out-of-model FIFO.\n"
+                                    "LENS adversarial: findings\nLENS integration: clean\nHIGHEST: P2\nOVERALL: needs-attention")
+                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                            handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO finding)\n")
+                        sha = self.build("fix in-model bug")
+                        self.passed("completion", sha, "none", False)
+                        data = self.stamp3(sha, verdict="complete", round_verdict="fixed")
+                        self.assertEqual(data["completion"]["verdict"], "complete")
+                        continue
+                    self.passed("round", sha)
+                    if mode == "blocking-p2":
+                        self.passed("completion", sha, "P2", True)
+                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                            handle.write("\n- Filed: D00 T01 §2 (in-model P2)\n")
+                        self.stamp3_refuses(sha, "blocking", verdict="filed")
+                    elif mode == "missing-dest":
+                        self.passed("completion", sha, "P3", True)
+                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                            handle.write("\n- Filed: D99 T99 §9 (missing destination)\n")
+                        self.stamp3_refuses(sha, "D99 T99 §9", verdict="filed")
+                    else:
+                        self.passed("completion", sha, "P3", True)
+                        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                            handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO)\n")
+                        data = self.stamp3(sha, verdict="filed")
+                        self.assertEqual(data["completion"]["verdict"], "filed")
+                        self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
+                finally:
+                    type(self).PIN_TEXT = THREE_PASS_PIN
     def capped_case(self, keys, notes="- Implemented: the gap in {fixed}", tops=("P2", "P2"), later=None,
                     review=None, reconciled=True):
         """A chain of plan, round, completion and one reconciliation, each with gaps, under a pin with `keys`, then a

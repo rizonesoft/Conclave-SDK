@@ -869,5 +869,71 @@ class ThroughTheDispatcher(Harness):
         self.assertEqual(PLACEHOLDER.findall(sent), [])
 
 
+class ThreatModelPromptTests(Filler):
+    TM = "Windows and Linux Python 3.11+; single writer; normal repo files; CLI and repo TODO inputs."
+    graph = textwrap.dedent(f"""\
+        import json, sys
+        print(json.dumps({{"ref": {REF!r}, "path": {TODO!r}, "number": 7,
+                          "body": "## 7. Example\\n\\n**Surface:** no\\n**Threat model:** {TM}\\n", "exit": 0}}))
+    """)
+
+    def test_all_four_kinds_carry_threat_model_verbatim_and_plan_asks_adequacy(self):
+        for kind in KINDS:
+            text = self.ok(kind, "--ref", REF)
+            with self.subTest(kind=kind):
+                self.assertIn(f"- Threat model: {self.TM}", text)
+                if kind == "plan":
+                    self.assertIn("accept the section's proposed `**Threat model:**`", text)
+                    self.assertIn("name what it must add as a `P1` or `P2` gap", text)
+
+    def test_standalone_with_and_without_explicit_threat_model(self):
+        without = self.ok("reconciliation")
+        self.assertNotIn("- Threat model:", without)
+        with_tm = self.ok("reconciliation", "--threat-model", self.TM)
+        self.assertIn(f"- Threat model: {self.TM}", with_tm)
+
+    def test_ref_with_exact_match_and_contradiction_refusal(self):
+        exact = self.ok("completion", "--ref", REF, "--threat-model", self.TM)
+        self.assertIn(f"- Threat model: {self.TM}", exact)
+        self.refused("completion", "contradicts", "--ref", REF, "--threat-model", "Linux only.")
+        self.refused("completion", "must not be blank", "--ref", REF, "--threat-model", "   ")
+
+    def test_ref_without_graph_helper_handles_optional_threat_model(self):
+        (self.root / "scripts" / "todo-graph.py").unlink()
+        omitted = self.ok("round", "--ref", REF)
+        self.assertNotIn("- Threat model:", omitted)
+        explicit = self.ok("round", "--ref", REF, "--threat-model", self.TM)
+        self.assertIn(f"- Threat model: {self.TM}", explicit)
+
+    def test_enabled_pin_refuses_missing_threat_model(self):
+        (self.root / "scripts" / "todo-graph.py").write_text(textwrap.dedent(f"""\
+            import json
+            print(json.dumps({{"ref": {REF!r}, "path": {TODO!r}, "number": 7,
+                              "body": "## 7. Example\\n\\n**Surface:** no\\n", "exit": 0}}))
+        """), encoding="utf-8")
+        shutil.copy(SCRIPTS / "review_pin.py", self.root / "scripts" / "review_pin.py")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text(textwrap.dedent("""\
+            schema_version = 1
+            [reviewers.sol]
+            cli = "codex"
+            model = "gpt-6.1-sol"
+            [routes]
+            claude = ["sol"]
+            [schedule]
+            policy = "three-pass"
+            threat_model = true
+            [schedule.plan]
+            lenses = ["plan"]
+            [[schedule.rounds]]
+            lenses = ["adversarial"]
+            [schedule.completion]
+            lenses = ["plan-delivery"]
+            [schedule.reconciliation]
+            lenses = ["adversarial", "plan-delivery"]
+        """), encoding="utf-8")
+        self.refused("reconciliation", "has no **Threat model:** line", "--ref", REF)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -38,8 +38,22 @@ SPAN = re.compile(r"`[^`\n]+`")
 SECTION_TOKEN = "<DNN TNN §N>"
 TODO_FILE = "<path to the TODO file>"
 FIDELITY_SPAN = "`<the design source the section names>`, or `none (Surface: no)`"
+THREAT_MODEL_SPAN = "`<the section's Threat model line>`"
 CANDIDATE_SPAN = "`<FULL_SHA>` or `<BASE_SHA>..<TIP_SHA>`"
 DEFAULT_FIDELITY = "none (Surface: no)"
+
+
+def _load_beside(name: str):
+    """Load a sibling Python module beside this script, or return None if absent."""
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(f"_review_prompt_{name}", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class Refused(Exception):
@@ -96,8 +110,10 @@ def resolve_todo(ref: str, resolved: tuple[dict, int] | None = None) -> str:
 
 
 def section_field(body: str, name: str) -> str | None:
-    """The one non-empty value of a `**Name:** value` line of a section (matching todo_graph.py: empty or duplicate
-    occurrences return None)."""
+    """The one non-empty value of a `**Name:** value` line of a section (delegates to review_layout.py)."""
+    layout = _load_beside("review_layout")
+    if layout is not None:
+        return layout.section_field(body, name)
     matches = re.findall(r"^(?:> )?\*\*" + re.escape(name) + r":\*\*(?:[ \t]*(.*))?$", body, re.M)
     if len(matches) != 1:
         return None
@@ -105,14 +121,31 @@ def section_field(body: str, name: str) -> str | None:
     return value if value else None
 
 
+def section_field_values(body: str, name: str) -> list[str]:
+    """Every raw value of a `**Name:** value` line in a section body (delegates to review_layout.py)."""
+    layout = _load_beside("review_layout")
+    if layout is not None:
+        return layout.section_field_values(body, name)
+    return [m.strip() for m in re.findall(r"^(?:> )?\*\*" + re.escape(name) + r":\*\*(?:[ \t]*(.*))?$", body, re.M)]
+
+
 def _extract_section_body(text: str, number: int) -> str | None:
-    """Body of `## <number>. ...` up to the next `##` heading (matching todo_graph.section_text)."""
+    """Body of `## <number>. ...` up to the next `##` heading (delegates to review_layout.py)."""
+    layout = _load_beside("review_layout")
+    if layout is not None:
+        return layout.extract_section_body(text, number)
     m = re.search(rf"^## {number}\. [^\n]*\n(.*?)(?=^##(?:\s|$)|\Z)", text, re.M | re.S)
     return m.group(1) if m else None
 
 
 def _find_todo_at_commit(root: Path, candidate: str, ref: str) -> str | None:
     """Locate `ref`'s TODO file inside `candidate` when the file was renamed after `candidate`."""
+    layout = _load_beside("review_layout")
+    if layout is not None:
+        try:
+            return layout.find_todo_at_commit(root, candidate, ref)
+        except layout.LayoutError as error:
+            raise Refused(f"--fidelity is needed: {error}") from None
     m = re.fullmatch(r"D(\d{2}) T(\d{2}) §([1-9]\d*)", ref)
     if not m:
         return None
@@ -324,6 +357,93 @@ def resolve_fidelity(ref: str, candidate: str | None = None, resolved: tuple[dic
     return fidelity
 
 
+def _pin_requires_threat_model(root: Path, candidate: str | None) -> bool:
+    """True when the reviewer pin at `candidate` (or in the working tree) enables `threat_model = true`."""
+    pin_mod = _load_beside("review_pin")
+    if pin_mod is None:
+        return False
+    pin_path = root / ".conclave" / "reviewers.toml"
+    data = None
+    if candidate:
+        try:
+            shown = subprocess.run(
+                ["git", "-C", str(root), "show", f"{candidate}:.conclave/reviewers.toml"],
+                capture_output=True, timeout=60,
+            )
+            if shown.returncode == 0 and shown.stdout:
+                data = shown.stdout
+        except (OSError, subprocess.SubprocessError):
+            data = None
+    if data is None and not pin_path.is_file():
+        return False
+    try:
+        pin = pin_mod.load_pin(pin_path, data=data)
+    except Exception:
+        return False
+    return bool(pin_mod.threat_model(pin.get("schedule", {})))
+
+
+def _accepted_plan_candidate(root: Path, findings_rel: str | None) -> str | None:
+    """If `findings_rel` exists and holds a returned plan review with a candidate SHA, return that accepted SHA."""
+    if not findings_rel:
+        return None
+    path = Path(findings_rel) if Path(findings_rel).is_absolute() else (root / findings_rel)
+    if not path.is_file():
+        return None
+    dispatch = _load_beside("review-dispatch")
+    if dispatch is None:
+        return None
+    try:
+        found = dispatch.read_findings(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return None
+    if not found:
+        return None
+    plans = [e for e in found.get("plans", []) if dispatch.returned_one_pass(e, "plan") and e.get("candidate")]
+    return plans[0]["candidate"] if plans else None
+
+
+def resolve_threat_model(ref: str, candidate: str | None = None, resolved: tuple[dict, int] | None = None,
+                         explicit_todo: str | None = None, given: str | None = None,
+                         kind: str = "plan", findings: str | None = None) -> str | None:
+    """Resolve `**Threat model:**` for `--ref`: reads from the returned plan review's candidate on `round` /
+    `completion` / `reconciliation` when a findings file holds one, else from `candidate`. Refuses blank/duplicate
+    fields, refuses missing fields when the pin enables `threat_model = true`, and refuses a `--threat-model` value
+    that contradicts the section's own `**Threat model:**`."""
+    if not GRAPH.is_file():
+        return given
+    data, _code = resolved if resolved is not None else resolve_section(ref, "--threat-model")
+    graph_body = data.get("body")
+    if not isinstance(graph_body, str) or not graph_body.strip():
+        return given
+    root = Path(__file__).resolve().parent.parent
+    lookup_sha = candidate
+    if kind in ("round", "completion", "reconciliation"):
+        accepted = _accepted_plan_candidate(root, findings)
+        if accepted:
+            lookup_sha = accepted
+    body = None
+    if lookup_sha:
+        body = _section_body_at_commit(root, lookup_sha, data.get("path"), ref, explicit_todo=explicit_todo)
+    if body is None:
+        body = graph_body
+    vals = section_field_values(body, "Threat model")
+    if len(vals) > 1:
+        raise Refused(f"{ref} has {len(vals)} **Threat model:** lines; keep exactly one")
+    if len(vals) == 1 and not vals[0]:
+        raise Refused(f"{ref} has a blank **Threat model:** line")
+    if len(vals) == 1:
+        found = vals[0]
+        if given is not None and " ".join(given.split()) != " ".join(found.split()):
+            raise Refused(f"--threat-model contradicts {ref}'s committed **Threat model:** line")
+        return found
+    if given is not None:
+        raise Refused(f"--threat-model cannot override {ref}, which has no **Threat model:** line")
+    if _pin_requires_threat_model(root, lookup_sha):
+        raise Refused(f"{ref} has no **Threat model:** line")
+    return None
+
+
 def section_findings(ref: str) -> str:
     """The section's findings file for --ref: `<receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md`, the domain the one
     `todo/<NN-domain>/` folder its number names, the folder todo/plan.json's layout.receipts."""
@@ -362,6 +482,7 @@ def fill(body: str, args: argparse.Namespace, todo: str | None, gates: str | Non
               "<BASE_SHA>": "--base", "<TIP_SHA>": "--candidate"}
     purpose, governing = one_line(args.purpose), one_line(args.governing)
     fidelity = one_line(args.fidelity)
+    threat_model_val = one_line(args.threat_model)
     findings = one_line(args.findings)
 
     def need(value, flag, placeholder):
@@ -431,6 +552,11 @@ def fill(body: str, args: argparse.Namespace, todo: str | None, gates: str | Non
         if FIDELITY_SPAN in line:
             used.add("--fidelity")
             line = line.replace(FIDELITY_SPAN, ticked(fidelity or DEFAULT_FIDELITY))
+        if THREAT_MODEL_SPAN in line:
+            if not threat_model_val:
+                continue
+            used.add("--threat-model")
+            line = line.replace(THREAT_MODEL_SPAN, threat_model_val)
         gate_hit[0] = False
         line = SPAN.sub(span, line)
         # Only where the template's own gate placeholder was just replaced, by a mark made for this run: a value the
@@ -509,6 +635,16 @@ def run(args: argparse.Namespace) -> Path:
         if resolved is None and GRAPH.is_file():
             resolved = resolve_section(args.ref, "--fidelity")
         args.fidelity = resolve_fidelity(args.ref, args.candidate, resolved=resolved, explicit_todo=explicit_todo)
+    given_threat_model = args.threat_model
+    if args.threat_model is not None and not one_line(args.threat_model):
+        raise Refused("--threat-model must not be blank")
+    if args.ref and THREAT_MODEL_SPAN in body:
+        if resolved is None and GRAPH.is_file():
+            resolved = resolve_section(args.ref, "--threat-model")
+        args.threat_model = resolve_threat_model(
+            args.ref, args.candidate, resolved=resolved, explicit_todo=explicit_todo,
+            given=one_line(given_threat_model), kind=args.kind, findings=args.findings,
+        )
     gates = None
     if args.gates is not None:
         try:
@@ -521,8 +657,8 @@ def run(args: argparse.Namespace) -> Path:
     if unresolved:
         raise Refused("no value for " + "; ".join(unresolved))
     given = {"--base": args.base, "--ref": args.ref, "--todo": args.todo, "--fidelity": given_fidelity,
-             "--purpose": args.purpose, "--governing": args.governing, "--gates": args.gates,
-             "--findings": args.findings, "--failed": args.failed, "--last": given_last}
+             "--threat-model": given_threat_model, "--purpose": args.purpose, "--governing": args.governing,
+             "--gates": args.gates, "--findings": args.findings, "--failed": args.failed, "--last": given_last}
     # A value the template has no place for is refused, never dropped silently.
     extra = sorted(flag for flag, value in given.items() if value is not None and flag not in used)
     if extra:
@@ -549,6 +685,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fidelity",
                         help="the design source the section names, on every kind; with --ref and todo-graph.py it is "
                              f"read from the section's Fidelity field (default: {DEFAULT_FIDELITY})")
+    parser.add_argument("--threat-model",
+                        help="the section's Threat model line; with --ref and todo-graph.py it is read from the "
+                             "section's committed Threat model field (and must match if passed)")
     parser.add_argument("--purpose", help="one or two sentences on what the change is for (round, completion)")
     parser.add_argument("--governing", help="the spec, plan or design file that applies (all but round need it too)")
     parser.add_argument("--gates", help="a file holding the gate output (reconciliation)")

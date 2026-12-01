@@ -10,6 +10,7 @@ You are an independent reviewer. Do not modify any file. A completion review of 
 
 - TODO section: `<DNN TNN §N>` (its contract: `python3 scripts/todo-graph.py resolve "<DNN TNN §N>"`).
 - Fidelity: `<the design source the section names>`, or `none (Surface: no)`.
+- Threat model: `<the section's Threat model line>`.
 - Findings file holding the failed completion review, any earlier reconciliations that returned gaps, and the writer's `- Implemented:` and `- Filed:` lines: `<docs/reviews/<NN-domain>/D<NN>-T<NN>-s<N>.md>`.
 - The failed completion's candidate: `<COMPLETION_SHA>`.
 - The last reviewed candidate (the failed completion's, or the last reconciliation's): `<LAST_SHA>`.

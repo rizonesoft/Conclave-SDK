@@ -926,6 +926,30 @@ class CommandLine(unittest.TestCase):
         self.assertNotIn("\u2014", rubric)
         self.assertNotIn("\u2013", rubric)
 
+    def test_threat_model_pin_key_and_rubric_gating(self):
+        base = review_pin.load_pin(data=THREE_PASS.encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.threat_model(base))
+        self.assertEqual(review_pin.severity_rubric(base), review_pin.SEVERITY_RUBRIC)
+        enabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\nthreat_model = true').encode("utf-8"))["schedule"]
+        self.assertTrue(review_pin.threat_model(enabled))
+        rubric = review_pin.severity_rubric(enabled)
+        for needle in (
+            "at plan review, grade the adequacy",
+            "never excused as `P3` by the proposed model itself",
+            "outside the section's accepted threat model is `P3`",
+            "reported in full and filed as its own section",
+            "hostile input from outside the project stays in every model and cannot be excluded",
+        ):
+            self.assertIn(needle, rubric, needle)
+        self.assertNotIn("\u2014", rubric)
+        self.assertNotIn("\u2013", rubric)
+        disabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\nthreat_model = false').encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.threat_model(disabled))
+        for bad in ('"yes"', "1"):
+            with self.assertRaises(review_pin.Refused) as ctx:
+                review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\nthreat_model = {bad}').encode("utf-8"))
+            self.assertIn("threat_model needs true or false", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

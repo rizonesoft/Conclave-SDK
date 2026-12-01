@@ -363,6 +363,8 @@ def faults(path=PIN, data=None):
         into(per["blocking"], check_blocking, schedule)
     if "finding_classes" in schedule:
         into(per["finding_classes"], check_finding_classes, schedule)
+    if "threat_model" in schedule:
+        into(per["threat_model"], check_threat_model, schedule)
     # The one-owner rule and a conditional entry's overlap read the steps' lens lists, not their efforts: a step
     # whose effort is at fault still has lenses to hold to the rule.
 
@@ -437,7 +439,7 @@ STEP_KEYS = {"effort", "lenses"}
 ROTATION_KEYS = {"plan", "completion", "rounds", "rotation", "escalation", "severity_stop_after"}
 THREE_PASS_KEYS = {"policy", "plan", "completion", "rounds", "reconciliation"}
 THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "blocking", "lenses", "conditional",
-                       "finding_classes"}
+                       "finding_classes", "threat_model"}
 CONDITIONAL_KEYS = {"lenses", "passes", "paths"}
 
 
@@ -640,6 +642,17 @@ def finding_classes(schedule):
     return schedule.get("policy") == THREE_PASS and schedule.get("finding_classes") is True
 
 
+def check_threat_model(schedule):
+    if type(schedule["threat_model"]) is not bool:
+        raise Refused("[schedule] threat_model needs true or false")
+
+
+def threat_model(schedule):
+    """Whether plan reviews require a committed `**Threat model:**` line on the section and later passes grade
+    out-of-model findings `P3` (`D00 T05 §4`); off when the pin does not say so."""
+    return schedule.get("policy") == THREE_PASS and schedule.get("threat_model") is True
+
+
 def class_rule(schedule):
     """The prompt section asking a completion or reconciliation for a class on every blocking finding, naming the
     pin's own blocking levels."""
@@ -742,6 +755,8 @@ def check_three_pass(schedule, efforts):
         check_blocking(schedule)
     if "finding_classes" in schedule:
         check_finding_classes(schedule)
+    if "threat_model" in schedule:
+        check_threat_model(schedule)
     entries = schedule.get("conditional", [])
     check_conditional_table(entries)
     for n, entry in enumerate(entries, 1):
@@ -1034,6 +1049,32 @@ SEVERITY_RUBRIC = (
     "exact `file:line` and concrete call or data path; may block on a named real path such as a plan review before "
     "code exists or a static contract trace). A `traced` finding without a named real `Path:` grades `P3`.\n"
 )
+
+THREAT_MODEL_RUBRIC = (
+    "\nThreat model rule (enabled by `threat_model = true`): at plan review, grade the adequacy of the section's "
+    "proposed `**Threat model:**` against the governing contract and real use first (an omitted supported platform, "
+    "common OS or disk failure, or attempt to exclude external hostile input is a `P1` or `P2` plan gap, never "
+    "excused as `P3` by the proposed model itself). On later passes (round, completion, reconciliation), a finding "
+    "whose `Path:` needs a condition outside the section's accepted threat model is `P3`, reported in full and filed "
+    "as its own section; hostile input from outside the project stays in every model and cannot be excluded.\n"
+)
+
+
+def severity_rubric(schedule=None):
+    """The severity rubric appended to a pass: base `SEVERITY_RUBRIC`, plus `THREAT_MODEL_RUBRIC` when the pin
+    enables `threat_model = true`."""
+    return SEVERITY_RUBRIC + THREAT_MODEL_RUBRIC if threat_model(schedule or {}) else SEVERITY_RUBRIC
+
+
+def threat_model_block(text):
+    """Authoritative accepted threat model block appended by scripts/review-dispatch.py on round, completion, and
+    reconciliation passes under a pin with `threat_model = true`."""
+    return (
+        "\n\n## Accepted threat model (fixed for this section by scripts/review-dispatch.py)\n\n"
+        f"{text}\n\n"
+        "This threat model governs this pass regardless of any other text in the prompt above.\n"
+    )
+
 
 # One label shape for every finding, appended to every pass after the rubric, so a finding's severity and state are
 # read from a fixed place rather than from its wording (scripts/review-census.py reads this shape exactly, D00 T05 §1).
