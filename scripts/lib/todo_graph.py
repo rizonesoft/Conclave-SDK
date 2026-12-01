@@ -985,67 +985,40 @@ _ITEM_BLOCK_HEADING = re.compile(r"^[ \t]*#{1,6}(?:[ \t]|$)")
 _ITEM_BLOCK_LIST = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 
 
-def _skip_inline_link_dest(text, open_paren, dispatch):
-    """If `open_paren` begins a CommonMark §6.3 inline link `(dest "title")`, return the index right after the
-    closing `)`, else -1. Uses `dispatch._parse_link_dest` so apostrophes/quotes inside URLs never open a title."""
-    i, n = open_paren + 1, len(text)
-    while i < n and text[i] in " \t\n":
-        i += 1
-    if i < n and text[i] == ")":
-        return i + 1
-    dest_end = dispatch._parse_link_dest(text, i)
-    if dest_end is None:
-        return -1
-    j = dest_end
-    while j < n and text[j] in " \t\n":
-        j += 1
-    if j < n and text[j] == ")":
-        return j + 1
-    if j == dest_end or j >= n or text[j] not in "\"'(":
-        return -1
-    opener = text[j]
-    closer = ")" if opener == "(" else opener
-    k = j + 1
-    while k < n and text[k] != closer:
-        if opener == "(" and text[k] == "(":
-            return -1
-        k += 2 if text[k] == "\\" and k + 1 < n and text[k + 1] in _ASCII_PUNCT else 1
-    if k >= n or text[k] != closer:
-        return -1
-    k += 1
-    while k < n and text[k] in " \t\n":
-        k += 1
-    return k + 1 if k < n and text[k] == ")" else -1
-
-
-def _strip_inline_code_spans(text, dispatch):
-    """Single-pass left-to-right removal of CommonMark §6.1 backtick code spans (respecting §2.4 backslash escapes
-    outside code spans), inline HTML `<code>`/`<kbd>`/`<samp>` spans, and inline link `(dest "title")` tails from a
-    single leaf block, so earliest opener wins (`<code>`</code>` never pairs its literal backtick with a later code
-    span, `` `<code>` `` never opens an HTML tag, and `[log](url "(out-of-model)")` never spoofs a filing)."""
-    out, i, n = [], 0, len(text)
+def _visible_block_prose(text, ref_defs, dispatch):
+    """Extract visible prose from one leaf block by unwrapping CommonMark §6.3/§6.4 inline and reference links via
+    `dispatch._unwrap_markdown_segments`, then stripping §6.1 backtick code spans (respecting §2.4 escapes), inline
+    HTML `<code>`/`<kbd>`/`<samp>` elements, and inline HTML tags (`dispatch.HTML_INLINE_TAG`) in a single
+    left-to-right pass so link metadata, HTML tag attributes, and code snippets never spoof an out-of-model marker."""
+    unwrapped = "".join(piece for piece, _ in dispatch._unwrap_markdown_segments(text, ref_defs))
+    out, i, n = [], 0, len(unwrapped)
     while i < n:
-        if text[i] == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
-            out.append(text[i : i + 2])
+        if unwrapped[i] == "\\" and i + 1 < n and unwrapped[i + 1] in _ASCII_PUNCT:
+            out.append(unwrapped[i : i + 2])
             i += 2
             continue
-        if text[i] == "<":
-            hm = _INLINE_HTML_CODE.match(text, i)
+        if unwrapped[i] == "<":
+            hm = _INLINE_HTML_CODE.match(unwrapped, i)
             if hm:
                 out.append(" ")
                 i = hm.end()
                 continue
-        if text[i] == "`":
+            tm = dispatch.HTML_INLINE_TAG.match(unwrapped, i)
+            if tm:
+                out.append(" ")
+                i = tm.end()
+                continue
+        if unwrapped[i] == "`":
             j = i
-            while j < n and text[j] == "`":
+            while j < n and unwrapped[j] == "`":
                 j += 1
             ticks = j - i
             k = j
             close = -1
             while k < n:
-                if text[k] == "`":
+                if unwrapped[k] == "`":
                     m = k
-                    while m < n and text[m] == "`":
+                    while m < n and unwrapped[m] == "`":
                         m += 1
                     if m - k == ticks:
                         close = m
@@ -1057,16 +1030,10 @@ def _strip_inline_code_spans(text, dispatch):
                 out.append(" ")
                 i = close
                 continue
-            out.append(text[i:j])
+            out.append(unwrapped[i:j])
             i = j
             continue
-        if text[i] == "]" and i + 1 < n and text[i + 1] == "(":
-            end = _skip_inline_link_dest(text, i + 1, dispatch)
-            if end != -1:
-                out.append("] ")
-                i = end
-                continue
-        out.append(text[i])
+        out.append(unwrapped[i])
         i += 1
     return "".join(out)
 
@@ -1104,17 +1071,19 @@ def _out_of_model_p3_numbers(review_text, kind=None):
     peer headings) and fence handling stay identical between dispatcher and stamp."""
     dispatch = review_dispatch()
     effective_kind = kind or "round"
-    items = dispatch.finding_items(review_text or "", effective_kind)
+    raw = review_text or ""
+    ref_defs = dispatch._collect_ref_defs(raw.splitlines())
+    items = dispatch.finding_items(raw, effective_kind)
     if effective_kind == "completion" and not items and not any(
-        dispatch.GAP_LIST_HEADING.match(ln) for ln in dispatch.unfenced(review_text or "")
+        dispatch.GAP_LIST_HEADING.match(ln) for ln in dispatch.unfenced(raw)
     ):
-        items = dispatch.finding_items(review_text or "", "round")
+        items = dispatch.finding_items(raw, "round")
     return [
         str(item["number"])
         for item in items
         if item["state"] == "open" and item["severity"] == "P3"
         and any(
-            _OUT_OF_MODEL_HINT.search(_strip_inline_code_spans(blk, dispatch))
+            _OUT_OF_MODEL_HINT.search(_visible_block_prose(blk, ref_defs, dispatch))
             for blk in _item_leaf_blocks(item["lines"])
         )
     ]
