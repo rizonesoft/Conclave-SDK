@@ -3809,6 +3809,18 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(seen_status, [("budget", None)],
                          "overrun must trigger immediately via read1 while writer still holds pipe, not on timeout")
 
+    def test_run_tests_catches_overrun_discovered_after_zero_exit(self):
+        def ok_then_overrun(proc, over_budget, timeout):
+            proc.wait(timeout=timeout)
+            over_budget.set()
+            return "ok", 0
+
+        with unittest.mock.patch.object(forge, "FLEET_TEST_MAX_BYTES", 8192), \
+                unittest.mock.patch.object(forge, "_wait_proc_bounded", side_effect=ok_then_overrun):
+            code, said = forge._run_tests([sys.executable, "-c", "print('ok')"], self.target)
+        self.assertEqual(code, 1)
+        self.assertIn("output exceeded 8192 bytes", said)
+
     @unittest.skipUnless(os.name == "nt", "Windows Job Object drainer-start cleanup")
     def test_win_drainer_start_failure_terminates_assigned_wrapper(self):
         spawned = []
