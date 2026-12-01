@@ -3047,11 +3047,12 @@ def _replan_pin_schedule(root, ref, findings_file, dispatch):
                 found = dispatch.read_findings(text)
             except dispatch.Refused as exc:
                 raise Refused(f"cannot read findings file {findings_file} to check replan_cap: {exc}: {ref}") from None
-            plans = [e for e in found.get("plans", [])
-                     if dispatch.returned_one_pass(e, "plan") and e.get("candidate")]
-            if plans:
-                pin = committed_pin(root, plans[-1]["candidate"], ref)
-                return pin.get("schedule"), found
+            if found:
+                plans = [e for e in found.get("plans", [])
+                         if dispatch.returned_one_pass(e, "plan") and e.get("candidate")]
+                if plans:
+                    pin = committed_pin(root, plans[-1]["candidate"], ref)
+                    return pin.get("schedule"), found
     pin_path = root / PIN
     try:
         data = pin_path.read_bytes()
