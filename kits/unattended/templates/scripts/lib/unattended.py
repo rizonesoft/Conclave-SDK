@@ -20,8 +20,8 @@ import time
 SCHEMA_VERSION = 1
 PROFILE = ".conclave/unattended.json"
 AGENTS = ("claude", "codex", "agy")
-# Each agent's own effort values: Claude Code `--effort`, Codex `model_reasoning_effort`, Antigravity `--effort`
-# (`agy --help`, 1.5.5: low|medium|high|xhigh|max; D02 T02 §6).
+# Each agent's own effort values: Claude Code `--effort`, Codex `model_reasoning_effort`, and Antigravity's model-name
+# suffix `-<effort>` (`agy models`, 1.5.20: agy rejects `--effort` for suffixed models; D02 T02 §6).
 EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"), "codex": ("minimal", "low", "medium", "high", "xhigh"),
            "agy": ("low", "medium", "high", "xhigh", "max")}
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
@@ -83,6 +83,11 @@ def load_profile(root) -> dict:
                 if effort is not None:
                     raise fault(where, "must be a non-empty string")
             raise fault(where, f"must be one of {', '.join(efforts)} for {agent}")
+        if agent == "agy" and not (model.endswith(f"-{effort}") and len(model) > len(effort) + 1):
+            raise fault(
+                where,
+                f"does not match model {model!r} (Antigravity carries the effort in the model name, e.g. ...-{effort})",
+            )
 
     try:
         data = json.loads(path.read_bytes().decode("utf-8"))

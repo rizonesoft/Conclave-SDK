@@ -230,15 +230,14 @@ def agent_command(root: Path, profile: dict, tag: str, resume_id: str | None) ->
         return ["codex", *options, "--", prompt]
     if agent == "agy":
         # Antigravity's flags take `--name=value`; --prompt-interactive runs the prompt and keeps the session open.
-        # Orchestrator models manage reasoning effort across phases internally and reject --effort.
+        # Checked on agy 1.5.20: plain models carry their effort in the model name (`-<effort>`) and reject --effort,
+        # and Orchestrator models manage effort internally (effort must be null). Never pass --effort to agy.
         if lib.is_agy_orchestrator(model):
             if effort is not None:
                 raise RunError(f"model {model!r} manages its own effort and rejects --effort")
-            argv = ["agy", f"--model={model}"]
-        else:
-            if not isinstance(effort, str) or not effort.strip():
-                raise RunError(f"model {model!r} on 'agy' requires a non-empty effort")
-            argv = ["agy", f"--model={model}", f"--effort={effort}"]
+        elif not isinstance(effort, str) or not effort.strip():
+            raise RunError(f"model {model!r} on 'agy' requires a non-empty effort")
+        argv = ["agy", f"--model={model}"]
         if resume_id:
             argv.append(f"--conversation={resume_id}")
         if skip:

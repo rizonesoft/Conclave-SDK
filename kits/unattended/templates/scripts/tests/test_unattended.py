@@ -114,8 +114,8 @@ class LoadProfileTest(unittest.TestCase):
         for bad in ("gemini", "Claude", "", None, 1):
             with self.subTest(bad=bad):
                 self.refused("agent", self.with_(agent=bad))
-        for good in ("claude", "codex", "agy"):
-            self.write(self.with_(agent=good))
+        for good, model in (("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-astra"), ("agy", "gemini-4-neon-high")):
+            self.write(self.with_(agent=good, model=model))
             self.assertEqual(unattended.load_profile(self.root)["agent"], good)
 
     def test_the_name_must_be_a_session_name(self):
@@ -179,9 +179,11 @@ class LoadProfileTest(unittest.TestCase):
     def test_the_effort_must_be_one_the_agent_takes(self):
         self.assertIn("for claude", self.refused("effort", self.with_(effort="minimal")))
         self.refused("effort", self.with_(agent="codex", effort="max"))
-        self.refused("effort", self.with_(agent="agy", effort="minimal"))  # agy --help: low|medium|high|xhigh|max
-        for agent, effort in (("claude", "max"), ("codex", "minimal"), ("agy", "xhigh")):
-            self.write(self.with_(agent=agent, effort=effort))
+        self.refused("effort", self.with_(agent="agy", model="gemini-4-neon-medium", effort="minimal"))
+        for agent, model, effort in (("claude", "claude-opus-5-5", "max"),
+                                     ("codex", "gpt-6.2-astra", "minimal"),
+                                     ("agy", "gemini-4-neon-xhigh", "xhigh")):
+            self.write(self.with_(agent=agent, model=model, effort=effort))
             self.assertEqual(unattended.load_profile(self.root)["effort"], effort)
 
     def test_orchestrator_models_require_null_effort_and_non_orchestrators_refuse_it(self):
@@ -190,10 +192,14 @@ class LoadProfileTest(unittest.TestCase):
         for bad in ("gemini-4-neon-medium", "gemini-pro-orchestrator-", " gemini-pro-orchestrator",
                     "gemini-pro-orchestrator\0", None, 1):
             self.assertFalse(unattended.is_agy_orchestrator(bad), repr(bad))
-        self.write(self.with_(agent="agy", model="gemini-4-neon-medium", effort="high"))
+        self.write(self.with_(agent="agy", model="gemini-4-neon-medium", effort="medium"))
         loaded_neon = unattended.load_profile(self.root)
         self.assertEqual((loaded_neon["agent"], loaded_neon["model"], loaded_neon["effort"]),
-                         ("agy", "gemini-4-neon-medium", "high"))
+                         ("agy", "gemini-4-neon-medium", "medium"))
+        for bad_model, bad_effort in (("gemini-4-neon-medium", "high"), ("gemini-4-argon", "high")):
+            with self.subTest(model=bad_model, effort=bad_effort):
+                self.assertIn("Antigravity carries the effort in the model name",
+                              self.refused("effort", self.with_(agent="agy", model=bad_model, effort=bad_effort)))
         for model in ("gemini-pro-orchestrator", "gemini-pro-orchestrator-2026"):
             self.write(self.with_(agent="agy", model=model, effort=None))
             loaded = unattended.load_profile(self.root)
@@ -285,7 +291,7 @@ posix_only = unittest.skipUnless(os.name == "posix", "the launch lock is fcntl.f
 class RunnersTest(unittest.TestCase):
     """D02 T02 §10: one profile, several runners (`start --agent`), each with its own model and effort."""
 
-    RUNNERS = {"agy": {"model": "gemini-4-neon-medium", "effort": "high"},
+    RUNNERS = {"agy": {"model": "gemini-4-neon-medium", "effort": "medium"},
                "codex": {"model": "gpt-6.2-astra", "effort": "minimal"}}
 
     def setUp(self):
@@ -304,7 +310,7 @@ class RunnersTest(unittest.TestCase):
     def test_a_runner_runs_with_its_own_model_and_effort(self):
         profile = self.load(self.RUNNERS)
         self.assertEqual({k: unattended.runner(profile, "agy")[k] for k in ("agent", "model", "effort")},
-                         {"agent": "agy", "model": "gemini-4-neon-medium", "effort": "high"})
+                         {"agent": "agy", "model": "gemini-4-neon-medium", "effort": "medium"})
         self.assertIs(unattended.runner(profile, None), profile)
         self.assertIs(unattended.runner(profile, "claude"), profile)
         with self.assertRaisesRegex(unattended.ProfileError, "runners.agy: the profile names no runner for agy"):
@@ -348,6 +354,12 @@ class RunnersTest(unittest.TestCase):
             "null effort on non-orchestrator agy": (
                 {"agy": {"model": "gemini-4-neon-medium", "effort": None}},
                 "runners.agy.effort"),
+            "mismatched agy effort suffix": (
+                {"agy": {"model": "gemini-4-neon-medium", "effort": "high"}},
+                "Antigravity carries the effort in the model name"),
+            "unsuffixed agy model": (
+                {"agy": {"model": "gemini-4-argon", "effort": "high"}},
+                "Antigravity carries the effort in the model name"),
             "dangling hyphen orchestrator model": (
                 {"agy": {"model": "gemini-pro-orchestrator-", "effort": None}},
                 "runners.agy.model"),

@@ -157,7 +157,7 @@ class CommandTest(unittest.TestCase):
 
     def test_the_antigravity_command_from_the_profile(self):
         run = load_run_module()
-        for model, effort in (("gemini-4-neon-medium", "high"), ("gemini-4-argon", "max")):
+        for model, effort in (("gemini-4-neon-medium", "medium"), ("gemini-4-argon-max", "max")):
             agy = {**PROFILE, "agent": "agy", "model": model, "effort": effort}
             for skip in (True, False):
                 with self.subTest(model=model, effort=effort, skip_permissions=skip):
@@ -165,11 +165,14 @@ class CommandTest(unittest.TestCase):
                     bypass = ["--dangerously-skip-permissions"] if skip else []
                     fresh = run.agent_command(self.root, profile, "tag-1", None)
                     self.assertEqual(fresh,
-                                     ["agy", f"--model={model}", f"--effort={effort}", *bypass,
+                                     ["agy", f"--model={model}", *bypass,
                                       f"--prompt-interactive={PROMPT}"])
-                    self.assertEqual(run.agent_command(self.root, profile, "tag-1", "conv-7"),
-                                     ["agy", f"--model={model}", f"--effort={effort}", "--conversation=conv-7", *bypass,
+                    self.assertFalse([a for a in fresh if a.startswith("--effort")], fresh)
+                    resumed = run.agent_command(self.root, profile, "tag-1", "conv-7")
+                    self.assertEqual(resumed,
+                                     ["agy", f"--model={model}", "--conversation=conv-7", *bypass,
                                       f"--prompt-interactive={run.RESUME_PROMPT}"])
+                    self.assertFalse([a for a in resumed if a.startswith("--effort")], resumed)
 
     def test_the_antigravity_orchestrator_command_omits_effort_and_guards_invalid_efforts(self):
         run = load_run_module()
@@ -187,7 +190,7 @@ class CommandTest(unittest.TestCase):
                     self.assertFalse([a for a in resumed if a.startswith("--effort")], resumed)
         for bad in ({**PROFILE, "agent": "claude", "effort": None},
                     {**PROFILE, "agent": "codex", "model": "gpt-6.2-astra", "effort": None},
-                    {**PROFILE, "agent": "agy", "model": "gemini-4-argon", "effort": None},
+                    {**PROFILE, "agent": "agy", "model": "gemini-4-argon-max", "effort": None},
                     {**PROFILE, "agent": "agy", "model": "gemini-pro-orchestrator", "effort": "medium"}):
             with self.subTest(agent=bad["agent"], model=bad["model"], effort=bad["effort"]):
                 with self.assertRaises(run.RunError):
@@ -961,7 +964,8 @@ class RunTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("PASS version agy", done.stdout)
         call = self.calls(1)[0]
-        self.assertEqual((call["cli"], call["argv"][:2]), ("agy", ["--model=gemini-4-neon-medium", "--effort=medium"]))
+        self.assertEqual((call["cli"], call["argv"][:1]), ("agy", ["--model=gemini-4-neon-medium"]))
+        self.assertFalse([a for a in call["argv"] if a.startswith("--effort")], call["argv"])
         self.assertEqual(self.marker()["agent"], "agy")
         self.assert_stopped()
         done = self.launcher("start", "--agent", "codex")
@@ -985,7 +989,7 @@ class RunTest(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
     def test_an_antigravity_run_starts_with_its_prompt(self):
-        self.write_profile(agent="agy", model="gemini-4-argon", effort="high")
+        self.write_profile(agent="agy", model="gemini-4-argon-high", effort="high")
         git(self.root, "commit", "-qam", "an antigravity run")
         (self.root / ".agents").mkdir(exist_ok=True)
         shutil.copyfile(TODO / ".agents/hooks.json", self.root / ".agents/hooks.json")
@@ -995,6 +999,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         call = self.calls(1)[0]
         self.assertEqual(call["cli"], "agy")
+        self.assertFalse([a for a in call["argv"] if a.startswith("--effort")], call["argv"])
         self.assertEqual(call["argv"][-1], f"--prompt-interactive={PROMPT}")
 
     def test_orchestrator_top_level_and_runner_profiles_start_and_resume_without_effort(self):

@@ -44,16 +44,15 @@ Codex, a fresh start (`codex [OPTIONS] [PROMPT]`) and a resume (`codex resume [O
 
 Codex has no flag that sets a new session's id, so a fresh start names none; the run's guard records the id Codex chose (with the run's tag), and a resume uses it.
 
-Antigravity (`agy`, flags as `--name=value`; Gemini 4 Neon runs with `"model": "gemini-4-neon-medium"` and an explicit `"effort"` such as `"medium"`, passing `--effort=<effort>` on both fresh start and `--conversation` resume):
+Antigravity (`agy`, checked on `agy 1.5.20`; flags as `--name=value`): plain models carry their effort in the model name (`gemini-4-neon-low|medium|high|xhigh`, `carbon-*`, `hydrogen-*`, `claude-opus-5-5-*`), so `.conclave/unattended.json` must match `model` to `effort` (a `-<effort>` suffix) and the launcher never passes `--effort` on fresh start or `--conversation` resume:
 
-| Use | Flag | `agy --help` |
-| --- | ---- | ------------ |
-| Model | `--model=<m>` | "Model for the current CLI session" |
-| Effort | `--effort=<e>` | "Reasoning effort for the current CLI session (low\|medium\|high\|xhigh\|max)" |
+| Use | Flag | `agy --help` (`1.5.20`) |
+| --- | ---- | ----------------------- |
+| Model and effort | `--model=<m>` | "Model for the current CLI session" (effort is in `<m>`, no `--effort`) |
 | Unattended | `--dangerously-skip-permissions` | "Auto-approve all tool permission requests without prompting" |
 | Resume | `--conversation=<id>` | "Resume a previous conversation by ID" |
 | Prompt | `--prompt-interactive=<p>` | "Run an initial prompt interactively and continue the session" |
 
-Compatibility: Antigravity Orchestrator models (`gemini-pro-orchestrator` and `gemini-pro-orchestrator-*`) manage reasoning effort across phases internally and reject `--effort`: both top-level `agent: "agy"` profiles and `runners.agy` entries in `.conclave/unattended.json` must keep `"effort": null` for those models, and the launcher omits `--effort` on both fresh start and `--conversation` resume.
+Compatibility: Antigravity Orchestrator models (`gemini-pro-orchestrator` and `gemini-pro-orchestrator-*`) manage reasoning effort across phases internally: both top-level `agent: "agy"` profiles and `runners.agy` entries in `.conclave/unattended.json` must keep `"effort": null` for those models, and the launcher never passes `--effort` to `agy`.
 
 Claude Code: `--model`, `--effort`, `--session-id` (the run's tag), `--resume <id>`, `--disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode`, `--dangerously-skip-permissions`, then `--` and the prompt (`--disallowedTools` takes a list, which would otherwise swallow the prompt).
