@@ -977,8 +977,6 @@ _OUT_OF_MODEL_HINT = re.compile(
     r"(?:accepted|threat) model excludes|excluded by (?:the )?(?:accepted )?(?:threat )?model)\b",
     re.I,
 )
-_P3_ITEM_HEAD = re.compile(r"^\s*(\d+)\.\s+(?:\*\*)?(?:open,\s*)?P3\.?(?:\*\*)?(?:\s|$)", re.I)
-_FENCE_LINE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 
 def _out_of_model_p3_numbers(review_text, kind=None):

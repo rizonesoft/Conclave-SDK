@@ -4791,13 +4791,13 @@ class ThreePassStamp(Stamp):
                     elif mode == "completion-gap-list-once":
                         repeated_comp = (
                             "## Part 1\n1. **P3.** (out-of-model) FIFO handling.\n\n"
-                            " ## Gap list\n"
+                            "   ## Gap list\n"
                             "1. **P3.** Minor wording.\n"
                             "   ## Evidence\n"
-                            "   Details.\n"
+                            "   1. Open the receipt.\n"
                             "2. **P3.** (out-of-model) FIFO handling.\n"
                             "        ## Gap list\n\n"
-                            "## Notes\n1. **P3.** (out-of-model) repeated summary in trailing notes.\n"
+                            " ## Notes\n1. **P3.** (out-of-model) repeated summary in trailing notes.\n"
                             "LENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P3\nCOMPLETION: gaps"
                         )
                         self.passed("completion", sha, review=repeated_comp)

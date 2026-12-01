@@ -940,7 +940,7 @@ CLASS_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # A class is declared on a line of its own inside the item (`   Class: ignore-matcher`), never read from prose or
 # quoted output that happens to hold the word.
 CLASS_LINE = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?Class:[ \t]*`?([^\s`]*)`?[ \t]*$", re.IGNORECASE)
-ITEM_START = re.compile(r"^([ ]{0,3})(\d{1,3})[.)][ \t]+(.*)$")
+ITEM_START = re.compile(r"^([ ]{0,3})(\d{1,3}[.)][ \t]+)(.*)$")
 HEADING_LINE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]")
 GAP_LIST_HEADING = re.compile(r"^[ ]{0,3}##[ \t]+gap[ \t]+list[ \t]*$", re.IGNORECASE)
 LABEL_SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
@@ -968,25 +968,26 @@ def finding_items(review, kind):
     block is skipped. In a completion review only the items under its last `## Gap list` heading count."""
     lines = unfenced(review)
     if kind == "completion":
-        # Only the gap list counts: from its heading (at <=3 leading spaces, never an indented code block) to the
-        # next peer heading at the same or lesser indentation, and nothing when the reply has none.
+        # Only the gap list counts: from its last heading (at <=3 leading spaces, never an indented code block) to
+        # the next top-level peer heading (one not indented to the current list item's content column).
         start = max((i for i, line in enumerate(lines) if GAP_LIST_HEADING.match(line)), default=None)
         if start is None:
             return []
-        gap_indent = len(lines[start]) - len(lines[start].lstrip(" "))
-        end = next(
-            (i for i in range(start + 1, len(lines))
-             if re.match(r"^[ ]{0,3}#{1,2}[ \t]", lines[i]) and (len(lines[i]) - len(lines[i].lstrip(" "))) <= gap_indent),
-            len(lines),
-        )
-        lines = lines[start + 1:end]
-    items, current, current_indent = [], None, 0
+        lines = lines[start + 1:]
+    items, current, current_indent, content_col = [], None, 0, 0
     for line in lines:
-        if HEADING_LINE.match(line) and (current is None or (len(line) - len(line.lstrip(" "))) <= current_indent):
-            current = None
+        lead = len(line) - len(line.lstrip(" "))
+        if HEADING_LINE.match(line):
+            is_peer = current is None or lead < content_col
+            if is_peer:
+                if kind == "completion" and re.match(r"^[ ]{0,3}#{1,2}[ \t]", line):
+                    break
+                current = None
         started = ITEM_START.match(line)
         if started:
             indent = len(started.group(1))
+            marker = started.group(2)
+            num_str = re.match(r"\d+", marker).group(0)
             rest = started.group(3)
             bold_label = rest.startswith("**") and rest.find("**", 2) > 0
             label = rest[2:rest.find("**", 2)] if bold_label else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
@@ -994,14 +995,15 @@ def finding_items(review, kind):
             is_closed = bool(LABEL_CLOSED.search(label))
             has_label = bool(
                 (bold_label and (severity or is_closed))
-                or re.match(r"^(?:open|closed|P[123])(?:\b|[.,:])", rest.strip(), re.I)
+                or re.match(r"^(?:(?:open|closed)\s*[.,:]|P[123](?:\b|[.,:]))", rest.strip(), re.I)
             )
-            # An indented numbered step inside an open item (deeper indentation and no finding label) stays part of
-            # the current finding instead of detaching its Class: line.
+            # An indented numbered step inside an open item (deeper indentation and no explicit finding label) stays
+            # part of the current finding instead of detaching its Class: line.
             if current is None or indent <= current_indent or has_label:
-                current = {"number": int(started.group(2)), "state": "closed" if is_closed else "open",
+                current = {"number": int(num_str), "state": "closed" if is_closed else "open",
                            "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
                 current_indent = indent
+                content_col = indent + len(marker)
                 items.append(current)
         if current is not None:
             current["lines"].append(line)

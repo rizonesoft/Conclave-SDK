@@ -269,14 +269,16 @@ class Dispatched(ThreePass):
     def test_nested_numbered_steps_keep_class_attached_to_parent_finding(self):
         m = self.module()
         review = (
-            "## Gap list\n"
+            "   ## Gap list\n"
             "1. **P2.** Wrong result on retry.\n"
             "   ## Evidence\n"
-            "   1. Verify the closed receipt.\n"
-            "   2. Inspect it.\n"
+            "   1. Open the receipt.\n"
+            "   2. Verify the closed receipt.\n"
             "   Class: wrong-result\n"
             "        ## Gap list\n"
-            "2. **P3.** (out-of-model) FIFO handling.\n"
+            "2. **P3.** (out-of-model) FIFO handling.\n\n"
+            " ## Notes\n"
+            "1. **P3.** (out-of-model) repeated summary in trailing notes.\n"
             "HIGHEST: P2\n"
             "COMPLETION: gaps\n"
         )
