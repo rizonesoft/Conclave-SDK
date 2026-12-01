@@ -1082,9 +1082,9 @@ def _split_code_span_list(text):
         while j >= start and text[j].isdigit():
             j -= 1
         if j < digit_end and j >= start and text[j] == ":":
-            # Do not split millisecond commas inside `HH:MM:SS,mmm` timestamps.
+            # Do not split millisecond commas inside `HH:MM:SS,mmm` timestamps (with optional Z/+/- offset).
             if (ch == "," and digit_end - j == 2
-                    and re.match(r"\d{3}(?:\s|$)", text[i + 1:i + 5])
+                    and re.match(r"\d{3}(?:\s|$|[Z+-])", text[i + 1:i + 6])
                     and re.search(r"\d{2}:\d{2}$", text[max(start, j - 5):j])):
                 continue
             parts.append(text[start:i])

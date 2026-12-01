@@ -2270,6 +2270,13 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "class-a",
         )
         self.assertEqual(
+            m._blame_item_class(
+                {"lines": ["See `2026-12-01T09:11:17,859+0000 ERROR parser: Dockerfile:1: invalid option`"]},
+                fix_sha, cc_hist, self.repo, {},
+            ),
+            "class-a",
+        )
+        self.assertEqual(
             m._parse_item_citations({"lines": ["See `Dockerfile:7,3rdparty/parser.py:12`."]}),
             ([("Dockerfile", 7), ("3rdparty/parser.py", 12)], False),
         )
