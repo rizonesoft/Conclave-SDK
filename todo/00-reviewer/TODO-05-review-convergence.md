@@ -49,6 +49,7 @@ title: "TODO-05 -- Review chains that converge"
 | 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [ ] |
 | 7 | §7 | Kit defaults: template pin, README and section template | §6 | [ ] |
 | 8 | §8 | Hand merges and census after the reviewer kit update | §7 | [ ] |
+| 9 | §9 | Blame citation and redesign-note edge-case follow-up | §5 | [ ] |
 
 ## 1. Review chain census across repositories
 
@@ -150,6 +151,8 @@ Recurrence today is whatever the reviewer chooses to mark. Each blocking finding
 
 ## 3. Recurrence counted from the ledger and forced redesign
 
+> **Started:** 2026-12-01T05:45:00Z
+
 The "gap reopened twice" rule becomes a gate. Recurrence is counted from the ledger and from `git blame`: a finding whose cited lines were added by the repair of an earlier class counts as that class, whatever slug it carries. The second reopen refuses the next reconciliation until the writer records a redesign; `recurrence_cap` stops the chain after that.
 
 **Phase:** 0
@@ -169,7 +172,7 @@ The "gap reopened twice" rule becomes a gate. Recurrence is counted from the led
 - [x] Teach `stamp` in `kits/todo/templates/scripts/lib/todo_graph.py` to enforce the exact same prefix-bounded redesign gate and effective-ledger `recurrence_stalled` check for every reconciliation `i` (using only writer tails between pass `i` and reconciliation `i`, never retroactively reading later tails). Done when: stamp tests compare two otherwise identical receipts with the redesign note immediately before vs immediately after that reconciliation (only the first stamps), reject partial notes for two due classes, and reject chains past ledger recurrence.
 - [x] Rewrite the "A gap reopened twice" rule in `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` to describe the gate, the `## Redesign: <class>` / `Mechanism:` / `Regression:` format, and the post-redesign pass before terminal `recurrence_cap`. Done when: a `tests/test_forge.py` check finds them in all three agent copies.
 - [x] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `skill-copies --check` exits 0 and the self-sync test passes.
-- [ ] Commit: `reviewer: a class reopened twice forces a redesign before another pass`
+- [x] Commit: `reviewer: a class reopened twice forces a redesign before another pass`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` and `python -m unittest tests.test_todo_graph -k redesign` pass, and removing the blame attribution makes the reworded-class test fail.
 
@@ -285,6 +288,28 @@ The fix is done when every repository runs it. Each repository keeps its own pin
 - [ ] Commit: `todo: review convergence rules run in every repository`
 
 **Test checkpoint:** `python scripts/review-census.py --json` over the list shows every repository with the caps on and no chain started after the update past `recurrence_cap` without a `## Redesign:` note.
+
+## 9. Blame citation and redesign-note edge-case follow-up
+
+Closes the three remaining edge-case gaps filed when `D00 T05 §3` capped at `pass_cap = 33` (`docs/reviews/00-reviewer/D00-T05-s3.md`): quoted sibling archive paths with spaces before a slash (`invalid-citation-fallback`), comma-separated `<repo_root>, relative/path:line` pairs without an intervening verb (`external-path-prose-overmatch`), and rejecting explicit code-freeze/decline text in `valid_redesign_notes` (`declined-redesign-credit`). Scheduled after §5 so the section runs under the fixed threat model and convergence caps.
+
+**Phase:** 0
+**Depends:** D00 T05 §5
+**Needs:** none
+**Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in a git repository; reviewer replies and writer notes are untrusted Markdown text; `git blame` runs read-only on committed candidate revisions; unquoted natural-language prose without backticks or quotes is out of scope beyond whitespace tokens.
+
+**Build order:**
+
+1. Tighten `_starts_with_repo_root` and `_parse_item_citations` in `kits/reviewer/templates/scripts/review-dispatch.py` for the two quoted sibling/relative citation edge cases. Done when: regressions cover both `<repo_root>, December archive/old Dockerfile:1` returning `None` and `<repo_root>, .github/workflows/tests.yml:1` blaming cleanly.
+2. Add a check in `valid_redesign_notes` (`kits/reviewer/templates/scripts/review-dispatch.py`) so a `Mechanism:` line that explicitly records a freeze or decline without a mechanism change is rejected, while keeping historical compatibility for already-stamped chains. Done when: unit tests verify a freeze/decline note is refused while a real mechanism change passes.
+
+- [ ] Tighten `_starts_with_repo_root` in `kits/reviewer/templates/scripts/review-dispatch.py` so `<repo_root>, <dir with spaces>/<file>:line` returns `None` while `<repo_root>, <tracked-relative-path>:line` blames cleanly. Done when: `test_three_pass.py` verifies both cases against real Git blame.
+- [ ] Teach `valid_redesign_notes` in `kits/reviewer/templates/scripts/review-dispatch.py` to reject explicit code-freeze or declined-redesign text in `Mechanism:` for new passes without breaking already-stamped records. Done when: `test_three_pass.py` verifies rejection of freeze/decline text and acceptance of real redesign notes.
+- [ ] Run `python forge.py self-sync`. Done when: the self-sync test passes.
+- [ ] Commit: `reviewer: close capped D00 T05 s3 citation and redesign-note edge cases`
+
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes.
 
 ## Verification
 
