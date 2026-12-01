@@ -1171,9 +1171,15 @@ def _starts_with_repo_root(path, repo_root):
     rest = cand[len(norm_root):]
     if rest.startswith("/") and (len(rest) == 1 or rest[1] in (" ", "\t", ",", ";")):
         rest = rest[1:]
-    if not rest or rest[0] in (",", ";") or (rest[0] == "." and (len(rest) == 1 or rest[1].isspace())):
+    if not rest:
+        return True
+    if rest[0] in (",", ";"):
+        return not bool(re.match(r"^[,;]\s*[^,;\r\n]*[/\\]", rest))
+    if rest[0] == "." and (len(rest) == 1 or rest[1].isspace()):
         return True
     if rest[0] in (" ", "\t"):
+        if re.match(r"^\s*\([^)\r\n]+\)\s*(?:[,;.]|$)", rest):
+            return True
         return bool(PROSE_COPULA_RE.match(rest))
     return False
 
