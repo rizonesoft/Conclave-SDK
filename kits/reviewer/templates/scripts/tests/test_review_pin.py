@@ -392,6 +392,11 @@ class ThreePass(Cases):
         self.assertTrue(review_pin.blocks(schedule, None))
         only_p1 = load(THREE_PASS.replace('blocking = ["P1", "P2"]', 'blocking = ["P1"]'))["schedule"]
         self.assertFalse(review_pin.blocks(only_p1, "P2"))
+        # Historical pins with non-contiguous blocking levels stay valid so replay and census never break.
+        p1_p3 = load(THREE_PASS.replace('blocking = ["P1", "P2"]', 'blocking = ["P1", "P3"]'))["schedule"]
+        self.assertTrue(review_pin.blocks(p1_p3, "P1"))
+        self.assertFalse(review_pin.blocks(p1_p3, "P2"))
+        self.assertTrue(review_pin.blocks(p1_p3, "P3"))
         for bad in ('blocking = ["P2", "P3"]', 'blocking = ["P1", "P4"]', 'blocking = ["P1", "P1"]',
                     'blocking = "P1"', "blocking = []", "blocking = [1]"):
             with self.subTest(bad=bad):
