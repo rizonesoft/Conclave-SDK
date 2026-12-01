@@ -266,6 +266,24 @@ class Dispatched(ThreePass):
         self.chain_to_completion(body="## Gap list\n1. **P2.** Below the levels, no class needed.")
         self.assertIn("at P1 one line `Class: <slug>`", self.calls()[-1]["stdin"])
 
+    def test_nested_numbered_steps_keep_class_attached_to_parent_finding(self):
+        m = self.module()
+        review = (
+            "## Gap list\n"
+            "1. **P2.** Wrong result on retry.\n"
+            "   Evidence:\n"
+            "   1. Run command once.\n"
+            "   2. Inspect receipt.\n"
+            "   Class: wrong-result\n"
+            "        ## Gap list\n"
+            "HIGHEST: P2\n"
+            "COMPLETION: gaps\n"
+        )
+        self.assertEqual(m.class_problems(review, "completion", ("P1", "P2"), m.empty_ledger()), [])
+        items = m.finding_items(review, "completion")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["classes"], ["wrong-result"])
+
 
 if __name__ == "__main__":
     unittest.main()

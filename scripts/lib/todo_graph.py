@@ -989,7 +989,7 @@ def _out_of_model_p3_numbers(review_text, kind=None):
     effective_kind = kind or "round"
     items = dispatch.finding_items(review_text or "", effective_kind)
     if effective_kind == "completion" and not items and not any(
-        dispatch.GAP_LIST_HEADING.match(ln.strip()) for ln in dispatch.unfenced(review_text or "")
+        dispatch.GAP_LIST_HEADING.match(ln) for ln in dispatch.unfenced(review_text or "")
     ):
         items = dispatch.finding_items(review_text or "", "round")
     return [

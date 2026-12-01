@@ -940,9 +940,9 @@ CLASS_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # A class is declared on a line of its own inside the item (`   Class: ignore-matcher`), never read from prose or
 # quoted output that happens to hold the word.
 CLASS_LINE = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?Class:[ \t]*`?([^\s`]*)`?[ \t]*$", re.IGNORECASE)
-ITEM_START = re.compile(r"^[ ]{0,3}(\d{1,3})[.)][ \t]+(.*)$")
+ITEM_START = re.compile(r"^([ ]{0,3})(\d{1,3})[.)][ \t]+(.*)$")
 HEADING_LINE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]")
-GAP_LIST_HEADING = re.compile(r"^##[ \t]+gap[ \t]+list[ \t]*$", re.IGNORECASE)
+GAP_LIST_HEADING = re.compile(r"^[ ]{0,3}##[ \t]+gap[ \t]+list[ \t]*$", re.IGNORECASE)
 LABEL_SEVERITY = re.compile(r"(?<![A-Za-z0-9])P([123])(?![A-Za-z0-9])")
 LABEL_CLOSED = re.compile(r"\bclosed\b", re.IGNORECASE)
 
@@ -968,26 +968,33 @@ def finding_items(review, kind):
     block is skipped. In a completion review only the items under its last `## Gap list` heading count."""
     lines = unfenced(review)
     if kind == "completion":
-        # Only the gap list counts: from its heading to the next heading of its level or above, and nothing when
-        # the reply has none (class_problems refuses that under finding classes).
-        start = max((i for i, line in enumerate(lines) if GAP_LIST_HEADING.match(line.strip())), default=None)
+        # Only the gap list counts: from its heading (at <=3 leading spaces, never an indented code block) to the
+        # next heading of its level or above, and nothing when the reply has none.
+        start = max((i for i, line in enumerate(lines) if GAP_LIST_HEADING.match(line)), default=None)
         if start is None:
             return []
         end = next((i for i in range(start + 1, len(lines)) if re.match(r"^[ ]{0,3}#{1,2}[ \t]", lines[i])), len(lines))
         lines = lines[start + 1:end]
-    items, current = [], None
+    items, current, current_indent = [], None, 0
     for line in lines:
-        started = ITEM_START.match(line)
-        if started or HEADING_LINE.match(line):
+        if HEADING_LINE.match(line):
             current = None
+        started = ITEM_START.match(line)
         if started:
-            rest = started.group(2)
+            indent = len(started.group(1))
+            rest = started.group(3)
             label = rest[2:rest.find("**", 2)] if rest.startswith("**") and rest.find("**", 2) > 0 \
                 else re.split(r"[.:](?:\s|$)", rest, maxsplit=1)[0]
             severity = LABEL_SEVERITY.search(label)
-            current = {"number": int(started.group(1)), "state": "closed" if LABEL_CLOSED.search(label) else "open",
-                       "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
-            items.append(current)
+            is_closed = bool(LABEL_CLOSED.search(label))
+            has_label = bool(severity or is_closed)
+            # An indented numbered step inside an open item (deeper indentation and no finding label) stays part of
+            # the current finding instead of detaching its Class: line.
+            if current is None or indent <= current_indent or has_label:
+                current = {"number": int(started.group(2)), "state": "closed" if is_closed else "open",
+                           "severity": f"P{severity.group(1)}" if severity else None, "classes": [], "lines": []}
+                current_indent = indent
+                items.append(current)
         if current is not None:
             current["lines"].append(line)
             current["classes"] += [m.group(1) for m in CLASS_LINE.finditer(line)]
