@@ -100,26 +100,31 @@ Cross-check against source records: `gemini` post-approval audits = `3 / 5` (`60
 
 ## 2. Exact writer model on every receipt
 
+> **Started:** 2026-12-01T22:55Z
+
 Only 30% of Claude's receipts and 2% of Gemini's name the writer model, so a writer's numbers blend models (Gemini ran three in 8 days). The dispatcher takes the writer model with the writer, and `stamp` refuses a receipt without it.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only; `review-dispatch.py` resolves `--writer-model` (falling back to `CONCLAVE_WRITER_MODEL` env var) and validates it against a strict single-line ASCII model-name regex (`^[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}$`, rejecting empty, whitespace, newlines, or control chars) before spawning any reviewer subprocess; `_read_findings` accepts optional `- Writer model: <model>` in both `ROUND_LINE` and `COMPLETION_LINE` (rejecting duplicates or malformed values while remaining backwards-compatible with pre-`§2` findings files that omit it); `todo_graph.stamp` and `receipt_data_ok` require every counted pass (plan, rounds, completion, reconciliations) to carry a valid `writer_model` and all counted passes to agree on one model, recording `writer_model` at top level and per pass (`plan`, `reviews[*]`, `completion`), while existing pre-`§2` receipts are frozen by SHA-256 under `before_writer_model` in `docs/reviews/legacy-receipts.json`; `unattended-run.py` exports `CONCLAVE_WRITER_MODEL=<profile["model"]>` via `tmux respawn-pane -e` (argv-safe, no shell interpolation); skill templates are edited in `.claude/` and propagated via `forge.py skill-copies` and `forge.py self-sync`.
 
 **Build order:**
 
-1. Add `--writer-model` to `review-dispatch.py`, defaulting from `CONCLAVE_WRITER_MODEL`. Done when: every recorded pass carries it.
-2. Record it on the receipt and refuse a stamp without it. Done when: a stamp test refuses a findings file whose passes lack it.
+1. Add `--writer-model` and `CONCLAVE_WRITER_MODEL` resolution/validation to `kits/reviewer/templates/scripts/review-dispatch.py`, write `- Writer model: <model>` in `record` and `record_completion`, and parse/validate it in `_read_findings`. Done when: missing/invalid writer model is refused with exit 2 before any stub reviewer starts, and round-trip tests read back `writer_model` while keeping legacy findings readable.
+2. Record `writer_model` (top-level and per pass: `plan`, `reviews[*]`, `completion`) in `kits/todo/templates/scripts/lib/todo_graph.py` `stamp` and enforce presence + single-model consistency in `receipt_data_ok` with `before_writer_model` in `docs/reviews/legacy-receipts.json` for pre-`§2` receipts; export `CONCLAVE_WRITER_MODEL` in `kits/unattended/templates/scripts/unattended-run.py` `_launch`; update `review-todo-section`, `process-todo-section`, and `independent-review` skills and run `forge.py skill-copies` + `forge.py self-sync`. Done when: `test_review_dispatch.py`, `tests.test_todo_graph -k writer_model`, `kits/unattended` launch tests, and `tests.test_forge` skill/self-sync checks all pass.
 
-- [ ] Add `--writer-model` to `kits/reviewer/templates/scripts/review-dispatch.py`, read `CONCLAVE_WRITER_MODEL` when absent, and refuse a dispatch with neither before any reviewer starts. Done when: the dispatcher test refuses it and the stub reviewer never starts. Cheaper substitute: guessing the model from the CLI name.
-- [ ] Write the writer model into the pass heading the dispatcher records and read it back in `_read_findings`. Done when: a round trip test reads the model it wrote.
-- [ ] Record `writer_model` per pass on the receipt in `stamp` (`kits/todo/templates/scripts/lib/todo_graph.py`) and refuse a stamp when a counted pass lacks it or two passes name different models. Done when: stamp tests refuse both and accept one model throughout.
-- [ ] Export `CONCLAVE_WRITER_MODEL` from `unattended-run.py` for the agent and model it launches. Done when: a test of the launch argv finds the variable set to the model in the argv.
-- [ ] Teach the skills to pass `--writer-model` in attended work in `review-todo-section/SKILL.md`. Done when: a `tests/test_forge.py` check finds it in all three agent copies.
-- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `skill-copies --check` exits 0 and the self-sync test passes.
+- [ ] Add `--writer-model` to `kits/reviewer/templates/scripts/review-dispatch.py`, read `CONCLAVE_WRITER_MODEL` when absent, and refuse a dispatch with neither (or a malformed model name) before any reviewer starts. Done when: the dispatcher test refuses missing and malformed values and the stub reviewer never starts. Cheaper substitute: guessing the model from the CLI name.
+- [ ] Write `- Writer model: <model>` into the pass metadata block that `record` and `record_completion` write in `kits/reviewer/templates/scripts/review-dispatch.py`, and read and validate it back as `writer_model` in `_read_findings` (default `None` for pre-`§2` findings). Done when: a round-trip test reads the model it wrote across plan, round, completion, and reconciliation passes and rejects duplicate or malformed `- Writer model:` lines.
+- [ ] Record `writer_model` at top level and per pass (`plan`, `reviews[*]`, `completion`) on the receipt in `stamp` (`kits/todo/templates/scripts/lib/todo_graph.py`), enforce presence and single-model consistency across all counted passes in `stamp` and `receipt_data_ok`, and freeze existing pre-`§2` SDK receipts under `before_writer_model` in `docs/reviews/legacy-receipts.json`. Done when: stamp tests refuse a findings file missing `writer_model` on any counted pass, refuse two counted passes naming different models, accept one model throughout, and `todo-graph.py validate` passes on the SDK repo.
+- [ ] Export `CONCLAVE_WRITER_MODEL` from `kits/unattended/templates/scripts/unattended-run.py` (`_launch` via `tmux respawn-pane -e`) for the agent and model it launches. Done when: a test of the launch argv finds `CONCLAVE_WRITER_MODEL=<model>` set to the model in the argv.
+- [ ] Teach attended work to pass `--writer-model` (and note `CONCLAVE_WRITER_MODEL` for unattended runs) in `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md`, `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md`, and `kits/reviewer/templates/.claude/skills/independent-review/SKILL.md`. Done when: a `tests/test_forge.py` check finds `--writer-model` in all three agent copies (`.claude`, `.agents`, `.codex`) of `review-todo-section/SKILL.md`.
+- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`, and update existing test helpers that invoke `review-dispatch.py` or `stamp` to supply a test writer model. Done when: `skill-copies --check` exits 0, the self-sync test passes, and affected suites pass.
 - [ ] Commit: `reviewer, todo: every receipt names the writer model`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_dispatch.py"` and `python -m unittest tests.test_todo_graph -k writer_model` pass.
+
+**Corrected 2026-12-01:** before the plan review, added `> **Started:**` and `**Threat model:**`, specified `- Writer model:` metadata format and validation regex, `before_writer_model` legacy receipt freeze in `docs/reviews/legacy-receipts.json` so existing stamped SDK receipts remain valid, `tmux respawn-pane -e` export in `unattended-run.py`, and skill coverage across `review-todo-section`, `process-todo-section`, and `independent-review`.
 
 ## 3. Plan self-check before the plan review
 
