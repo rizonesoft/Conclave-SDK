@@ -2946,6 +2946,75 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(refreshed, [self.target.resolve()])
         self.assertEqual(result["shortcuts"], {"refreshed": True, "detail": "refreshed 1 shortcut"})
 
+    def test_a_helper_left_by_a_passing_test_is_ended_on_normal_exit(self):
+        pid_file = pathlib.Path(self.tmp.name) / "normal-helper.pid"
+        code = ("import subprocess, sys; "
+                "h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)); "
+                f"open({str(pid_file)!r}, 'w').write(str(h.pid)); print('OK')")
+        exit_code, said = forge._run_tests([sys.executable, "-c", code], self.target)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(said, "OK")
+        helper = int(pid_file.read_text())
+
+        def alive(pid):
+            if os.name == "nt":
+                import ctypes
+                h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                if not h:
+                    return False
+                try:
+                    code_out = ctypes.c_ulong()
+                    return bool(ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code_out))
+                                and code_out.value == 259)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(h)
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and alive(helper):
+            time.sleep(0.1)
+        self.assertFalse(alive(helper), f"helper process {helper} survived normal parent exit")
+
+    def test_reviewer_kit_test_modules_load_under_fleet_update_test_command(self):
+        forge.apply_kit(self.target, "reviewer", agent="claude")
+        tests = forge._kit_tests(self.target, "reviewer")
+        self.assertIn("test_review_ledger", tests)
+        tests_dir = str(self.target / "scripts" / "tests")
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONPATH"] = tests_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        code, said = forge._run_tests(
+            [sys.executable, "-B", "-c", "import test_review_ledger; print('LOADED')"],
+            self.target, env=env,
+        )
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said, "LOADED")
+        self.assertFalse((self.target / "scripts" / "tests" / "__pycache__").exists())
+
+    def test_test_output_created_in_worktree_is_never_committed(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+
+        def during_tests(argv, cwd=None, **k):
+            (pathlib.Path(cwd) / "test-artifact.txt").write_text("junk\n", encoding="utf-8")
+            pycache = pathlib.Path(cwd) / "scripts" / "tests" / "__pycache__"
+            pycache.mkdir(parents=True, exist_ok=True)
+            (pycache / "junk.pyc").write_bytes(b"pyc")
+            return subprocess.CompletedProcess([], 0, stdout="OK\n", stderr="")
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["test_x"]):
+            result = forge.fleet_update_project(self.target, "todo", run=during_tests)
+        self.assertEqual(result["outcome"], "committed", result)
+        committed = subprocess.run(
+            ["git", "show", "--name-only", "--format=", "HEAD"], cwd=self.target,
+            capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout.splitlines()
+        self.assertNotIn("test-artifact.txt", committed)
+        self.assertFalse(any("__pycache__" in line for line in committed), committed)
+
     def test_an_up_to_date_project_is_current(self):
         self.assertEqual(self.update()["outcome"], "current")
 

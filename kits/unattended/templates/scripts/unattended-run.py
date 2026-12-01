@@ -911,7 +911,8 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
                                        "lock; nothing ended, looked at again next tick")
                 print(f"heartbeat: {state['last_error']}", file=out)
                 return RETRY
-            tmux("kill-session", "-t", f"={marker['tmux_session']}")
+            if marker.get("tmux_socket") == lib.tmux_socket_path():
+                tmux("kill-session", "-t", f"={marker['tmux_session']}")
             left = end_run_processes(marker["session"], marker["pgid"])
             guard = owned_guard(root, marker)
             failed = None

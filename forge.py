@@ -1741,11 +1741,72 @@ def _fleet_publish_lock(target: Path, timeout: float = 10.0):
         handle.close()
 
 
-def _kill_process_tree(proc: subprocess.Popen) -> None:
-    """End `proc` and every descendant it started, on both POSIX (process group) and Windows (`taskkill /T /F`)."""
+def _win_job_object():
+    """Create a Windows Job Object configured with KILL_ON_JOB_CLOSE so every descendant of a test process is ended
+    when the job is terminated or closed, even after the direct parent has already exited."""
+    from ctypes import wintypes
+
+    class _BasicLimit(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class _ExtendedLimit(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimit),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = ctypes.c_void_p
+    k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.TerminateJobObject.argtypes = [ctypes.c_void_p, wintypes.UINT]
+    k32.TerminateJobObject.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        return None, k32
+    info = _ExtendedLimit()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        k32.CloseHandle(job)
+        return None, k32
+    return job, k32
+
+
+def _kill_process_tree(proc: subprocess.Popen, job=None, k32=None) -> None:
+    """End `proc` and every descendant it started, on both POSIX (process group) and Windows (Job Object with
+    `taskkill /T /F` fallback)."""
     if os.name != "nt":
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
+        return
+    if job and k32 is not None:
+        k32.TerminateJobObject(job, 1)
         return
     try:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30,
@@ -1776,16 +1837,16 @@ def _kit_history_digests(source: Path, cache: dict) -> set[str]:
 
 
 def _kit_tests(target: Path, kit_name: str) -> list[str]:
-    """The unittest modules of `kit_name` the project's record lists under scripts/tests/."""
+    """The unittest module names (relative to `scripts/tests/`) of `kit_name` listed in the project's record."""
     record = load_record(target) or {"files": {}}
-    return sorted(rel[:-3].replace("/", ".") for rel, entry in record["files"].items()
+    return sorted(Path(rel).stem for rel, entry in record["files"].items()
                   if entry.get("kit") == kit_name and rel.startswith("scripts/tests/test_") and rel.endswith(".py")
                   and (target / rel).is_file())
 
 
-def _run_tests(argv: list[str], cwd: Path, run=None) -> tuple[int, str]:
-    """Run a kit's tests in a process group of their own, ended whole when they overrun FLEET_TEST_SECONDS: a helper
-    a test starts never outlives it or keeps writing. (exit code, the output's last line)."""
+def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Run a kit's tests in a process group (POSIX) or Job Object (Windows) of their own, ended whole on timeout and
+    on exit: a helper a test starts never outlives it or keeps writing. (exit code, the output's last line)."""
     if run is not None:
         done = run(argv, cwd=cwd, capture_output=True, text=True, timeout=FLEET_TEST_SECONDS)
         output = (done.stdout or "") + (done.stderr or "")
@@ -1794,16 +1855,25 @@ def _run_tests(argv: list[str], cwd: Path, run=None) -> tuple[int, str]:
         extra = {"start_new_session": True} if os.name != "nt" else {
             "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)
         }
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, **extra)
+        job, k32 = _win_job_object() if os.name == "nt" else (None, None)
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env, **extra)
+        if job and k32 is not None:
+            if not k32.AssignProcessToJobObject(job, int(proc._handle)):
+                k32.CloseHandle(job)
+                job = None
         try:
-            code = proc.wait(timeout=FLEET_TEST_SECONDS)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
-            proc.wait()
-            return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
-        _kill_process_tree(proc)  # a helper left behind by a test that passed
-        log.seek(0)
-        return code, (log.read().strip().splitlines() or ["no output"])[-1]
+            try:
+                code = proc.wait(timeout=FLEET_TEST_SECONDS)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(proc, job, k32)
+                proc.wait()
+                return 1, f"timed out after {FLEET_TEST_SECONDS}s; its processes were ended"
+            _kill_process_tree(proc, job, k32)  # a helper left behind by a test that passed
+            log.seek(0)
+            return code, (log.read().strip().splitlines() or ["no output"])[-1]
+        finally:
+            if job and k32 is not None:
+                k32.CloseHandle(job)
 
 
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
@@ -1875,16 +1945,23 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             record_project(tree, kit_name, merged=merge)
         if not _git(tree, "status", "--porcelain").stdout.strip():
             return result("current", "already up to date")
+        # Stage the kit update before running tests, and never re-stage afterwards, so any bytecode or scratch file a
+        # test produces in the worktree can never enter the commit.
+        _git(tree, "add", "-A")
         tests = _kit_tests(tree, kit_name) if test else []
         summary = "not run"
         if tests:
-            argv = [sys.executable, "-m", "unittest", *tests]
+            argv = [sys.executable, "-B", "-m", "unittest", *tests]
             if shutil.which("bosun"):
                 argv = ["bosun", "run", "--", *argv]
-            code, summary = _run_tests(argv, tree, run)
+            tests_dir = str(tree / "scripts" / "tests")
+            test_env = dict(os.environ)
+            test_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            test_env["PYTHONPATH"] = tests_dir + (os.pathsep + test_env["PYTHONPATH"]
+                                                  if test_env.get("PYTHONPATH") else "")
+            code, summary = _run_tests(argv, tree, run, env=test_env)
             if code != 0:
                 return result("failed", f"{kit_name} tests failed ({summary}); the project is as it was")
-        _git(tree, "add", "-A")
         message = (f"kits: {kit_name} from Conclave-SDK {(sdk_commit() or 'unknown')[:8]}\n\n"
                    f"Written by forge.py fleet-update. {kit_name} tests: {summary}.")
         committed = _git(tree, "commit", "-q", "-m", message)
@@ -1900,6 +1977,8 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                     return result("failed", f"a live or unended unattended run ({RUN_MARKER}) started while tests "
                                             "ran; the project is as it was")
                 moved = _git(target, "merge", "--ff-only", "-q", new)
+                if moved.returncode == 0 and _git(target, "rev-parse", "refs/heads/main").stdout.strip() != new:
+                    return result("failed", "refs/heads/main did not advance to the update (HEAD moved during merge)")
         except TimeoutError as exc:
             return result("failed", f"{exc}; the project is as it was")
         if moved.returncode != 0:
