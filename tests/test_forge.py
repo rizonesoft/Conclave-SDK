@@ -3596,12 +3596,14 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         hook_dir = self.target / ".git" / "hooks"
         hook_dir.mkdir(parents=True, exist_ok=True)
         hook = hook_dir / "pre-commit"
+        # Rewrite a previously-current kit file outside changed_files to prove whole-tree verification.
+        other_rel = "scripts/todo-graph.py"
         hook.write_text(
             "#!/usr/bin/env python3\n"
             "import pathlib, subprocess\n"
-            f"p = pathlib.Path({self.STANDARD!r})\n"
+            f"p = pathlib.Path({other_rel!r})\n"
             "p.write_bytes(p.read_bytes() + b'\\n# rewritten by pre-commit\\n')\n"
-            f"subprocess.run(['git', 'add', {self.STANDARD!r}], check=True, "
+            f"subprocess.run(['git', 'add', {other_rel!r}], check=True, "
             "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n",
             encoding="utf-8",
         )
@@ -3609,8 +3611,99 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
             hook.chmod(0o755)
         result = self.update()
         self.assertEqual(result["outcome"], "failed", result)
-        self.assertIn("commit hook altered updated kit files", result["detail"])
+        self.assertIn("commit hook altered the staged tree", result["detail"])
         self.assertEqual(self.head(), before)
+
+    def test_push_timeout_followed_by_concurrent_commit_and_readback_failure(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        real_git = forge._git
+
+        def timeout_after_push_and_extra_commit(target, *args, **kw):
+            if args[:1] == ("push",):
+                done = real_git(target, *args, **kw)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                (self.target / "later.txt").write_text("concurrent commit\n", encoding="utf-8")
+                subprocess.run(["git", "add", "later.txt"], cwd=self.target, check=True, capture_output=True,
+                               creationflags=no_win)
+                subprocess.run(["git", "commit", "-qm", "concurrent commit"], cwd=self.target, check=True,
+                               capture_output=True, creationflags=no_win)
+                raise subprocess.TimeoutExpired(cmd=["git", "push"], timeout=600)
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=timeout_after_push_and_extra_commit):
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertIn("push exited after advancing main", result["detail"])
+
+        # Now verify a readback failure never falsely claims "the project is as it was".
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+
+        def timeout_with_broken_readback(target, *args, **kw):
+            if args[:1] == ("push",):
+                raise subprocess.TimeoutExpired(cmd=["git", "push"], timeout=600)
+            if args[:2] == ("merge-base", "--is-ancestor"):
+                raise OSError("git readback unavailable")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=timeout_with_broken_readback):
+            result2 = self.update()
+        self.assertEqual(result2["outcome"], "failed", result2)
+        self.assertIn("could not be verified", result2["detail"])
+        self.assertNotIn("the project is as it was", result2["detail"])
+
+    def test_ignored_metadata_under_unselected_agent_tree_does_not_skip_update(self):
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        codex_repo = pathlib.Path(self.tmp.name) / "codex-only"
+        codex_repo.mkdir()
+        subprocess.run(["git", "init", "-qb", "main"], cwd=codex_repo, check=True, capture_output=True,
+                       creationflags=no_win)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=codex_repo, check=True,
+                       capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=codex_repo, check=True, capture_output=True,
+                       creationflags=no_win)
+        forge.apply_kit(codex_repo, "todo", agent="codex")
+        subprocess.run(["git", "add", "-A"], cwd=codex_repo, check=True, capture_output=True, creationflags=no_win)
+        subprocess.run(["git", "commit", "-qm", "install codex todo"], cwd=codex_repo, check=True,
+                       capture_output=True, creationflags=no_win)
+        real_git = forge._git
+
+        def claude_ds_store(target, *args, **kw):
+            if pathlib.Path(target) == FORGE_ROOT and args[:2] == ("status", "--porcelain") and "--ignored" in args:
+                return subprocess.CompletedProcess(
+                    [], 0, stdout="!! kits/todo/templates/.claude/skills/.DS_Store\n", stderr=""
+                )
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=claude_ds_store):
+            result = forge.fleet_update_project(codex_repo, "todo", test=False)
+        self.assertEqual(result["outcome"], "current", result)
+
+    def test_staging_or_ls_files_failure_reports_failed_not_gitignore(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+        real_git = forge._git
+
+        def failing_add(target, *args, **kw):
+            if pathlib.Path(target) != FORGE_ROOT and args == ("add", "-A"):
+                return subprocess.CompletedProcess([], 128, stdout="", stderr="fatal: disk full\n")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=failing_add):
+            result = self.update()
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertIn("could not stage the update", result["detail"])
+        self.assertNotIn(".gitignore", result["detail"])
+
+        def failing_ls(target, *args, **kw):
+            if pathlib.Path(target) != FORGE_ROOT and args[:1] == ("ls-files",):
+                return subprocess.CompletedProcess([], 128, stdout="", stderr="fatal: corrupt index\n")
+            return real_git(target, *args, **kw)
+
+        with unittest.mock.patch.object(forge, "_git", side_effect=failing_ls):
+            result2 = self.update()
+        self.assertEqual(result2["outcome"], "failed", result2)
+        self.assertIn("could not inspect staged files", result2["detail"])
+        self.assertNotIn(".gitignore", result2["detail"])
 
     def test_laravel_ignored_metadata_inside_templates_does_not_skip_update(self):
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)

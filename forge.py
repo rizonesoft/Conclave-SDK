@@ -1988,10 +1988,12 @@ def _kit_history_digests(source: Path | RootedPin, cache: dict) -> set[str]:
 
 
 def _sdk_dirty_lines(status_stdout: str, *, input_roots: tuple[str, ...] = (),
-                     input_files: set[str] | None = None) -> list[str]:
+                     input_files: set[str] | None = None,
+                     agents: tuple[str, ...] | None = None) -> list[str]:
     """Return porcelain status lines that represent real SDK working-tree dirt. For git-ignored entries (`!! `),
     ignore Python/pytest cache dirs that `kit_plan` already excludes, and when `input_roots`/`input_files` are given,
-    ignore entries outside the kit's template roots and planned inputs (such as top-level `.DS_Store` or `Thumbs.db`)."""
+    ignore entries outside the kit's template roots and planned inputs (such as top-level `.DS_Store`, `Thumbs.db`,
+    or ignored metadata under an unselected agent's template tree)."""
     files = input_files or set()
     roots = tuple(r.rstrip("/") + "/" for r in input_roots)
     dirty = []
@@ -2005,8 +2007,14 @@ def _sdk_dirty_lines(status_stdout: str, *, input_roots: tuple[str, ...] = (),
             norm = raw_path.replace("\\", "/")
             if CACHE_DIRS.intersection(norm.split("/")):
                 continue
-            if (roots or files) and norm not in files and not any(norm.startswith(r) for r in roots):
-                continue
+            if roots or files:
+                if norm not in files:
+                    matched_root = next((r for r in roots if norm.startswith(r)), None)
+                    if matched_root is None:
+                        continue
+                    rel = norm[len(matched_root):]
+                    if agents and not any(_rel_allowed_for_agent(rel, a) for a in agents):
+                        continue
         dirty.append(line)
     return dirty
 
@@ -2220,6 +2228,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         for seed in plan_seeds:
             with contextlib.suppress(ValueError):
                 input_files.add(seed.resolve().relative_to(FORGE_ROOT).as_posix())
+        kit_agents = tuple(report["kits"][kit_name].get("agents") or ("all",))
         sdk_head = sdk_commit()
         dirty_proc = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--ignored",
                           "--", *sdk_check_paths)
@@ -2227,7 +2236,8 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             why = (dirty_proc.stderr or dirty_proc.stdout).strip()[-200:]
             return result("skipped", f"could not check whether the SDK has uncommitted changes to the {kit_name} kit"
                                      + (f" ({why})" if why else ""))
-        if _sdk_dirty_lines(dirty_proc.stdout, input_roots=tuple(input_roots), input_files=input_files):
+        if _sdk_dirty_lines(dirty_proc.stdout, input_roots=tuple(input_roots), input_files=input_files,
+                            agents=kit_agents):
             return result("skipped", f"the SDK has uncommitted changes to the {kit_name} kit; commit them first")
         merge = []
         for item in report["kits"][kit_name]["files"]:
@@ -2255,7 +2265,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--ignored",
                            "--", *sdk_check_paths)
         if sdk_commit() != sdk_head or after_dirty.returncode != 0 or _sdk_dirty_lines(
-                after_dirty.stdout, input_roots=tuple(input_roots), input_files=input_files):
+                after_dirty.stdout, input_roots=tuple(input_roots), input_files=input_files, agents=kit_agents):
             return result("skipped", f"the SDK {kit_name} kit changed during update; run fleet-update again")
         tree_status = _git(tree, "status", "--porcelain")
         if tree_status.returncode != 0:
@@ -2264,12 +2274,19 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         if not tree_status.stdout.strip():
             return result("current", "already up to date")
         # Stage the kit update before running tests, and never re-stage afterwards, so any bytecode or scratch file a
-        # test produces in the worktree can never enter the commit. Refuse if any installed/merged kit file was
-        # skipped by .gitignore so .conclave/kits.json never records a file omitted from the commit.
-        _git(tree, "add", "-A")
+        # test produces in the worktree can never enter the commit. Refuse if staging fails or any installed/merged
+        # kit file was skipped by .gitignore so .conclave/kits.json never records a file omitted from the commit.
+        add_proc = _git(tree, "add", "-A")
+        if add_proc.returncode != 0:
+            why = (add_proc.stderr or add_proc.stdout).strip()[-200:]
+            return result("failed", f"could not stage the update ({why}); the project is as it was")
         changed_files = sorted(set(updated.get("written", [])) | set(merge))
         if changed_files:
-            staged = set(_git(tree, "ls-files", "--", *changed_files).stdout.splitlines())
+            ls_proc = _git(tree, "ls-files", "--", *changed_files)
+            if ls_proc.returncode != 0:
+                why = (ls_proc.stderr or ls_proc.stdout).strip()[-200:]
+                return result("failed", f"could not inspect staged files ({why}); the project is as it was")
+            staged = set(ls_proc.stdout.splitlines())
             omitted = [rel for rel in changed_files if rel not in staged]
             if omitted:
                 return result("skipped", f"{', '.join(omitted)} is ignored by the project's .gitignore; update by hand")
@@ -2277,6 +2294,11 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         if mismatch:
             return result("skipped", f"the SDK {kit_name} kit changed during update ({mismatch}); "
                                      "run fleet-update again")
+        pre_tree_proc = _git(tree, "write-tree")
+        if pre_tree_proc.returncode != 0 or not pre_tree_proc.stdout.strip():
+            why = (pre_tree_proc.stderr or pre_tree_proc.stdout).strip()[-200:]
+            return result("failed", f"could not hash the staged tree ({why}); the project is as it was")
+        pre_tree = pre_tree_proc.stdout.strip()
         tests = _kit_tests(tree, kit_name) if test else []
         summary = "not run"
         if tests:
@@ -2299,10 +2321,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             diag = (_decode_console(committed.stderr) or _decode_console(committed.stdout)).strip()[-200:]
             return result("failed", f"the commit was refused ({diag}); the project is as it was")
         new = _git(tree, "rev-parse", "HEAD").stdout.strip()
-        post_commit_mismatch = _verify_written_against_sdk_head(tree, changed_files, plan, sdk_head, ref=new)
-        if post_commit_mismatch:
-            return result("failed", f"a commit hook altered updated kit files ({post_commit_mismatch}); "
-                                    "the project is as it was")
+        post_tree_proc = _git(tree, "rev-parse", f"{new}^{{tree}}")
+        if post_tree_proc.returncode != 0 or post_tree_proc.stdout.strip() != pre_tree:
+            return result("failed", "a commit hook altered the staged tree; the project is as it was")
         push_note = ""
         try:
             with _fleet_publish_lock(target):
@@ -2321,15 +2342,22 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                         str(target), f"{new}:refs/heads/main",
                     )
                 except (OSError, subprocess.SubprocessError) as exc:
-                    # A post-receive hook can time out after refs/heads/main already advanced; read back the ref so we
-                    # never emit a false "project is as it was" failure receipt after publication succeeded.
-                    landed = False
-                    with contextlib.suppress(OSError, subprocess.SubprocessError):
-                        landed = _git(target, "rev-parse", "refs/heads/main").stdout.strip() == new
-                    if not landed:
+                    # A post-receive hook can time out after refs/heads/main already advanced (and another commit may
+                    # even land on top before readback); check ancestry so we never report a false failure after
+                    # publication succeeded, and never claim "project is as it was" if readback itself fails.
+                    anc = None
+                    try:
+                        anc = _git(target, "merge-base", "--is-ancestor", new, "refs/heads/main")
+                    except (OSError, subprocess.SubprocessError):
+                        anc = None
+                    if anc is not None and anc.returncode == 0:
+                        moved = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+                        push_note = f" (push exited after advancing main: {exc})"
+                    elif anc is not None and anc.returncode == 1:
                         return result("failed", f"main could not take the update ({exc}); the project is as it was")
-                    moved = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-                    push_note = f" (push exited after advancing main: {exc})"
+                    else:
+                        return result("failed", f"push exited abnormally ({exc}) and refs/heads/main could not be "
+                                                "verified; inspect main before retrying")
         except TimeoutError as exc:
             return result("failed", f"{exc}; the project is as it was")
         if moved.returncode != 0:
