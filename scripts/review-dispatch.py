@@ -1029,7 +1029,7 @@ CODE_SPAN_CITE_RE = re.compile(
 )
 LINE_EXTERNAL_DIAG_RE = re.compile(
     r"^\s*(?:[-*>]+\s*)?(?:(?:Path|Evidence|Location|File)\s*:\s*(?:(?:traced|at|in|from|see)\s+)?)?"
-    r"(?P<q>\"?)(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?:(\d+)(?::(\d+))?(?P=q)(?=$|:\s+\S)",
+    r"(?P<q>\"?)(?P<path>(?:[A-Za-z]:[/\\]|\.\.[/\\]|[/\\](?![/\\]))[^:\r\n]+?):(\d+)(?::(\d+))?(?P=q)(?=$|:\s+\S)",
     re.IGNORECASE,
 )
 EXTERNAL_TOKEN_RE = re.compile(
@@ -1169,7 +1169,7 @@ def _starts_with_repo_root(path, repo_root):
     if not cand.startswith(norm_root):
         return False
     rest = cand[len(norm_root):]
-    return not rest or rest[0] in (" ", "\t", ",", ";", ".")
+    return not rest or rest[0] in (" ", "\t", ",", ";") or (rest[0] == "." and (len(rest) == 1 or rest[1].isspace()))
 
 
 def _path_has_prose_clause(path, repo_root=None):
@@ -1187,7 +1187,7 @@ def _has_external_citation(line, repo_root=None):
     if EXTERNAL_TOKEN_RE.search(line):
         return True
     lm = LINE_EXTERNAL_DIAG_RE.match(line)
-    if lm and not _path_has_prose_clause(lm.group(0), repo_root=repo_root):
+    if lm and not _path_has_prose_clause(lm.group("path"), repo_root=repo_root):
         return True
     for qm in QUOTED_EXTERNAL_CITE_RE.finditer(line):
         if not _path_has_prose_clause(qm.group(1), repo_root=repo_root):

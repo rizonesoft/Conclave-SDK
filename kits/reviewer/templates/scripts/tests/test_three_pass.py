@@ -2267,9 +2267,13 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         repo_posix = str(self.repo.resolve()).replace("\\", "/")
         self.assertEqual(
-            m._blame_item_class({"lines": [f'Evidence: traced "{repo_posix}, inspect Dockerfile:1"']},
+            m._blame_item_class({"lines": [f'Evidence: traced "{repo_posix}, revisit Dockerfile:1"']},
                                 fix_sha, cc_hist, self.repo, {}),
             "class-a",
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": [f'The diagnostic cites "{repo_posix}.backup/old Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
         )
         self.assertEqual(
             m._blame_item_class({"lines": ["See `ERROR:parser:Dockerfile:1: invalid option`"]},
