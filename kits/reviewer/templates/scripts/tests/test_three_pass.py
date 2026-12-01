@@ -2589,7 +2589,9 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "We will defer further heuristic edits until the next pass.",
             "We decided to leave the mechanism unchanged.",
             "We made no changes.",
+            "We made no changes this pass.",
             "We did not change the mechanism.",
+            "We did not change the `parser`.",
             "We have not replaced the parser.",
             "Deferred to D00 T05 §9 follow-up.",
             "No mechanism change; existing tests pass.",
@@ -2612,8 +2614,11 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "Replaced the parser with a state machine that will skip fenced blocks.",
             "Replaced the parser with a state machine that will skip change records inside fenced blocks.",
             "A state machine now drives the parser and will skip change records inside fenced blocks.",
+            "The new parser will defer the work item until its parent record arrives.",
             "Replaced the parser with a state machine and made no changes to its public API.",
+            "Replaced the parser and made no changes to the parser API.",
             "A state machine replaces the parser with no changes to its public API.",
+            "`str.split() -> shlex.split()`",
             "Replaced the whitelist with a clause grammar so examples like `Deferred the redesign.` are rejected.",
         ):
             due_ok, _ledger, redesigned_ok = m.redesign_needed(

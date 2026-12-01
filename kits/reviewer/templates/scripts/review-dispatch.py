@@ -1346,6 +1346,7 @@ _REFUSAL_FEATURE_NOUN = (
     r"(?:flag|check|guard|rule|mode|setting|option|gate|handler|test|logic|"
     r"path|branch|filter|pattern|regex|detector|rejection)"
 )
+_NP_END = r"(?=$|[.,;]|\s+(?:for|until|in|on|to|here|now|yet|this|today)\b)"
 _REFUSAL_CLAUSE_RE = re.compile(
     r"^\s*(?:(?:we|i|writer|author)\s+)?(?:(?:have|had|will|shall|going\s+to|plan(?:ned)?\s+to|"
     r"decided\s+to|chose\s+to|opted\s+to)\s+)?"
@@ -1357,28 +1358,32 @@ _REFUSAL_CLAUSE_RE = re.compile(
     r"|\bfrozen\s+(?:at|for|on)\b"
     r"|\b(?:declin(?:e|ed|ing)|defer(?:red|ring)?|postpon(?:e|ed|ing)|waiv(?:e|ed|ing))\s+"
     r"(?:to\s+(?:redesign|change|fix|edit)\b|(?:the|this|any|further)\s+"
-    r"(?:redesign|heuristic|edit|edits|change|changes|fix|fixes|mechanism|rewrite|refactor|work)\b)"
+    r"(?:redesign|heuristic\s+edits?|edit|edits|change|changes|fix|fixes|mechanism|rewrite|refactor|work)" + _NP_END + r")"
     r"|\bskip(?:ped|ping)?(?:\s+(?:the|this|any|further))?\s+"
-    r"(?:redesign|change|changes|fix|fixes|mechanism|rewrite|refactor|work)"
-    r"(?=$|[.,;]|\s+(?:for|until|in|on|to|here|now)\b)"
-    r"|\b(?:leave|leaving|keep|keeping|kept)\s+(?:(?:the|existing)\s+)?"
+    r"(?:redesign|change|changes|fix|fixes|mechanism|rewrite|refactor|work)" + _NP_END
+    + r"|\b(?:leave|leaving|keep|keeping|kept)\s+(?:(?:the|existing)\s+)?"
     r"(?:code|mechanism|implementation|parser|gate|it|[a-z_][a-z0-9_]*)\s+(?:unchanged|frozen|as\s+is)\b"
     r"|\b(?:did|do|does|will|would|could|should|have|has|had)\s+not\s+"
     r"(?:change|changed|modify|modified|redesign|redesigned|edit|edited|fix|fixed|update|updated|replace|replaced)\s+"
-    r"(?:the\s+)?(?:code|mechanism|implementation|parser|gate|it)\b"
-    r"|(?:^\s*|\b(?:made|make|making|did|do|doing)\s+)no\s+(?:code\s+|mechanism\s+|further\s+)?"
+    r"(?:the\s+)?(?:code|mechanism|implementation|parser|gate|it)" + _NP_END
+    + r"|(?:^\s*|\b(?:made|make|making|did|do|doing)\s+)no\s+(?:code\s+|mechanism\s+|further\s+)?"
     r"(?:change|changes|redesign|edit|edits|fix|fixes)"
     r"(?=$|[.,;]|\s+(?:was|were|are|is)\s+(?:made|applied|needed|required|done)\b"
-    r"|\s+to\s+(?:the\s+)?(?:code|mechanism|implementation|parser|gate)\b)",
+    r"|\s+(?:this|in\s+this|for\s+now|here|yet|now|today)\b"
+    r"|\s+to\s+(?:the\s+)?(?:code|mechanism|implementation|parser|gate)" + _NP_END + r")",
+    re.IGNORECASE,
+)
+_QUOTED_EXAMPLE_CODE_SPAN_RE = re.compile(
+    r"(\b(?:like|such\s+as|e\.g\.|example|examples|phrase|string|text|note|line)\s+)`[^`]*\s[^`]*`",
     re.IGNORECASE,
 )
 
 
 def _strip_mechanism_markup(text):
-    """Remove inline backtick code spans (quoted examples/identifiers) and strip inline Markdown emphasis delimiters
-    from a `Mechanism:` value before checking decline patterns."""
-    without_code = re.sub(r"`[^`]*`", " ", text or "")
-    return re.sub(r"[*_]+", "", without_code).strip()
+    """Strip multi-word backticked prose examples preceded by example markers (preserving single code identifiers like
+    `` `parser` `` and code-only descriptions like `` `str.split() -> shlex.split()` ``) and inline emphasis."""
+    without_examples = _QUOTED_EXAMPLE_CODE_SPAN_RE.sub(r"\1 ", text or "")
+    return re.sub(r"[*_`]+", "", without_examples).strip()
 
 
 def _is_declined_mechanism(text):
