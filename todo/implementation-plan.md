@@ -29,7 +29,7 @@ Sections: 32 | Checklist items: 248
 | [ ]    | D00 T05 §7  | Kit defaults: template pin, README and section template | none         | 5     |
 | [ ]    | D00 T05 §8  | Hand merges and census after the reviewer kit update    | none         | 6     |
 | [x]    | D00 T05 §9  | Blame citation and redesign-note edge-case follow-up    | none         | 4     |
-| [ ]    | D00 T06 §1  | Writer scorecard over receipts and findings             | none         | 9     |
+| [x]    | D00 T06 §1  | Writer scorecard over receipts and findings             | none         | 9     |
 | [ ]    | D00 T06 §2  | Exact writer model on every receipt                     | none         | 7     |
 | [ ]    | D00 T06 §3  | Plan self-check before the plan review                  | none         | 5     |
 | [ ]    | D00 T06 §4  | Done-when check before the completion review            | none         | 5     |
@@ -279,6 +279,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 146/189 verified sections, 11 ready to run now.
+Progress: 147/189 verified sections, 11 ready to run now.
 
-Checklist: 1150/1388 items completed (includes Commit items).
+Checklist: 1151/1388 items completed (includes Commit items).

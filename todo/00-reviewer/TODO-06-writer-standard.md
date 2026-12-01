@@ -35,7 +35,7 @@ title: "TODO-06 -- One standard for both writers"
 
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
-| 1 | §1 | Writer scorecard over receipts and findings | D00 T05 §1 | [ ] |
+| 1 | §1 | Writer scorecard over receipts and findings | D00 T05 §1 | [x] |
 | 2 | §2 | Exact writer model on every receipt | -- | [ ] |
 | 3 | §3 | Plan self-check before the plan review | §1 | [ ] |
 | 4 | §4 | Done-when check before the completion review | -- | [ ] |
@@ -78,7 +78,7 @@ The comparison that started this file was assembled by hand. A script makes it r
 - [x] Enforce strictly read-only execution (`sys.dont_write_bytecode = True` before any local import, `review_layout.is_link` refusal, per-file error recovery exiting 2 with path-specific stderr while keeping surviving readable rows on stdout). Done when: tests run the installed script against its own repo checking both zero attempted writes and byte-identical trees, and run mixed good/corrupt/symlinked inputs asserting exit 2, stderr diagnostic, parseable stdout, and surviving rows.
 - [x] Test in `kits/reviewer/templates/scripts/tests/test_writer_scorecard.py`, then run `python forge.py self-sync`. Done when: the tests pass, an off-by-one cycle count fails the test, and installed `scripts/writer-scorecard.py` and `scripts/tests/test_writer_scorecard.py` match the kit sources byte-for-byte.
 - [x] Record the SDK's baseline here under `gpt-6.2-astra` and cross-check at least one numerator and denominator against the source records. Done when: this section holds the SDK's verified baseline table from `python scripts/writer-scorecard.py --reviewer-model gpt-6.2-astra`.
-- [ ] Commit: `reviewer: writer-scorecard.py compares writers under one reviewer`
+- [x] Commit: `reviewer: writer-scorecard.py compares writers under one reviewer`
 
 **SDK baseline (`python scripts/writer-scorecard.py --reviewer-model gpt-6.2-astra --until 2026-12-01T21:25:00Z` at `349c4543`):**
 
@@ -94,6 +94,9 @@ Cross-check against source records: `gemini` post-approval audits = `3 / 5` (`60
 **Corrected 2026-12-01 (plan review):** addressed all 13 plan-review findings (`docs/reviews/00-reviewer/D00-T06-s1-chain1.md`): (1) restricted `--matched` to both `claude` and `gemini` (normalizing `agy` -> `gemini`) and listed excluded repos; (2) specified live receipt regex, `legacy-receipts.json` exclusion, configured `layout.receipts`, and per-`ref` deduplication; (3) required linked class/gap identity for `gap_back_twice_share` with explicit `unknown` bucket; (4) specified returned-pass denominators, open-only completion `P1`s, and first-attempt rules; (5) deduplicated `- Filed:` vs receipt `filed` without undercounting multi-finding destinations; (6) reported both `evidence_any_share` and `evidence_all_three_share`; (7) preserved `None` for zero denominators and explicit `duration_sample_size`; (8) added `--until` (including ISO-8601 timestamps), per-repo JSON, `writer_model_known_share`, `audit_passes`, and `untracked_measures`; (9) extended threat model and tests for partial-error exit 2; (10) enforced `sys.dont_write_bytecode = True` before local imports and zero-write verification; (11) verified CLI JSON/table parity, duplicate `--repo`, invalid dates, and baseline cross-check; (12) aligned `Depends: D00 T05 §1`; (13) loaded `review-census.py` once and reused its `dispatch` instance.
 
 **Corrected 2026-12-01:** before the plan review, added `> **Started:**` and `**Threat model:**`, specified fallback to findings pass metadata for receipts predating `writer`/`writer_model`, defined exact `--since`/`--matched` semantics and read-only refusal behavior, and added byte-equality verification after `self-sync`.
+
+> **Verified:** 2026-12-02 | §1 | 4677e5725dfa39040327e914d5ce503b956e2d6d
+> **Review:** `docs/reviews/d00-t06-s1.json`
 
 ## 2. Exact writer model on every receipt
 
