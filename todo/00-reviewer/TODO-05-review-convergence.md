@@ -252,7 +252,9 @@ The caps exist and nobody turned them on. The SDK turns on `recurrence_cap = 3` 
 
 ## 6. Proof on the SDK: replays, recall set and live sections
 
-> **Started:** 2026-12-02T01:30Z
+> **Started:** 2026-12-02T02:09Z
+
+**Corrected 2026-12-02:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-02T01:30Z; its review chain is kept as `docs/reviews/00-reviewer/D00-T05-s6-chain1.md`.
 
 The rules leave the SDK only if they stop the spirals and keep the real defects. Replay the ledger, blame and threat-model rules over the SDK's worst chains and the `D00 T01 §11` recall set, then run the SDK's next real sections under them, before the kits' defaults change or any repository gets them.
 
