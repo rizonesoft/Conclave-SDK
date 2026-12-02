@@ -36,7 +36,7 @@ title: "TODO-06 -- One standard for both writers"
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Writer scorecard over receipts and findings | D00 T05 §1 | [x] |
-| 2 | §2 | Exact writer model on every receipt | -- | [ ] |
+| 2 | §2 | Exact writer model on every receipt | -- | [x] |
 | 3 | §3 | Plan self-check before the plan review | §1 | [ ] |
 | 4 | §4 | Done-when check before the completion review | -- | [ ] |
 | 5 | §5 | In-scope findings fixed, not filed | -- | [ ] |
@@ -122,11 +122,14 @@ Only 30% of Claude's receipts and 2% of Gemini's name the writer model, so a wri
 - [x] Reject bare alias models in `kits/unattended/templates/scripts/lib/unattended.py` `load_profile`, export `CONCLAVE_WRITER_MODEL=<model>` in `kits/unattended/templates/scripts/unattended-run.py` `_launch` via `tmux respawn-pane -e`, and record/preserve `model` in the run marker across fresh start, resume (refusing a profile model change on resume while handling legacy markers without `model`), and fallback to fresh start. Done when: launch and resume tests find `CONCLAVE_WRITER_MODEL=<model>` in the tmux argv and verify fresh start, matching resume, mismatched resume refusal, legacy marker transition, and fallback.
 - [x] Teach attended work to pass `--writer-model <model>` (noting `CONCLAVE_WRITER_MODEL` for unattended runs) in every non-read-only `review-dispatch.py` command in `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md`, `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md`, and `kits/reviewer/templates/.claude/skills/independent-review/SKILL.md`. Done when: a `tests/test_forge.py` check verifies every non-read-only dispatch command in those three source skills carries `--writer-model`.
 - [x] Run `python forge.py skill-copies` and `python forge.py self-sync`, update existing test helpers that invoke `review-dispatch.py` or `stamp` to supply a test writer model, and cut over `D00 T06 §2` itself via `todo-graph.py replan` so its own qualifying chain carries genuine `- Writer model:` metadata on every pass. Done when: `skill-copies --check` exits 0, the self-sync test passes, `docs/reviews/00-reviewer/D00-T06-s2-chain1.md` preserves the pre-change chain, the live plan pass in `docs/reviews/00-reviewer/D00-T06-s2.md` carries `- Writer model:`, and all affected suites pass.
-- [ ] Commit: `reviewer, todo: every receipt names the writer model`
+- [x] Commit: `reviewer, todo: every receipt names the writer model`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_dispatch.py"` and `python -m unittest tests.test_todo_graph -k writer_model` pass.
 
 **Corrected 2026-12-01 (plan review):** addressed all 7 plan-review findings (`docs/reviews/00-reviewer/D00-T06-s2.md`): (1) `todo-graph.py freeze-legacy --rev <git-rev>` reads pre-adoption receipt bytes from an immutable git revision under configured `layout.receipts`, preserves existing entries, writes atomically, and cannot widen exemptions from later working-tree receipts; (2) documented adoption order (finish active sections at `replan_cap` before freezing and upgrading; sections below cap cut over via `replan` to the next available `chainN`) and added a test at `replan_cap`; (3) rejected qualified moving aliases (`-latest`, `:latest`, `/latest`, `-current`, `-default`, `-auto`) alongside bare aliases while accepting digitless fixed IDs like `gemini-pro-orchestrator`; (4) persisted `reconciliations` as an ordered 1-to-1 list of `{run, candidate, writer_model}` (including `[]`) checked for cardinality and content in `receipt_data_ok` and `same_request`; (5) checked `old["model"] != profile["model"]` before cleanup/fallback in `unattended-run.py` and forced a clean fresh-session transition for legacy markers lacking `model`; (6) updated `--writer-model` across all 3 skills plus `plan-review-prompt.md`, `completion-review-prompt.md`, `reconciliation-review-prompt.md`, and `kits/reviewer/README.md` and covered all 7 in `test_forge.py`; (7) kept `same_request` comparing serialized receipt fields without a third findings read.
+
+> **Verified:** 2026-12-02 | §2 | b2b6e33aafd799c577a133881e5995769c5b9798
+> **Review:** `docs/reviews/d00-t06-s2.json`
 
 ## 3. Plan self-check before the plan review
 
