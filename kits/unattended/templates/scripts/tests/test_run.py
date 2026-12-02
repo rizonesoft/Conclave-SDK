@@ -2148,8 +2148,9 @@ class HeartbeatTickTest(unittest.TestCase):
         self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original)
 
     def test_pgid_for_cleanup_skips_pre_boot_pgid_and_stopped_in_heartbeat_refuses_tmux_error(self):
-        # Round 4 findings: a marker from before system boot must not SIGKILL a reused numeric PGID, and a transient
-        # tmux failure querying the stop flag must raise RunError instead of mapping to None.
+        # Round 4 & 5 findings: a marker from before system boot or with a live recycled group leader must not SIGKILL
+        # an unrelated PGID (including through `stop`), tick must defer on unreadable ENDED, and a transient tmux
+        # failure querying the stop flag must raise RunError instead of mapping to None.
         marker = {**self.marker, "started": "2026-12-02T06:00:00Z", "pgid": 4321}
         boot_after = self.run._epoch("2026-12-02T06:14:00Z")
         boot_before = self.run._epoch("2026-12-02T05:00:00Z")
@@ -2157,6 +2158,30 @@ class HeartbeatTickTest(unittest.TestCase):
             self.assertIsNone(self.run._pgid_for_cleanup(marker))
         with unittest.mock.patch.object(self.run, "_boot_time", return_value=boot_before):
             self.assertEqual(self.run._pgid_for_cleanup(marker), 4321)
+            # Same-boot recycled leader: live /proc/<pgid>/environ without our tag returns None.
+            with unittest.mock.patch.object(Path, "read_bytes", return_value=b"HOME=/root\0"):
+                self.assertIsNone(self.run._pgid_for_cleanup(marker))
+            with unittest.mock.patch.object(Path, "read_bytes",
+                                            return_value=f"{self.run.TAG}={marker['session']}\0".encode()):
+                self.assertEqual(self.run._pgid_for_cleanup(marker), 4321)
+        # Entry-point check: `stop` passes None (not raw marker["pgid"]) for a pre-boot marker.
+        (self.root / "build" / "unattended-run.json").write_text(json.dumps(marker), encoding="utf-8")
+        seen_pgids = []
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=boot_after), \
+                unittest.mock.patch.object(self.run, "_alive", return_value=False), \
+                unittest.mock.patch.object(self.run, "tmux"), \
+                unittest.mock.patch.object(self.run, "end_run_processes",
+                                           side_effect=lambda _s, pgid, **_kw: seen_pgids.append(pgid) or []):
+            self.assertEqual(self.run.stop(self.root, out=__import__("io").StringIO()), 0)
+        self.assertEqual(seen_pgids, [None])
+        # Heartbeat tick defers when ENDED exists but is unreadable instead of removing marker on gone session.
+        (self.root / "build" / "unattended-run.json").write_text(json.dumps(self.marker), encoding="utf-8")
+        (self.root / "build" / "claude-campaign-ended.json").write_text("{broken", encoding="utf-8")
+        self.alive = False
+        state = self.state()
+        self.assertEqual(self.tick(1.0, state), 0)
+        self.assertEqual(self.ended, [])
+        self.assertIn("cannot be told", state["last_error"])
         with unittest.mock.patch.object(self.run, "tmux",
                                         return_value=subprocess.CompletedProcess(["tmux"], 1, "", "unknown variable")):
             self.assertIsNone(self.run._stopped_in_heartbeat("demo-heartbeat"))

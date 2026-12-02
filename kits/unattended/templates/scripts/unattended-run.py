@@ -371,12 +371,18 @@ def _boot_time() -> float | None:
 
 def _pgid_for_cleanup(marker: dict) -> int | None:
     """The marker's process group when it could still belong to this run, or None when the system booted after the run
-    started (a numeric PGID from before a reboot can now belong to an unrelated process group)."""
+    started or the live group leader carries a readable environment without this run's tag (recycled numeric PGID)."""
     boot = _boot_time()
     started = _epoch(marker.get("started"))
     if boot is not None and started is not None and started < boot:
         return None
-    return marker["pgid"]
+    pgid = marker["pgid"]
+    needle = f"{TAG}={marker['session']}".encode()
+    try:
+        env = Path(f"/proc/{pgid}/environ").read_bytes()
+    except OSError:
+        return pgid  # leader already exited (children may remain in group) or /proc is unavailable/unreadable
+    return pgid if needle in env.split(b"\0") else None
 
 
 def _started_at(pid: str) -> float | None:
@@ -1104,7 +1110,13 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
     except lib.ShipCountError as exc:  # the count waits for the next tick; supervision does not
         state["last_error"] = f"ships could not be counted ({exc}); counted again next tick"
         print(f"heartbeat: {state['last_error']}", file=out)
-    if run_finished(root, marker):
+    finished, _, _, finished_problem = _read_finished(root, marker)
+    if finished_problem:
+        state["last_error"] = (f"whether run {marker['session']} ended cannot be told ({finished_problem}); "
+                               "looked at again next tick")
+        print(f"heartbeat: {state['last_error']}", file=out)
+        return 0
+    if finished:
         # A guard `stop` ended is the operator's stop, not the run ending itself: recorded as anything else, the
         # stop's hand-off reads as unrecorded and the heartbeat outlived the stop by a tick (2026-11-18). The stop's
         # flag in this heartbeat's session says so; the guard's end reason cannot, since the heartbeat's own cleanup
@@ -1523,7 +1535,7 @@ def stop(root: Path, out=None) -> int:
             tmux("kill-session", "-t", f"={run_session}")
             if not session:
                 tmux("kill-session", "-t", f"={heartbeat}")
-        left = end_run_processes(session, marker["pgid"]) if marker else []
+        left = end_run_processes(session, _pgid_for_cleanup(marker)) if marker else []
         if left:
             print(f"stop: processes {describe(left)} are still running after SIGKILL; {MARKER} and the claim are kept",
                   file=out)
