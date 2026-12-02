@@ -6849,6 +6849,8 @@ class FiledInScopeStampTests(unittest.TestCase):
             ("reason_only_inside_parens", "- Filed: D00 T01 §2 (gap 1, out of scope) because (another kit owns it)"),
             ("second_paren_because", "- Filed: D00 T01 §2 (gap 1, out of scope) (because another kit owns it)"),
             ("keyword_synthesis_across_paren", "- Filed: D00 T01 §2 (gap 1) be(note)cause another kit owns it"),
+            ("keyword_synthesis_unmatched_rparen", "- Filed: D00 T01 §2 (gap 1) be)cause another kit owns it"),
+            ("keyword_synthesis_html_comment", "- Filed: D00 T01 §2 (gap 1) be<!-- note -->cause another kit owns it"),
             ("link_only", "- Filed: D00 T01 §2 (gap 1, out of scope) because [link](https://example.com)"),
             ("comment_only", "- Filed: D00 T01 §2 (gap 1, out of scope) because <!-- hidden -->"),
             ("mixed_impl_and_bad_filed", f"- Implemented: fixed gap 1 in {fixed[:8]}\n- Filed: D00 T01 §2 (no reason)"),

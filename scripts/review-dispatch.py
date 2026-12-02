@@ -2811,8 +2811,8 @@ FILED_BECAUSE_RE = re.compile(r"\bbecause\b", re.IGNORECASE)
 
 
 def _strip_parentheticals(text):
-    """Replace every balanced `(...)` parenthetical span (and any unclosed `(` to end of line) with a space so
-    removed parentheticals never join adjacent word fragments into `because`."""
+    """Replace every balanced `(...)` parenthetical span, any unclosed `(`, and any stray `)` with a space so
+    removed parentheses never join adjacent word fragments into `because`."""
     out = []
     depth = 0
     for ch in text:
@@ -2823,19 +2823,26 @@ def _strip_parentheticals(text):
         elif ch == ")":
             if depth > 0:
                 depth -= 1
+            else:
+                out.append(" ")
         elif depth == 0:
             out.append(ch)
     return "".join(out)
 
 
 def _filed_line_has_because(line, ref_defs=None):
-    """Return True iff `line` matches `FILED_LINE` and carries a non-empty, non-placeholder plain-text
-    `because <out-of-scope reason>` clause outside all parentheses, Markdown links, and HTML comments."""
+    """Return True iff `line` matches `FILED_LINE` and carries a literal standalone `because` keyword (never
+    synthesized by stripping comments, links, emphasis, or parentheses) followed by a non-empty, non-placeholder
+    plain-text reason outside all parentheses, Markdown links, and HTML comments."""
     m = FILED_LINE.match(line)
     if not m:
         return False
     rest = line[m.end():]
-    visible_rest, _ = _strip_comments_line(rest, in_comment=False, allow_multiline=False)
+    if not FILED_BECAUSE_RE.search(rest):
+        return False
+    # Replace inline HTML comments with a space (never empty string) before unwrapping links and parentheses.
+    rest_spaced = re.sub(r"<!--.*?-->", " ", rest)
+    visible_rest, _ = _strip_comments_line(rest_spaced, in_comment=False, allow_multiline=False)
     if not visible_rest.strip():
         return False
     segments = _unwrap_markdown_segments(visible_rest, ref_defs or {})
