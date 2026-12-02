@@ -418,9 +418,8 @@ def _end_locked(root: str, session: str, reason: str, ready: int | None, still_o
             trips = 0
         if trips < 2:
             raise GuardError(f"stall needs a state file with trips of 2 or more; it reads {trips}")
-    # The guard goes first, so the run is over the moment anything is written: an end interrupted after this leaves no
-    # guard (the heartbeat finds none and deletes itself, the Stop hook lets the turn end), never a live guard that a
-    # heartbeat would resume beside a recorded cancellation.
+    # The end record and guard removal go before pending-cancel.json, so a crash after the end record is written errs
+    # toward "this run is over" and never leaves a live guard beside a recorded cancellation.
     jobs = [j for j in _pending_jobs(root) if j.get("cron_id") != guard.get("cron_id")]
     # The durable record of how the run ended, for the unattended kit's heartbeat, which polls and so can miss a guard
     # held and released between two ticks. Written before the guard goes, so an end interrupted here errs toward
@@ -432,7 +431,11 @@ def _end_locked(root: str, session: str, reason: str, ready: int | None, still_o
         try:
             with open(ended_path, encoding="utf-8") as fh:
                 prior_end = json.load(fh)
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            prior_end = None
+        except OSError as exc:
+            raise GuardError(f"could not read {ended_path} to check prior end record: {exc}")
+        except ValueError:
             prior_end = None
         preserve_end = (isinstance(prior_end, dict)
                         and prior_end.get("run_id") == guard.get("run_id")

@@ -1753,10 +1753,12 @@ class RunTest(unittest.TestCase):
         ended_path.write_text(json.dumps(original_ended), encoding="utf-8")
         subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         # Interrupt retirement after guard cleanup and before unlinking the marker: the preserved end record keeps the
-        # retry on the fresh-start path instead of resuming the ended Claude session.
+        # retry on the fresh-start path instead of resuming the ended Claude session. Also ensure retirement passes the
+        # guard already read by _read_finished without re-reading via owned_guard (which swallows transient I/O errors).
         run = self.run_module()
         out = __import__("io").StringIO()
-        with unittest.mock.patch.object(run.lib, "clear_claim", side_effect=run.lib.LaunchError("interrupted")):
+        with unittest.mock.patch.object(run, "owned_guard", side_effect=AssertionError("must not re-read guard")), \
+                unittest.mock.patch.object(run.lib, "clear_claim", side_effect=run.lib.LaunchError("interrupted")):
             with self.assertRaises(run.lib.LaunchError):
                 run.start(self.root, out=out, supervise=False)
         self.assertIsNone(self.guard())
@@ -1821,17 +1823,18 @@ class RunTest(unittest.TestCase):
         self.assertIn("could not be retired", str(ctx.exception))
         self.assertTrue((self.root / "build" / "unattended-run.json").exists())
         self.assertTrue(notice.exists())
-        # 4. Once notice can be removed, even if preflight then fails (dirty tree), retirement records alive=False.
+        # 4. Once notice can be removed, even if preflight then fails (dirty tree), retirement records alive=False
+        # and honors an operator-stop flag still present in the heartbeat session.
         (self.root / "docs" / "unattended-prompt.md").write_text(PROMPT + "dirty\n", encoding="utf-8")
-        failed_preflight = self.launcher("start")
-        self.assertEqual(failed_preflight.returncode, 1, failed_preflight.stdout + failed_preflight.stderr)
-        self.assertIn("already ended (operator-stop)", failed_preflight.stdout)
+        with unittest.mock.patch.object(run, "_stopped_in_heartbeat", return_value=first["session"]):
+            code = run.start(self.root, out=__import__("io").StringIO(), supervise=False)
+        self.assertEqual(code, 1)
         self.assertFalse((self.root / "build" / "unattended-run.json").exists())
         self.assertFalse(notice.exists())
         health = json.loads((self.root / "build" / "unattended-health.json").read_text(encoding="utf-8"))
         self.assertEqual((health["alive"], health["run"]), (False, first["session"]))
         saved = json.loads((self.root / "build" / "unattended-heartbeat.json").read_text(encoding="utf-8"))
-        self.assertEqual((saved["alive"], saved["ended"]["reason"]), (False, "the run ended itself"))
+        self.assertEqual((saved["alive"], saved["ended"]["reason"]), (False, run.STOP_REASON))
 
 
 class HeartbeatTickTest(unittest.TestCase):

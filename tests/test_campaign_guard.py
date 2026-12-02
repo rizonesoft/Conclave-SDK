@@ -912,6 +912,20 @@ class Lifecycle(Workspace):
         original = {"run_id": rid, "session_id": SESSION, "launch_tag": "tag-7",
                     "reason": "park", "at": "2026-12-02T06:12:04Z"}
         ended_path.write_text(json.dumps(original), encoding="utf-8")
+        # A transient read error on ENDED_FILE must refuse rather than overwrite the original end record.
+        real_open = open
+
+        def deny_ended_read(path, *args, **kwargs):
+            mode = args[0] if args else kwargs.get("mode", "r")
+            if str(path) == str(ended_path) and "r" in mode:
+                raise PermissionError("busy")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=deny_ended_read):
+            with self.assertRaises(guard.GuardError):
+                guard.end(self.root, SESSION, "operator-stop")
+        self.assertIsNotNone(guard.read_guard(self.root))
+        self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original)
         guard.end(self.root, SESSION, "operator-stop")
         self.assertIsNone(guard.read_guard(self.root))
         self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original)
