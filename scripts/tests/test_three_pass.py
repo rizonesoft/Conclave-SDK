@@ -3143,6 +3143,52 @@ class DoneWhenCheckTests(ThreePass):
         self.assertEqual(res["kind"], "completion")
         self.assertEqual(len(self.calls()), self.base_calls + 1)
 
+    def test_contained_checklist_item_requires_full_action_anchor(self):
+        contained_todo = (
+            "# Demo\n\n"
+            "## 1. Demo section\n\n"
+            "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+            "- [x] Convert JSON to YAML. Done when: conversion passes.\n"
+            "- [x] Convert JSON to YAML recursively. Done when: conversion passes.\n"
+            "- [ ] Commit: `demo: add recursive converter`\n"
+        )
+        sha = self.commit("contained-items", {self.TODO_PATH: contained_todo})
+        partial = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] JSON -> probe -> ok\n"
+            "2. [PASS] recursively -> probe -> ok\n"
+        )
+        w1 = self._write_dw(partial)
+        self.assertEqual(w1.returncode, 0, w1.stderr)
+        before = self.record.read_bytes()
+        self.refused("completion", sha, "contained in another item")
+        self.assertEqual(self.record.read_bytes(), before)
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        leaking_other = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert JSON to YAML recursively -> probe -> ok\n"
+            "2. [PASS] recursively -> probe -> ok\n"
+        )
+        w2 = self._write_dw(leaking_other)
+        self.assertEqual(w2.returncode, 0, w2.stderr)
+        self.refused("completion", sha, "other checklist item")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        full_action = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert JSON to YAML -> probe -> ok\n"
+            "2. [PASS] Convert JSON to YAML recursively -> probe -> ok\n"
+        )
+        w3 = self._write_dw(full_action)
+        self.assertEqual(w3.returncode, 0, w3.stderr)
+        res = self.ok("completion", sha)
+        self.assertEqual(res["kind"], "completion")
+        self.assertEqual(len(self.calls()), self.base_calls + 1)
+
     def test_empty_committed_checklist_is_refused(self):
         empty_todo = "# Demo\n\n## 1. Empty section\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n- [ ] Commit: `demo: empty`\n"
         sha = self.commit("empty-checklist", {self.TODO_PATH: empty_todo})

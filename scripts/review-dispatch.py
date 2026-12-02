@@ -4906,15 +4906,18 @@ def _checklist_item_tokens(text):
 
 
 def _checklist_item_ngrams(text):
-    """Ordered 2-grams and 3-grams of lowercase words from visible plain text, preserving word order for items that
+    """Ordered 2-grams and 3-grams of lowercase words from visible plain text within each clause (never crossing
+    sentence boundaries or `Done when:`/`Cheaper substitute:` metadata labels), preserving word order for items that
     share identical single-word vocabularies (e.g. 'Convert JSON to YAML' vs 'Convert YAML to JSON')."""
     plain = _visible_markdown_text(text).lower()
-    words = [w.strip("._/-") for w in re.findall(r"[a-z0-9_./-]+", plain)]
-    words = [w for w in words if w and any(c.isalnum() for c in w)]
+    clauses = re.split(r"(?:\bdone\s+when:|\bcheaper\s+substitute:|[.!?;:\r\n]+)", plain)
     ngrams = set()
-    for size in (2, 3):
-        for i in range(len(words) - size + 1):
-            ngrams.add(tuple(words[i:i + size]))
+    for clause in clauses:
+        words = [w.strip("._/-") for w in re.findall(r"[a-z0-9_./-]+", clause)]
+        words = [w for w in words if w and any(c.isalnum() for c in w)]
+        for size in (2, 3):
+            for i in range(len(words) - size + 1):
+                ngrams.add(tuple(words[i:i + size]))
     return ngrams
 
 
@@ -5057,10 +5060,16 @@ def check_done_when_check(text, checklist_items, candidate):
         return f"`## Done-when check:` is missing item(s): {', '.join(str(n) for n in missing)}", None
 
     all_tokens = [_checklist_item_tokens(item) for item in checklist_items]
+    action_tokens = [
+        _checklist_item_tokens(re.split(r"\bDone when:", item, maxsplit=1, flags=re.IGNORECASE)[0]) or all_tokens[idx]
+        for idx, item in enumerate(checklist_items)
+    ]
     unique_tokens = []
+    other_only_tokens = []
     for idx, toks in enumerate(all_tokens):
         others = set().union(*(all_tokens[j] for j in range(expected_count) if j != idx)) if expected_count > 1 else set()
         unique_tokens.append(toks - others)
+        other_only_tokens.append(others - toks)
     all_ngrams = [_checklist_item_ngrams(item) for item in checklist_items]
     unique_ngrams = []
     for idx, ngs in enumerate(all_ngrams):
@@ -5118,6 +5127,7 @@ def check_done_when_check(text, checklist_items, candidate):
         ref_toks = _checklist_item_tokens(ref_part)
         ref_ngs = _checklist_item_ngrams(ref_part)
         expected_all = all_tokens[n - 1]
+        expected_action = action_tokens[n - 1]
         expected_uniq = unique_tokens[n - 1]
         expected_uniq_ng = unique_ngrams[n - 1]
         if expected_all and not (ref_toks & expected_all):
@@ -5131,6 +5141,10 @@ def check_done_when_check(text, checklist_items, candidate):
             if not (ref_ngs & expected_uniq_ng):
                 problems.append(f"item {n} reference is ambiguous across items with shared vocabulary; include an ordered distinguishing phrase from checklist item {n}")
                 continue
+        elif expected_count > 1 and expected_action and not expected_action.issubset(ref_toks):
+            problems.append(f"item {n} reference is ambiguous because checklist item {n} is contained in another item; include the full distinguishing action phrase of item {n}")
+            continue
+        foreign_toks = ref_toks & other_only_tokens[n - 1]
         other_matches = [
             j + 1 for j in range(expected_count)
             if j != n - 1 and (
@@ -5138,9 +5152,12 @@ def check_done_when_check(text, checklist_items, candidate):
                 or (not unique_tokens[j] and unique_ngrams[j] and (ref_ngs & unique_ngrams[j]))
             )
         ]
-        if other_matches:
-            others_str = ", ".join(str(k) for k in other_matches)
-            problems.append(f"item {n} reference includes distinguishing token(s) of other checklist item(s): {others_str}")
+        if other_matches or foreign_toks:
+            if other_matches:
+                others_str = ", ".join(str(k) for k in other_matches)
+                problems.append(f"item {n} reference includes distinguishing token(s) of other checklist item(s): {others_str}")
+            else:
+                problems.append(f"item {n} reference includes token(s) belonging only to other checklist item(s)")
             continue
 
     if problems:
