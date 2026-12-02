@@ -4488,6 +4488,7 @@ def _precompute_inline_delimiters(text):
     match_sq = {}
     open_sq = None
     bt_runs_by_len = {}
+    no_quote = set()
     i = 0
     while i < n:
         ch = text[i]
@@ -4501,6 +4502,17 @@ def _precompute_inline_delimiters(text):
             bt_runs_by_len.setdefault(j - i, []).append(i)
             i = j
             continue
+        if paren_stack and ch in ('"', "'") and i > 0 and text[i - 1].isspace() and ch not in no_quote:
+            j = i + 1
+            while j < n and text[j] != ch:
+                if text[j] == "\\" and j + 1 < n and text[j + 1] in _COMMONMARK_ASCII_PUNCT:
+                    j += 2
+                else:
+                    j += 1
+            if j < n and text[j] == ch:
+                i = j + 1
+                continue
+            no_quote.add(ch)
         if ch == "<" and paren_stack:
             j = i + 1
             while j < n and text[j] not in ("<", ">", "\n", "\r"):
@@ -4583,15 +4595,34 @@ def _visible_markdown_text(text):
             buf.append(s[i:j])
             i = j
             continue
+        if ch == "&":
+            semi = s.find(";", i + 2, min(n, i + 42))
+            if semi > 0 and "&" not in s[i + 1 : semi] and not any(c.isspace() for c in s[i + 1 : semi]):
+                decoded = html.unescape(s[i : semi + 1])
+                if decoded != s[i : semi + 1]:
+                    buf.append(decoded)
+                    i = semi + 1
+                    continue
         if ch == "<" and i < last_gt and i + 1 < n:
-            p = i + 1
-            if s[p] == "/":
-                p += 1
+            is_close = s[i + 1] == "/"
+            p = i + 2 if is_close else i + 1
             if p < n and s[p].isascii() and s[p].isalpha():
                 p += 1
                 while p < n and (s[p].isascii() and (s[p].isalnum() or s[p] == "-")):
                     p += 1
-                if p < n and (s[p] == ">" or s[p].isspace() or s[p] == "/"):
+                if is_close:
+                    while p < n and s[p] in (" ", "\t"):
+                        p += 1
+                    if p < n and s[p] == ">":
+                        i = p + 1
+                        continue
+                elif p < n and s[p] == ">":
+                    i = p + 1
+                    continue
+                elif p + 1 < n and s[p] == "/" and s[p + 1] == ">":
+                    i = p + 2
+                    continue
+                elif p < n and s[p].isspace():
                     q = p
                     while q < n and s[q] not in ("<", ">"):
                         q += 1

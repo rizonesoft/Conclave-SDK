@@ -2825,9 +2825,12 @@ class PlanSelfCheckTests(ThreePass):
             ("split_emphasis_placeholder_8", self._valid_block({8: "**TO**DO"}), "empty or placeholder answer(s) for item(s): 8"),
             ("linked_placeholder_8", self._valid_block({8: "[TODO](#task)"}), "empty or placeholder answer(s) for item(s): 8"),
             ("balanced_paren_linked_placeholder_8", self._valid_block({8: "[TODO](docs/API_(v2).md)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("quoted_title_paren_linked_placeholder_8", self._valid_block({8: '[TODO](docs.md "Version (2")'}), "empty or placeholder answer(s) for item(s): 8"),
             ("angle_dest_linked_placeholder_8", self._valid_block({8: "[TODO](<docs/API_(v2.md>)"}), "empty or placeholder answer(s) for item(s): 8"),
             ("nested_image_link_escaped_placeholder_8", self._valid_block({8: "[![N\\/A](img_(1).png)](docs/API_(v2).md)"}), "empty or placeholder answer(s) for item(s): 8"),
             ("escaped_punct_placeholder_8", self._valid_block({8: "N\\/A"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("html_entity_placeholder_8", self._valid_block({8: "T&#79;DO"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("html_entity_slash_placeholder_8", self._valid_block({8: "N&#47;A"}), "empty or placeholder answer(s) for item(s): 8"),
             ("inline_html_placeholder_8", self._valid_block({8: "<b>TO</b>DO"}), "empty or placeholder answer(s) for item(s): 8"),
             ("code_span_placeholder_8", self._valid_block({8: "`` TODO ``"}), "empty or placeholder answer(s) for item(s): 8"),
             ("nested_linked_placeholder_8", self._valid_block({8: "[**N/A**](#ref)"}), "empty or placeholder answer(s) for item(s): 8"),
@@ -2841,15 +2844,20 @@ class PlanSelfCheckTests(ThreePass):
                 self.assertEqual(self.record.read_bytes(), before)
                 self.assertEqual(self.calls(), [])
 
-        # 5. Retry after fixing the findings file (including a substantive Unicode-only answer on item 13) invokes
-        # the reviewer once, preserves the writer block, appends exactly one plan pass, and reads back cleanly.
-        valid_text = self._valid_block({13: "已核对所有平台与文件系统威胁模型并补充回归测试"})
+        # 5. Retry after fixing the findings file (including an angle-bracketed path `<src/review.py>` on item 12 and
+        # a substantive Unicode-only answer on item 13) invokes the reviewer once, preserves the writer block, appends
+        # exactly one plan pass, and reads back cleanly.
+        valid_text = self._valid_block({
+            12: "<src/review.py>",
+            13: "已核对所有平台与文件系统威胁模型并补充回归测试",
+        })
         self.record.write_text(valid_text, encoding="utf-8")
         res = self.ok("plan", self.plan_sha)
         self.assertEqual(res["kind"], "plan")
         self.assertEqual(len(self.calls()), 1)
         recorded = self.record.read_text(encoding="utf-8")
         self.assertIn("## Plan self-check:", recorded)
+        self.assertIn("12. <src/review.py>", recorded)
         self.assertIn("13. 已核对所有平台与文件系统威胁模型并补充回归测试", recorded)
         import importlib.util
         spec = importlib.util.spec_from_file_location("rd_check", self.repo / "scripts/review-dispatch.py")
