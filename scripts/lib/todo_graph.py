@@ -1250,7 +1250,7 @@ def round_filed_refs(dispatch, found, round_entry, ref):
     return filed
 
 
-_DIFF_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_DIFF_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _GAP_NUM_RE = re.compile(r"\b(?:gap|finding)\s+#?(\d+)\b", re.IGNORECASE)
 
 
@@ -1294,7 +1294,21 @@ def _diff_changed_lines(root, base_sha, tip_sha, ref):
     text = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else (proc.stdout or "")
     changed = {}
     cur_path = None
+    in_hunk_old = 0
+    in_hunk_new = 0
     for line in text.splitlines():
+        if in_hunk_old > 0 or in_hunk_new > 0:
+            if line.startswith("+"):
+                in_hunk_new = max(0, in_hunk_new - 1)
+            elif line.startswith("-"):
+                in_hunk_old = max(0, in_hunk_old - 1)
+            elif line.startswith(" "):
+                in_hunk_old = max(0, in_hunk_old - 1)
+                in_hunk_new = max(0, in_hunk_new - 1)
+            continue
+        if line.startswith("diff --git "):
+            cur_path = None
+            continue
         if line.startswith("+++ "):
             cur_path = _unquote_git_diff_path(line[4:])
             continue
@@ -1303,13 +1317,13 @@ def _diff_changed_lines(root, base_sha, tip_sha, ref):
         hm = _DIFF_HUNK.match(line)
         if not hm:
             continue
-        start = int(hm.group(1))
-        count = int(hm.group(2)) if hm.group(2) is not None else 1
-        bucket = changed.setdefault(cur_path, set())
-        if count > 0:
-            bucket.update(range(start, start + count))
-        else:
-            bucket.add(start if start > 0 else 1)
+        old_count = int(hm.group(1)) if hm.group(1) is not None else 1
+        start = int(hm.group(2))
+        new_count = int(hm.group(3)) if hm.group(3) is not None else 1
+        in_hunk_old = old_count
+        in_hunk_new = new_count
+        if new_count > 0:
+            changed.setdefault(cur_path, set()).update(range(start, start + new_count))
     return changed
 
 
@@ -1348,7 +1362,7 @@ def filed_findings_ok(root, data, ref):
         for nonblank, raw in tails:
             lines = nonblank if raw is None else raw
             for line in dispatch._iter_unfenced_writer_lines(lines):
-                if FILED.match(line):
+                if dispatch.FILED_PREFIX.match(line):
                     filed_lines.append(line)
                 elif IMPLEMENTED.match(line):
                     impl_nums.update(int(n) for n in _GAP_NUM_RE.findall(line))
@@ -1356,8 +1370,8 @@ def filed_findings_ok(root, data, ref):
             continue
         for line in filed_lines:
             require(dispatch._filed_line_has_because(line, ref_defs=doc_ref_defs),
-                    f"'- Filed:' line must include a non-empty plain-text 'because <out-of-scope reason>' clause: "
-                    f"{line.strip()!r}: {ref}")
+                    f"'- Filed:' line must name a section ref and include a non-empty plain-text "
+                    f"'because <out-of-scope reason>' clause: {line.strip()!r}: {ref}")
         review_text = pass_entry.get("review") or ""
         items = dispatch.finding_items(review_text, pass_kind)
         if pass_kind == "completion" and not items and not any(
@@ -1365,10 +1379,12 @@ def filed_findings_ok(root, data, ref):
         ):
             items = dispatch.finding_items(review_text, "round")
         open_items = [it for it in items if it.get("state") == "open"]
-        by_num = {it["number"]: it for it in open_items}
+        by_num = {}
+        for it in open_items:
+            by_num.setdefault(it["number"], []).append(it)
         for line in filed_lines:
-            target = FILED.match(line)[1]
             m_ref = FILED.match(line)
+            target = m_ref[1]
             rest = line[m_ref.end():]
             bm = dispatch.FILED_BECAUSE_RE.search(rest)
             pre_because = rest[:bm.start()] if bm else rest
@@ -1377,9 +1393,13 @@ def filed_findings_ok(root, data, ref):
                 missing_nums = [n for n in explicit_nums if n not in by_num]
                 require(not missing_nums,
                         f"'- Filed:' line under {pass_kind} names finding(s) {missing_nums} not among open findings: {ref}")
-                bound = [by_num[n] for n in explicit_nums]
+                bound = [it for n in explicit_nums for it in by_num[n]]
             else:
                 remaining = [it for it in open_items if it["number"] not in impl_nums]
+                require(bool(remaining),
+                        f"unlabeled '- Filed:' line under {pass_kind} matches no remaining open finding; "
+                        f"identify the finding with '(gap N, <what>) because <out-of-scope reason>': "
+                        f"{line.strip()!r}: {ref}")
                 if len(remaining) == 1:
                     bound = remaining
                 elif not any(it.get("severity") in ("P1", "P2") for it in remaining):

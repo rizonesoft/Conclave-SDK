@@ -838,6 +838,7 @@ HTML_SCRIPT_STYLE_BLOCK = re.compile(
     re.IGNORECASE,
 )
 FILED_LINE = re.compile(r"^- Filed: D\d{2} T\d{2} §[1-9]\d*(?![\w§]|\.\d)")
+FILED_PREFIX = re.compile(r"^- Filed:(?:\s|$)")
 WRITER_NOTE = re.compile(r"^## Writer note:(.*)$")
 
 
@@ -2774,10 +2775,14 @@ def check_three_pass_order(kind, record_path, candidate, schedule):
             bad_filed = _invalid_filed_lines(tails, doc_ref_defs=doc_ref_defs)
             if bad_filed:
                 raise Refused(
-                    f"invalid `- Filed:` line without a non-empty `because <out-of-scope reason>` clause: "
-                    f"{bad_filed[0]!r}; use `- Filed: DNN TNN §N (gap N, <what>) because <out-of-scope reason>`"
+                    f"the findings file has no resolution entry (invalid `- Filed:` line {bad_filed[0]!r}: "
+                    "every `- Filed:` line must name a section ref and a non-empty `because <out-of-scope reason>`); "
+                    "append `- Implemented: <plain-text description outside links> in <commit SHA>`, "
+                    "`- Filed: <section ref> (<gap>) because <out-of-scope reason>`, or `## Writer note: "
+                    "<plain-text reason>` (for a contested grade or rule-exempt finding) before dispatching "
+                    "a reconciliation"
                 )
-            if not _tails_have_resolution(tails, doc_ref_defs=doc_ref_defs):
+            if not _tails_have_resolution(tails, doc_ref_defs=doc_ref_defs, filed_checked=True):
                 raise Refused("the findings file has no resolution entry after the last returned gaps pass; append "
                               "`- Implemented: <plain-text description outside links> in <commit SHA>`, "
                               "`- Filed: <section ref> (<gap>) because <out-of-scope reason>`, or `## Writer note: "
@@ -2873,22 +2878,24 @@ def _iter_unfenced_writer_lines(lines):
 
 
 def _invalid_filed_lines(tails, doc_ref_defs=None):
-    """Return every unfenced, uncommented `- Filed:` line across `tails` that lacks a valid `because` reason."""
+    """Return every unfenced, uncommented `- Filed:` line across `tails` that is malformed or lacks a valid `because`
+    reason."""
     bad = []
     for nonblank, raw in tails:
         lines = nonblank if raw is None else raw
         ref_defs = doc_ref_defs if doc_ref_defs is not None else _collect_ref_defs(lines)
         for line in _iter_unfenced_writer_lines(lines):
-            if FILED_LINE.match(line) and not _filed_line_has_because(line, ref_defs=ref_defs):
+            if FILED_PREFIX.match(line) and not _filed_line_has_because(line, ref_defs=ref_defs):
                 bad.append(line.strip())
     return bad
 
 
-def _tails_have_resolution(tails, doc_ref_defs=None):
-    if _invalid_filed_lines(tails, doc_ref_defs=doc_ref_defs):
+def _tails_have_resolution(tails, doc_ref_defs=None, filed_checked=False):
+    if not filed_checked and _invalid_filed_lines(tails, doc_ref_defs=doc_ref_defs):
         return False
     seen = {}
-    return any(_has_resolution_entry(nonblank, seen, raw, ref_defs=doc_ref_defs) for nonblank, raw in tails)
+    return any(_has_resolution_entry(nonblank, seen, raw, ref_defs=doc_ref_defs, filed_checked=True)
+               for nonblank, raw in tails)
 
 
 def _norm_ref_label(label):
@@ -4351,20 +4358,22 @@ def _advance_html_tag_state(line, state):
     return (in_comment, in_open_tag, tag_quote, tag_buf, in_script_style, in_pi, in_cdata, in_decl)
 
 
-def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None):
+def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None, filed_checked=False):
     """True when one pass's writer-authored lines hold at least one valid resolution outside fenced code blocks and
     HTML comment blocks: a populated `- Implemented:` list item (including continuation lines) with at least one
     plain-text description word outside Markdown links (distinct from commit references, ranges, refs, reflog/search
     selectors, and URLs/autolinks) and a standalone or Markdown-linked commit SHA resolving in git, a `- Filed: DNN
-    TNN §N` line matching `todo_graph.FILED`, or a non-empty `## Writer note:` section (title text or visible body
-    before the next `## `)."""
+    TNN §N` line matching `todo_graph.FILED` with a non-empty `because` reason, or a non-empty `## Writer note:`
+    section (title text or visible body before the next `## `), and zero malformed or reasonless `- Filed:` lines."""
     if seen is None:
         seen = {}
     lines = writer_lines if raw_lines is None else raw_lines
     if ref_defs is None:
         ref_defs = _collect_ref_defs(lines)
-    if any(FILED_LINE.match(ln) and not _filed_line_has_because(ln, ref_defs=ref_defs)
-           for ln in _iter_unfenced_writer_lines(lines)):
+    if not filed_checked and any(
+        FILED_PREFIX.match(ln) and not _filed_line_has_because(ln, ref_defs=ref_defs)
+        for ln in _iter_unfenced_writer_lines(lines)
+    ):
         return False
     fence = None  # (char, length)
     in_comment = False
@@ -4427,8 +4436,8 @@ def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None
                     return True
             idx = j
             continue
-        if FILED_LINE.match(line):
-            if _filed_line_has_because(line, ref_defs=ref_defs):
+        if FILED_PREFIX.match(line):
+            if filed_checked or _filed_line_has_because(line, ref_defs=ref_defs):
                 return True
             idx += 1
             continue

@@ -6840,12 +6840,18 @@ class FiledInScopeStampTests(unittest.TestCase):
         self.assertFalse(receipt_path.exists())
         self.assertEqual(todo_path.read_bytes(), todo_before)
 
-        # 2. Reasonless, link-only, comment-only, and mixed valid+invalid `- Filed:` refused at stamp.
+        # 2. Reasonless, empty, placeholder, link-only, comment-only, malformed, and mixed valid+invalid `- Filed:`
+        # in both orders refused at stamp.
         for label, bad_note in (
             ("missing_because", "- Filed: D00 T01 §2 (gap 1, out of scope)"),
+            ("empty_because", "- Filed: D00 T01 §2 (gap 1, out of scope) because   "),
+            ("placeholder_because", "- Filed: D00 T01 §2 (gap 1, out of scope) because TBD"),
             ("link_only", "- Filed: D00 T01 §2 (gap 1, out of scope) because [link](https://example.com)"),
             ("comment_only", "- Filed: D00 T01 §2 (gap 1, out of scope) because <!-- hidden -->"),
             ("mixed_impl_and_bad_filed", f"- Implemented: fixed gap 1 in {fixed[:8]}\n- Filed: D00 T01 §2 (no reason)"),
+            ("mixed_bad_filed_then_impl", f"- Filed: D00 T01 §2 (no reason)\n- Implemented: fixed gap 1 in {fixed[:8]}"),
+            ("mixed_malformed_filed_beside_valid",
+             "- Filed: bad target\n- Filed: D00 T01 §2 (gap 1, out of scope) because another module owns it"),
         ):
             with self.subTest(because_case=label):
                 (env.root / env.FILE).write_bytes(base_findings)
@@ -6988,6 +6994,88 @@ class FiledInScopeStampTests(unittest.TestCase):
         self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
         (env2.root / env2.FILE).write_bytes(before_note + b"\n- Filed: D00 T01 \xc2\xa72 (legacy gap)\n")
         tg.receipt_data_ok(data, "D00 T01 §1", sha, root=env2.root, building=False, surface=False)
+
+    def test_filed_hunk_header_spoof_repeated_numbers_empty_remaining_and_pure_deletion(self):
+        # 1. Hunk adding `++ count` on line 1 and modifying line 10 must not redirect `+++ ` path to `count`.
+        env = self._new_env(
+            'pass_cap = 10\nblocking = ["P1", "P2"]',
+            {"example.txt": "\n".join(f"old{i}" for i in range(1, 11)) + "\n"},
+        )
+        ex = env.root / "example.txt"
+        env.passed("plan", env.start)
+        env.tick_work()
+        lines = [f"old{i}" for i in range(1, 11)]
+        lines[0] = "++ count"
+        lines[9] = "changed10"
+        ex.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        r1 = env.commit("add ++ count and change line 10")
+        changed = tg._diff_changed_lines(env.root, env.start, r1, "D00 T01 §1")
+        self.assertEqual(changed.get("example.txt"), {1, 10})
+        self.assertNotIn("count", changed)
+
+        # 2. Repeated finding #1 across two lenses (adversarial P1 in-diff + integration P3 out-of-diff): filing
+        # `gap 1` must inspect both and refuse the in-diff P1.
+        repeated_review = (
+            "## adversarial\n1. **P1.** In-diff bug at `example.txt:10`.\n"
+            "## integration\n1. **P3.** Minor note at `example.txt:5`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env.LENSES["round"])
+            + "\nHIGHEST: P1\nOVERALL: needs-attention"
+        )
+        env.passed("round", r1, review=repeated_review)
+        with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (gap 1, repeated number) because another kit owns it\n")
+        c1 = env.build("after round 1")
+        env.passed("completion", c1, "none", False)
+        env.stamp3_refuses(c1, "cannot file in-scope P1 finding #1 to D00 T01 §2: cited example.txt:10",
+                           verdict="complete", round_verdict="fixed")
+
+        # 3. Unlabeled filing whose sole open finding was also mentioned in `- Implemented:` must refuse (never bind empty).
+        env_empty = self._new_env(
+            'pass_cap = 10\nblocking = ["P1", "P2"]',
+            {"app.py": "a = 1\n"},
+        )
+        env_empty.passed("plan", env_empty.start)
+        env_empty.tick_work()
+        (env_empty.root / "app.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+        r1_e = env_empty.commit("add line 2")
+        env_empty.passed("round", r1_e)
+        comp_rev = (
+            "1. **P2.** Bug at `app.py:2`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env_empty.LENSES["completion"])
+            + "\nHIGHEST: P2\nCOMPLETION: gaps"
+        )
+        env_empty.passed("completion", r1_e, review=comp_rev)
+        fix_e = env_empty.build("partial fix")
+        with open(env_empty.root / env_empty.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write(f"\n- Implemented: partially fixed gap 1 in {fix_e[:8]}\n"
+                         "- Filed: D00 T01 §2 (remaining part) because another module owns it\n")
+        env_empty.passed("reconciliation", fix_e, "none", False)
+        env_empty.stamp3_refuses(fix_e, "matches no remaining open finding", verdict="reconciled")
+
+        # 4. Pure deletion of line 2 must NOT mark surviving line 1 as changed: filing P2 citing line 1 stamps cleanly.
+        env_del = self._new_env(
+            'pass_cap = 4\nat_cap = "ship"\nblocking = ["P1", "P2"]',
+            {"del.py": "keep1 = 1\ndrop2 = 2\n"},
+        )
+        env_del.passed("plan", env_del.start)
+        env_del.tick_work()
+        (env_del.root / "del.py").write_text("keep1 = 1\n", encoding="utf-8")
+        r1_d = env_del.commit("delete line 2 only")
+        self.assertNotIn("del.py", tg._diff_changed_lines(env_del.root, env_del.start, r1_d, "D00 T01 §1"))
+        env_del.passed("round", r1_d)
+        env_del.passed("completion", r1_d, "P2", True)
+        recon_d = env_del.build("repair")
+        del_rev = (
+            "1. **open, P2.** Pre-existing issue on untouched `del.py:1`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env_del.LENSES["reconciliation"])
+            + "\nHIGHEST: P2\nRECONCILIATION: gaps"
+        )
+        env_del.passed("reconciliation", recon_d, review=del_rev)
+        fixed_d = env_del.build("post-cap")
+        with open(env_del.root / env_del.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (gap 1, untouched line 1) because pre-existing outside this section\n")
+        data_d = env_del.stamp3(fixed_d, verdict="capped")
+        self.assertEqual(data_d["completion"]["filed"], ["D00 T01 §2"])
 
 
 if __name__ == "__main__":

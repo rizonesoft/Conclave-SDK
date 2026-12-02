@@ -3243,6 +3243,8 @@ class FiledBecauseResolutionTests(ThreePass):
              f"- Implemented: fixed gap 1 in {repair[:8]}\n- Filed: D00 T01 §2 (gap 2, no reason)"),
             ("mixed_bad_filed_then_impl",
              f"- Filed: D00 T01 §2 (gap 2, no reason)\n- Implemented: fixed gap 1 in {repair[:8]}"),
+            ("mixed_malformed_filed_beside_valid",
+             "- Filed: bad target\n- Filed: D00 T01 §2 (gap 1, out-of-scope) because another module owns it"),
         )
         for label, tail in bad_cases:
             with self.subTest(case=label):
