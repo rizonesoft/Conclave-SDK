@@ -38,7 +38,7 @@ title: "TODO-06 -- One standard for both writers"
 | 1 | §1 | Writer scorecard over receipts and findings | D00 T05 §1 | [x] |
 | 2 | §2 | Exact writer model on every receipt | -- | [x] |
 | 3 | §3 | Plan self-check before the plan review | §1 | [x] |
-| 4 | §4 | Done-when check before the completion review | -- | [ ] |
+| 4 | §4 | Done-when check before the completion review | -- | [x] |
 | 5 | §5 | In-scope findings fixed, not filed | -- | [ ] |
 | 6 | §6 | Evidence on every fix note | -- | [ ] |
 | 7 | §7 | Hook checks rerun in CI on every pushed commit | -- | [ ] |
@@ -199,13 +199,16 @@ Gemini asks for completion too early: a `P1` gap in 37% of completion reviews ag
 - [x] Add optional `[schedule] done_when_check` (bool, off when absent) to `THREE_PASS_OPTIONAL` and `done_when_check(schedule)` helper in `kits/reviewer/templates/scripts/review_pin.py`. Done when: `test_review_pin.py` tests default `False`, `true`/`false`, and non-bool refusal.
 - [x] Implement `check_done_when_check`, `check_section_done_when_check`, and lock-coordinated atomic `--write-done-when <file>` in `kits/reviewer/templates/scripts/review-dispatch.py`: refuse missing/non-section `--record` pre-lock and lock failure before reading; under the section lock verify link-ancestor/regular-file/UTF-8 safety, exact `- Candidate:` SHA binding to `--candidate`, non-empty committed checklist at `--candidate`, one-to-one item number and distinguishing item-anchor match (rejecting shared-anchor copy-paste, extra/missing/duplicate/borrowed rows, malformed items beside valid items, missing command or result fields, and failure/placeholder verdicts), and attach the exact validated block verbatim to the reviewer prompt inside `review()` (so even a retry with a stale `--prompt` delivers the validated block). Done when: `test_three_pass.py` (`DoneWhenCheckTests`) verifies every refusal with zero reviewer calls and unchanged findings bytes, failed/successful atomic `--write-done-when` preserving prior receipts, stale-prompt retry handoff to the stub reviewer, off-by-default preservation, and `read_findings` read-back. Cheaper substitute: counting lines without matching items.
 - [x] Run `python forge.py skill-copies`, `python forge.py skill-copies --check`, and `python forge.py self-sync`. Done when: `python forge.py skill-copies --check` exits 0 and `tests.test_forge -k self_sync` passes.
-- [ ] Commit: `reviewer: a completion review waits for the writer's Done-when check`
+- [x] Commit: `reviewer: a completion review waits for the writer's Done-when check`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_pin.py"`, `python forge.py skill-copies --check`, and `python -m unittest tests.test_forge -k done_when_check -k self_sync -k markdown_table` pass.
 
 **Corrected 2026-12-02 (plan review):** addressed all 6 plan-review findings (`docs/reviews/00-reviewer/D00-T06-s4.md`): (1) attached the exact lock-validated `## Done-when check:` block verbatim to the reviewer input inside `review-dispatch.py` (cutting the separate `review-prompt.py` extraction so a retry with a stale `--prompt` still delivers the validated block); (2) bound the block to `- Candidate: <full 40-char SHA>` matching `--candidate`; (3) defined the 3-part `N. [PASS] <item reference> -> <command or observation> -> <observed result>` grammar with distinguishing per-item anchor matching and empty-checklist/extra-row/shared-anchor/borrowed-row refusals; (4) distinguished pre-lock refusals (omitted/non-section `--record`, lock failure) from under-lock validation; (5) added lock-coordinated atomic `--write-done-when` to preserve existing receipt bytes on interrupted writes; (6) added read-only `python forge.py skill-copies --check` to the build and test checkpoint.
 
 **Corrected 2026-12-02:** before plan review, added `> **Started:**`, `**Depends:** D00 T06 §3`, and `**Threat model:**`, gated the completion check behind optional `[schedule] done_when_check = true` in `review_pin.py` (activated in §11/§13, matching `plan_self_check` and `threat_model`), and specified item-anchor matching, link/UTF-8 safety, and verbatim `review-prompt.py` inclusion.
+
+> **Verified:** 2026-12-03 | §4 | 9294c1e4471c7eb842a34a68eeb67281295b0b82
+> **Review:** `docs/reviews/d00-t06-s4.json`
 
 ## 5. In-scope findings fixed, not filed
 
