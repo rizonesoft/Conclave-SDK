@@ -2979,11 +2979,11 @@ class DoneWhenCheckTests(ThreePass):
             ("duplicate_item_1", self._valid_block() + "1. [PASS] alpha parser -> cmd -> OK\n", "duplicate item number(s): 1"),
             ("extra_row_3", self._valid_block() + "3. [PASS] extra row -> cmd -> OK\n", "out-of-range item number(s): 3"),
             ("malformed_beside_valid", self._valid_block() + "- [x] stray bullet\n", "malformed non-item line"),
-            ("shared_anchor_only", self._valid_block(overrides={2: "[PASS] forge.py -> python -m unittest -> Ran 2 tests OK"}), "distinguishing phrase"),
+            ("shared_anchor_only", self._valid_block(overrides={2: "[PASS] forge.py -> python -m unittest -> Ran 2 tests OK"}), "distinguishing ordered phrase"),
             ("copied_both_item_tokens", self._valid_block(overrides={
                 1: "[PASS] alpha beta -> probe -> ok",
                 2: "[PASS] alpha beta -> probe -> ok",
-            }), "other checklist item"),
+            }), "does not match checklist item 1 in word order"),
             ("nonzero_exit_code", self._valid_block(overrides={1: "[PASS] alpha parser -> probe -> exit code 1"}), "records a failure"),
             ("negative_signal_exit_code", self._valid_block(overrides={1: "[PASS] alpha parser -> probe -> exit code -9"}), "records a failure"),
             ("negative_returncode", self._valid_block(overrides={2: "[PASS] beta emitter -> probe -> returncode=-15"}), "records a failure"),
@@ -3116,7 +3116,7 @@ class DoneWhenCheckTests(ThreePass):
         w1 = self._write_dw(ambiguous)
         self.assertEqual(w1.returncode, 0, w1.stderr)
         before = self.record.read_bytes()
-        self.refused("completion", sha, "ambiguous across items")
+        self.refused("completion", sha, "ambiguous across checklist item")
         self.assertEqual(self.record.read_bytes(), before)
         self.assertEqual(len(self.calls()), self.base_calls)
 
@@ -3128,7 +3128,7 @@ class DoneWhenCheckTests(ThreePass):
         )
         w2 = self._write_dw(swapped)
         self.assertEqual(w2.returncode, 0, w2.stderr)
-        self.refused("completion", sha, "ambiguous across items")
+        self.refused("completion", sha, "does not match checklist item 1 in word order")
         self.assertEqual(len(self.calls()), self.base_calls)
 
         unambiguous = (
@@ -3162,8 +3162,19 @@ class DoneWhenCheckTests(ThreePass):
         w1 = self._write_dw(partial)
         self.assertEqual(w1.returncode, 0, w1.stderr)
         before = self.record.read_bytes()
-        self.refused("completion", sha, "contained in another item")
+        self.refused("completion", sha, "ambiguous across checklist item")
         self.assertEqual(self.record.read_bytes(), before)
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        reversed_order = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert YAML to JSON -> probe -> ok\n"
+            "2. [PASS] recursively -> probe -> ok\n"
+        )
+        w_rev = self._write_dw(reversed_order)
+        self.assertEqual(w_rev.returncode, 0, w_rev.stderr)
+        self.refused("completion", sha, "does not match checklist item 1 in word order")
         self.assertEqual(len(self.calls()), self.base_calls)
 
         leaking_other = (
@@ -3174,7 +3185,7 @@ class DoneWhenCheckTests(ThreePass):
         )
         w2 = self._write_dw(leaking_other)
         self.assertEqual(w2.returncode, 0, w2.stderr)
-        self.refused("completion", sha, "other checklist item")
+        self.refused("completion", sha, "does not match checklist item 1 in word order")
         self.assertEqual(len(self.calls()), self.base_calls)
 
         full_action = (
