@@ -1112,6 +1112,98 @@ class ReplayAndRebuildTests(unittest.TestCase):
         self.assertTrue(all(not d.exists() for d in created))
         self.assertEqual(tree_digest(self.root), before_tree)
 
+    def test_rebuild_ledger_hardening_git_worktree_history_truncation_tempdir_cleanup_and_recursion(self):
+        # 1. File outside any git worktree (no --repo) and plain non-git dir (--repo) refuse with zero reviewer calls.
+        plain_dir = Path(self.tmp.name) / "plain"
+        plain_file = plain_dir / "D00-T05-s1.md"
+        write_chain(plain_file, reconciliations=1, blocking=("1. **P2.** A.",))
+        called = []
+        with unittest.mock.patch.object(census.dispatch, "run", side_effect=lambda *a: called.append(a)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(plain_file)]), 2)
+            self.assertEqual(census.main(["--json", "--repo", str(plain_dir), "--rebuild-ledger", str(plain_file)]), 2)
+        self.assertEqual(called, [])
+
+        # 2. Missing historical plan-candidate pin refuses instead of substituting working pin; present pin omitting
+        # recurrence_cap gets default cap = 3.
+        missing_sha = "f" * 40
+        write_chain(self.live, reconciliations=1, plan_sha=missing_sha, blocking=("1. **P2.** A.",))
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(census.dispatch, "run", side_effect=lambda *a: called.append(a)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+        self.assertIn("historical plan-candidate pin", err.getvalue())
+        self.assertEqual(called, [])
+
+        no_cap_pin = CLASSIFIED_PIN.replace("recurrence_cap = 3\n", "").replace("finding_classes = true\n", "")
+        no_cap_sha = commit_pin(self.root, no_cap_pin, "pin without recurrence_cap")
+        prefix = "Shared symptom text " * 22  # > 400 chars
+        f1 = f"1. **P2.** {prefix} Mechanism Alpha fails in parser_a."
+        f2 = f"2. **P2.** {prefix} Mechanism Beta fails in parser_b."
+        self.live.unlink()
+        write_chain(self.live, reconciliations=1, plan_sha=no_cap_sha, blocking=(f1, f2))
+
+        # 3. Full finding text beyond 320 chars is preserved in prompt; deeply nested JSON (RecursionError) exits 2.
+        seen_prompts = []
+
+        def capture_prompt_then_ok(argv, stdin_text, timeout, out_paths):
+            seen_prompts.append(stdin_text)
+            out_paths[1].write_text(json.dumps({
+                "p1-f1": "mech-alpha", "p1-f2": "mech-beta",
+            }), encoding="utf-8")
+            return 0, None
+
+        out_ok = io.StringIO()
+        with unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                unittest.mock.patch.object(census.dispatch, "run", capture_prompt_then_ok), \
+                contextlib.redirect_stdout(out_ok):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 0)
+        self.assertIn("Mechanism Alpha fails in parser_a", seen_prompts[0])
+        self.assertIn("Mechanism Beta fails in parser_b", seen_prompts[0])
+        self.assertEqual(json.loads(out_ok.getvalue())["rebuilds"][0]["replay"]["cap"], 3)
+
+        # 4. Deeply nested JSON reply causing RecursionError exits 2 cleanly.
+        def nested_reply(argv, stdin_text, timeout, out_paths):
+            out_paths[1].write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+            return 0, None
+
+        with unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                unittest.mock.patch.object(census.dispatch, "run", nested_reply), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+
+        # 5. Temp dir pointing inside scanned repository refuses before creating scratch.
+        inside_tmp = self.root / "tmp_inside"
+        inside_tmp.mkdir()
+        with unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                unittest.mock.patch.object(census.tempfile, "gettempdir", return_value=str(inside_tmp)), \
+                unittest.mock.patch.object(census.dispatch, "run", side_effect=lambda *a: called.append(a)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err := io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+        self.assertIn("lies inside scanned repository", err.getvalue())
+        self.assertEqual(called, [])
+
+        # 6. Persistent scratch cleanup failure withholds result and exits 2.
+        leaked = []
+        real_mkdtemp = census.tempfile.mkdtemp
+
+        def keep_scratch(p):
+            leaked.append(Path(p))
+
+        out_leak, err_leak = io.StringIO(), io.StringIO()
+        try:
+            with unittest.mock.patch.object(census.tempfile, "mkdtemp", real_mkdtemp), \
+                    unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                    unittest.mock.patch.object(census.dispatch, "run", capture_prompt_then_ok), \
+                    unittest.mock.patch.object(census.dispatch, "remove_scratch", keep_scratch), \
+                    contextlib.redirect_stdout(out_leak), contextlib.redirect_stderr(err_leak):
+                self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+            self.assertEqual(json.loads(out_leak.getvalue())["rebuilds"], [])
+            self.assertIn("could not be removed", err_leak.getvalue())
+        finally:
+            for p in leaked:
+                shutil.rmtree(p, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

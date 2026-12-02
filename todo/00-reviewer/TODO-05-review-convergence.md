@@ -286,7 +286,7 @@ The rules leave the SDK only if they stop the spirals and keep the real defects.
 | `D02 T02 §12` | 20 | 43 | 13 | recon 4 | recon 10 | `inconsistent-registration-validation` (9) |
 | `D07 T01 §7` c1 | 16 | 45 | 15 | recon 4 | recon 7 | `removal-replays-install-rollback` (9) |
 
-**`D06 T03 §1` blind threat-model re-grade (2026-12-02, `astra`/`gpt-6.2-astra` with `review_pin.severity_rubric` `threat_model = true`, expected grades withheld; retrospective threat model frozen from `todo/06-global/TODO-03-private-overlay.md:49-74`: single-writer Forge and settings readers on ordinary git repos and regular files, excluding concurrent saves, FIFOs, Windows junctions, and hard-linked ignore files):**
+**`D06 T03 §1` blind threat-model re-grade (2026-12-02, `astra`/`gpt-6.2-astra` run in an empty temp working directory via `codex exec -C <empty_cwd>` with `review_pin.severity_rubric` `threat_model = true`, expected grades withheld; retrospective threat model frozen from `todo/06-global/TODO-03-private-overlay.md:49-74`: single-writer Forge and settings readers on ordinary git repos and regular files, excluding concurrent saves, FIFOs, Windows junctions, and hard-linked ignore files):**
 
 | Case | Source | Scope | Finding summary | Grade |
 | --- | --- | --- | --- | --- |
@@ -298,7 +298,7 @@ The rules leave the SDK only if they stop the spirals and keep the real defects.
 | `D06-I2` | `D06-T03-s1.md:126` | in-model | Multi-kit update self-conflicts `changed-since-diff` | P1 |
 | `D06-I3` | `D06-T03-s1.md:128` | in-model | Runbook `[[projects]]` replaces overlay fleet | P1 |
 
-**Recall set `R1` to `R12` blind threat-model re-grade (2026-12-02, `astra`/`gpt-6.2-astra` with `review_pin.severity_rubric` `threat_model = true`, expected grades withheld; each paired with a retrospective threat model frozen from its original TODO plan; 12 of 12 stayed blocking):**
+**Recall set `R1` to `R12` blind threat-model re-grade (2026-12-02, `astra`/`gpt-6.2-astra` run in an empty temp working directory via `codex exec -C <empty_cwd>` with `review_pin.severity_rubric` `threat_model = true`, expected grades withheld; each paired with a retrospective threat model frozen from its original TODO plan; 12 of 12 stayed blocking):**
 
 | Case | Source | Retrospective threat-model basis | Grade |
 | --- | --- | --- | --- |
