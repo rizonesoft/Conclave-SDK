@@ -160,13 +160,13 @@ Claude's plans draw 7.7 findings with a `P1` in 93% of plan reviews; Gemini's 6.
 | --- | --- | --- | --- |
 | 1 | `unfalsifiable-or-weak-checkpoint` | 116 | `D00 T01 §10` (`D00-T01-s10-chain1.md`) |
 | 2 | `missing-refusal-or-error-recovery` | 74 | `D00 T01 §1` (`D00-T01-s1.md`) |
-| 3 | `unverified-external-or-cli-contract` | 40 | `D00 T01 §10` (`D00-T01-s10-chain1.md`) |
-| 4 | `other-plan-p1` | 36 | `D00 T01 §1` (`D00-T01-s1.md`) |
+| 3 | `other-plan-p1` | 35 | `D00 T01 §1` (`D00-T01-s1.md`) |
+| 4 | `unverified-external-or-cli-contract` | 35 | `D00 T01 §10` (`D00-T01-s10-chain1.md`) |
 | 5 | `contract-or-path-drift` | 19 | `D00 T01 §10` (`D00-T01-s10-chain1.md`) |
-| 6 | `missing-backward-compat-or-migration` | 14 | `D00 T01 §10` (`D00-T01-s10-chain1.md`) |
-| 7 | `missing-lock-or-concurrency-guard` | 11 | `D00 T01 §13` (`D00-T01-s13.md`) |
-| 8 | `cross-platform-or-os-edge` | 10 | `D00 T05 §9` (`D00-T05-s9.md`) |
-| 9 | `missing-validation-or-edge-case` | 10 | `D00 T01 §2` (`D00-T01-s2.md`) |
+| 6 | `missing-backward-compat-or-migration` | 19 | `D00 T01 §10` (`D00-T01-s10-chain1.md`) |
+| 7 | `missing-validation-or-edge-case` | 14 | `D00 T01 §2` (`D00-T01-s2.md`) |
+| 8 | `missing-lock-or-concurrency-guard` | 11 | `D00 T01 §13` (`D00-T01-s13.md`) |
+| 9 | `cross-platform-or-os-edge` | 7 | `D00 T05 §9` (`D00-T05-s9.md`) |
 | 10 | `missing-threat-model-or-link-safety` | 7 | `D00 T02 §2` (`D00-T02-s2.revoked-2026-11-14.md`) |
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_pin.py"`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_writer_scorecard.py"`, and `python -m unittest tests.test_forge -k plan_self_check -k self_sync -k markdown_table` pass.

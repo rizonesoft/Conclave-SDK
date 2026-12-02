@@ -675,7 +675,22 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertIn("passes=1, total_plan_p1=4", out_t)
             self.assertIn("explicit-alpha", out_t)
 
-            # 3. Partial error recovery: one corrupt file alongside good files -> keeps good counts, exits 2.
+            # 3. Stem matching (Migration, Validation) and leading-digit explicit slug (3way-locking).
+            ws = _load_scorecard()
+            self.assertEqual(ws.classify_plan_p1("Migration drops user settings."), "missing-backward-compat-or-migration")
+            self.assertEqual(ws.classify_plan_p1("Validation accepts bad input."), "missing-validation-or-edge-case")
+            self.assertEqual(ws.classify_plan_p1("1. **P1.** Lock bug.\n   Class: 3way-locking"), "3way-locking")
+
+            # 4. Read-only subprocess check for --plan-classes (zero writes or bytecode in scanned repo).
+            before_snap = _tree_snapshot(repo)
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--repo", str(repo), "--plan-classes", "--json"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(_tree_snapshot(repo), before_snap)
+
+            # 5. Partial error recovery: one corrupt file alongside good files -> keeps good counts, exits 2.
             _write(repo / "docs" / "reviews" / "00-core" / "D00-T01-s3.md", "## Plan review: astra\n\nbroken\n")
             rc_p, out_p, err_p = self._run_cli("--repo", str(repo), "--plan-classes", "--json")
             self.assertEqual(rc_p, 2)

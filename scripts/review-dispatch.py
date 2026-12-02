@@ -4450,7 +4450,7 @@ def print_ledger(record, pin_path, as_json):
 PLAN_SELF_CHECK_COUNT = 13
 PLAN_SELF_CHECK_HEADING_RE = re.compile(r"^[ ]{0,3}##[ \t]+Plan self-check:[ \t]*$", re.IGNORECASE)
 PLAN_SELF_CHECK_STOP_RE = re.compile(r"^[ ]{0,3}#{1,2}[ \t]+\S")
-PLAN_SELF_CHECK_ITEM_RE = re.compile(r"^[ ]{0,3}(\d{1,2})\.[ \t]*(.*)$")
+PLAN_SELF_CHECK_ITEM_RE = re.compile(r"^[ ]{0,3}(\d+)\.[ \t]*(.*)$")
 PLAN_SELF_CHECK_PLACEHOLDER_RE = re.compile(
     r"^(?:todo|tbd|n/?a|changeme|none|placeholder|ok|yes|no|done|checked|pass|passed|x|\.+|-+|_+|\?+)$",
     re.IGNORECASE,
@@ -4462,6 +4462,30 @@ def _strip_html_comments_and_tags(text):
     cleaned = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
     cleaned = re.sub(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?>", " ", cleaned)
     return cleaned.strip()
+
+
+def _strip_line_comments(line, in_comment):
+    """Return `(visible_text, new_in_comment)` after removing every HTML comment span on `line`, including multiple
+    open/close markers on one line such as `<!-- one --> <!--`."""
+    out = []
+    pos = 0
+    n = len(line)
+    while pos < n:
+        if in_comment:
+            end = line.find("-->", pos)
+            if end < 0:
+                return "".join(out), True
+            in_comment = False
+            pos = end + 3
+        else:
+            start = line.find("<!--", pos)
+            if start < 0:
+                out.append(line[pos:])
+                return "".join(out), False
+            out.append(line[pos:start])
+            in_comment = True
+            pos = start + 4
+    return "".join(out), in_comment
 
 
 def check_plan_self_check(text, expected_count=PLAN_SELF_CHECK_COUNT):
@@ -4480,26 +4504,17 @@ def check_plan_self_check(text, expected_count=PLAN_SELF_CHECK_COUNT):
             stripped = line.strip()
             if stripped.startswith(fence[0] * len(fence)) and not stripped.strip(fence[0]):
                 fence = None
-            elif collecting:
-                block_lines.append(line)
             continue
         if in_comment:
-            if "-->" in line:
-                in_comment = False
-            continue
-        opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
-        if opened:
-            fence = opened.group(1)
-            if collecting:
-                block_lines.append(line)
-            continue
-        if "<!--" in line:
-            before, _, after = line.partition("<!--")
-            if "-->" not in after:
-                in_comment = True
-            line_visible = before + (after.split("-->", 1)[1] if "-->" in after else "")
+            line_visible, in_comment = _strip_line_comments(line, True)
+            if not line_visible.strip():
+                continue
         else:
-            line_visible = line
+            opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+            if opened:
+                fence = opened.group(1)
+                continue
+            line_visible, in_comment = _strip_line_comments(line, False)
         if PLAN_SELF_CHECK_HEADING_RE.match(line_visible):
             headings.append(idx + 1)
             collecting = len(headings) == 1
@@ -4542,8 +4557,9 @@ def check_plan_self_check(text, expected_count=PLAN_SELF_CHECK_COUNT):
     invalid = []
     for n in range(1, expected_count + 1):
         plain = _strip_html_comments_and_tags(" ".join(items[n]))
+        normalized = plain.strip(" \t.,;:!?-_()[]\"'`")
         words = re.findall(r"[A-Za-z0-9_]+", plain)
-        if not plain or not words or PLAN_SELF_CHECK_PLACEHOLDER_RE.fullmatch(plain):
+        if not plain or not words or not normalized or PLAN_SELF_CHECK_PLACEHOLDER_RE.fullmatch(normalized):
             invalid.append(n)
     if invalid:
         return f"`## Plan self-check:` has empty or placeholder answer(s) for item(s): {', '.join(str(n) for n in invalid)}"
@@ -4697,6 +4713,7 @@ def main(argv=None):
         if section_record(args.record):
             lock_section(args.record, args.timeout)
         if three_pass:
+            check_section_plan_self_check(args.kind, args.record, schedule)
             check_three_pass_order(args.kind, args.record, args.candidate, schedule)
             if args.kind != "plan" and section_record(args.record):
                 if paths:
@@ -4725,8 +4742,6 @@ def main(argv=None):
             ledger = build_ledger(existing_findings(Path(args.record), "reconciliation"),
                                   schedule.get("blocking", list(review_pin.SEVERITIES)), repo_root=ROOT)
         threat_model_text = check_section_threat_model(args.kind, args.record, args.candidate, schedule) if three_pass else None
-        if three_pass:
-            check_section_plan_self_check(args.kind, args.record, schedule)
         result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger,
                         threat_model_text=threat_model_text)
         result["writer_model"] = writer_model

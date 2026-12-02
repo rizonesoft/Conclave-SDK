@@ -83,13 +83,13 @@ Before running `--kind plan`, answer all 13 questions below in a top-level `## P
 
 1. **Unfalsifiable or weak checkpoint (116 plan P1s):** Can each `Done when:` and `**Test checkpoint:**` fail on a broken or hard-coded implementation rather than passing vacuously?
 2. **Missing refusal or error recovery (74 plan P1s):** Does the plan specify exact refusal diagnostics, exit codes, cleanup, and rollback for locked files, full disks, timeouts, and partial writes?
-3. **Unverified external or CLI contract (40 plan P1s):** Are every CLI flag, exit code, JSON/text schema, prompt rule, and downstream parser contract grounded against the current code?
-4. **Other plan P1 defects (36 plan P1s):** Are there any remaining internal contradictions, silent data losses, or unowned side effects in the section contract?
+3. **Other plan P1 defects (35 plan P1s):** Are there any remaining internal contradictions, silent data losses, or unowned side effects in the section contract?
+4. **Unverified external or CLI contract (35 plan P1s):** Are every CLI flag, exit code, JSON/text schema, prompt rule, and downstream parser contract grounded against the current code?
 5. **Contract or path drift (19 plan P1s):** Do every named file path, line number, symbol, dependency, and `Current state` claim match today's repository?
-6. **Missing backward compatibility or migration (14 plan P1s):** Does the plan protect existing installations, legacy receipts, older pins, and historical/shallow checkouts?
-7. **Missing lock or concurrency guard (11 plan P1s):** Where two writers or runs can race on a file or record, does the plan name the lock, atomic write, and contention test?
-8. **Cross-platform or OS edge (10 plan P1s):** Does the plan handle Windows and Linux/WSL differences (paths, CRLF, Unicode, process-tree teardown, permissions)?
-9. **Missing validation or edge case (10 plan P1s):** Are malformed inputs, duplicates, missing IDs, invalid UTF-8, fenced/commented Markdown, and boundary values explicitly refused?
+6. **Missing backward compatibility or migration (19 plan P1s):** Does the plan protect existing installations, legacy receipts, older pins, and historical/shallow checkouts?
+7. **Missing validation or edge case (14 plan P1s):** Are malformed inputs, duplicates, missing IDs, invalid UTF-8, fenced/commented Markdown, and boundary values explicitly refused?
+8. **Missing lock or concurrency guard (11 plan P1s):** Where two writers or runs can race on a file or record, does the plan name the lock, atomic write, and contention test?
+9. **Cross-platform or OS edge (7 plan P1s):** Does the plan handle Windows and Linux/WSL differences (paths, CRLF, Unicode, process-tree teardown, permissions)?
 10. **Missing threat-model or link safety (7 plan P1s):** Are symlinks, Windows junctions, out-of-repo paths, and read-only guarantees checked before opening or creating files?
 11. **Five-part item rule:** Does every checklist item state one action, a backticked path/symbol, a falsifiable `Done when:`, a `Cheaper substitute:` on UI/write items, and its source citation?
 12. **Refusal and recovery paths:** Does every write, external call, and gate check name its refusal behavior, recovery path, and retry test?

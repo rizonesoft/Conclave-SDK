@@ -1066,26 +1066,26 @@ class ForgeProvisionTests(unittest.TestCase):
         self.assertEqual(found, [])
 
     def test_plan_self_check_present_across_all_agents(self):
-        expected_fragments = (
+        expected_lines = (
             "## Plan self-check:",
-            "Unfalsifiable or weak checkpoint (116 plan P1s)",
-            "Missing refusal or error recovery (74 plan P1s)",
-            "Unverified external or CLI contract (40 plan P1s)",
-            "Other plan P1 defects (36 plan P1s)",
-            "Contract or path drift (19 plan P1s)",
-            "Missing backward compatibility or migration (14 plan P1s)",
-            "Missing lock or concurrency guard (11 plan P1s)",
-            "Cross-platform or OS edge (10 plan P1s)",
-            "Missing validation or edge case (10 plan P1s)",
-            "Missing threat-model or link safety (7 plan P1s)",
-            "Five-part item rule:",
-            "Refusal and recovery paths:",
-            "Threat model (`D00 T05 §4`):",
+            "1. **Unfalsifiable or weak checkpoint (116 plan P1s):** Can each `Done when:` and `**Test checkpoint:**` fail on a broken or hard-coded implementation rather than passing vacuously?",
+            "2. **Missing refusal or error recovery (74 plan P1s):** Does the plan specify exact refusal diagnostics, exit codes, cleanup, and rollback for locked files, full disks, timeouts, and partial writes?",
+            "3. **Other plan P1 defects (35 plan P1s):** Are there any remaining internal contradictions, silent data losses, or unowned side effects in the section contract?",
+            "4. **Unverified external or CLI contract (35 plan P1s):** Are every CLI flag, exit code, JSON/text schema, prompt rule, and downstream parser contract grounded against the current code?",
+            "5. **Contract or path drift (19 plan P1s):** Do every named file path, line number, symbol, dependency, and `Current state` claim match today's repository?",
+            "6. **Missing backward compatibility or migration (19 plan P1s):** Does the plan protect existing installations, legacy receipts, older pins, and historical/shallow checkouts?",
+            "7. **Missing validation or edge case (14 plan P1s):** Are malformed inputs, duplicates, missing IDs, invalid UTF-8, fenced/commented Markdown, and boundary values explicitly refused?",
+            "8. **Missing lock or concurrency guard (11 plan P1s):** Where two writers or runs can race on a file or record, does the plan name the lock, atomic write, and contention test?",
+            "9. **Cross-platform or OS edge (7 plan P1s):** Does the plan handle Windows and Linux/WSL differences (paths, CRLF, Unicode, process-tree teardown, permissions)?",
+            "10. **Missing threat-model or link safety (7 plan P1s):** Are symlinks, Windows junctions, out-of-repo paths, and read-only guarantees checked before opening or creating files?",
+            "11. **Five-part item rule:** Does every checklist item state one action, a backticked path/symbol, a falsifiable `Done when:`, a `Cheaper substitute:` on UI/write items, and its source citation?",
+            "12. **Refusal and recovery paths:** Does every write, external call, and gate check name its refusal behavior, recovery path, and retry test?",
+            "13. **Threat model (`D00 T05 §4`):** Does the section's `**Threat model:**` line cover platforms/interpreters, concurrent writers, hostile/special filesystem objects, and input origin?",
         )
         for agent_dir in (".claude", ".agents", ".codex"):
             skill_text = (FORGE_ROOT / agent_dir / "skills/process-todo-section/SKILL.md").read_text(encoding="utf-8")
-            for frag in expected_fragments:
-                self.assertIn(frag, skill_text, (agent_dir, frag))
+            for line in expected_lines:
+                self.assertIn(line, skill_text, (agent_dir, line))
 
     def test_micro_todo_and_complete_plan_rules_present_across_all_agents(self):
         forge.provision(self.target, agent="all", with_todo=True, overwrite_existing_docs=True)

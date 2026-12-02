@@ -905,7 +905,7 @@ PLAN_P1_TAXONOMY = (
         r"fixture|regression|assertion|assert|test\s+(?:does\s+not|cannot|never|misses|skips|only))\b", re.IGNORECASE
     )),
     ("missing-lock-or-concurrency-guard", re.compile(
-        r"\b(?:lock|concurrent|race|atomic|contention|stale-?lock|queued|interleav|sharing\s+violation|parallel)\b",
+        r"\b(?:lock|concurrent|race|atomic|contention|stale-?lock|queued|interleav[a-z]*|sharing\s+violation|parallel)\b",
         re.IGNORECASE,
     )),
     ("missing-refusal-or-error-recovery", re.compile(
@@ -921,12 +921,12 @@ PLAN_P1_TAXONOMY = (
         r"bypass|already\s+(?:exists|present|shipped)|out\s+of\s+date)\b", re.IGNORECASE
     )),
     ("missing-backward-compat-or-migration", re.compile(
-        r"\b(?:legacy|pre-?upgrade|backward|compatib|migrat|freeze|existing\s+(?:install|project|receipt|pin|test)|"
+        r"\b(?:legacy|pre-?upgrade|backward|compatib[a-z]*|migrat[a-z]*|freeze|existing\s+(?:install|project|receipt|pin|test)|"
         r"historical|shallow\s+checkout|older)\b", re.IGNORECASE
     )),
     ("missing-validation-or-edge-case", re.compile(
-        r"\b(?:validat|invalid|malformed|duplicate|missing\s+id|empty|null|truncat|utf-?8|non-?ascii|"
-        r"quoting|escap|fenced|comment|placeholder)\b", re.IGNORECASE
+        r"\b(?:validat[a-z]*|invalid|malformed|duplicate|missing\s+id|empty|null|truncat[a-z]*|utf-?8|non-?ascii|"
+        r"quoting|escap[a-z]*|fenced|comment|placeholder)\b", re.IGNORECASE
     )),
     ("cross-platform-or-os-edge", re.compile(
         r"\b(?:windows|linux|wsl|posix|crlf|backslash|unicode|drive\s+root|powershell|cmd\.exe|"
@@ -942,7 +942,7 @@ PLAN_P1_TAXONOMY = (
     )),
 )
 PLAN_CLASS_DECL_RE = re.compile(
-    r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?Class(?:\*\*|__)?[ \t]*:[ \t]*`?([a-z][a-z0-9]*(?:-[a-z0-9]+)*)`?[ \t]*$",
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?Class(?:\*\*|__)?[ \t]*:[ \t]*`?([a-z0-9][a-z0-9-]*)`?[ \t]*$",
     re.IGNORECASE,
 )
 
