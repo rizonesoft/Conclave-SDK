@@ -46,7 +46,7 @@ title: "TODO-05 -- Review chains that converge"
 | 3 | §3 | Recurrence counted from the ledger and forced redesign | §2 | [x] |
 | 4 | §4 | Threat model fixed at plan review | §2 | [x] |
 | 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [x] |
-| 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [ ] |
+| 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [x] |
 | 7 | §7 | Kit defaults: template pin, README and section template | §6 | [ ] |
 | 8 | §8 | Hand merges and census after the reviewer kit update | §7 | [ ] |
 | 9 | §9 | Blame citation and redesign-note edge-case follow-up | §5 | [x] |
@@ -328,6 +328,9 @@ The rules leave the SDK only if they stop the spirals and keep the real defects.
 **Corrected 2026-12-02 (plan review):** addressed all 8 plan-review findings (`docs/reviews/00-reviewer/D00-T05-s6.md`): (1) required prefix-by-prefix replay with historical plan-candidate pin, repo-backed blame, interval-scoped redesign notes, and explicit pass-name semantics; (2) required pass-local finding IDs (`p<pass>-f<item>`) with exact 1-to-1 coverage validation and repeatable partial-failure handling; (3) required frozen retrospective threat models, withheld answer keys, and cited inputs/verdicts for both `D06 T03 §1` controls and `R1`..`R12`; (4) required prefix-by-prefix continuation, timely class-specific redesign, terminal-stop, and kept-chain `replan_cap` verification for the 3 live sections; (5) extended threat model and tests to operational failures, full repo tree read-only check, and scratch cleanup; (6) unified field names (`cap_stop_at`, `source`) and defined `--rebuild-ledger`/`--repo`/`--replay-cap`/`--writer` CLI contract; (7) added `**Depends:** D00 T05 §5`; (8) removed duplicated criteria across Build order, checklist, and checkpoint.
 
 **Corrected 2026-12-02:** before plan review, added `> **Started:**` and `**Threat model:**`, specified the missing `replay` columns and `--rebuild-ledger` CLI flag in `kits/reviewer/templates/scripts/review-census.py` with unit tests in `test_review_census.py` and `self-sync`, and named the three live SDK sections already run under §5's active caps (`D00 T05 §9`, `D00 T06 §1`, `D00 T06 §2`).
+
+> **Verified:** 2026-12-02 | §6 | d6805dde138a07197d152e8cf6bbba353052e811
+> **Review:** `docs/reviews/d00-t05-s6.json`
 
 ## 7. Kit defaults: template pin, README and section template
 
