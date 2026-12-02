@@ -829,5 +829,289 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual({r["blocking_source"] for r in rows}, {"plan-candidate"})
 
+
+CLASSIFIED_PIN = (
+    'schema_version = 1\n\n'
+    '[reviewers.astra]\ncli = "codex"\nmodel = "gpt-test"\n\n'
+    '[reviewers.opus]\ncli = "claude"\nmodel = "claude-opus-4-6"\n\n'
+    '[routes]\nagy = ["astra"]\nclaude = ["astra"]\ncodex = ["opus"]\n\n'
+    '[schedule]\npolicy = "three-pass"\nblocking = ["P1", "P2"]\nfinding_classes = true\n'
+    'recurrence_cap = 3\npass_cap = 33\n'
+    '[schedule.plan]\neffort = "medium"\nlenses = ["plan"]\n'
+    '[[schedule.rounds]]\neffort = "medium"\nlenses = ["adversarial", "integration"]\n'
+    '[schedule.completion]\neffort = "low"\nlenses = ["plan-delivery", "record"]\n'
+    '[schedule.reconciliation]\neffort = "medium"\nlenses = ["adversarial", "integration", "plan-delivery", "record"]\n'
+)
+
+
+def _write_classified_chain(path, plan_sha, completion_body, reconciliations, completion_tail=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    dispatch.record_completion(path, reply("plan", "Plan holds.", "none", "complete"),
+                               "2026-12-01T10:00:00Z", plan_sha, kind="plan")
+    dispatch.record(path, reply("round", "Round is clean.", "none", "approve"),
+                    "2026-12-01T10:05:00Z", plan_sha)
+    comp_highest = "none" if "COMPLETION: complete" in completion_body else "P2"
+    comp_verdict = "complete" if comp_highest == "none" else "gaps"
+    dispatch.record_completion(path, reply("completion", completion_body, comp_highest, comp_verdict),
+                               "2026-12-01T10:10:00Z", plan_sha)
+    if completion_tail:
+        with path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n" + completion_tail.rstrip("\n") + "\n")
+    for idx, (cand, body, highest, verdict, tail) in enumerate(reconciliations, 1):
+        dispatch.record_completion(path, reply("reconciliation", body, highest, verdict),
+                                   f"2026-12-01T10:{15 + idx:02d}:00Z", cand, kind="reconciliation")
+        if tail:
+            with path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n" + tail.rstrip("\n") + "\n")
+
+
+class ReplayAndRebuildTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        (self.root / ".conclave").mkdir(parents=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text(CLASSIFIED_PIN, encoding="utf-8")
+        git(self.root, "init", "-q")
+        self.plan_sha = commit_pin(self.root, CLASSIFIED_PIN, "init classified pin")
+        self.live = self.root / "docs" / "reviews" / "00-reviewer" / "D00-T05-s1.md"
+        self.live.parent.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_prefix_replay_ignores_later_redesign_note_and_later_close(self):
+        open_item = "1. **open, P2.** Ignore matcher fails.\n   Class: ignore-matcher"
+        comp = "## Gap list\n\n1. **open, P2.** Ignore matcher fails.\n   Class: ignore-matcher"
+        closed = "1. **closed.** Ignore matcher fixed.\n   Class: ignore-matcher"
+        late_note = (
+            "## Redesign: ignore-matcher\n"
+            "- Mechanism: Replaced hand-rolled matcher with git check-ignore.\n"
+            "- Class regression: test_ignore_matcher_class in tests/test_ignore.py.\n"
+        )
+        # Open in completion (1), recon 1 (2), recon 2 (3 -> redesign_at, no note after recon 2),
+        # recon 3 (4 -> cap_stop_at), then a late note after recon 3 and close in recon 4.
+        _write_classified_chain(self.live, self.plan_sha, comp, [
+            (self.plan_sha, open_item, "P2", "gaps", ""),
+            (self.plan_sha, open_item, "P2", "gaps", ""),
+            (self.plan_sha, open_item, "P2", "gaps", late_note),
+            (self.plan_sha, closed, "none", "complete", ""),
+        ])
+        out_json, out_txt = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_json):
+            code = census.main(["--json", "--repo", str(self.root)])
+        self.assertEqual(code, 0)
+        row = json.loads(out_json.getvalue())["repos"][0]["chains"][0]
+        self.assertEqual(row["replay"], {
+            "redesign_at": "reconciliation 2",
+            "cap_stop_at": "reconciliation 3",
+            "cap": 3,
+            "source": "ledger",
+        })
+        with contextlib.redirect_stdout(out_txt):
+            census.main(["--repo", str(self.root)])
+        self.assertIn("replay redesign=reconciliation 2 stop=reconciliation 3 (cap 3)", out_txt.getvalue())
+
+        # Non-default --replay-cap 2 shifts cap_stop_at to reconciliation 1 in both JSON and text.
+        out_cap_json, out_cap_txt = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_cap_json):
+            self.assertEqual(census.main(["--json", "--replay-cap", "2", "--repo", str(self.root)]), 0)
+        row2 = json.loads(out_cap_json.getvalue())["repos"][0]["chains"][0]
+        self.assertEqual(row2["replay"]["cap_stop_at"], "reconciliation 1")
+        self.assertEqual(row2["replay"]["cap"], 2)
+        with contextlib.redirect_stdout(out_cap_txt):
+            census.main(["--replay-cap", "2", "--repo", str(self.root)])
+        self.assertIn("stop=reconciliation 1 (cap 2)", out_cap_txt.getvalue())
+
+    def test_classified_chain_that_never_stops_and_unclassified_chain_are_distinct(self):
+        comp = "## Gap list\n\n1. **open, P2.** Minor bug.\n   Class: minor-bug"
+        closed = "1. **closed.** Minor bug fixed.\n   Class: minor-bug"
+        _write_classified_chain(self.live, self.plan_sha, comp, [(self.plan_sha, closed, "none", "complete", "")])
+        unclass_sha = commit_pin(self.root, PIN, "unclassified pin")
+        write_chain(self.live.with_name("D00-T05-s2.md"), reconciliations=1, plan_sha=unclass_sha)
+        rows = {r["ref"]: r for r in census.census(self.root)["chains"]}
+        self.assertEqual(rows["D00 T05 §1"]["replay"], {
+            "redesign_at": None, "cap_stop_at": None, "cap": 3, "source": "ledger"
+        })
+        self.assertEqual(rows["D00 T05 §2"]["replay"], {
+            "redesign_at": None, "cap_stop_at": None, "cap": 3, "source": "unclassified"
+        })
+
+    def test_blame_derived_class_triggers_replay_redesign_and_stop(self):
+        src = self.root / "app.py"
+        src.write_text("x = 1\n", encoding="utf-8")
+        git(self.root, "add", "app.py")
+        git(self.root, "commit", "-q", "-m", "add app")
+
+        src.write_text("x = 2\n", encoding="utf-8")
+        git(self.root, "add", "app.py")
+        git(self.root, "commit", "-q", "-m", "repair 1")
+        c1 = git(self.root, "rev-parse", "HEAD")
+
+        comp = "## Gap list\n\n1. **open, P2.** Bad value at `app.py:1`.\n   Class: alpha-bug"
+        rec1 = "1. **open, P2.** Still broken at `app.py:1`.\n   Class: renamed-one"
+        rec2 = "1. **open, P2.** Still broken at `app.py:1`.\n   Class: renamed-two"
+        rec3 = "1. **open, P2.** Still broken at `app.py:1`.\n   Class: renamed-three"
+        _write_classified_chain(self.live, self.plan_sha, comp, [
+            (c1, rec1, "P2", "gaps", ""),
+            (c1, rec2, "P2", "gaps", ""),
+            (c1, rec3, "P2", "gaps", ""),
+        ], completion_tail=f"- Implemented: fixed alpha-bug in {c1}")
+        row = census.census(self.root)["chains"][0]
+        self.assertEqual(row["replay"]["redesign_at"], "reconciliation 2")
+        self.assertEqual(row["replay"]["cap_stop_at"], "reconciliation 3")
+
+    def test_rebuild_ledger_groups_findings_stays_read_only_and_cleans_scratch(self):
+        unclass_sha = commit_pin(self.root, CLASSIFIED_PIN.replace("finding_classes = true\n", ""), "unclassified pin")
+        write_chain(
+            self.live,
+            reconciliations=4,
+            plan_sha=unclass_sha,
+            blocking=("1. **P2.** Ignore rule fails on indented line.",),
+        )
+        before_tree = tree_digest(self.root)
+        created_tmp = []
+        real_mkdtemp = census.tempfile.mkdtemp
+
+        def track_mkdtemp(*args, **kwargs):
+            d = real_mkdtemp(*args, **kwargs)
+            created_tmp.append(Path(d))
+            return d
+
+        def fake_run(argv, stdin_text, timeout, out_paths):
+            # Codex writes to message_path (out_paths[1]).
+            out_paths[1].write_text(json.dumps({
+                "p1-f1": "ignore-matcher",
+                "p2-f1": "ignore-matcher",
+                "p3-f1": "ignore-matcher",
+                "p4-f1": "ignore-matcher",
+            }), encoding="utf-8")
+            return 0, None
+
+        out_json, out_txt = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(census.tempfile, "mkdtemp", track_mkdtemp), \
+                unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                unittest.mock.patch.object(census.dispatch, "run", fake_run):
+            with contextlib.redirect_stdout(out_json):
+                code = census.main(["--json", "--rebuild-ledger", str(self.live)])
+            with contextlib.redirect_stdout(out_txt):
+                code2 = census.main(["--rebuild-ledger", str(self.live)])
+        self.assertEqual((code, code2), (0, 0))
+        data = json.loads(out_json.getvalue())
+        self.assertEqual(data["refused"], [])
+        rec = data["rebuilds"][0]
+        self.assertEqual(rec["replay"], {
+            "redesign_at": "reconciliation 2",
+            "cap_stop_at": "reconciliation 3",
+            "cap": 3,
+            "source": "rebuilt",
+        })
+        self.assertEqual(list(rec["classes"].keys()), ["ignore-matcher"])
+        self.assertEqual(len(rec["classes"]["ignore-matcher"]["open_in"]), 4)
+        self.assertIn("replay redesign=reconciliation 2 stop=reconciliation 3 (cap 3)", out_txt.getvalue())
+        self.assertEqual(tree_digest(self.root), before_tree)
+        self.assertTrue(created_tmp)
+        self.assertTrue(all(not d.exists() for d in created_tmp))
+
+    def test_rebuild_ledger_repeatable_partial_failure_and_id_validation(self):
+        unclass_sha = commit_pin(self.root, CLASSIFIED_PIN.replace("finding_classes = true\n", ""), "unclassified pin")
+        good = self.live
+        bad = self.live.with_name("D00-T05-s2.md")
+        write_chain(good, reconciliations=2, plan_sha=unclass_sha, blocking=("1. **P2.** A.",))
+        write_chain(bad, reconciliations=2, plan_sha=unclass_sha, blocking=("1. **P2.** B.",))
+        replies = [
+            json.dumps({"p1-f1": "class-a", "p2-f1": "class-a"}),
+            json.dumps({"p1-f1": "class-b"}),  # missing p2-f1
+        ]
+
+        def fake_run(argv, stdin_text, timeout, out_paths):
+            out_paths[1].write_text(replies.pop(0), encoding="utf-8")
+            return 0, None
+
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                unittest.mock.patch.object(census.dispatch, "run", fake_run):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = census.main(["--json", "--rebuild-ledger", str(good), "--rebuild-ledger", str(bad)])
+        self.assertEqual(code, 2)
+        data = json.loads(out.getvalue())
+        self.assertEqual(len(data["rebuilds"]), 1)
+        self.assertEqual(len(data["refused"]), 1)
+        self.assertIn("missing IDs: p2-f1", data["refused"][0]["refused"])
+
+        # Duplicate keys, unknown IDs, and invalid slugs are each refused.
+        for label, payload in (
+            ("duplicate", '{"p1-f1": "class-a", "p1-f1": "class-a", "p2-f1": "class-a"}'),
+            ("unknown", '{"p1-f1": "class-a", "p2-f1": "class-a", "p9-f9": "class-a"}'),
+            ("bad_slug", '{"p1-f1": "Bad Slug!", "p2-f1": "class-a"}'),
+            ("not_json", "not json at all"),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    census._parse_class_assignments(payload, ["p1-f1", "p2-f1"])
+
+    def test_rebuild_ledger_operational_failures_and_cli_validation(self):
+        unclass_sha = commit_pin(self.root, CLASSIFIED_PIN.replace("finding_classes = true\n", ""), "unclassified pin")
+        write_chain(self.live, reconciliations=1, plan_sha=unclass_sha, blocking=("1. **P2.** A.",))
+        before_tree = tree_digest(self.root)
+
+        # CLI validation errors
+        for bad_args in (
+            ["--replay-cap", "0"],
+            ["--replay-cap", "1000"],
+            ["--writer", "unknown"],
+            ["--repo", str(self.root), "--repo", str(self.root), "--rebuild-ledger", str(self.live)],
+        ):
+            with self.subTest(bad_args=bad_args), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(census.main(bad_args), 2)
+
+        # File outside --repo
+        outside = Path(self.tmp.name) / "outside.md"
+        write_chain(outside, reconciliations=1, blocking=("1. **P2.** A.",))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(census.main(["--json", "--repo", str(self.root), "--rebuild-ledger", str(outside)]), 2)
+
+        # Locked file
+        with unittest.mock.patch.object(Path, "read_bytes", side_effect=PermissionError("locked")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+
+        # Failed scratch write
+        with unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                unittest.mock.patch.object(census.tempfile, "mkdtemp", side_effect=OSError("disk full")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+
+        # Missing reviewer CLI
+        with unittest.mock.patch.object(census.dispatch, "find_cli", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+
+        # Timeout & absent reviewer output file (verify scratch cleaned up)
+        created = []
+        real_mkdtemp = census.tempfile.mkdtemp
+
+        def track(*args, **kwargs):
+            d = real_mkdtemp(*args, **kwargs)
+            created.append(Path(d))
+            return d
+
+        for scenario, runner in (
+            ("timeout", lambda *a: (None, "timed out after 300s")),
+            ("missing_output", lambda *a: (0, None)),
+        ):
+            with self.subTest(scenario=scenario), \
+                    unittest.mock.patch.object(census.tempfile, "mkdtemp", track), \
+                    unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                    unittest.mock.patch.object(census.dispatch, "run", runner), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+
+        self.assertTrue(created)
+        self.assertTrue(all(not d.exists() for d in created))
+        self.assertEqual(tree_digest(self.root), before_tree)
+
+
 if __name__ == "__main__":
     unittest.main()

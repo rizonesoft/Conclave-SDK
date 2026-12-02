@@ -15,6 +15,7 @@ error (and listed under `refused` in JSON) and every readable row is still repor
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib.util
 import json
 from pathlib import Path
@@ -22,11 +23,13 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = Path(".conclave") / "reviewers.toml"
 SEVERITIES = ("P1", "P2", "P3")
+DEFAULT_REPLAY_CAP = 3
 # D06-T03-s1.md (the live chain), D06-T03-s1-chain2.md (a kept chain), D06-T03-s1.revoked-2026-11-22.md (the chain
 # of a stamp that was revoked) and D02-T02-s7.superseded-2026-11-12.md (a chain a later one replaced).
 # Windows folds the case, so the match does too.
@@ -124,6 +127,20 @@ def pin_classes(text):
         return False
 
 
+def pin_recurrence_cap(text):
+    """The `[schedule] recurrence_cap` integer from a pin's text, or None when absent or unreadable."""
+    try:
+        schedule = tomllib.loads(text).get("schedule", {})
+        if isinstance(schedule, dict) and isinstance(schedule.get("recurrence_cap"), int) \
+                and not isinstance(schedule.get("recurrence_cap"), bool):
+            cap = schedule["recurrence_cap"]
+            if 1 <= cap <= dispatch.review_pin.MAX_PASS_CAP:
+                return cap
+    except (tomllib.TOMLDecodeError, AttributeError):
+        return None
+    return None
+
+
 def blocking_levels(repo):
     """The blocking levels of `repo`'s working pin, every level when it has none. A pin that cannot be read is a
     refusal, not a guess."""
@@ -162,14 +179,11 @@ def read_only_git_env(repo):
     return {**env, **READ_ONLY_GIT, "GIT_CEILING_DIRECTORIES": str(Path(repo).parent)}
 
 
-def committed_levels(repo, shas):
-    """{sha: (blocking levels, finding classes on) of the pin committed at sha in repo, or None when git cannot show
-    a readable one}. A
-    three-pass chain runs under the pin committed at its plan review's candidate, so that pin, not today's, says which
-    of its findings held the stamp. One `git cat-file --batch` reads every candidate's pin; it only reads
-    (`READ_ONLY_GIT`), and a pin a partial clone lacks reads as unavailable."""
+def _committed_pin_info(repo, shas):
+    """{sha: (blocking levels, finding classes on, recurrence_cap or None) of the pin committed at sha in repo, or None
+    when git cannot show a readable one}."""
     shas = sorted(set(shas))
-    found, classes_at = dict.fromkeys(shas), {}
+    found = dict.fromkeys(shas)
     if not shas:
         return found
     try:
@@ -195,12 +209,21 @@ def committed_levels(repo, shas):
             size = int(header[2])
             try:
                 pin_text = out[at:at + size].decode("utf-8")
-                found[sha] = pin_levels(pin_text)
-                classes_at[sha] = pin_classes(pin_text)
+                levels = pin_levels(pin_text)
+                found[sha] = (levels, pin_classes(pin_text), pin_recurrence_cap(pin_text))
             except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
                 pass
             at += size + 1
-    return {sha: (levels, classes_at.get(sha, False)) if levels else None for sha, levels in found.items()}
+    return found
+
+
+def committed_levels(repo, shas):
+    """{sha: (blocking levels, finding classes on) of the pin committed at sha in repo, or None when git cannot show
+    a readable one}. A
+    three-pass chain runs under the pin committed at its plan review's candidate, so that pin, not today's, says which
+    of its findings held the stamp. One `git cat-file --batch` reads every candidate's pin; it only reads
+    (`READ_ONLY_GIT`), and a pin a partial clone lacks reads as unavailable."""
+    return {sha: (info[0], info[1]) if info else None for sha, info in _committed_pin_info(repo, shas).items()}
 
 
 def label_token(segment):
@@ -453,7 +476,40 @@ def read_chain(path, receipts_root):
     return row, found
 
 
-def count_chain(row, found, levels, held, working_classes=False, planned=False):
+def replay_chain(found, levels, *, cap=DEFAULT_REPLAY_CAP, repo_root=None, source="ledger"):
+    """Replay a classified findings structure prefix-by-prefix over its returned completion and reconciliation passes
+    using `dispatch.redesign_needed` (repo-backed blame and interval-scoped redesign notes) and
+    `dispatch.terminal_recurrence`. Returns `{"redesign_at", "cap_stop_at", "cap", "source"}` where pass names are
+    returned completion/reconciliation pass labels (`"completion"`, `"reconciliation 1"`, ...) or None."""
+    chain = [e for e in found.get("completions", []) if returned("completion", e)][:1]
+    chain += [e for e in found.get("reconciliations", []) if returned("reconciliation", e)]
+    if not chain:
+        return {"redesign_at": None, "cap_stop_at": None, "cap": cap, "source": source}
+    schedule = {"policy": dispatch.THREE_PASS, "blocking": list(levels),
+                "finding_classes": True, "recurrence_cap": cap}
+    sha_cache, blame_cache = {}, {}
+    redesign_at, cap_stop_at = None, None
+    for prefix_len in range(1, len(chain) + 1):
+        pass_name = "completion" if prefix_len == 1 else f"reconciliation {prefix_len - 1}"
+        due, ledger, redesigned = dispatch.redesign_needed(
+            found, schedule, prefix_len=prefix_len, repo_root=repo_root,
+            sha_cache=sha_cache, blame_cache=blame_cache)
+        if redesign_at is None and any(
+            rec["state"] == "open" and len(rec["open_in"]) >= 3
+            for rec in ledger["classes"].values()
+        ):
+            redesign_at = pass_name
+        if cap_stop_at is None and dispatch.terminal_recurrence(
+            schedule, chain[:prefix_len], ledger, due, redesigned
+        ):
+            cap_stop_at = pass_name
+        if redesign_at is not None and cap_stop_at is not None:
+            break
+    return {"redesign_at": redesign_at, "cap_stop_at": cap_stop_at, "cap": cap, "source": source}
+
+
+def count_chain(row, found, levels, held, working_classes=False, planned=False, *,
+                replay_cap=None, pin_cap=None, working_cap=None, repo_root=None):
     """Fill a readable row: its findings counted under the pin committed at its plan review's candidate
     (`blocking_source: plan-candidate`), or under the working pin's `levels` when there is no such review or git
     cannot show that pin (`current`). With neither (the working pin cannot be read) the chain cannot be counted."""
@@ -464,6 +520,15 @@ def count_chain(row, found, levels, held, working_classes=False, planned=False):
     row["blocking"], row["blocking_source"] = (held, "plan-candidate") if held else (levels, "current")
     rows = passes(found, row["blocking"])
     back = [r for r in rows if r["returned"]]
+    effective_cap = replay_cap if replay_cap is not None else (
+        (pin_cap if held else working_cap) or DEFAULT_REPLAY_CAP
+    )
+    if classes_on == "unknown":
+        replay = {"redesign_at": None, "cap_stop_at": None, "cap": effective_cap, "source": "unknown"}
+    elif classes_on:
+        replay = replay_chain(found, row["blocking"], cap=effective_cap, repo_root=repo_root, source="ledger")
+    else:
+        replay = {"redesign_at": None, "cap_stop_at": None, "cap": effective_cap, "source": "unclassified"}
     row.update({"passes": len(back), "attempts": len(rows),
                 "reconciliations": sum(1 for r in back if r["kind"] == "reconciliation"),
                 "blocking_per_pass": [None if r["unlabelled"] else r["blocking"] for r in back],
@@ -472,16 +537,17 @@ def count_chain(row, found, levels, held, working_classes=False, planned=False):
                 "disagreeing_passes": [n for n, r in enumerate(back, 1) if not r["agrees"]],
                 "ambiguous_per_pass": [r["ambiguous"] for r in back],
                 "classes": "unknown" if classes_on == "unknown" else
-                class_counts(found, row["blocking"]) if classes_on else "unclassified",
+                class_counts(found, row["blocking"], repo_root=repo_root) if classes_on else "unclassified",
+                "replay": replay,
                 "gap_list_unknown_passes": [n for n, r in enumerate(back, 1) if r["gap_list_unknown"]],
                 "unlabelled_passes": [n for n, r in enumerate(back, 1) if r["unlabelled"]],
                 "runs_per_pass": [r["run"] for r in back]})
 
 
-def class_counts(found, levels):
+def class_counts(found, levels, *, repo_root=None):
     """A classified chain's classes from its ledger (`dispatch.build_ledger`, derived from the findings file, never
     stored): how many it opened, how many reopened after being closed, how many stand closed."""
-    ledger = dispatch.ledger_from_findings(found, levels)["classes"]
+    ledger = dispatch.ledger_from_findings(found, levels, repo_root=repo_root)["classes"]
     return {"opened": sum(1 for r in ledger.values() if r["open_in"]),
             "reopened": sum(1 for r in ledger.values() if r["reopened"]),
             "closed": sum(1 for r in ledger.values() if r["state"] == "closed")}
@@ -522,7 +588,7 @@ def findings_files(folder):
     return sorted(files), problems
 
 
-def census(repo):
+def census(repo, replay_cap=None):
     """The census of one repository: its findings folder, its working pin's blocking levels, one row per chain, one
     total per section with kept chains, the summary and the problems that leave it incomplete (`problems`: a linked
     or unlistable path, an unreadable findings file, a working pin that cannot be read). A repository with no
@@ -535,8 +601,10 @@ def census(repo):
     except ValueError as exc:
         levels, pin_problem = None, str(exc)
     working_pin = repo / PIN
-    working_classes = pin_problem is None and working_pin.is_file() \
-        and pin_classes(working_pin.read_bytes().decode("utf-8", errors="replace"))
+    working_text = working_pin.read_bytes().decode("utf-8", errors="replace") \
+        if pin_problem is None and working_pin.is_file() else ""
+    working_classes = bool(working_text) and pin_classes(working_text)
+    working_cap = pin_recurrence_cap(working_text) if working_text else None
     folder = repo / receipts
     if review_layout.linked(repo, receipts):  # never read through a link, a dangling one too, never silently empty
         files, problems = [], [f"the receipts folder {receipts} is reached through a link and was not read"]
@@ -547,13 +615,18 @@ def census(repo):
     if pin_problem:
         problems.append(pin_problem)
     read = [pair for pair in (read_chain(p, folder) for p in files) if pair[0] is not None]
-    held = committed_levels(repo, [plan_candidate(found) for _, found in read if found and plan_candidate(found)])
+    pin_info = _committed_pin_info(repo, [plan_candidate(found) for _, found in read if found and plan_candidate(found)])
+    repo_root = repo if (repo / ".git").exists() else None
     chains = []
     for row, found in read:
         if found is not None:
             try:
-                count_chain(row, found, levels, held.get(plan_candidate(found)), working_classes,
-                            planned=plan_candidate(found) is not None)
+                sha = plan_candidate(found)
+                info = pin_info.get(sha)
+                held = (info[0], info[1]) if info else None
+                pin_cap = info[2] if info else None
+                count_chain(row, found, levels, held, working_classes, planned=sha is not None,
+                            replay_cap=replay_cap, pin_cap=pin_cap, working_cap=working_cap, repo_root=repo_root)
             except WorkingPinUnreadable as exc:
                 found, row["unreadable"] = None, str(exc)
             except Exception as exc:  # one file the census cannot count is that file's refusal, never the repository's
@@ -607,6 +680,18 @@ def pass_mark(row, n):
     return ("?" if count is None else str(count)) + marks
 
 
+def format_replay(replay):
+    """Format one chain's `replay` dict for text output."""
+    if not replay:
+        return "replay none"
+    source = replay["source"]
+    if source in ("unclassified", "unknown"):
+        return f"replay {source}"
+    redesign = replay["redesign_at"] or "none"
+    stop = replay["cap_stop_at"] or "none"
+    return f"replay redesign={redesign} stop={stop} (cap {replay['cap']})"
+
+
 def table(result, top=None):
     """One repository's census as text: the summary, one row per chain (the `top` longest when given) with its pin
     source and each pass's count and marks (`pass_mark`), every unreadable chain, then each section's total."""
@@ -623,8 +708,10 @@ def table(result, top=None):
         per = " ".join(pass_mark(r, n) for n in range(1, r["passes"] + 1))
         classes = f"classes {r['classes']}" if isinstance(r["classes"], str) else \
             "classes opened {opened} reopened {reopened} closed {closed}".format(**r["classes"])
+        rep = format_replay(r.get("replay"))
         out.append(f"  {r['ref']:<13} {r['chain']:<20} passes {r['passes']:>3}  reconciliations "
-                   f"{r['reconciliations']:>3}  pin {r['blocking_source']}  {classes}  blocking per pass: {per}")
+                   f"{r['reconciliations']:>3}  pin {r['blocking_source']}  {classes}  "
+                   f"blocking per pass: {per}  {rep}")
     for r in result["chains"]:
         if "unreadable" in r:
             out.append(f"  {r['ref']:<13} {r['chain']:<20} unreadable: {r['unreadable']}")
@@ -634,12 +721,337 @@ def table(result, top=None):
     return "\n".join(out)
 
 
+def _find_git_repo(path):
+    """Walk up from a file's parent to the nearest directory containing `.git`, or None."""
+    cur = Path(path).resolve().parent
+    while True:
+        if (cur / ".git").exists():
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _resolve_rebuild_repo(file_path, explicit_repo=None):
+    """Resolve `(resolved_file, repo_root)` for `--rebuild-ledger`, refusing links and files outside `--repo`."""
+    raw = Path(file_path)
+    if review_layout.is_link(raw):
+        raise ValueError(f"linked findings file {file_path} was not read")
+    if explicit_repo is not None:
+        repo = Path(explicit_repo)
+        if not repo.is_dir():
+            raise ValueError(f"{explicit_repo}: not a folder")
+        if review_layout.is_link(repo):
+            raise ValueError(f"{explicit_repo}: the repository is reached through a link and was not read")
+        repo_resolved = repo.resolve()
+        candidate = raw if raw.is_absolute() else (repo_resolved / raw)
+        if review_layout.is_link(candidate):
+            raise ValueError(f"linked findings file {file_path} was not read")
+        resolved = candidate.resolve()
+        try:
+            rel = resolved.relative_to(repo_resolved)
+        except ValueError:
+            raise ValueError(f"{file_path} is outside --repo {explicit_repo}") from None
+        if review_layout.linked(repo_resolved, rel.as_posix()):
+            raise ValueError(f"linked findings file {file_path} was not read")
+        return resolved, repo_resolved
+    resolved = raw.resolve()
+    repo_root = _find_git_repo(resolved)
+    if repo_root is not None:
+        rel = resolved.relative_to(repo_root)
+        if review_layout.linked(repo_root, rel.as_posix()):
+            raise ValueError(f"linked findings file {file_path} was not read")
+    return resolved, repo_root
+
+
+def _extract_pass_findings(review, kind, levels, pass_num):
+    """Extract open blocking findings of one returned pass as dicts with pass-local IDs `p<pass>-f<item>`."""
+    lines = counted_lines(review, kind)
+    starts = []
+    for idx, line in enumerate(lines):
+        sev, _, label_kind = read_label(line)
+        if label_kind is not None:
+            starts.append((idx, sev, label_kind))
+    items = []
+    f_num = 0
+    for pos, (start_idx, sev, label_kind) in enumerate(starts):
+        if sev not in levels:
+            continue
+        end_idx = starts[pos + 1][0] if pos + 1 < len(starts) else len(lines)
+        block_lines = []
+        for ln in lines[start_idx:end_idx]:
+            if NOT_FINDING.match(ln.strip()):
+                break
+            block_lines.append(ln)
+        block = "\n".join(block_lines).strip()
+        summary = re.sub(r"\s+", " ", block)[:320]
+        f_num += 1
+        items.append({"id": f"p{pass_num}-f{f_num}", "severity": sev, "block": block, "summary": summary})
+    return items
+
+
+def _rebuild_prompt(file_label, pass_records):
+    """Build a read-only classification prompt asking the pinned reviewer to assign one Class slug per finding ID."""
+    lines = [
+        f"You are classifying historical blocking review findings from `{file_label}`.",
+        "Do not modify any file or run write commands. Inspect only the findings listed below.",
+        "Assign each finding ID exactly one root-cause `Class` slug matching `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$` "
+        "(lowercase ASCII words separated by single hyphens, concise 2 to 5 words).",
+        "Reuse the exact same slug whenever findings in the same pass or across passes share the same root cause "
+        "or failing mechanism (even when reworded or exercising another edge case of the same mechanism).",
+        "Return ONLY a single JSON object mapping every listed finding ID to its class slug, with no extra keys, "
+        "no missing keys, no duplicate keys, and no prose outside the JSON object.",
+        "",
+    ]
+    for rec in pass_records:
+        if not rec["items"]:
+            continue
+        lines.append(f"### {rec['pass']} (candidate {rec['candidate'] or 'unknown'})")
+        for item in rec["items"]:
+            lines.append(f"- `{item['id']}` ({item['severity']}): {item['summary']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _parse_class_assignments(reply_text, expected_ids):
+    """Parse and strictly validate a reviewer's JSON ID->class mapping: exact 1-to-1 ID coverage, no duplicate keys,
+    every value a valid `dispatch.CLASS_SLUG`."""
+    raw = (reply_text or "").strip()
+    if not raw:
+        raise ValueError("reviewer returned empty output")
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", raw, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        raw = fenced.group(1).strip()
+
+    def _no_dupes(pairs):
+        out = {}
+        for key, val in pairs:
+            if key in out:
+                raise ValueError(f"duplicate finding ID in reviewer JSON: {key}")
+            out[key] = val
+        return out
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_no_dupes)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"reviewer output is not valid JSON: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise ValueError("reviewer output must be a JSON object mapping finding IDs to class slugs")
+    expected = set(expected_ids)
+    actual = set(parsed.keys())
+    missing = sorted(expected - actual)
+    unknown = sorted(actual - expected)
+    if missing or unknown:
+        parts = []
+        if missing:
+            parts.append(f"missing IDs: {', '.join(missing)}")
+        if unknown:
+            parts.append(f"unknown IDs: {', '.join(unknown)}")
+        raise ValueError("reviewer JSON does not match source finding IDs (" + "; ".join(parts) + ")")
+    bad = [f"{k}={v!r}" for k, v in sorted(parsed.items())
+           if not isinstance(v, str) or not dispatch.CLASS_SLUG.fullmatch(v)]
+    if bad:
+        raise ValueError(f"invalid class slug(s): {', '.join(bad)}")
+    return parsed
+
+
+def _invoke_rebuild_reviewer(prompt_text, repo_root, writer, timeout=300):
+    """Run the pinned reviewer read-only in a temporary scratch folder and return its decoded reply text."""
+    pin_path = (repo_root / PIN) if repo_root and (repo_root / PIN).is_file() else (ROOT / PIN)
+    try:
+        pin = dispatch.review_pin.load_pin(pin_path)
+    except (dispatch.review_pin.Refused, OSError, ValueError) as exc:
+        raise ValueError(f"cannot load reviewer pin {pin_path}: {exc}") from None
+    route = dispatch.review_pin.route_for(pin, writer)
+    if not route:
+        raise ValueError(f"no reviewer route for writer {writer!r} in {pin_path}")
+    reviewer_name = route if isinstance(route, str) else route[0]
+    reviewer = pin["reviewers"][reviewer_name]
+    executable = dispatch.find_cli(reviewer["cli"])
+    if executable is None:
+        raise ValueError(f"{reviewer['cli']} is not installed")
+    effort = reviewer.get("effort")
+    if reviewer["cli"] == "agy" and dispatch.review_pin.is_agy_orchestrator(reviewer["model"]):
+        effort = None
+    tmp = None
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="conclave-rebuild-"))
+        stdout_path = tmp / "stdout.txt"
+        message_path = tmp / "last-message.md"
+        stderr_path = tmp / "stderr.txt"
+        prompt_file = tmp / "prompt.md"
+        stage = tmp / "prompt.md.tmp"
+        stage.write_text(prompt_text, encoding="utf-8", newline="\n")
+        os.replace(stage, prompt_file)
+        argv, stdin_text = dispatch.command(
+            reviewer, executable, prompt_text, prompt_file, message_path, timeout, effort
+        )
+        if reviewer["cli"] == "agy":
+            dispatch.agy_settings_path(message_path).write_text(
+                json.dumps(dispatch.AGY_REVIEW_SETTINGS), encoding="utf-8"
+            )
+        _, problem = dispatch.run(argv, stdin_text, timeout, [stdout_path, message_path, stderr_path])
+        if problem is not None:
+            raise ValueError(f"reviewer run failed: {problem}")
+        source = message_path if reviewer["cli"] == "codex" else stdout_path
+        if not source.is_file():
+            raise ValueError("reviewer produced no output file")
+        reply = dispatch.decode_reply(source.read_bytes())
+        if not reply.strip():
+            said = ""
+            if stderr_path.is_file():
+                lines = [x.strip() for x in stderr_path.read_bytes().decode("utf-8", "replace").splitlines()
+                         if x.strip()]
+                said = f": {lines[0][:200]}" if lines else ""
+            raise ValueError(f"reviewer returned empty output{said}")
+        return reply, {"reviewer": reviewer_name, "cli": reviewer["cli"], "model": reviewer["model"]}
+    except OSError as exc:
+        raise ValueError(f"scratch or process error during rebuild: {exc}") from None
+    finally:
+        if tmp is not None:
+            dispatch.remove_scratch(tmp)
+
+
+def _synthesize_classified_found(found, pass_records, assignments):
+    """Build an in-memory copy of `found` with canonical numbered items carrying `Class: <slug>` (preserving
+    original `file:line` citations, footers, and writer tails) so `dispatch.ledger_from_findings`,
+    `dispatch.redesign_needed`, and `dispatch.terminal_recurrence` run identically to a live classified chain."""
+    cloned = copy.deepcopy(found)
+    chain_entries = [e for e in cloned.get("completions", []) if returned("completion", e)][:1]
+    chain_entries += [e for e in cloned.get("reconciliations", []) if returned("reconciliation", e)]
+    for entry, rec in zip(chain_entries, pass_records):
+        kind = rec["kind"]
+        body = ["## Gap list", ""] if kind == "completion" else []
+        for idx, item in enumerate(rec["items"], 1):
+            slug = assignments[item["id"]]
+            first_line, *rest_lines = item["block"].splitlines() or [""]
+            body.append(f"{idx}. **open, {item['severity']}.** {first_line.strip()}")
+            body.append(f"   Class: {slug}")
+            for extra in rest_lines:
+                if extra.strip():
+                    body.append(f"   {extra.strip()}")
+        highest = dispatch.declared_highest(entry.get("review")) or (
+            min((i["severity"] for i in rec["items"]), default="none")
+        )
+        verdict = "COMPLETION" if kind == "completion" else "RECONCILIATION"
+        state = "gaps" if rec["items"] else "complete"
+        body.append("")
+        body.append(f"HIGHEST: {highest}")
+        body.append(f"{verdict}: {state}")
+        entry["review"] = "\n".join(body)
+    return cloned
+
+
+def rebuild_ledger_file(file_path, *, explicit_repo=None, replay_cap=None, writer="agy", timeout=300):
+    """Rebuild one historical findings file's ledger against the pinned reviewer without modifying any file."""
+    resolved, repo_root = _resolve_rebuild_repo(file_path, explicit_repo=explicit_repo)
+    if not resolved.is_file():
+        raise ValueError(f"{file_path}: not a file")
+    try:
+        text = resolved.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"cannot read {file_path}: {exc}") from None
+    found = dispatch.read_findings(text)
+    if not found or not any(found.values()):
+        raise ValueError(f"{file_path}: holds no recorded pass")
+    sha = plan_candidate(found)
+    pin_info = _committed_pin_info(repo_root, [sha]) if repo_root and sha else {}
+    info = pin_info.get(sha)
+    if info:
+        levels, pin_cap = info[0], info[2]
+    else:
+        levels = blocking_levels(repo_root) if repo_root else list(SEVERITIES)
+        working_pin = (repo_root / PIN) if repo_root else (ROOT / PIN)
+        pin_cap = pin_recurrence_cap(working_pin.read_bytes().decode("utf-8", errors="replace")) \
+            if working_pin.is_file() else None
+    effective_cap = replay_cap if replay_cap is not None else (pin_cap or DEFAULT_REPLAY_CAP)
+    chain_entries = [("completion", e) for e in found["completions"] if returned("completion", e)][:1]
+    chain_entries += [(f"reconciliation {n}", e) for n, e in
+                      enumerate((e for e in found["reconciliations"] if returned("reconciliation", e)), 1)]
+    if not chain_entries:
+        raise ValueError(f"{file_path}: holds no returned completion or reconciliation pass")
+    pass_records, expected_ids = [], []
+    for p_idx, (pass_name, entry) in enumerate(chain_entries, 1):
+        kind = "completion" if pass_name == "completion" else "reconciliation"
+        items = _extract_pass_findings(entry.get("review"), kind, levels, p_idx)
+        pass_records.append({"pass": pass_name, "kind": kind, "candidate": entry.get("candidate"), "items": items})
+        expected_ids.extend(item["id"] for item in items)
+    file_label = resolved.relative_to(repo_root).as_posix() if repo_root else resolved.name
+    if expected_ids:
+        prompt_text = _rebuild_prompt(file_label, pass_records)
+        reply_text, reviewer_info = _invoke_rebuild_reviewer(prompt_text, repo_root, writer, timeout=timeout)
+        assignments = _parse_class_assignments(reply_text, expected_ids)
+    else:
+        reviewer_info, assignments = None, {}
+    synthetic = _synthesize_classified_found(found, pass_records, assignments)
+    ledger = dispatch.ledger_from_findings(synthetic, levels, repo_root=repo_root)
+    replay = replay_chain(synthetic, levels, cap=effective_cap, repo_root=repo_root, source="rebuilt")
+    return {
+        "file": file_label,
+        "repo": str(repo_root) if repo_root else None,
+        "blocking": levels,
+        "reconciliations": sum(1 for r in pass_records if r["kind"] == "reconciliation"),
+        "findings_classified": len(expected_ids),
+        "reviewer": reviewer_info,
+        "assignments": assignments,
+        "classes": ledger["classes"],
+        "replay": replay,
+    }
+
+
+def rebuild_table(rebuilds):
+    """Format `--rebuild-ledger` results as concise text."""
+    lines = []
+    for r in rebuilds:
+        rep = format_replay(r["replay"])
+        lines.append(f"{r['file']}: reconciliations {r['reconciliations']}, "
+                     f"findings {r['findings_classified']}, classes {len(r['classes'])}, {rep}")
+        ranked = sorted(r["classes"].items(), key=lambda kv: (-len(kv[1]["open_in"]), kv[0]))
+        for slug, info in ranked:
+            lines.append(f"  {slug}: open_in={len(info['open_in'])} ({', '.join(info['open_in'])})")
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Census every review chain a repository keeps.")
     parser.add_argument("--repo", action="append", help="a repository to read (repeatable; this one by default)")
     parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
     parser.add_argument("--top", type=int, help="list only the N chains with the most reconciliations")
+    parser.add_argument("--replay-cap", type=int,
+                        help=f"override recurrence_cap for replay columns (1..{dispatch.review_pin.MAX_PASS_CAP})")
+    parser.add_argument("--rebuild-ledger", action="append", metavar="FILE",
+                        help="rebuild a historical findings file's ledger against the pinned reviewer (repeatable)")
+    parser.add_argument("--writer", default="agy",
+                        help="writer route in .conclave/reviewers.toml for --rebuild-ledger (default: agy)")
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if args.replay_cap is not None and not (1 <= args.replay_cap <= dispatch.review_pin.MAX_PASS_CAP):
+        print(f"refused: --replay-cap must be between 1 and {dispatch.review_pin.MAX_PASS_CAP}", file=sys.stderr)
+        return 2
+    if args.writer not in dispatch.review_pin.WRITERS:
+        print(f"refused: --writer must be one of {', '.join(sorted(dispatch.review_pin.WRITERS))}", file=sys.stderr)
+        return 2
+    if args.rebuild_ledger:
+        if args.repo and len(args.repo) > 1:
+            print("refused: --rebuild-ledger accepts at most one --repo", file=sys.stderr)
+            return 2
+        explicit_repo = args.repo[0] if args.repo else None
+        rebuilds, refused = [], []
+        for target in args.rebuild_ledger:
+            try:
+                rebuilds.append(rebuild_ledger_file(
+                    target, explicit_repo=explicit_repo, replay_cap=args.replay_cap, writer=args.writer
+                ))
+            except (review_layout.LayoutError, ValueError, OSError, tomllib.TOMLDecodeError) as exc:
+                refused.append({"file": target, "refused": str(exc)})
+        if args.json:
+            print(json.dumps({"rebuilds": rebuilds, "refused": refused}, indent=2))
+        elif rebuilds:
+            print(rebuild_table(rebuilds))
+        for r in refused:
+            print(f"refused: {r['file']}: {r['refused']}", file=sys.stderr)
+        return 2 if refused else 0
     results, refused = [], []
     for repo in args.repo or [str(ROOT)]:
         if not Path(repo).is_dir():
@@ -649,7 +1061,7 @@ def main(argv=None):
             refused.append({"repo": repo, "refused": "the repository is reached through a link and was not read"})
             continue
         try:
-            result = census(repo)
+            result = census(repo, replay_cap=args.replay_cap)
         except (review_layout.LayoutError, ValueError, OSError, tomllib.TOMLDecodeError) as exc:
             refused.append({"repo": repo, "refused": str(exc)})
             continue
@@ -658,8 +1070,6 @@ def main(argv=None):
         refused += [{"repo": repo, "refused": problem} for problem in result["problems"]]
     # The report is UTF-8 whatever the console's code page (`§` in every reference); JSON is ASCII-escaped as well, so
     # a consumer that reads it in any encoding gets the same document.
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if args.json:
         print(json.dumps({"repos": results, "refused": refused}, indent=2))
     else:
