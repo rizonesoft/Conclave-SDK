@@ -631,54 +631,67 @@ def freeze_legacy(root, rev):
     require(sha_run.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha_run.stdout.strip()),
             f"freeze-legacy --rev {rev!r} is not a valid git commit")
     commit_sha = sha_run.stdout.strip()
-    rel_dir = receipts_folder(root).rstrip("/")
-    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "-z", "--name-only", commit_sha, "--", rel_dir],
-                            capture_output=True, timeout=30)
-    require(listed.returncode == 0, f"could not list {rel_dir} at {commit_sha}")
-    shown = f"{rel_dir}/{LEGACY_RECEIPTS}"
-    legacy_path = root / shown
-    if legacy_path.is_file():
-        # Validate existing file strictly through _frozen before mutating.
-        _frozen(root, "receipts")
-        payload = json.loads(read_text(legacy_path))
-    else:
-        payload = {"schema_version": 1, "receipts": {}}
-    existing_rev = payload.get(rev_key)
-    if existing_rev is not None:
-        require(isinstance(existing_rev, str) and re.fullmatch(r"[0-9a-f]{40}", existing_rev),
-                f"{shown} {rev_key} must be a 40-character commit SHA")
-        require(existing_rev == commit_sha,
-                f"{shown} {key} is already frozen at {existing_rev}; refusing to widen from {commit_sha}")
-    elif key in payload and payload[key]:
-        raise Refused(f"{shown} {key} is already populated without {rev_key}; refusing to widen from {commit_sha}")
-    bucket = dict(payload.get(key, {}))
-    added = 0
-    prefix = rel_dir + "/"
-    raw_paths = [p.decode("utf-8", errors="surrogateescape") for p in listed.stdout.split(b"\0") if p]
-    for line in sorted(raw_paths):
-        if not line.startswith(prefix):
-            continue
-        sub = line[len(prefix):]
-        if "/" in sub or not LIVE_RECEIPT_FILE.fullmatch(sub):
-            continue
-        blob = subprocess.run(["git", "-C", str(root), "show", f"{commit_sha}:{line}"],
+    # Resolve the historical receipts folder from `commit_sha:todo/plan.json` (falling back to docs/reviews)
+    # so moving layout.receipts between `commit_sha` and HEAD still finds the historical receipts.
+    cfg_blob = subprocess.run(["git", "-C", str(root), "show", f"{commit_sha}:{PLAN_CONFIG}"],
                               capture_output=True, timeout=30)
-        require(blob.returncode == 0, f"could not read {line} at {commit_sha}")
-        try:
-            obj = json.loads(blob.stdout.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            raise Refused(f"{line} at {commit_sha} is not valid JSON") from None
-        ref = obj.get("ref") if isinstance(obj, dict) else None
-        require(isinstance(ref, str) and bool(ref.strip()), f"{line} at {commit_sha} has no ref")
-        if ref not in bucket:
-            bucket[ref] = receipt_digest(obj)
-            added += 1
-    payload[rev_key] = commit_sha
-    payload[key] = dict(sorted(bucket.items()))
-    new_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    if not legacy_path.is_file() or read_text(legacy_path) != new_text:
-        atomic(legacy_path, new_text)
-    return {"rev": commit_sha, "key": key, "path": shown, "added": added, "total": len(payload[key])}
+    if cfg_blob.returncode == 0:
+        src_rel_dir = receipts_folder(root, text=cfg_blob.stdout.decode("utf-8")).rstrip("/")
+    else:
+        src_rel_dir = "docs/reviews"
+    dest_rel_dir = receipts_folder(root).rstrip("/")
+    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "-z", "--name-only", commit_sha, "--", src_rel_dir],
+                            capture_output=True, timeout=30)
+    require(listed.returncode == 0, f"could not list {src_rel_dir} at {commit_sha}")
+    shown = f"{dest_rel_dir}/{LEGACY_RECEIPTS}"
+    legacy_path = root / shown
+    dispatch_lock = _todo_lock_backend()
+    repo_lock, repo_owned = _acquire_repo_lock(dispatch_lock, root, action="freeze-legacy")
+    try:
+        if legacy_path.is_file():
+            # Validate existing file strictly through _frozen before mutating.
+            _frozen(root, "receipts")
+            payload = json.loads(read_text(legacy_path))
+        else:
+            payload = {"schema_version": 1, "receipts": {}}
+        existing_rev = payload.get(rev_key)
+        if existing_rev is not None:
+            require(isinstance(existing_rev, str) and re.fullmatch(r"[0-9a-f]{40}", existing_rev),
+                    f"{shown} {rev_key} must be a 40-character commit SHA")
+            require(existing_rev == commit_sha,
+                    f"{shown} {key} is already frozen at {existing_rev}; refusing to widen from {commit_sha}")
+        elif key in payload and payload[key]:
+            raise Refused(f"{shown} {key} is already populated without {rev_key}; refusing to widen from {commit_sha}")
+        bucket = dict(payload.get(key, {}))
+        added = 0
+        prefix = src_rel_dir + "/"
+        raw_paths = [p.decode("utf-8", errors="surrogateescape") for p in listed.stdout.split(b"\0") if p]
+        for line in sorted(raw_paths):
+            if not line.startswith(prefix):
+                continue
+            sub = line[len(prefix):]
+            if "/" in sub or not LIVE_RECEIPT_FILE.fullmatch(sub):
+                continue
+            blob = subprocess.run(["git", "-C", str(root), "show", f"{commit_sha}:{line}"],
+                                  capture_output=True, timeout=30)
+            require(blob.returncode == 0, f"could not read {line} at {commit_sha}")
+            try:
+                obj = json.loads(blob.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                raise Refused(f"{line} at {commit_sha} is not valid JSON") from None
+            ref = obj.get("ref") if isinstance(obj, dict) else None
+            require(isinstance(ref, str) and bool(ref.strip()), f"{line} at {commit_sha} has no ref")
+            if ref not in bucket:
+                bucket[ref] = receipt_digest(obj)
+                added += 1
+        payload[rev_key] = commit_sha
+        payload[key] = dict(sorted(bucket.items()))
+        new_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        if not legacy_path.is_file() or read_text(legacy_path) != new_text:
+            atomic(legacy_path, new_text)
+        return {"rev": commit_sha, "key": key, "path": shown, "added": added, "total": len(payload[key])}
+    finally:
+        _release_todo_lock(dispatch_lock, repo_lock, repo_owned)
 
 
 def extract_writer_model_info(root, data, ref):

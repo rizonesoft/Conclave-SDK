@@ -1717,7 +1717,8 @@ class WriterModelTests(Harness):
         self.assertIn("--writer-model", res.stderr)
 
         # Explicit empty or invalid flag even when CONCLAVE_WRITER_MODEL is valid.
-        for bad in ("", "opus", "opus[1m]", "claude-opus-latest[1m]", "gpt-latest", "claude-opus-4-6 ", "claude-opus-4-6\n"):
+        for bad in ("", "opus", "opus[1m]", "sonnet[1m]", "claude-opus-latest[1m]", "gpt-latest",
+                    "claude-opus-4-6!", "claude-opus-4-6 ", "claude-opus-4-6\n"):
             res, _ = self.dispatch("--writer", "claude", "--writer-model", bad, "--prompt", str(self.prompt),
                                    env_writer_model="claude-opus-4-6")
             self.assertEqual(res.returncode, 2, f"expected refusal for {bad!r}")

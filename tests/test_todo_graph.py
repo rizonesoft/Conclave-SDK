@@ -6711,18 +6711,40 @@ class WriterModelStampTests(ThreePassStamp):
         with self.assertRaisesRegex(tg.Refused, "before_writer_model"):
             tg.graph(self.root)
 
-        # Non-default configured layout.receipts (e.g. custom/rev_audit) is frozen cleanly via git ls-tree -z.
+        # Moving layout.receipts between historical pre_rev and HEAD: freeze_legacy reads historical layout from
+        # `pre_rev:todo/plan.json` and writes legacy-receipts.json to the current checkout's layout!
         plan_json = self.root / "todo/plan.json"
         plan_cfg = json.loads(plan_json.read_text(encoding="utf-8")) if plan_json.is_file() else {}
         plan_cfg.setdefault("layout", {})["receipts"] = "custom/rev_audit"
         plan_json.write_text(json.dumps(plan_cfg, indent=2) + "\n", encoding="utf-8")
-        acc_dir = self.root / "custom/rev_audit"
-        acc_dir.mkdir(parents=True, exist_ok=True)
-        (acc_dir / "d00-t01-s1.json").write_text(json.dumps(old_data, indent=2) + "\n", encoding="utf-8")
-        acc_rev = self.commit("custom receipts dir")
-        res_acc = tg.freeze_legacy(self.root, acc_rev)
-        self.assertEqual(res_acc["added"], 1)
+        res_moved = tg.freeze_legacy(self.root, pre_rev)
+        self.assertEqual(res_moved["added"], 1)
+        self.assertEqual(res_moved["path"], "custom/rev_audit/legacy-receipts.json")
         self.assertIn("D00 T01 §1", tg.receipts_before_writer_model(self.root))
+
+    def test_writer_model_in_flight_replan_cutover_and_replan_cap(self):
+        self._tick_work()
+        # Start with a genuinely model-less pre-upgrade plan review -> stamp refuses.
+        self.passed("plan", self.start, writer_model=None)
+        b1 = self.build("impl")
+        self.passed("round", b1, writer_model="claude-opus-4-6")
+        self.passed("completion", b1, writer_model="claude-opus-4-6")
+        with self.assertRaisesRegex(tg.Refused, "lacks a valid Writer model"):
+            self.stamp3(b1)
+
+        # Cut over via replan: archives model-less chain1, updates Started, allows clean new chain with model to stamp!
+        rep = tg.replan(self.root, "D00 T01 §1", "2026-10-25", "2026-10-25T00:00Z")
+        self.assertEqual(rep["kept"], "docs/reviews/00-workspace/D00-T01-s1-chain1.md")
+        self.assertTrue((self.root / rep["kept"]).is_file())
+        cut_sha = self.commit("replan cutover")
+        self.passed("plan", cut_sha, writer_model="claude-opus-4-6")
+        b2 = self.build("post-cutover")
+        self.passed("round", b2, writer_model="claude-opus-4-6")
+        self.passed("completion", b2, writer_model="claude-opus-4-6")
+        stamped = self.stamp3(b2)
+        self.assertEqual(stamped["writer_model"], "claude-opus-4-6")
+        self.assertEqual(stamped["reconciliations"], [])
+        tg.graph(self.root)
 
 
 if __name__ == "__main__":
