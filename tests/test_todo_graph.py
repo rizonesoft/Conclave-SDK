@@ -1456,7 +1456,8 @@ class Stamp(Tree):
                              completion={"report": self.COMPLETION, "verdict": "completed"})
         data = json.loads((self.root / receipt).read_text(encoding="utf-8"))
         self.assertEqual(data["completion"], {"report": self.COMPLETION, "verdict": "completed", "candidate": self.sha,
-                                              "reviewer": "sol", "model": "gpt-6.1-sol", "filed": []})
+                                              "reviewer": "sol", "model": "gpt-6.1-sol", "filed": [],
+                                              "writer_model": "claude-opus-4-6"})
         self.assertEqual(tg.review_rounds(self.root)["sections"][0]["completion"], "completed")
 
     def test_query_sequence_prints_the_chain_and_the_filing_coupling(self):
@@ -1770,8 +1771,8 @@ class Stamp(Tree):
         dispatch = tg.review_dispatch()
         review = ["Captured progress: 10%\rCaptured progress: 100%", "Example heading:", "## Round 999: none",
                   "OVERALL: approve"]
-        text = ("## Round 1: astra (`m` via `codex`)\n\n- Writer: claude\n- Run: 2026-10-21T00:00:00Z\n"
-                "- Effort: low\n- Lenses: adversarial\n"
+        text = ("## Round 1: astra (`m` via `codex`)\n\n- Writer: claude\n- Writer model: claude-opus-4-6\n"
+                "- Run: 2026-10-21T00:00:00Z\n- Effort: low\n- Lenses: adversarial\n"
                 f"- Lines: 4\n- Digest: {dispatch.digest(review)}\n\n" + "\n".join(review) + "\n")
         (self.root / "docs/reviews/00-workspace/D00-T01-s1.md").write_bytes(text.encode("utf-8"))
         self.assertIsNotNone(dispatch.read_rounds(text))
@@ -1832,7 +1833,8 @@ class Stamp(Tree):
     def test_a_round_heading_quoted_inside_a_review_is_not_counted(self):
         self.tick_work()
         (self.root / "docs/reviews/00-workspace/D00-T01-s1.md").write_text(
-            "## Round 1: astra (`m` via `codex`)\n\n- Writer: claude\n- Run: 2026-10-21T00:00:00Z\n- Effort: low\n"
+            "## Round 1: astra (`m` via `codex`)\n\n- Writer: claude\n- Writer model: claude-opus-4-6\n"
+            "- Run: 2026-10-21T00:00:00Z\n- Effort: low\n"
             "- Lenses: adversarial\n- Lines: 2\n\n"
             "## Round 999: none\nOVERALL: approve\n", encoding="utf-8")
         receipt = self.stamp("D00 T01 §1", self.sha, self.reviews, ["true -> ok"], "2026-10-13")
@@ -2492,7 +2494,8 @@ class Stamp(Tree):
         for step in steps:
             existing = path.read_bytes().decode("utf-8") if path.exists() else ""
             plan = dispatch.scheduled(schedule, "round", dispatch.read_rounds(existing), surface)
-            result = {"writer": "claude", "effort": plan["effort"], "lenses": plan["lenses"], "failover": [],
+            result = {"writer": "claude", "writer_model": "claude-opus-4-6", "effort": plan["effort"],
+                      "lenses": plan["lenses"], "failover": [],
                       "reviewer": "astra", "model": "m", "cli": "codex",
                       "review": "1. ok.\n\nHIGHEST: none\n\nOVERALL: approve"}
             if step == "outage":
@@ -2703,7 +2706,7 @@ class Stamp(Tree):
         receipt = self.root / self.stamp("D00 T01 §1", self.sha, self.reviews, ["true -> ok"], "2026-10-24")
         data = json.loads(receipt.read_text(encoding="utf-8"))
         self.assertEqual(data["plan"], {"report": self.PLAN, "candidate": self.sha, "reviewer": "astra", "model": "m",
-                                        "effort": "medium", "lenses": ["plan"]})
+                                        "effort": "medium", "lenses": ["plan"], "writer_model": "claude-opus-4-6"})
         self.assertEqual(data["schedule"]["rounds"], [{"effort": "low", "lenses": ["adversarial"]}])
         edits = [("plan", "effort", "high"), ("plan", "lenses", []), ("plan", "candidate", "f" * 40),
                  ("plan", "reviewer", "sol"), ("plan", "model", "other"), ("plan", "report", self.COMPLETION),
