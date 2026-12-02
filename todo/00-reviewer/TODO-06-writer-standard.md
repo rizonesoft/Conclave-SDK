@@ -133,24 +133,30 @@ Only 30% of Claude's receipts and 2% of Gemini's name the writer model, so a wri
 
 ## 3. Plan self-check before the plan review
 
+> **Started:** 2026-12-02T04:15Z
+
 Claude's plans draw 7.7 findings with a `P1` in 93% of plan reviews; Gemini's 6.0 and 75%. The standard is 6 or fewer and no `P1` on the first try. Before the plan review, the writer runs a written self-check that asks what the plan reviewer asks, and records it.
 
 **Phase:** 0
+**Depends:** D00 T06 §1
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in git repositories; `writer-scorecard.py --plan-classes` is strictly read-only over scanned repositories and findings files (no bytecode cache, link refusal via `review_layout.is_link`, per-file refusal exiting 2 while keeping readable results); `review-dispatch.py` validates the findings file's `## Plan self-check:` writer block under the existing per-section lock before starting any reviewer, treating writer Markdown (fenced code blocks, HTML comments, empty/placeholder answers, missing or duplicate question numbers) as untrusted text and leaving the findings file byte-identical on refusal; inputs are findings files, `.conclave/reviewers.toml` (`[schedule] plan_self_check = true`, off when absent), skill files, and CLI flags.
 
 **Build order:**
 
-1. Write the self-check into `process-todo-section/SKILL.md` step 2 from the most common plan-review `P1` classes the scorecard finds. Done when: the checklist names each class with its source finding count.
-2. Require the self-check block before `--kind plan`. Done when: the dispatcher refuses a plan review without it.
+1. Add `--plan-classes` to `kits/reviewer/templates/scripts/writer-scorecard.py` (tested in `test_writer_scorecard.py`), run it over the SDK's findings files, and record the top 10 plan-review `P1` classes with counts here. Done when: `test_writer_scorecard.py` passes and the 10-row table is recorded in this section.
+2. Add the numbered plan self-check (13 questions: the 10 classes with counts plus five-part item rule, refusal/recovery paths, and threat model) to `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md` step 2, add optional `[schedule] plan_self_check` (`bool`, off when absent) to `review_pin.py`, enforce the `## Plan self-check:` block before `--kind plan` in `review-dispatch.py` (tested in `test_three_pass.py` and `test_review_pin.py`), regenerate skill copies, and self-sync. Done when: `test_three_pass.py`, `test_review_pin.py`, `test_writer_scorecard.py`, and `tests/test_forge.py -k plan_self_check` pass.
 
-- [ ] List the ten most frequent plan-review `P1` classes across the SDK's findings files with `writer-scorecard.py --plan-classes`. Done when: the list with counts is recorded in this section.
-- [ ] Write the plan self-check (each class as one question, plus the five-part item rule, refusal and recovery paths and the threat model of `D00 T05 §4`) into `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md` step 2. Done when: a `tests/test_forge.py` check finds every question in all three agent copies.
-- [ ] Refuse `--kind plan` in `review-dispatch.py` when the findings file has no `## Plan self-check:` writer block answering each question. Done when: the dispatcher test refuses it before any reviewer starts. Cheaper substitute: a reminder line in the prompt.
-- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both checks pass.
+- [ ] Add `--plan-classes` (read-only, honoring `--repo`, `--reviewer-model`, `--since`, `--until`, `--json`) to `kits/reviewer/templates/scripts/writer-scorecard.py` extracting open `P1` findings from returned `plan` passes, classifying each by explicit `Class:` slug when present or deterministic ordered keyword/pattern taxonomy (`PLAN_P1_TAXONOMY`) otherwise, ranking the top 10 classes with counts and example refs, and testing it in `kits/reviewer/templates/scripts/tests/test_writer_scorecard.py`; run `python scripts/writer-scorecard.py --plan-classes` on the SDK and record the 10-row table with counts in this section. Done when: `test_writer_scorecard.py` verifies exact counts, `--json` parity, date/model filters, and read-only execution, and the 10-row table is recorded here.
+- [ ] Write the numbered 13-item plan self-check (the 10 classes as one question each with its source finding count, plus the five-part item rule, refusal and recovery paths, and the `**Threat model:**` check of `D00 T05 §4`) and the exact `## Plan self-check:` writer-block format into `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md` step 2. Done when: a `test_plan_self_check_present_across_all_agents` test in `tests/test_forge.py` verifies every question and the `## Plan self-check:` heading in all three agent copies (`.claude/`, `.agents/`, `.codex/`).
+- [ ] Add optional `[schedule] plan_self_check` (boolean, off when absent; validated in `THREE_PASS_OPTIONAL`, `check_plan_self_check`, `plan_self_check(schedule)`, `check_three_pass`, and `faults`; activated in the SDK pin in §11 and template pin in §13) to `kits/reviewer/templates/scripts/review_pin.py`, and refuse `--kind plan` in `kits/reviewer/templates/scripts/review-dispatch.py` under `plan_self_check = true` when the `--record` findings file is missing or lacks a valid top-level `## Plan self-check:` writer block (outside fenced code blocks and HTML comments) answering all 13 numbered questions (`1.` through `13.`, each with non-empty plain-text prose, rejecting missing numbers, duplicates, blank/placeholder-only answers, or blocks hidden in fences/comments) before any reviewer starts, leaving the findings file byte-identical. Done when: `test_review_pin.py` tests `true`/`false`/absent/invalid values and `test_three_pass.py` proves exit-2 refusal with zero reviewer calls and unchanged bytes for missing file, missing heading, missing/duplicate item number, empty/placeholder/fenced/comment-only answers, and proves acceptance when all 13 questions have plain-text answers (and that `plan_self_check` absent/false preserves existing behavior). Cheaper substitute: a reminder line in the prompt.
+- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: `python forge.py skill-copies --check` and `python -m unittest tests.test_forge -k self_sync` pass.
 - [ ] Commit: `todo: a plan self-check before every plan review`
 
-**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` and `python -m unittest tests.test_forge -k plan_self_check` pass.
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_pin.py"`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_writer_scorecard.py"`, and `python -m unittest tests.test_forge -k plan_self_check -k self_sync -k markdown_table` pass.
+
+**Corrected 2026-12-02:** before plan review, added `> **Started:**`, `**Depends:** D00 T06 §1`, and `**Threat model:**`, specified the missing `--plan-classes` flag in `writer-scorecard.py` with unit tests, and gated the dispatcher's `## Plan self-check:` check behind optional `[schedule] plan_self_check = true` in `review_pin.py` (activated in §11/§13, matching `finding_classes` and `threat_model`).
 
 ## 4. Done-when check before the completion review
 
