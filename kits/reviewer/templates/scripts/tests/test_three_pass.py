@@ -1587,7 +1587,7 @@ class ResolutionGuard(ThreePass):
 
     def test_reconciliation_accepts_filed_and_writer_note_including_stamp_exemption(self):
         cases = (
-            ("filed out-of-scope", "- Filed: D00 T01 §2 (out-of-scope gap)"),
+            ("filed out-of-scope", "- Filed: D00 T01 §2 (out-of-scope gap) because this belongs to another kit"),
             ("writer note titled", "## Writer note: contested grade\n\n- Finding 1 has no real Path:."),
             ("writer note body for stamp checkbox rule",
              "## Writer note:\n\n- Finding only reports pending stamp checkbox, exempt per "
@@ -3218,6 +3218,47 @@ class DoneWhenCheckTests(ThreePass):
         c_sha = self.commit("off-comp", {"src.py": "x = 4\n"})
         res = self.ok("completion", c_sha)
         self.assertEqual(res["kind"], "completion")
+
+
+class FiledBecauseResolutionTests(ThreePass):
+    def test_filed_because_refusals_mixed_entries_and_fenced_examples(self):
+        c1 = self.commit("plan-filed-check", {"work.py": "v = 0\n"})
+        self.ok("plan", c1)
+        c2 = self.commit("round-filed-check", {"work.py": "v = 1\n"})
+        self.ok("round", c2)
+        c3 = self.commit("comp-filed-check", {"work.py": "v = 2\n"})
+        self.ok("completion", c3, gaps=True)
+        repair = self.commit("repair-for-filed-check", {"work.py": "v = 3\n"})
+        base = self.record.read_bytes()
+        base_calls = len(self.calls())
+
+        bad_cases = (
+            ("missing_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope)"),
+            ("empty_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because   "),
+            ("placeholder_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because TBD"),
+            ("because_inside_parens", "- Filed: D00 T01 §2 (gap 1, because another kit owns it)"),
+            ("link_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because [link](https://example.com)"),
+            ("comment_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because <!-- hidden -->"),
+            ("mixed_impl_then_bad_filed",
+             f"- Implemented: fixed gap 1 in {repair[:8]}\n- Filed: D00 T01 §2 (gap 2, no reason)"),
+            ("mixed_bad_filed_then_impl",
+             f"- Filed: D00 T01 §2 (gap 2, no reason)\n- Implemented: fixed gap 1 in {repair[:8]}"),
+        )
+        for label, tail in bad_cases:
+            with self.subTest(case=label):
+                self.record.write_bytes(base + ("\n" + tail + "\n").encode("utf-8"))
+                self.refused("reconciliation", repair, "because")
+                self.assertEqual(len(self.calls()), base_calls)
+
+        # Fenced example without because alongside a valid filing with a visible substantive reason is accepted.
+        valid_tail = (
+            "\n```markdown\n- Filed: D00 T01 §2 (fenced example without reason)\n```\n"
+            "- Filed: D00 T01 §2 (gap 1, out-of-scope) because the unattended kit owns heartbeat scheduling\n"
+        )
+        self.record.write_bytes(base + valid_tail.encode("utf-8"))
+        res = self.ok("reconciliation", repair)
+        self.assertEqual(res["kind"], "reconciliation")
+        self.assertEqual(len(self.calls()), base_calls + 1)
 
 
 if __name__ == "__main__":

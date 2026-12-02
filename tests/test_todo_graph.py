@@ -1464,7 +1464,7 @@ class Stamp(Tree):
         # D03 T01 §15: the CLI on a valid tree whose stamped section filed another, and a missing receipt refusing.
         self.tick_work()
         self.write_completion(review="1. Recent files: missing-out-of-scope.\n\nCOMPLETION: gaps",
-                              notes="- Filed: D00 T01 §2 (recent files)")
+                              notes="- Filed: D00 T01 §2 (gap 1, recent files) because out of scope for this section")
         receipt = self.stamp("D00 T01 §1", self.sha, self.reviews, ["true -> ok"], "2026-10-23",
                              completion={"report": self.COMPLETION, "verdict": "filed"})
         shutil.copytree(SCRIPTS, self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
@@ -1518,11 +1518,11 @@ class Stamp(Tree):
         filed = {"report": self.COMPLETION, "verdict": "filed"}
         self.write_completion(review=gaps)
         self.completion_refuses(filed, "completion verdict filed needs each filed section listed")
-        self.write_completion(review=gaps, notes="- Filed: D00 T09 §1 (recent files)")
+        self.write_completion(review=gaps, notes="- Filed: D00 T09 §1 (gap 1, recent files) because out of scope for this section")
         self.completion_refuses(filed, "completion gap filed as D00 T09 §1, which does not resolve")
-        self.write_completion(review=gaps, notes="- Filed: D00 T01 §1 (itself)")
+        self.write_completion(review=gaps, notes="- Filed: D00 T01 §1 (gap 1, itself) because out of scope for this section")
         self.completion_refuses(filed, "cannot file a completion gap to itself")
-        self.write_completion(review=gaps, notes="- Filed: D00 T01 §2 (recent files)")
+        self.write_completion(review=gaps, notes="- Filed: D00 T01 §2 (gap 1, recent files) because out of scope for this section")
         self.completion_refuses({"report": self.COMPLETION, "verdict": "completed"},
                                 "and only filed lists any")
         receipt = self.stamp("D00 T01 §1", self.sha, self.reviews, ["true -> ok"], "2026-10-23", completion=filed)
@@ -1536,7 +1536,7 @@ class Stamp(Tree):
         self.index("TODO-02-b.md")
         self.tick_work()
         self.write_completion(review="1. Recent files: missing-out-of-scope.\n\nCOMPLETION: gaps",
-                              notes="- Filed: D00 T02 §1 (recent files)")
+                              notes="- Filed: D00 T02 §1 (gap 1, recent files) because out of scope for this section")
         self.stamp("D00 T01 §1", self.sha, self.reviews, ["true -> ok"], "2026-10-23",
                    completion={"report": self.COMPLETION, "verdict": "filed"})
         other.unlink()
@@ -5015,7 +5015,7 @@ class ThreePassStamp(Stamp):
                         repair = self.build("fix in-model bug")
                         if mode == "intermediate-completion-filed":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write(f"\n- Implemented: fixed P2 in {repair[:8]}\n- Filed: D00 T01 §2 (concurrent writers)\n")
+                                handle.write(f"\n- Implemented: fixed gap 1 in {repair[:8]}\n- Filed: D00 T01 §2 (gap 2, concurrent writers) because out of accepted threat model\n")
                         else:
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
                                 handle.write(f"\n- Implemented: fixed P2 in {repair[:8]}\n")
@@ -5074,19 +5074,19 @@ class ThreePassStamp(Stamp):
                         self.passed("round", sha, review=review_txt)
                         if mode == "mixed-round-bad-dest":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write("\n- Filed: D99 T99 §9 (nonexistent destination)\n")
+                                handle.write("\n- Filed: D99 T99 §9 (gap 2, nonexistent destination) because out of accepted threat model\n")
                         elif mode == "mixed-round-same-dest":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write("\n- Filed: D00 T01 §2 (FIFO)\n- Filed: D00 T01 §2 (junction)\n")
+                                handle.write("\n- Filed: D00 T01 §2 (gap 2, FIFO) because out of accepted threat model\n- Filed: D00 T01 §2 (gap 3, junction) because out of accepted threat model\n")
                         elif mode == "mixed-round-restarted-one-filed":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write("\n- Filed: D00 T01 §2 (FIFO)\n")
+                                handle.write("\n- Filed: D00 T01 §2 (gap 1, FIFO) because out of accepted threat model\n")
                         elif mode == "mixed-round-two-both-filed":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write("\n- Filed: D00 T01 §2 (FIFO)\n- Filed: D00 T01 §3 (junction)\n")
+                                handle.write("\n- Filed: D00 T01 §2 (gap 2, FIFO) because out of accepted threat model\n- Filed: D00 T01 §3 (gap 3, junction) because out of accepted threat model\n")
                         elif mode == "mixed-round":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write("\n- Filed: D00 T01 §2 (concurrent writers)\n")
+                                handle.write("\n- Filed: D00 T01 §2 (gap 2, concurrent writers) because out of accepted threat model\n")
                         sha = self.build("fix in-model bug")
                         self.passed("completion", sha, "none", False)
                         if mode in ("mixed-round-missing-filing", "mixed-round-indented-unfiled",
@@ -5113,12 +5113,12 @@ class ThreePassStamp(Stamp):
                     if mode == "blocking-p2":
                         self.passed("completion", sha, "P2", True)
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                            handle.write("\n- Filed: D00 T01 §2 (in-model P2)\n")
+                            handle.write("\n- Filed: D00 T01 §2 (gap 1, in-model P2) because out of scope for this section\n")
                         self.stamp3_refuses(sha, "blocking", verdict="filed")
                     elif mode == "missing-dest":
                         self.passed("completion", sha, "P3", True)
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                            handle.write("\n- Filed: D99 T99 §9 (missing destination)\n")
+                            handle.write("\n- Filed: D99 T99 §9 (gap 1, missing destination) because out of scope for this section\n")
                         self.stamp3_refuses(sha, "D99 T99 §9", verdict="filed")
                     elif mode == "completion-gap-list-once":
                         repeated_comp = (
@@ -5165,20 +5165,20 @@ class ThreePassStamp(Stamp):
                                 )
                         self.passed("completion", sha, review=repeated_comp)
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                            handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO)\n")
+                            handle.write("\n- Filed: D00 T01 §2 (gap 1, out-of-model FIFO) because out of accepted threat model\n")
                         self.stamp3_refuses(
                             sha, "reported 2 out-of-model P3 finding(s) under threat_model = true, but only 1",
                             verdict="filed",
                         )
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                            handle.write("- Filed: D00 T01 §3 (out-of-model symlink)\n")
+                            handle.write("- Filed: D00 T01 §3 (gap 2, out-of-model symlink) because out of accepted threat model\n")
                         data = self.stamp3(sha, verdict="filed")
                         self.assertEqual(data["completion"]["verdict"], "filed")
                         self.assertEqual(data["completion"]["filed"], ["D00 T01 §2", "D00 T01 §3"])
                     else:
                         self.passed("completion", sha, "P3", True)
                         with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                            handle.write("\n- Filed: D00 T01 §2 (out-of-model FIFO)\n")
+                            handle.write("\n- Filed: D00 T01 §2 (gap 1, out-of-model FIFO) because out of accepted threat model\n")
                         data = self.stamp3(sha, verdict="filed")
                         self.assertEqual(data["completion"]["verdict"], "filed")
                         self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
@@ -5219,13 +5219,13 @@ class ThreePassStamp(Stamp):
         self.assertEqual((entry["passes_spent"], entry["pass_cap"]), (4, 4))
 
     def test_a_capped_section_may_file_what_is_left_in_its_own_phase(self):
-        _, fixed = self.capped_case(self.SHIP, notes="- Filed: D00 T01 §2 (the P2 finding)")
+        _, fixed = self.capped_case(self.SHIP, notes="- Filed: D00 T01 §2 (gap 1, the P2 finding) because out of scope for this section")
         self.assertEqual(self.stamp3(fixed, verdict="capped")["completion"]["filed"], ["D00 T01 §2"])
 
     def test_a_capped_gap_is_not_filed_to_a_closed_section_or_another_phase(self):
         for field, value in (("done", True), ("phase", 99)):
             with self.subTest(field):
-                _, fixed = self.capped_case(self.SHIP, notes="- Filed: D00 T01 §2 (the P2 finding)")
+                _, fixed = self.capped_case(self.SHIP, notes="- Filed: D00 T01 §2 (gap 1, the P2 finding) because out of scope for this section")
                 real = tg.graph
 
                 def changed(root, real=real, field=field, value=value):
@@ -5249,7 +5249,7 @@ class ThreePassStamp(Stamp):
         self.stamp3(fixed, verdict="capped")
 
     def test_a_capped_filing_target_that_closes_before_the_lock_is_refused(self):
-        _, fixed = self.capped_case(self.SHIP, notes="- Filed: D00 T01 §2 (the P2 finding)")
+        _, fixed = self.capped_case(self.SHIP, notes="- Filed: D00 T01 §2 (gap 1, the P2 finding) because out of scope for this section")
         real, calls = tg.graph, []
 
         def closing(root):
@@ -5344,7 +5344,7 @@ class ThreePassStamp(Stamp):
         type(self).PIN_TEXT = THREE_PASS_PIN.replace("pass_cap = 45", f"pass_cap = 45\nblocking = {blocking}")
         try:
             self.setUp()
-            note = "- Filed: D00 T01 §2 (the P2 finding)"
+            note = "- Filed: D00 T01 §2 (gap 1, the P2 finding) because out of scope for this section"
             if reconciled:
                 return self.chain(completion=("P1", True), reconciliations=[("P2", True)], notes=note)
             return self.chain(completion=("P2", True), notes=note)
@@ -5364,7 +5364,7 @@ class ThreePassStamp(Stamp):
         with self.subTest("a pin without blocking takes no filed verdict"):
             self.tearDown()
             self.setUp()
-            sha = self.chain(completion=("P3", True), notes="- Filed: D00 T01 §2 (x)")
+            sha = self.chain(completion=("P3", True), notes="- Filed: D00 T01 §2 (gap 1, x) because out of scope for this section")
             self.stamp3_refuses(sha, "takes completion verdict complete or reconciled", verdict="filed")
 
     def test_the_receipt_is_held_to_the_pin_at_the_plan_reviews_candidate(self):
@@ -6784,6 +6784,210 @@ class WriterModelStampTests(ThreePassStamp):
         res = tg.freeze_legacy(self.root, pre_rev)
         self.assertEqual(res["added"], 1)
         self.assertTrue(legacy_path.is_file())
+
+
+class FiledInScopeStampTests(unittest.TestCase):
+    """D00 T06 §5: stamp refuses `- Filed:` without `because` and refuses filed P1/P2 findings citing lines in the
+    section's own plan-to-pass diff, while keeping historical pre-rule receipts valid under `validate`."""
+
+    def _new_env(self, pin_keys, seed_files):
+        env = ThreePassStamp("test_filed_is_for_a_last_pass_below_the_blocking_levels")
+        ThreePassStamp.PIN_TEXT = THREE_PASS_PIN.replace("pass_cap = 45", pin_keys)
+        try:
+            env.setUp()
+        finally:
+            ThreePassStamp.PIN_TEXT = THREE_PASS_PIN
+        self.addCleanup(env.tearDown)
+        for rel, content in seed_files.items():
+            p = env.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        tg._git(env.root, "add", *seed_files.keys())
+        tg._git(env.root, "commit", "--amend", "--no-edit")
+        env.start = tg._git(env.root, "rev-parse", "HEAD").stdout.decode().strip()
+        return env
+
+    def test_filed_in_diff_p1_p2_refused_and_out_of_diff_or_p3_accepted(self):
+        env = self._new_env(
+            'pass_cap = 4\nat_cap = "ship"\nblocking = ["P1", "P2"]',
+            {"app.py": "line1 = 1\nline2 = 2\nline3 = 3\n"},
+        )
+        src = env.root / "app.py"
+        env.passed("plan", env.start)
+        env.tick_work()
+        # Section modifies lines 4..5 of app.py.
+        src.write_text("line1 = 1\nline2 = 2\nline3 = 3\nchanged4 = 4\nchanged5 = 5\n", encoding="utf-8")
+        r1_sha = env.commit("add lines 4 and 5")
+        env.passed("round", r1_sha)
+        env.passed("completion", r1_sha, "P2", True)
+        recon_sha = env.build("repair 1")
+        todo_path = env.root / "todo/00-workspace/TODO-01-a.md"
+        receipt_path = env.root / "docs/reviews/d00-t01-s1.json"
+
+        # 1. Multi-citation P2 where only the SECOND citation hits the diff -> refused, zero mutation.
+        multi_review = (
+            "1. **open, P2.** Check `app.py:1` and `app.py:4`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env.LENSES["reconciliation"])
+            + "\nHIGHEST: P2\nRECONCILIATION: gaps"
+        )
+        base_findings = (env.root / env.FILE).read_bytes()
+        env.passed("reconciliation", recon_sha, review=multi_review)
+        fixed = env.build("post-cap commit")
+        todo_before = todo_path.read_bytes()
+        with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (gap 1, second cite in diff) because another module owns it\n")
+        env.stamp3_refuses(fixed, "cannot file in-scope P2 finding #1 to D00 T01 §2: cited app.py:4", verdict="capped")
+        self.assertFalse(receipt_path.exists())
+        self.assertEqual(todo_path.read_bytes(), todo_before)
+
+        # 2. Reasonless, link-only, comment-only, and mixed valid+invalid `- Filed:` refused at stamp.
+        for label, bad_note in (
+            ("missing_because", "- Filed: D00 T01 §2 (gap 1, out of scope)"),
+            ("link_only", "- Filed: D00 T01 §2 (gap 1, out of scope) because [link](https://example.com)"),
+            ("comment_only", "- Filed: D00 T01 §2 (gap 1, out of scope) because <!-- hidden -->"),
+            ("mixed_impl_and_bad_filed", f"- Implemented: fixed gap 1 in {fixed[:8]}\n- Filed: D00 T01 §2 (no reason)"),
+        ):
+            with self.subTest(because_case=label):
+                (env.root / env.FILE).write_bytes(base_findings)
+                env.passed("reconciliation", recon_sha, review=multi_review)
+                with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
+                    handle.write("\n" + bad_note + "\n")
+                env.stamp3_refuses(fixed, "because", verdict="capped")
+                self.assertFalse(receipt_path.exists())
+
+        # 3. Ambiguous unlabeled `- Filed:` on Round 1 with two open findings (P1 + P3) -> refused.
+        env_ambig = self._new_env(
+            'pass_cap = 10\nblocking = ["P1", "P2"]',
+            {"app.py": "line1 = 1\nline2 = 2\nline3 = 3\n"},
+        )
+        env_ambig.passed("plan", env_ambig.start)
+        env_ambig.tick_work()
+        (env_ambig.root / "app.py").write_text("line1 = 1\nline2 = 2\nline3 = 3\nchanged4 = 4\n", encoding="utf-8")
+        ambig_r1 = env_ambig.commit("round 1 with in-diff line 4")
+        ambig_review = (
+            "1. **P1.** In-diff bug at `app.py:4`.\n"
+            "2. **P3.** Out-of-diff note at `app.py:1`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env_ambig.LENSES["round"])
+            + "\nHIGHEST: P1\nOVERALL: needs-attention"
+        )
+        env_ambig.passed("round", ambig_r1, review=ambig_review)
+        with open(env_ambig.root / env_ambig.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (minor note) because belongs in a later section\n")
+        ambig_comp = env_ambig.build("fix bug")
+        env_ambig.passed("completion", ambig_comp, "none", False)
+        env_ambig.stamp3_refuses(ambig_comp, "ambiguous unlabeled '- Filed:'", verdict="complete", round_verdict="fixed")
+        self.assertFalse((env_ambig.root / "docs/reviews/d00-t01-s1.json").exists())
+
+        # 4. Unambiguous unlabeled `- Filed:` on Round 1 (single open in-diff P2) -> refused for in-diff P2.
+        env_unambig = self._new_env(
+            'pass_cap = 10\nblocking = ["P1", "P2"]',
+            {"app.py": "line1 = 1\nline2 = 2\nline3 = 3\n"},
+        )
+        env_unambig.passed("plan", env_unambig.start)
+        env_unambig.tick_work()
+        (env_unambig.root / "app.py").write_text("line1 = 1\nline2 = 2\nline3 = 3\nchanged4 = 4\n", encoding="utf-8")
+        unambig_r1 = env_unambig.commit("round 1 single p2 in-diff")
+        unambig_review = (
+            "1. **P2.** Single in-diff bug at `app.py:4`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env_unambig.LENSES["round"])
+            + "\nHIGHEST: P2\nOVERALL: needs-attention"
+        )
+        env_unambig.passed("round", unambig_r1, review=unambig_review)
+        with open(env_unambig.root / env_unambig.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (summary without gap number) because another module owns it\n")
+        unambig_comp = env_unambig.build("post round 1")
+        env_unambig.passed("completion", unambig_comp, "none", False)
+        env_unambig.stamp3_refuses(unambig_comp, "cannot file in-scope P2 finding #1", verdict="complete", round_verdict="fixed")
+        self.assertFalse((env_unambig.root / "docs/reviews/d00-t01-s1.json").exists())
+
+        # 5. Nonzero git diff exit with partial stdout -> refused cleanly with zero mutation.
+        out_of_diff_review = (
+            "1. **open, P2.** Untouched line at `app.py:1`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env.LENSES["reconciliation"])
+            + "\nHIGHEST: P2\nRECONCILIATION: gaps"
+        )
+        (env.root / env.FILE).write_bytes(base_findings)
+        env.passed("reconciliation", recon_sha, review=out_of_diff_review)
+        with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (gap 1, untouched line) because pre-existing outside this section\n")
+        real_git = tg._git
+
+        def failing_diff(root, *args, **kwargs):
+            if args and args[0] == "diff":
+                return subprocess.CompletedProcess(
+                    ["git", *args], 128,
+                    stdout=b"+++ b/app.py\n@@ -1,0 +1,1 @@\n",
+                    stderr=b"fatal: bad object\n",
+                )
+            return real_git(root, *args, **kwargs)
+
+        with mock.patch.object(tg, "_git", failing_diff):
+            env.stamp3_refuses(fixed, "cannot compute candidate diff", verdict="capped")
+        self.assertFalse(receipt_path.exists())
+        self.assertEqual(todo_path.read_bytes(), todo_before)
+
+        # 6. Out-of-diff P2 with `because` (and fenced reasonless example) stamps cleanly!
+        with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n```markdown\n- Filed: D00 T01 §2 (fenced example)\n```\n")
+        data = env.stamp3(fixed, verdict="capped")
+        self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
+
+    def test_filed_shifted_line_round1_refused_and_pre_rule_receipt_validates(self):
+        # Shifted-line Round 1 finding: Round 1 cites app.py:4 (changed in Round 1), then a repair inserts 5 lines
+        # above it so line 4 shifts to line 9 in the stamped commit; stamp compares Round 1 against plan..round1.
+        env = self._new_env(
+            'pass_cap = 10\nblocking = ["P1", "P2"]',
+            {"app.py": "a = 1\nb = 2\nc = 3\n"},
+        )
+        src = env.root / "app.py"
+        env.passed("plan", env.start)
+        env.tick_work()
+        src.write_text("a = 1\nb = 2\nc = 3\nbug = 4\n", encoding="utf-8")
+        r1_sha = env.commit("round 1 adds line 4")
+        r1_review = (
+            "1. **P1.** Bug introduced at `app.py:4`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env.LENSES["round"])
+            + "\nHIGHEST: P1\nOVERALL: needs-attention"
+        )
+        env.passed("round", r1_sha, review=r1_review)
+        with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (gap 1, shifted round 1 bug) because deferring for later\n")
+        # Insert 5 lines above line 4 so line 4 is no longer the same line in the stamped commit.
+        src.write_text("p1 = 0\np2 = 0\np3 = 0\np4 = 0\np5 = 0\na = 1\nb = 2\nc = 3\nbug = 4\n", encoding="utf-8")
+        comp_sha = env.commit("shift lines before completion")
+        env.passed("completion", comp_sha, "none", False)
+        env.stamp3_refuses(comp_sha, "cannot file in-scope P1 finding #1 to D00 T01 §2: cited app.py:4",
+                           verdict="complete", round_verdict="fixed")
+
+        # Now prove an in-diff P3 with `because` stamps cleanly, AND a pre-rule receipt without `because` still
+        # validates under `receipt_data_ok(..., building=False)` while a new stamp refuses it.
+        env2 = self._new_env(
+            'pass_cap = 10\nblocking = ["P1", "P2"]',
+            {"app.py": "a = 1\n"},
+        )
+        src2 = env2.root / "app.py"
+        env2.passed("plan", env2.start)
+        env2.tick_work()
+        src2.write_text("a = 1\np3_line = 2\n", encoding="utf-8")
+        sha = env2.commit("add p3 line")
+        env2.passed("round", sha)
+        p3_review = (
+            "1. **P3.** Minor polish at `app.py:2`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env2.LENSES["completion"])
+            + "\nHIGHEST: P3\nCOMPLETION: gaps"
+        )
+        env2.passed("completion", sha, review=p3_review)
+        before_note = (env2.root / env2.FILE).read_bytes()
+        with open(env2.root / env2.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (gap 1, minor polish)\n")
+        env2.stamp3_refuses(sha, "because", verdict="filed")
+        (env2.root / env2.FILE).write_bytes(
+            before_note + b"\n- Filed: D00 T01 \xc2\xa72 (gap 1, minor polish) because non-blocking polish belongs in a follow-up\n"
+        )
+        data = env2.stamp3(sha, verdict="filed")
+        self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
+        (env2.root / env2.FILE).write_bytes(before_note + b"\n- Filed: D00 T01 \xc2\xa72 (legacy gap)\n")
+        tg.receipt_data_ok(data, "D00 T01 §1", sha, root=env2.root, building=False, surface=False)
 
 
 if __name__ == "__main__":

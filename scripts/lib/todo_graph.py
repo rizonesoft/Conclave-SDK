@@ -1250,6 +1250,164 @@ def round_filed_refs(dispatch, found, round_entry, ref):
     return filed
 
 
+_DIFF_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_GAP_NUM_RE = re.compile(r"\b(?:gap|finding)\s+#?(\d+)\b", re.IGNORECASE)
+
+
+def _unquote_git_diff_path(raw):
+    """Strip `b/` prefix and decode git C-style quoted paths from a `+++ ` diff header."""
+    s = raw.strip()
+    if s == "/dev/null":
+        return None
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        out = bytearray()
+        i, n = 0, len(inner)
+        while i < n:
+            if inner[i] == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                esc = {"n": 10, "r": 13, "t": 9, "\\": 92, '"': 34}.get(nxt)
+                if esc is not None:
+                    out.append(esc)
+                    i += 2
+                    continue
+                if nxt in "01234567" and i + 3 < n and all(c in "01234567" for c in inner[i + 1:i + 4]):
+                    out.append(int(inner[i + 1:i + 4], 8))
+                    i += 4
+                    continue
+            out.extend(inner[i].encode("utf-8"))
+            i += 1
+        s = out.decode("utf-8", errors="replace")
+    if s.startswith("b/"):
+        s = s[2:]
+    return s.replace("\\", "/")
+
+
+def _diff_changed_lines(root, base_sha, tip_sha, ref):
+    """Return `{posix_rel_path: set_of_changed_line_numbers}` for `git diff -U0 --no-renames base_sha tip_sha`.
+    Refuses on any nonzero git exit code (even when partial stdout was emitted)."""
+    proc = _git(root, "diff", "-U0", "--no-renames", base_sha, tip_sha)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip() if isinstance(proc.stderr, bytes) else str(proc.stderr or "").strip()
+        require(False, f"cannot compute candidate diff {base_sha[:8]}..{tip_sha[:8]} for filed-finding check "
+                       f"(git diff exited {proc.returncode}: {err or 'unknown error'}): {ref}")
+    text = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else (proc.stdout or "")
+    changed = {}
+    cur_path = None
+    for line in text.splitlines():
+        if line.startswith("+++ "):
+            cur_path = _unquote_git_diff_path(line[4:])
+            continue
+        if cur_path is None:
+            continue
+        hm = _DIFF_HUNK.match(line)
+        if not hm:
+            continue
+        start = int(hm.group(1))
+        count = int(hm.group(2)) if hm.group(2) is not None else 1
+        bucket = changed.setdefault(cur_path, set())
+        if count > 0:
+            bucket.update(range(start, start + count))
+        else:
+            bucket.add(start if start > 0 else 1)
+    return changed
+
+
+def filed_findings_ok(root, data, ref):
+    """Enforce on new stamps (`stamp()`) that every writer-authored `- Filed:` line carries a non-empty plain-text
+    `because <out-of-scope reason>` and that no filed `P1` or `P2` finding cites a `file:line` modified by the
+    section's own candidate diff (`plan_candidate..pass_candidate`)."""
+    dispatch = review_dispatch()
+    report_rel = (data.get("completion") or {}).get("report") or (data.get("plan") or {}).get("report")
+    if not report_rel:
+        return
+    report_path = Path(root) / report_rel
+    raw_text = report_path.read_bytes().decode("utf-8")
+    found = dispatch.read_findings(raw_text)
+    if not found:
+        return
+    doc_ref_defs = dispatch._collect_ref_defs(raw_text.splitlines())
+    plan_sha = (data.get("plan") or {}).get("candidate")
+    diff_cache = {}
+    passes = []
+    for entry in found.get("rounds", []):
+        if dispatch.returned_review(entry):
+            passes.append(("round", entry, entry.get("candidate") or data["implementation_sha"],
+                           [(entry.get("writer_lines", []), entry.get("raw_writer_lines"))]))
+    for entry in found.get("completions", []):
+        if dispatch.returned_one_pass(entry, "completion"):
+            passes.append(("completion", entry, entry.get("candidate") or data["implementation_sha"],
+                           dispatch._writer_tails_after(found, entry)))
+    for entry in found.get("reconciliations", []):
+        if dispatch.returned_one_pass(entry, "reconciliation"):
+            passes.append(("reconciliation", entry, entry.get("candidate") or data["implementation_sha"],
+                           dispatch._writer_tails_after(found, entry)))
+    for pass_kind, pass_entry, pass_sha, tails in passes:
+        filed_lines = []
+        impl_nums = set()
+        for nonblank, raw in tails:
+            lines = nonblank if raw is None else raw
+            for line in dispatch._iter_unfenced_writer_lines(lines):
+                if FILED.match(line):
+                    filed_lines.append(line)
+                elif IMPLEMENTED.match(line):
+                    impl_nums.update(int(n) for n in _GAP_NUM_RE.findall(line))
+        if not filed_lines:
+            continue
+        for line in filed_lines:
+            require(dispatch._filed_line_has_because(line, ref_defs=doc_ref_defs),
+                    f"'- Filed:' line must include a non-empty plain-text 'because <out-of-scope reason>' clause: "
+                    f"{line.strip()!r}: {ref}")
+        review_text = pass_entry.get("review") or ""
+        items = dispatch.finding_items(review_text, pass_kind)
+        if pass_kind == "completion" and not items and not any(
+            dispatch.GAP_LIST_HEADING.match(ln) for ln in dispatch.unfenced(review_text)
+        ):
+            items = dispatch.finding_items(review_text, "round")
+        open_items = [it for it in items if it.get("state") == "open"]
+        by_num = {it["number"]: it for it in open_items}
+        for line in filed_lines:
+            target = FILED.match(line)[1]
+            m_ref = FILED.match(line)
+            rest = line[m_ref.end():]
+            bm = dispatch.FILED_BECAUSE_RE.search(rest)
+            pre_because = rest[:bm.start()] if bm else rest
+            explicit_nums = [int(n) for n in _GAP_NUM_RE.findall(pre_because)]
+            if explicit_nums:
+                missing_nums = [n for n in explicit_nums if n not in by_num]
+                require(not missing_nums,
+                        f"'- Filed:' line under {pass_kind} names finding(s) {missing_nums} not among open findings: {ref}")
+                bound = [by_num[n] for n in explicit_nums]
+            else:
+                remaining = [it for it in open_items if it["number"] not in impl_nums]
+                if len(remaining) == 1:
+                    bound = remaining
+                elif not any(it.get("severity") in ("P1", "P2") for it in remaining):
+                    bound = remaining
+                else:
+                    require(False,
+                            f"ambiguous unlabeled '- Filed:' line under {pass_kind} with multiple open findings "
+                            f"(including P1/P2); identify the finding with '(gap N, <what>) because <out-of-scope reason>': "
+                            f"{line.strip()!r}: {ref}")
+            for item in bound:
+                sev = item.get("severity")
+                if sev not in ("P1", "P2"):
+                    continue
+                if not plan_sha or not pass_sha:
+                    continue
+                cache_key = (plan_sha, pass_sha)
+                if cache_key not in diff_cache:
+                    diff_cache[cache_key] = _diff_changed_lines(root, plan_sha, pass_sha, ref)
+                changed_map = diff_cache[cache_key]
+                cites, _has_inv = dispatch._parse_item_citations(item, repo_root=root, candidate=pass_sha)
+                for rel_path, line_no in cites:
+                    if line_no in changed_map.get(rel_path, ()):
+                        require(False,
+                                f"cannot file in-scope {sev} finding #{item['number']} to {target}: cited "
+                                f"{rel_path}:{line_no} was changed in {plan_sha[:8]}..{pass_sha[:8]}; fix it in this "
+                                f"cycle instead: {ref}")
+
+
 def three_pass_ok(root, data, ref, found):
     """The three-pass chain: one plan review, exactly one returned round naming its candidate, one completion review,
     then reconciliations up to the section pin's `pass_cap` returned passes in all, each run after the pass before on
@@ -3558,6 +3716,7 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
         r["writer_model"] = wm
     data["reconciliations"] = recons
     receipt_data_ok(data, ref, sha, root=root, surface=field(row.body, "Surface") == "yes")
+    filed_findings_ok(root, data, ref)
     receipt_path = root / receipt
     plan_path = root / plan_file(root)
     path = root / row.path

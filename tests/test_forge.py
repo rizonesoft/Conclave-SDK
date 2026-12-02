@@ -1101,6 +1101,21 @@ class ForgeProvisionTests(unittest.TestCase):
             for line in expected_lines:
                 self.assertIn(line, skill_text, (agent_dir, line))
 
+    def test_filed_because_and_in_scope_rule_across_all_agents(self):
+        import re
+        expected_phrases = (
+            "because <out-of-scope reason>",
+            "in-scope `P1`/`P2` findings citing lines changed by this section's own diff are fixed in the cycle, never filed",
+            "in-scope `P1` and `P2` findings citing lines in the section's own diff are fixed in the cycle, never filed",
+            "never an in-scope `P1` or `P2` whose cited lines are in this section's own diff, which `stamp` refuses",
+        )
+        reasonless = re.compile(r"`- Filed: DNN TNN §N \([^`]+\)`")
+        for agent_dir in (".claude", ".agents", ".codex"):
+            skill_text = (FORGE_ROOT / agent_dir / "skills/review-todo-section/SKILL.md").read_text(encoding="utf-8")
+            for phrase in expected_phrases:
+                self.assertIn(phrase, skill_text, (agent_dir, phrase))
+            self.assertIsNone(reasonless.search(skill_text), (agent_dir, "found reasonless - Filed: example"))
+
     def test_micro_todo_and_complete_plan_rules_present_across_all_agents(self):
         forge.provision(self.target, agent="all", with_todo=True, overwrite_existing_docs=True)
         self.assertIn("docs/todo-workflow.md", (self.target / "AGENTS.md").read_text(encoding="utf-8"))

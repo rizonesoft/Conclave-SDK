@@ -2768,13 +2768,21 @@ def check_three_pass_order(kind, record_path, candidate, schedule):
         if not descends(chain[-1]["candidate"], candidate):
             raise Refused(f"the reconciliation's candidate does not descend from the last pass's "
                           f"{chain[-1]['candidate']}")
-        if ended_gaps(chain[-1]) and not _tails_have_resolution(
-            _writer_tails_after(found, chain[-1]), doc_ref_defs=_collect_ref_defs(raw_text.splitlines())
-        ):
-            raise Refused("the findings file has no resolution entry after the last returned gaps pass; append "
-                          "`- Implemented: <plain-text description outside links> in <commit SHA>`, "
-                          "`- Filed: <section ref> (<gap>)`, or `## Writer note: <plain-text reason>` "
-                          "(for a contested grade or rule-exempt finding) before dispatching a reconciliation")
+        if ended_gaps(chain[-1]):
+            tails = _writer_tails_after(found, chain[-1])
+            doc_ref_defs = _collect_ref_defs(raw_text.splitlines())
+            bad_filed = _invalid_filed_lines(tails, doc_ref_defs=doc_ref_defs)
+            if bad_filed:
+                raise Refused(
+                    f"invalid `- Filed:` line without a non-empty `because <out-of-scope reason>` clause: "
+                    f"{bad_filed[0]!r}; use `- Filed: DNN TNN §N (gap N, <what>) because <out-of-scope reason>`"
+                )
+            if not _tails_have_resolution(tails, doc_ref_defs=doc_ref_defs):
+                raise Refused("the findings file has no resolution entry after the last returned gaps pass; append "
+                              "`- Implemented: <plain-text description outside links> in <commit SHA>`, "
+                              "`- Filed: <section ref> (<gap>) because <out-of-scope reason>`, or `## Writer note: "
+                              "<plain-text reason>` (for a contested grade or rule-exempt finding) before dispatching "
+                              "a reconciliation")
 
 
 def _writer_tails_after(found, last_returned):
@@ -2794,7 +2802,91 @@ def _writer_tails_after(found, last_returned):
     return tails
 
 
+FILED_BECAUSE_RE = re.compile(r"\bbecause\b", re.IGNORECASE)
+
+
+def _strip_leading_parens(text):
+    """Strip one optional leading balanced `(...)` parenthetical summary from `text`."""
+    s = text.lstrip(" \t")
+    if not s.startswith("("):
+        return s
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return s[idx + 1:]
+    return ""
+
+
+def _filed_line_has_because(line, ref_defs=None):
+    """Return True iff `line` matches `FILED_LINE` and carries a non-empty, non-placeholder plain-text
+    `because <out-of-scope reason>` clause outside the leading parenthetical, Markdown links, and HTML comments."""
+    m = FILED_LINE.match(line)
+    if not m:
+        return False
+    rest = line[m.end():]
+    visible_rest, _ = _strip_comments_line(rest, in_comment=False, allow_multiline=False)
+    after_paren = _strip_leading_parens(visible_rest)
+    if not after_paren.strip():
+        return False
+    segments = _unwrap_markdown_segments(after_paren, ref_defs or {})
+    _all, outer = _strip_inline_emphasis_segments(segments, {})
+    bm = FILED_BECAUSE_RE.search(outer)
+    if not bm:
+        return False
+    reason_raw = outer[bm.end():]
+    reason_plain = _visible_markdown_text(reason_raw)
+    reason_norm = reason_plain.strip(" \t.,;:!?-_()[]\"'`")
+    if not reason_norm or not any(c.isalnum() for c in reason_norm):
+        return False
+    if DONE_WHEN_PLACEHOLDER_RE.fullmatch(reason_norm):
+        return False
+    return True
+
+
+def _iter_unfenced_writer_lines(lines):
+    """Yield every line in `lines` outside fenced code blocks and HTML comment blocks."""
+    fence = None
+    in_comment = False
+    for line in lines:
+        if in_comment:
+            _, in_comment = _strip_comments_line(line, in_comment=True, allow_multiline=True)
+            continue
+        if fence is not None:
+            stripped = _expand_leading_tabs(line, 0)
+            m_close = re.match(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$", stripped)
+            if m_close and m_close.group(1)[0] == fence[0] and len(m_close.group(1)) >= fence[1]:
+                fence = None
+            continue
+        expanded = _expand_leading_tabs(line, 0)
+        if HTML_TYPE2_OPEN.match(expanded):
+            _, in_comment = _strip_comments_line(expanded, in_comment=False, allow_multiline=True)
+            continue
+        fm = FENCE_OPEN.match(expanded)
+        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+            fence = (fm.group(1)[0], len(fm.group(1)))
+            continue
+        yield line
+
+
+def _invalid_filed_lines(tails, doc_ref_defs=None):
+    """Return every unfenced, uncommented `- Filed:` line across `tails` that lacks a valid `because` reason."""
+    bad = []
+    for nonblank, raw in tails:
+        lines = nonblank if raw is None else raw
+        ref_defs = doc_ref_defs if doc_ref_defs is not None else _collect_ref_defs(lines)
+        for line in _iter_unfenced_writer_lines(lines):
+            if FILED_LINE.match(line) and not _filed_line_has_because(line, ref_defs=ref_defs):
+                bad.append(line.strip())
+    return bad
+
+
 def _tails_have_resolution(tails, doc_ref_defs=None):
+    if _invalid_filed_lines(tails, doc_ref_defs=doc_ref_defs):
+        return False
     seen = {}
     return any(_has_resolution_entry(nonblank, seen, raw, ref_defs=doc_ref_defs) for nonblank, raw in tails)
 
@@ -4271,6 +4363,9 @@ def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None
     lines = writer_lines if raw_lines is None else raw_lines
     if ref_defs is None:
         ref_defs = _collect_ref_defs(lines)
+    if any(FILED_LINE.match(ln) and not _filed_line_has_because(ln, ref_defs=ref_defs)
+           for ln in _iter_unfenced_writer_lines(lines)):
+        return False
     fence = None  # (char, length)
     in_comment = False
     idx, total = 0, len(lines)
@@ -4333,7 +4428,10 @@ def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None
             idx = j
             continue
         if FILED_LINE.match(line):
-            return True
+            if _filed_line_has_because(line, ref_defs=ref_defs):
+                return True
+            idx += 1
+            continue
         wn = WRITER_NOTE.match(line)
         if wn:
             # Strip optional CommonMark §4.2 ATX closing `#` sequence (must follow whitespace in the full heading).
