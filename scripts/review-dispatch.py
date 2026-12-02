@@ -529,7 +529,8 @@ def run(argv, stdin_text, timeout, watched):
     return process.returncode, None
 
 
-def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=None, threat_model_text=None):
+def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=None, threat_model_text=None,
+           done_when_text=None):
     """Run the writer's one reviewer. Returns the summary dict: `reviewer` is None when no review came back, and
     `failover` then names the reviewer and why (there is no fallback). `plan` is the scheduled step (see `scheduled`):
     its effort replaces the reviewer's, and its lenses are appended to the prompt and recorded.
@@ -577,6 +578,9 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
             prompt = prompt.rstrip("\n") + ledger_block(ledger or empty_ledger())
     if kind in ("plan", "round", "completion", "reconciliation") and threat_model_text:
         prompt = prompt.rstrip("\n") + review_pin.threat_model_block(threat_model_text, kind=kind)
+    if kind == "completion" and done_when_text:
+        prompt = prompt.rstrip("\n") + "\n\n## Writer's Done-when check (verified by dispatcher)\n\n" \
+                 + done_when_text.strip() + "\n"
     # Every dispatched pass receives the single likelihood-weighted severity rubric (with the threat-model rule when
     # enabled on the pin) and the finding label rule once, outside the schedule gate.
     prompt = prompt.rstrip("\n") + review_pin.severity_rubric(schedule) + review_pin.FINDING_LABEL
@@ -4819,6 +4823,381 @@ def check_section_plan_self_check(kind, record_path, schedule):
         raise Refused(f"{record_path}: {problem}")
 
 
+DONE_WHEN_HEADING_RE = re.compile(r"^[ ]{0,3}##[ \t]+Done-when check:[ \t]*$")
+DONE_WHEN_CANDIDATE_PREFIX_RE = re.compile(r"^[ ]{0,3}-[ \t]+Candidate:[ \t]*(.*)$", re.IGNORECASE)
+DONE_WHEN_ITEM_RE = re.compile(r"^[ ]{0,3}(\d+)\.[ \t]+(.*)$")
+DONE_WHEN_STATUS_RE = re.compile(r"^\[([A-Za-z]+)\][ \t]+(.*)$")
+DONE_WHEN_CHECKLIST_RE = re.compile(r"^[ ]{0,3}-[ \t]+\[[ xX]\][ \t]+(.+)$")
+DONE_WHEN_COMMIT_ITEM_RE = re.compile(r"^(?:[*_`]*Commit:[*_`]*)(?:\s|$)", re.IGNORECASE)
+DONE_WHEN_PLACEHOLDER_RE = re.compile(
+    r"^(?:todo|tbd|n/?a|changeme|none|placeholder|pending|wip|later|skip|skipped|untested|not\s+run|\.+|-+|_+|\?+)$",
+    re.IGNORECASE,
+)
+DONE_WHEN_FAIL_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:fail|failed|failing|failure|failures|error|errors|errored|broken|skip|skipped|untested|"
+    r"not\s+run|todo|tbd|n/a)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+DONE_WHEN_ZERO_FAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:0|no|zero|without)[ \t]+(?:fail(?:ure)?s?|errors?)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_DONE_WHEN_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "when", "done", "each", "all", "into",
+    "pass", "passes", "passed", "check", "checks", "test", "tests", "file", "files", "line", "lines",
+    "item", "items", "run", "runs", "add", "use", "uses", "not", "are", "was", "has", "have", "must",
+    "every", "only", "before", "after", "under", "both", "one", "two", "cheaper", "substitute",
+})
+
+
+def _extract_section_checklist(section_body):
+    """Return the ordered list of non-Commit checklist item bodies from a committed TODO section, ignoring
+    fenced code blocks and HTML comments."""
+    lines = (section_body or "").splitlines()
+    fence = None
+    in_comment = False
+    items = []
+    for line in lines:
+        if fence is not None:
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
+                fence = None
+            continue
+        if in_comment:
+            line_visible, in_comment = _strip_line_comments(line, True)
+            if not line_visible.strip():
+                continue
+        else:
+            opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+            if opened:
+                fence = opened.group(1)
+                continue
+            line_visible, in_comment = _strip_line_comments(line, False)
+        m = DONE_WHEN_CHECKLIST_RE.match(line_visible)
+        if not m:
+            continue
+        body = m.group(1).strip()
+        if DONE_WHEN_COMMIT_ITEM_RE.match(body):
+            continue
+        items.append(body)
+    return items
+
+
+def _checklist_item_tokens(text):
+    """Lowercase distinguishing tokens from visible plain text (excluding generic stopwords)."""
+    plain = _visible_markdown_text(text).lower()
+    raw = set(re.findall(r"[a-z0-9_./-]{3,}", plain)) | set(re.findall(r"[a-z0-9]{3,}", plain))
+    return {tok for tok in raw if tok not in _DONE_WHEN_STOPWORDS and any(c.isalnum() for c in tok)}
+
+
+def _read_committed_section_checklist(candidate, ref):
+    """Read the committed TODO section at `candidate` and return its non-Commit checklist items."""
+    num_m = re.search(r"§(\d+)$", ref)
+    if not num_m:
+        raise Refused(f"cannot parse section number from {ref!r}")
+    section_num = int(num_m.group(1))
+    try:
+        rel_path = review_layout.find_todo_at_commit(ROOT, candidate, ref)
+    except review_layout.LayoutError as exc:
+        raise Refused(f"{ref}: cannot locate TODO file at {candidate}: {exc}") from None
+    if not rel_path:
+        raise Refused(f"{ref}: no TODO file found at {candidate} for Done-when check")
+    shown = git("show", f"{candidate}:{rel_path}")
+    if shown.returncode != 0:
+        err = shown.stderr.decode("utf-8", errors="replace") if isinstance(shown.stderr, bytes) else (shown.stderr or "")
+        raise Refused(f"{ref}: cannot read {rel_path} at {candidate}: {err.strip()}")
+    try:
+        todo_text = shown.stdout.decode("utf-8") if isinstance(shown.stdout, bytes) else shown.stdout
+    except UnicodeDecodeError as exc:
+        raise Refused(f"{ref}: {rel_path} at {candidate} is not valid UTF-8: {exc}") from None
+    body = review_layout.extract_section_body(todo_text, section_num)
+    if body is None:
+        raise Refused(f"{ref}: section §{section_num} not found in {rel_path} at {candidate}")
+    items = _extract_section_checklist(body)
+    if not items:
+        raise Refused(f"{ref}: committed section at {candidate} has no non-Commit checklist items to verify")
+    return items
+
+
+def _find_done_when_blocks(text):
+    """Return list of `(heading_line_1based, start_idx_0based, end_idx_0based, visible_lines)` for every top-level
+    unfenced, uncommented `## Done-when check:` block in `text`, bounded by the next top-level `# `/`## ` heading."""
+    lines = (text or "").splitlines()
+    fence = None
+    in_comment = False
+    blocks = []
+    cur = None
+    for idx, line in enumerate(lines):
+        if fence is not None:
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
+                fence = None
+            continue
+        if in_comment:
+            line_visible, in_comment = _strip_line_comments(line, True)
+            if not line_visible.strip():
+                continue
+        else:
+            opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+            if opened:
+                fence = opened.group(1)
+                continue
+            line_visible, in_comment = _strip_line_comments(line, False)
+        if DONE_WHEN_HEADING_RE.match(line_visible):
+            if cur is not None:
+                cur[2] = idx
+                blocks.append(tuple(cur))
+            cur = [idx + 1, idx, len(lines), []]
+            continue
+        if cur is not None and PLAN_SELF_CHECK_STOP_RE.match(line_visible):
+            cur[2] = idx
+            blocks.append(tuple(cur))
+            cur = None
+            continue
+        if cur is not None:
+            cur[3].append(line_visible)
+    if cur is not None:
+        blocks.append(tuple(cur))
+    return blocks
+
+
+def check_done_when_check(text, checklist_items, candidate):
+    """Validate that `text` contains exactly one top-level `## Done-when check:` writer block (outside fenced code
+    blocks and HTML comments), bounded by the next `# `/`## ` heading, bound to `- Candidate: <candidate>`, and
+    holding one `[PASS] <item ref> -> <command or observation> -> <observed result>` line per non-Commit checklist
+    item with distinguishing item-anchor match and no failure/placeholder results. Returns `(error, verbatim_block)`."""
+    if not checklist_items:
+        return "committed section has no non-Commit checklist items to verify", None
+    blocks = _find_done_when_blocks(text)
+    if not blocks:
+        return (f"missing `## Done-when check:` writer block (record `- Candidate: {candidate}` and passing items 1 "
+                f"through {len(checklist_items)} before running --kind completion)"), None
+    if len(blocks) > 1:
+        lines_str = ", ".join(str(b[0]) for b in blocks)
+        return f"duplicate `## Done-when check:` headings (lines {lines_str})", None
+    _h_line, start_idx, end_idx, visible_lines = blocks[0]
+    raw_lines = (text or "").splitlines()[start_idx:end_idx]
+    verbatim_block = "\n".join(raw_lines).strip()
+
+    expected_count = len(checklist_items)
+    cand_lines = []
+    items, duplicates, out_of_range, malformed_lines = {}, [], [], []
+    for raw_line in visible_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        cm = DONE_WHEN_CANDIDATE_PREFIX_RE.match(raw_line)
+        if cm:
+            cand_lines.append(cm.group(1).strip())
+            continue
+        im = DONE_WHEN_ITEM_RE.match(raw_line)
+        if im:
+            raw_num = im.group(1).lstrip("0") or "0"
+            if len(raw_num) > 6:
+                out_of_range.append(raw_num[:12] + "...")
+                continue
+            num = int(raw_num)
+            if not 1 <= num <= expected_count:
+                out_of_range.append(str(num))
+                continue
+            if num in items:
+                duplicates.append(num)
+                continue
+            items[num] = im.group(2).strip()
+            continue
+        malformed_lines.append(stripped[:60])
+
+    if not cand_lines:
+        return f"`## Done-when check:` is missing `- Candidate: {candidate}` line", None
+    if len(cand_lines) > 1:
+        return "`## Done-when check:` has duplicate `- Candidate:` lines", None
+    recorded_sha = cand_lines[0].strip("` ").lower()
+    if not CANDIDATE.fullmatch(recorded_sha):
+        return f"`## Done-when check:` `- Candidate:` must be a full 40-character commit SHA, got {cand_lines[0]!r}", None
+    if recorded_sha != candidate.lower():
+        return (f"`## Done-when check:` is bound to candidate {recorded_sha}, not {candidate}; "
+                "re-run every Done when check on the current candidate and update the block"), None
+    if malformed_lines:
+        return f"`## Done-when check:` has malformed non-item line(s): {malformed_lines[0]!r}", None
+    if duplicates:
+        return f"`## Done-when check:` has duplicate item number(s): {', '.join(str(n) for n in sorted(set(duplicates)))}", None
+    if out_of_range:
+        return f"`## Done-when check:` has out-of-range item number(s): {', '.join(str(n) for n in sorted(set(out_of_range)))}", None
+    missing = [n for n in range(1, expected_count + 1) if n not in items]
+    if missing:
+        return f"`## Done-when check:` is missing item(s): {', '.join(str(n) for n in missing)}", None
+
+    all_tokens = [_checklist_item_tokens(item) for item in checklist_items]
+    unique_tokens = []
+    for idx, toks in enumerate(all_tokens):
+        others = set().union(*(all_tokens[j] for j in range(expected_count) if j != idx)) if expected_count > 1 else set()
+        unique_tokens.append(toks - others)
+
+    problems = []
+    for n in range(1, expected_count + 1):
+        entry = items[n]
+        sm = DONE_WHEN_STATUS_RE.match(entry)
+        if not sm:
+            problems.append(f"item {n} missing leading `[PASS]` status marker")
+            continue
+        status = sm.group(1).upper()
+        if status != "PASS":
+            problems.append(f"item {n} recorded non-passing status `[{sm.group(1)}]`")
+            continue
+        rest = sm.group(2)
+        parts = [p.strip() for p in rest.split("->")]
+        if len(parts) < 3:
+            problems.append(f"item {n} must follow `[PASS] <item reference> -> <command or observation> -> <observed result>`")
+            continue
+        ref_part = parts[0]
+        cmd_part = parts[1]
+        res_part = " -> ".join(parts[2:])
+
+        ref_plain = _visible_markdown_text(ref_part)
+        cmd_plain = _visible_markdown_text(cmd_part)
+        res_plain = _visible_markdown_text(res_part)
+        ref_norm = ref_plain.strip(" \t.,;:!?-_()[]\"'`")
+        cmd_norm = cmd_plain.strip(" \t.,;:!?-_()[]\"'`")
+        res_norm = res_plain.strip(" \t.,;:!?-_()[]\"'`")
+
+        if not ref_plain or not any(c.isalnum() for c in ref_plain) or DONE_WHEN_PLACEHOLDER_RE.fullmatch(ref_norm):
+            problems.append(f"item {n} has empty or placeholder item reference")
+            continue
+        if not cmd_plain or not any(c.isalnum() for c in cmd_plain) or DONE_WHEN_PLACEHOLDER_RE.fullmatch(cmd_norm):
+            problems.append(f"item {n} has empty or placeholder command/observation")
+            continue
+        if not res_plain or not any(c.isalnum() for c in res_plain) or DONE_WHEN_PLACEHOLDER_RE.fullmatch(res_norm):
+            problems.append(f"item {n} has empty or placeholder observed result")
+            continue
+        res_checked = DONE_WHEN_ZERO_FAIL_RE.sub("", res_plain)
+        if DONE_WHEN_FAIL_WORD_RE.search(res_checked):
+            problems.append(f"item {n} observed result records a failure or incomplete check")
+            continue
+
+        ref_toks = _checklist_item_tokens(ref_part)
+        expected_all = all_tokens[n - 1]
+        expected_uniq = unique_tokens[n - 1]
+        if expected_all and not (ref_toks & expected_all):
+            problems.append(f"item {n} reference does not match checklist item {n}")
+            continue
+        if expected_uniq and not (ref_toks & expected_uniq):
+            problems.append(f"item {n} reference only shares generic tokens; include a distinguishing phrase from checklist item {n}")
+            continue
+
+    if problems:
+        return "`## Done-when check:` validation failed: " + "; ".join(problems), None
+    return None, verbatim_block
+
+
+def check_section_done_when_check(kind, record_path, candidate, schedule):
+    """Under `[schedule] done_when_check = true`, validate `## Done-when check:` in `record_path` under the section
+    lock against the committed section's non-Commit checklist items at `candidate`, returning the verbatim block."""
+    if kind != "completion" or not review_pin.done_when_check(schedule):
+        return None
+    path = Path(record_path)
+    if _path_has_link_ancestor(path):
+        raise Refused(f"{record_path} is reached through a symbolic link or junction; refusing to read Done-when check")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise Refused(f"{record_path} does not exist: write a `## Done-when check:` block before running --kind completion") from None
+    except OSError as exc:
+        raise Refused(f"cannot read {record_path} for Done-when check: {exc}") from None
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode):
+        raise Refused(f"{record_path} is not a regular file; refusing to read Done-when check")
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused(f"cannot read {record_path} as UTF-8 for Done-when check: {exc}") from None
+    ref = section_ref(record_path)
+    if not ref:
+        raise Refused(f"{record_path} is not a section findings file; cannot resolve checklist for Done-when check")
+    checklist_items = _read_committed_section_checklist(candidate, ref)
+    problem, verbatim = check_done_when_check(text, checklist_items, candidate)
+    if problem:
+        raise Refused(f"{record_path}: {problem}")
+    return verbatim
+
+
+def write_done_when_block(record_path, block_path, timeout):
+    """Atomically append or replace the top-level `## Done-when check:` block in `record_path` under the section lock,
+    preserving all prior receipt bytes verbatim."""
+    if not record_path:
+        raise Refused("--write-done-when requires --record pointing to a section findings file")
+    if not section_record(record_path):
+        raise Refused(f"--write-done-when requires a section findings file (D<NN>-T<NN>-s<N>.md), got {record_path}")
+    if KEPT_CHAIN.search(Path(record_path).name):
+        raise Refused(f"{record_path} is a kept earlier review chain: write to the section's own findings file")
+    src = Path(block_path)
+    if _path_has_link_ancestor(src):
+        raise Refused(f"{block_path} is reached through a symbolic link or junction; refusing to read block")
+    try:
+        st_src = os.lstat(src)
+    except OSError as exc:
+        raise Refused(f"cannot read {block_path}: {exc}") from None
+    import stat as _stat
+    if not _stat.S_ISREG(st_src.st_mode):
+        raise Refused(f"{block_path} is not a regular file")
+    try:
+        block_text = src.read_bytes().decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused(f"cannot read {block_path} as UTF-8: {exc}") from None
+    src_blocks = _find_done_when_blocks(block_text)
+    if len(src_blocks) != 1 or src_blocks[0][1] != 0 or src_blocks[0][2] != len(block_text.splitlines()):
+        raise Refused(f"{block_path} must contain exactly one top-level `## Done-when check:` block and nothing else")
+
+    dst = Path(record_path)
+    lock_section(record_path, timeout)
+    if _path_has_link_ancestor(dst):
+        raise Refused(f"{record_path} is reached through a symbolic link or junction; refusing to update")
+    existing = ""
+    if dst.exists():
+        st_dst = os.lstat(dst)
+        if not _stat.S_ISREG(st_dst.st_mode):
+            raise Refused(f"{record_path} is not a regular file; refusing to update")
+        try:
+            existing = dst.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Refused(f"cannot read {record_path} as UTF-8: {exc}") from None
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_blocks = _find_done_when_blocks(existing)
+    if len(existing_blocks) > 1:
+        raise Refused(f"{record_path} already has multiple `## Done-when check:` headings; repair it first")
+    if existing_blocks:
+        _h_line, start_idx, end_idx, _vis = existing_blocks[0]
+        lines = existing.splitlines(keepends=True)
+        before = "".join(lines[:start_idx])
+        after = "".join(lines[end_idx:])
+        sep_after = "\n\n" if after and not after.startswith("\n") else ("\n" if not after else "\n")
+        new_text = before + block_text + (sep_after + after.lstrip("\n") if after.strip() else "\n")
+        action = "replaced"
+    else:
+        if existing:
+            new_text = existing.rstrip("\r\n") + "\n\n" + block_text + "\n"
+        else:
+            new_text = block_text + "\n"
+        action = "appended"
+
+    fd, temp = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp")
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(new_text)
+        os.replace(temp, dst)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+        raise
+    return {"ok": True, "record": str(dst), "action": action}
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -4858,6 +5237,9 @@ def main(argv=None):
     parser.add_argument("--ledger", metavar="FINDINGS",
                         help="Print the finding ledger of one findings file, derived from it, read-only (with --json "
                              "as JSON)")
+    parser.add_argument("--write-done-when", metavar="FILE",
+                        help="Atomically write or replace the `## Done-when check:` writer block in --record under "
+                             "the section lock, preserving all prior receipt bytes")
     parser.add_argument("--records",
                         help="With --list-rounds, the folder of findings files (default todo/plan.json's "
                              "layout.receipts, docs/reviews without it)")
@@ -4902,6 +5284,14 @@ def main(argv=None):
         return 0
     if args.ledger:
         return print_ledger(args.ledger, args.pin, args.json)
+    if args.write_done_when:
+        try:
+            out = write_done_when_block(args.record, args.write_done_when, args.timeout)
+        except (Refused, OSError) as exc:
+            print("review-dispatch refused: " + str(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(out))
+        return 0
     if not args.writer or not args.prompt:
         parser.error("--writer and --prompt are required unless --check-pin, --list-rounds or --ledger is given")
     one_pass = args.kind in PASSES
@@ -4921,12 +5311,21 @@ def main(argv=None):
         schedule = pin.get("schedule", {})
         three_pass = schedule.get("policy") == THREE_PASS
         paths = [p.replace("\\", "/") for p in args.paths]
+        if three_pass and args.kind == "completion" and review_pin.done_when_check(schedule):
+            if not args.record:
+                raise Refused("--kind completion under done_when_check = true requires --record pointing to a "
+                              "section findings file holding a `## Done-when check:` writer block")
+            if not section_record(args.record):
+                raise Refused(f"--kind completion under done_when_check = true requires a section findings file "
+                              f"(D<NN>-T<NN>-s<N>.md), got {args.record}")
         # A section's findings file takes one pass at a time under any pin: the todo kit's replan takes this same
         # lock before it moves the file, so a pass in flight never lands in the chain that replaces it (D00 T01 §9).
         if section_record(args.record):
             lock_section(args.record, args.timeout)
+        done_when_text = None
         if three_pass:
             check_section_plan_self_check(args.kind, args.record, schedule)
+            done_when_text = check_section_done_when_check(args.kind, args.record, args.candidate, schedule)
             check_three_pass_order(args.kind, args.record, args.candidate, schedule)
             if args.kind != "plan" and section_record(args.record):
                 if paths:
@@ -4956,7 +5355,7 @@ def main(argv=None):
                                   schedule.get("blocking", list(review_pin.SEVERITIES)), repo_root=ROOT)
         threat_model_text = check_section_threat_model(args.kind, args.record, args.candidate, schedule) if three_pass else None
         result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger,
-                        threat_model_text=threat_model_text)
+                        threat_model_text=threat_model_text, done_when_text=done_when_text)
         result["writer_model"] = writer_model
     except (Refused, Unrecorded, OSError) as exc:
         print("review-dispatch refused: " + str(exc), file=sys.stderr)

@@ -369,6 +369,8 @@ def faults(path=PIN, data=None):
         into(per["threat_model"], check_threat_model, schedule)
     if "plan_self_check" in schedule:
         into(per["plan_self_check"], check_plan_self_check, schedule)
+    if "done_when_check" in schedule:
+        into(per["done_when_check"], check_done_when_check, schedule)
     # The one-owner rule and a conditional entry's overlap read the steps' lens lists, not their efforts: a step
     # whose effort is at fault still has lenses to hold to the rule.
 
@@ -443,7 +445,7 @@ STEP_KEYS = {"effort", "lenses"}
 ROTATION_KEYS = {"plan", "completion", "rounds", "rotation", "escalation", "severity_stop_after"}
 THREE_PASS_KEYS = {"policy", "plan", "completion", "rounds", "reconciliation"}
 THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "replan_cap", "blocking", "lenses",
-                       "conditional", "finding_classes", "threat_model", "plan_self_check"}
+                       "conditional", "finding_classes", "threat_model", "plan_self_check", "done_when_check"}
 CONDITIONAL_KEYS = {"lenses", "passes", "paths"}
 
 
@@ -674,6 +676,17 @@ def plan_self_check(schedule):
     return schedule.get("policy") == THREE_PASS and schedule.get("plan_self_check") is True
 
 
+def check_done_when_check(schedule):
+    if type(schedule["done_when_check"]) is not bool:
+        raise Refused("[schedule] done_when_check needs true or false")
+
+
+def done_when_check(schedule):
+    """Whether `--kind completion` requires a `## Done-when check:` writer block bound to the candidate SHA and
+    covering every non-Commit checklist item before any reviewer runs (`D00 T06 §4`); off when the pin does not say so."""
+    return schedule.get("policy") == THREE_PASS and schedule.get("done_when_check") is True
+
+
 def class_rule(schedule):
     """The prompt section asking a completion or reconciliation for a class on every blocking finding, naming the
     pin's own blocking levels."""
@@ -782,6 +795,8 @@ def check_three_pass(schedule, efforts):
         check_threat_model(schedule)
     if "plan_self_check" in schedule:
         check_plan_self_check(schedule)
+    if "done_when_check" in schedule:
+        check_done_when_check(schedule)
     entries = schedule.get("conditional", [])
     check_conditional_table(entries)
     for n, entry in enumerate(entries, 1):

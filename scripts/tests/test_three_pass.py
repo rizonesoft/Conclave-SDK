@@ -2897,5 +2897,157 @@ class PlanSelfCheckTests(ThreePass):
                     self.assertEqual(out, "TODO")
 
 
+class DoneWhenCheckTests(ThreePass):
+    TODO_PATH = "todo/00-core/TODO-01-demo.md"
+    TODO_TEXT = (
+        "# Demo\n\n"
+        "## 1. Demo section\n\n"
+        "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+        "- [x] Add `forge.py` alpha parser validation. Done when: alpha unit test passes.\n"
+        "- [x] Add `forge.py` beta emitter serializer. Done when: beta unit test passes.\n"
+        "- [ ] Commit: `demo: add alpha and beta`\n"
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.pin_text = PIN.replace('policy = "three-pass"', 'policy = "three-pass"\ndone_when_check = true')
+        (self.repo / ".conclave/reviewers.toml").write_text(self.pin_text, encoding="utf-8")
+        (self.repo / self.TODO_PATH).parent.mkdir(parents=True, exist_ok=True)
+        self.plan_sha = self.commit("setup-done-when", {self.TODO_PATH: self.TODO_TEXT})
+        self.ok("plan", self.plan_sha)
+        self.round_sha = self.commit("impl-round", {"src.py": "x = 1\n"})
+        self.ok("round", self.round_sha)
+        self.comp_sha = self.commit("impl-comp", {"src.py": "x = 2\n"})
+        self.base_calls = len(self.calls())
+
+    def _valid_block(self, sha=None, overrides=None):
+        sha = sha or self.comp_sha
+        overrides = overrides or {}
+        lines = ["## Done-when check:", "", f"- Candidate: {sha}"]
+        defaults = {
+            1: "[PASS] alpha parser validation -> python -m unittest test_alpha -> Ran 3 tests OK (0 failures, 0 errors)",
+            2: "[PASS] beta emitter serializer -> python -m unittest test_beta -> Ran 2 tests OK",
+        }
+        for n in (1, 2):
+            val = overrides.get(n, defaults[n])
+            if val is not None:
+                lines.append(f"{n}. {val}")
+        return "\n".join(lines) + "\n"
+
+    def _write_dw(self, block_text, record=None):
+        src = self.repo / "scratch_dw.md"
+        src.write_text(block_text, encoding="utf-8")
+        cmd = [sys.executable, str(self.repo / "scripts/review-dispatch.py"),
+               "--record", str(record or self.record), "--write-done-when", str(src)]
+        return subprocess.run(cmd, cwd=self.repo, capture_output=True, text=True, encoding="utf-8")
+
+    def test_done_when_refusals_atomic_write_and_stale_prompt_handoff(self):
+        # 1. Pre-lock refusals: omitted --record and non-section --record.
+        self.refused("completion", self.comp_sha, "requires --record", record=False)
+        standalone = self.repo / "docs/reviews/standalone.md"
+        standalone.parent.mkdir(parents=True, exist_ok=True)
+        standalone.write_text("standalone notes\n", encoding="utf-8")
+        saved_rec = self.record
+        try:
+            self.record = standalone
+            self.refused("completion", self.comp_sha, "requires a section findings file")
+        finally:
+            self.record = saved_rec
+        self.assertEqual(standalone.read_text(encoding="utf-8"), "standalone notes\n")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        # 2. Missing Done-when block refused without mutating prior receipts.
+        orig_receipts = self.record.read_bytes()
+        self.refused("completion", self.comp_sha, "missing `## Done-when check:`")
+        self.assertEqual(self.record.read_bytes(), orig_receipts)
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        # 3. Atomic --write-done-when refuses malformed block file without mutating findings.
+        bad_write = self._write_dw("Not a done-when heading\n")
+        self.assertEqual(bad_write.returncode, 2)
+        self.assertEqual(self.record.read_bytes(), orig_receipts)
+
+        # 4. Comprehensive refusal cases under the section lock.
+        cases = [
+            ("wrong_candidate_sha", self._valid_block(sha=self.round_sha), "is bound to candidate"),
+            ("missing_candidate_line", "## Done-when check:\n\n1. [PASS] alpha parser -> cmd -> 1 OK\n2. [PASS] beta emitter -> cmd -> 1 OK\n", "missing `- Candidate:"),
+            ("duplicate_heading", self._valid_block() + "\n" + self._valid_block(), "duplicate `## Done-when check:`"),
+            ("fenced_heading", "```markdown\n" + self._valid_block() + "```\n", "missing `## Done-when check:`"),
+            ("commented_heading", "<!--\n" + self._valid_block() + "-->\n", "missing `## Done-when check:`"),
+            ("missing_item_2", self._valid_block(overrides={2: None}), "missing item(s): 2"),
+            ("borrowed_after_notes", self._valid_block(overrides={2: None}) + "\n## Notes\n\n2. [PASS] beta emitter -> cmd -> OK\n", "missing item(s): 2"),
+            ("duplicate_item_1", self._valid_block() + "1. [PASS] alpha parser -> cmd -> OK\n", "duplicate item number(s): 1"),
+            ("extra_row_3", self._valid_block() + "3. [PASS] extra row -> cmd -> OK\n", "out-of-range item number(s): 3"),
+            ("malformed_beside_valid", self._valid_block() + "- [x] stray bullet\n", "malformed non-item line"),
+            ("shared_anchor_only", self._valid_block(overrides={2: "[PASS] forge.py -> python -m unittest -> Ran 2 tests OK"}), "distinguishing phrase"),
+            ("missing_result_field", self._valid_block(overrides={1: "[PASS] alpha parser -> python -m unittest"}), "must follow"),
+            ("fail_status_marker", self._valid_block(overrides={1: "[FAIL] alpha parser -> python -m unittest -> 1 failure"}), "non-passing status"),
+            ("fail_in_result", self._valid_block(overrides={1: "[PASS] alpha parser -> python -m unittest -> FAILED (failures=1)"}), "records a failure"),
+            ("placeholder_result", self._valid_block(overrides={2: "[PASS] beta emitter -> python -m unittest -> TBD"}), "placeholder observed result"),
+        ]
+        for label, block, needle in cases:
+            with self.subTest(case=label):
+                self.record.write_bytes(orig_receipts + b"\n" + block.encode("utf-8"))
+                before = self.record.read_bytes()
+                self.refused("completion", self.comp_sha, needle)
+                self.assertEqual(self.record.read_bytes(), before)
+                self.assertEqual(len(self.calls()), self.base_calls)
+
+        # Restore exact original receipts before testing atomic --write-done-when + stale-prompt retry.
+        self.record.write_bytes(orig_receipts)
+
+        # 5. Atomic append, then atomic replace preserving prior receipt bytes verbatim.
+        stale_block = self._valid_block(sha=self.round_sha)
+        w1 = self._write_dw(stale_block)
+        self.assertEqual(w1.returncode, 0, w1.stderr)
+        self.assertEqual(json.loads(w1.stdout)["action"], "appended")
+        self.assertTrue(self.record.read_bytes().startswith(orig_receipts.rstrip(b"\r\n")))
+        self.refused("completion", self.comp_sha, "is bound to candidate")
+
+        fresh_block = self._valid_block(sha=self.comp_sha)
+        w2 = self._write_dw(fresh_block)
+        self.assertEqual(w2.returncode, 0, w2.stderr)
+        self.assertEqual(json.loads(w2.stdout)["action"], "replaced")
+        self.assertTrue(self.record.read_bytes().startswith(orig_receipts.rstrip(b"\r\n")))
+
+        # 6. Retry with a stale prompt (holding no Done-when block) still delivers the lock-validated block verbatim
+        # to the stub reviewer, records completion cleanly, and reads back all 3 passes via read_findings.
+        res = self.ok("completion", self.comp_sha)
+        self.assertEqual(res["kind"], "completion")
+        self.assertEqual(len(self.calls()), self.base_calls + 1)
+        delivered_prompt = self.calls()[-1]["stdin"]
+        self.assertIn("## Writer's Done-when check (verified by dispatcher)", delivered_prompt)
+        self.assertIn(fresh_block.strip(), delivered_prompt)
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rd_dw_check", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        parsed = rd.read_findings(self.record.read_text(encoding="utf-8"))
+        self.assertIsNotNone(parsed)
+        self.assertEqual(len(parsed["plans"]), 1)
+        self.assertEqual(len(parsed["rounds"]), 1)
+        self.assertEqual(len(parsed["completions"]), 1)
+
+    def test_empty_committed_checklist_is_refused(self):
+        empty_todo = "# Demo\n\n## 1. Empty section\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n- [ ] Commit: `demo: empty`\n"
+        sha = self.commit("empty-checklist", {self.TODO_PATH: empty_todo})
+        w = self._write_dw(self._valid_block(sha=sha))
+        self.assertEqual(w.returncode, 0, w.stderr)
+        self.refused("completion", sha, "no non-Commit checklist items")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+    def test_done_when_check_off_preserves_existing_behavior(self):
+        (self.repo / ".conclave/reviewers.toml").write_text(PIN, encoding="utf-8")
+        plan_sha = self.commit("disable-done-when")
+        self.record = self.repo / "docs/reviews/00-core/D00-T01-s2.md"
+        self.ok("plan", plan_sha)
+        r_sha = self.commit("off-round", {"src.py": "x = 3\n"})
+        self.ok("round", r_sha)
+        c_sha = self.commit("off-comp", {"src.py": "x = 4\n"})
+        res = self.ok("completion", c_sha)
+        self.assertEqual(res["kind"], "completion")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1087,6 +1087,20 @@ class ForgeProvisionTests(unittest.TestCase):
             for line in expected_lines:
                 self.assertIn(line, skill_text, (agent_dir, line))
 
+    def test_done_when_check_present_across_all_agents(self):
+        expected_lines = (
+            "#### Done-when check (before `--kind completion`)",
+            "run every non-`Commit:` checklist item's `Done when:` yourself: every item must pass",
+            "## Done-when check:",
+            "- Candidate: <full 40-character candidate SHA>",
+            "1. [PASS] <distinguishing item reference> -> <command or observation> -> <observed result>",
+            "--write-done-when",
+        )
+        for agent_dir in (".claude", ".agents", ".codex"):
+            skill_text = (FORGE_ROOT / agent_dir / "skills/review-todo-section/SKILL.md").read_text(encoding="utf-8")
+            for line in expected_lines:
+                self.assertIn(line, skill_text, (agent_dir, line))
+
     def test_micro_todo_and_complete_plan_rules_present_across_all_agents(self):
         forge.provision(self.target, agent="all", with_todo=True, overwrite_existing_docs=True)
         self.assertIn("docs/todo-workflow.md", (self.target / "AGENTS.md").read_text(encoding="utf-8"))

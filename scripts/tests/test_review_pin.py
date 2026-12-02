@@ -988,6 +988,20 @@ class CommandLine(unittest.TestCase):
             self.assertIn("plan_self_check needs true or false", str(ctx.exception))
             self.assertTrue(any("plan_self_check needs true or false" in f for f in review_pin.faults(data=bad_pin)))
 
+    def test_done_when_check_pin_key(self):
+        base = review_pin.load_pin(data=THREE_PASS.encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.done_when_check(base))
+        enabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\ndone_when_check = true').encode("utf-8"))["schedule"]
+        self.assertTrue(review_pin.done_when_check(enabled))
+        disabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\ndone_when_check = false').encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.done_when_check(disabled))
+        for bad in ('"yes"', "1"):
+            bad_pin = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\ndone_when_check = {bad}').encode("utf-8")
+            with self.assertRaises(review_pin.Refused) as ctx:
+                review_pin.load_pin(data=bad_pin)
+            self.assertIn("done_when_check needs true or false", str(ctx.exception))
+            self.assertTrue(any("done_when_check needs true or false" in f for f in review_pin.faults(data=bad_pin)))
+
 
 if __name__ == "__main__":
     unittest.main()

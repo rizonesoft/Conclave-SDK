@@ -67,6 +67,27 @@ python3 scripts/review-dispatch.py --kind round --candidate <full tip SHA> --wri
 ```
 
    The dispatcher appends a `## Round 1` section and the pin's lenses (the lens table below is the vocabulary). Verify every finding against the code, fix what is real and within the section's accepted threat model in new commits appended to the candidate, file any out-of-model `P3` finding as its own resolving section via `add-todo` with a `- Filed: DNN TNN §N (<finding>)` line under the round instead of widening this section, record why anything else is not real under a `## Writer note:` heading, and re-run the gates (step 5). Contesting a grade: if a `P1` or `P2` finding lacks a real `Path:` or `Evidence:`, never rewrite the reviewer's grade; record the dispute under `## Writer note:` in the findings file. For three-pass completion or reconciliation gaps, the next reconciliation reads the findings file and reassesses the grade under `SEVERITY_RUBRIC`; for three-pass Round 1 or rotation rounds (whose prompts do not read the findings file), include the dispute context in the next pass's prompt if you want it reassessed. There is no second round: the dispatcher refuses one.
+
+#### Done-when check (before `--kind completion`)
+
+Before running `--kind completion`, run every non-`Commit:` checklist item's `Done when:` yourself: every item must pass. Write a `## Done-when check:` writer block bound to the exact 40-character candidate SHA, with one numbered `[PASS]` line per non-`Commit:` checklist item in order, naming that item's distinguishing text, the command or observation you ran, and its observed result:
+
+```markdown
+## Done-when check:
+
+- Candidate: <full 40-character candidate SHA>
+1. [PASS] <distinguishing item reference> -> <command or observation> -> <observed result>
+2. [PASS] <distinguishing item reference> -> <command or observation> -> <observed result>
+```
+
+Write or replace this block atomically under the section lock so prior `## Plan review` and `## Round 1` receipts stay byte-exact:
+
+```bash
+python3 scripts/review-dispatch.py --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md --write-done-when <scratch-done-when.md>
+```
+
+When `[schedule] done_when_check = true` is set in `.conclave/reviewers.toml`, `scripts/review-dispatch.py --kind completion` refuses the dispatch before invoking any reviewer if the block is missing, bound to another commit, missing or duplicating an item, mismatched against its checklist item, missing its command or result, or recording any failure or placeholder, and attaches the exact lock-validated block verbatim to the completion reviewer's prompt. When `done_when_check` is absent or `false`, the dispatcher does not block completion, though recording the block is still good practice.
+
 3. **The completion review** of the final candidate: prompt from `docs/completion-review-prompt.md`, filled by `review-prompt.py` (the candidate SHA, the section and its TODO file's Goal and Outcome through `--ref`, the design source named in Fidelity as `--fidelity` (leave it out on `Surface: no`), what the feature is for and the governing documents):
 
 ```bash
