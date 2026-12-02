@@ -579,8 +579,9 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
     if kind in ("plan", "round", "completion", "reconciliation") and threat_model_text:
         prompt = prompt.rstrip("\n") + review_pin.threat_model_block(threat_model_text, kind=kind)
     if kind == "completion" and done_when_text:
+        suffix = "" if done_when_text.endswith(("\n", "\r")) else "\n"
         prompt = prompt.rstrip("\n") + "\n\n## Writer's Done-when check (verified by dispatcher)\n\n" \
-                 + done_when_text.strip() + "\n"
+                 + done_when_text + suffix
     # Every dispatched pass receives the single likelihood-weighted severity rubric (with the threat-model rule when
     # enabled on the pin) and the finding label rule once, outside the schedule gate.
     prompt = prompt.rstrip("\n") + review_pin.severity_rubric(schedule) + review_pin.FINDING_LABEL
@@ -4828,6 +4829,8 @@ DONE_WHEN_CANDIDATE_PREFIX_RE = re.compile(r"^[ ]{0,3}-[ \t]+Candidate:[ \t]*(.*
 DONE_WHEN_ITEM_RE = re.compile(r"^[ ]{0,3}(\d+)\.[ \t]+(.*)$")
 DONE_WHEN_STATUS_RE = re.compile(r"^\[([A-Za-z]+)\][ \t]+(.*)$")
 DONE_WHEN_CHECKLIST_RE = re.compile(r"^[ ]{0,3}-[ \t]+\[[ xX]\][ \t]+(.+)$")
+DONE_WHEN_MAYBE_CHECKLIST_RE = re.compile(r"^[ ]{0,3}[-*+][ \t]+\[")
+DONE_WHEN_LINK_BULLET_RE = re.compile(r"^[ ]{0,3}[-*+][ \t]+\[[^\]\r\n]+\](?:\(|\[)")
 DONE_WHEN_COMMIT_ITEM_RE = re.compile(r"^(?:[*_`]*Commit:[*_`]*)(?:\s|$)", re.IGNORECASE)
 DONE_WHEN_PLACEHOLDER_RE = re.compile(
     r"^(?:todo|tbd|n/?a|changeme|none|placeholder|pending|wip|later|skip|skipped|untested|not\s+run|\.+|-+|_+|\?+)$",
@@ -4838,8 +4841,15 @@ DONE_WHEN_FAIL_WORD_RE = re.compile(
     r"not\s+run|todo|tbd|n/a)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
+DONE_WHEN_NONZERO_EXIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:exit(?:ed)?(?:[ \t]+with)?(?:[ \t]+(?:code|status))?[ \t]*[:=]?[ \t]*[1-9]\d*"
+    r"|(?:return[ _]?code|rc|status)[ \t]*[:=][ \t]*[1-9]\d*"
+    r"|non-?zero[ \t]+exit)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 DONE_WHEN_ZERO_FAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:0|no|zero|without)[ \t]+(?:fail(?:ure)?s?|errors?)(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])(?:(?:0|no|zero|without)[ \t]+(?:fail(?:ed|ure|ures|s)?|error(?:ed|s)?|skipped?)"
+    r"|(?:fail(?:ed|ure|ures|s)?|error(?:ed|s)?|skipped?)[ \t]*[:=][ \t]*0)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _DONE_WHEN_STOPWORDS = frozenset({
@@ -4857,7 +4867,7 @@ def _extract_section_checklist(section_body):
     fence = None
     in_comment = False
     items = []
-    for line in lines:
+    for line_no, line in enumerate(lines, start=1):
         if fence is not None:
             if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
                 fence = None
@@ -4874,6 +4884,11 @@ def _extract_section_checklist(section_body):
             line_visible, in_comment = _strip_line_comments(line, False)
         m = DONE_WHEN_CHECKLIST_RE.match(line_visible)
         if not m:
+            if DONE_WHEN_MAYBE_CHECKLIST_RE.match(line_visible) and not DONE_WHEN_LINK_BULLET_RE.match(line_visible):
+                raise Refused(
+                    f"malformed checklist item in committed TODO section at line {line_no}: "
+                    f"{line_visible.strip()[:80]!r}"
+                )
             continue
         body = m.group(1).strip()
         if DONE_WHEN_COMMIT_ITEM_RE.match(body):
@@ -4974,8 +4989,10 @@ def check_done_when_check(text, checklist_items, candidate):
         lines_str = ", ".join(str(b[0]) for b in blocks)
         return f"duplicate `## Done-when check:` headings (lines {lines_str})", None
     _h_line, start_idx, end_idx, visible_lines = blocks[0]
-    raw_lines = (text or "").splitlines()[start_idx:end_idx]
-    verbatim_block = "\n".join(raw_lines).strip()
+    raw_lines = (text or "").splitlines(keepends=True)[start_idx:end_idx]
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    verbatim_block = "".join(raw_lines)
 
     expected_count = len(checklist_items)
     cand_lines = []
@@ -5032,6 +5049,7 @@ def check_done_when_check(text, checklist_items, candidate):
         unique_tokens.append(toks - others)
 
     problems = []
+    seen_refs = {}
     for n in range(1, expected_count + 1):
         entry = items[n]
         sm = DONE_WHEN_STATUS_RE.match(entry)
@@ -5068,9 +5086,15 @@ def check_done_when_check(text, checklist_items, candidate):
             problems.append(f"item {n} has empty or placeholder observed result")
             continue
         res_checked = DONE_WHEN_ZERO_FAIL_RE.sub("", res_plain)
-        if DONE_WHEN_FAIL_WORD_RE.search(res_checked):
+        if DONE_WHEN_FAIL_WORD_RE.search(res_checked) or DONE_WHEN_NONZERO_EXIT_RE.search(res_checked):
             problems.append(f"item {n} observed result records a failure or incomplete check")
             continue
+
+        ref_key = re.sub(r"\s+", " ", ref_norm).lower()
+        if ref_key in seen_refs:
+            problems.append(f"item {n} duplicates item {seen_refs[ref_key]} reference")
+            continue
+        seen_refs[ref_key] = n
 
         ref_toks = _checklist_item_tokens(ref_part)
         expected_all = all_tokens[n - 1]
@@ -5080,6 +5104,14 @@ def check_done_when_check(text, checklist_items, candidate):
             continue
         if expected_uniq and not (ref_toks & expected_uniq):
             problems.append(f"item {n} reference only shares generic tokens; include a distinguishing phrase from checklist item {n}")
+            continue
+        other_matches = [
+            j + 1 for j in range(expected_count)
+            if j != n - 1 and unique_tokens[j] and (ref_toks & unique_tokens[j])
+        ]
+        if other_matches:
+            others_str = ", ".join(str(k) for k in other_matches)
+            problems.append(f"item {n} reference includes distinguishing token(s) of other checklist item(s): {others_str}")
             continue
 
     if problems:
@@ -5127,6 +5159,10 @@ def write_done_when_block(record_path, block_path, timeout):
         raise Refused(f"--write-done-when requires a section findings file (D<NN>-T<NN>-s<N>.md), got {record_path}")
     if KEPT_CHAIN.search(Path(record_path).name):
         raise Refused(f"{record_path} is a kept earlier review chain: write to the section's own findings file")
+
+    dst = Path(record_path)
+    lock_section(record_path, timeout)
+
     src = Path(block_path)
     if _path_has_link_ancestor(src):
         raise Refused(f"{block_path} is reached through a symbolic link or junction; refusing to read block")
@@ -5138,15 +5174,19 @@ def write_done_when_block(record_path, block_path, timeout):
     if not _stat.S_ISREG(st_src.st_mode):
         raise Refused(f"{block_path} is not a regular file")
     try:
-        block_text = src.read_bytes().decode("utf-8").strip()
+        raw_block = src.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise Refused(f"cannot read {block_path} as UTF-8: {exc}") from None
+    block_lines = raw_block.splitlines(keepends=True)
+    while block_lines and not block_lines[0].strip():
+        block_lines.pop(0)
+    while block_lines and not block_lines[-1].strip():
+        block_lines.pop()
+    block_text = "".join(block_lines)
     src_blocks = _find_done_when_blocks(block_text)
     if len(src_blocks) != 1 or src_blocks[0][1] != 0 or src_blocks[0][2] != len(block_text.splitlines()):
         raise Refused(f"{block_path} must contain exactly one top-level `## Done-when check:` block and nothing else")
 
-    dst = Path(record_path)
-    lock_section(record_path, timeout)
     if _path_has_link_ancestor(dst):
         raise Refused(f"{record_path} is reached through a symbolic link or junction; refusing to update")
     existing = ""
@@ -5161,6 +5201,9 @@ def write_done_when_block(record_path, block_path, timeout):
     else:
         dst.parent.mkdir(parents=True, exist_ok=True)
 
+    eol = "\r\n" if "\r\n" in existing else ("\r\n" if "\r\n" in block_text else "\n")
+    block_out = block_text if block_text.endswith(("\n", "\r")) else block_text + eol
+
     existing_blocks = _find_done_when_blocks(existing)
     if len(existing_blocks) > 1:
         raise Refused(f"{record_path} already has multiple `## Done-when check:` headings; repair it first")
@@ -5169,25 +5212,34 @@ def write_done_when_block(record_path, block_path, timeout):
         lines = existing.splitlines(keepends=True)
         before = "".join(lines[:start_idx])
         after = "".join(lines[end_idx:])
-        sep_after = "\n\n" if after and not after.startswith("\n") else ("\n" if not after else "\n")
-        new_text = before + block_text + (sep_after + after.lstrip("\n") if after.strip() else "\n")
+        if after:
+            sep_after = "" if after.startswith(("\r\n", "\n")) else eol
+            new_text = before + block_out + sep_after + after
+        else:
+            new_text = before + block_out
         action = "replaced"
     else:
         if existing:
-            new_text = existing.rstrip("\r\n") + "\n\n" + block_text + "\n"
+            if existing.endswith(("\r\n\r\n", "\n\n")):
+                sep = ""
+            elif existing.endswith(("\r\n", "\n")):
+                sep = eol
+            else:
+                sep = eol + eol
+            new_text = existing + sep + block_out
         else:
-            new_text = block_text + "\n"
+            new_text = block_out
         action = "appended"
 
     fd, temp = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp")
     try:
         try:
-            handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+            handle = os.fdopen(fd, "wb")
         except BaseException:
             os.close(fd)
             raise
         with handle:
-            handle.write(new_text)
+            handle.write(new_text.encode("utf-8"))
         os.replace(temp, dst)
     except BaseException:
         try:

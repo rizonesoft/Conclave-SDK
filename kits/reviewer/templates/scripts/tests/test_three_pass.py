@@ -2936,7 +2936,7 @@ class DoneWhenCheckTests(ThreePass):
 
     def _write_dw(self, block_text, record=None):
         src = self.repo / "scratch_dw.md"
-        src.write_text(block_text, encoding="utf-8")
+        src.write_bytes(block_text.encode("utf-8"))
         cmd = [sys.executable, str(self.repo / "scripts/review-dispatch.py"),
                "--record", str(record or self.record), "--write-done-when", str(src)]
         return subprocess.run(cmd, cwd=self.repo, capture_output=True, text=True, encoding="utf-8")
@@ -2980,6 +2980,12 @@ class DoneWhenCheckTests(ThreePass):
             ("extra_row_3", self._valid_block() + "3. [PASS] extra row -> cmd -> OK\n", "out-of-range item number(s): 3"),
             ("malformed_beside_valid", self._valid_block() + "- [x] stray bullet\n", "malformed non-item line"),
             ("shared_anchor_only", self._valid_block(overrides={2: "[PASS] forge.py -> python -m unittest -> Ran 2 tests OK"}), "distinguishing phrase"),
+            ("copied_both_item_tokens", self._valid_block(overrides={
+                1: "[PASS] alpha beta -> probe -> ok",
+                2: "[PASS] alpha beta -> probe -> ok",
+            }), "other checklist item"),
+            ("nonzero_exit_code", self._valid_block(overrides={1: "[PASS] alpha parser -> probe -> exit code 1"}), "records a failure"),
+            ("nonzero_returncode", self._valid_block(overrides={2: "[PASS] beta emitter -> probe -> returncode=2"}), "records a failure"),
             ("missing_result_field", self._valid_block(overrides={1: "[PASS] alpha parser -> python -m unittest"}), "must follow"),
             ("fail_status_marker", self._valid_block(overrides={1: "[FAIL] alpha parser -> python -m unittest -> 1 failure"}), "non-passing status"),
             ("fail_in_result", self._valid_block(overrides={1: "[PASS] alpha parser -> python -m unittest -> FAILED (failures=1)"}), "records a failure"),
@@ -2993,41 +2999,101 @@ class DoneWhenCheckTests(ThreePass):
                 self.assertEqual(self.record.read_bytes(), before)
                 self.assertEqual(len(self.calls()), self.base_calls)
 
-        # Restore exact original receipts before testing atomic --write-done-when + stale-prompt retry.
-        self.record.write_bytes(orig_receipts)
+        # Restore exact original receipts (with CRLF) before testing atomic --write-done-when + stale-prompt retry.
+        crlf_receipts = orig_receipts.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        self.record.write_bytes(crlf_receipts)
 
-        # 5. Atomic append, then atomic replace preserving prior receipt bytes verbatim.
+        # 5. Atomic append, then atomic replace preserving prior CRLF receipt bytes as an exact byte-for-byte prefix.
         stale_block = self._valid_block(sha=self.round_sha)
         w1 = self._write_dw(stale_block)
         self.assertEqual(w1.returncode, 0, w1.stderr)
         self.assertEqual(json.loads(w1.stdout)["action"], "appended")
-        self.assertTrue(self.record.read_bytes().startswith(orig_receipts.rstrip(b"\r\n")))
+        self.assertTrue(self.record.read_bytes().startswith(crlf_receipts))
         self.refused("completion", self.comp_sha, "is bound to candidate")
 
-        fresh_block = self._valid_block(sha=self.comp_sha)
+        fresh_block = (
+            "  ## Done-when check:\r\n"
+            "\r\n"
+            f"- Candidate: {self.comp_sha}\r\n"
+            "1. [PASS] alpha parser validation -> python -m unittest test_alpha -> 0 failed, 0 skipped\r\n"
+            "2. [PASS] beta emitter serializer -> python -m unittest test_beta -> Ran 2 tests OK (failed=0)\r\n"
+        )
         w2 = self._write_dw(fresh_block)
         self.assertEqual(w2.returncode, 0, w2.stderr)
         self.assertEqual(json.loads(w2.stdout)["action"], "replaced")
-        self.assertTrue(self.record.read_bytes().startswith(orig_receipts.rstrip(b"\r\n")))
+        self.assertTrue(self.record.read_bytes().startswith(crlf_receipts))
 
         # 6. Retry with a stale prompt (holding no Done-when block) still delivers the lock-validated block verbatim
-        # to the stub reviewer, records completion cleanly, and reads back all 3 passes via read_findings.
+        # (including leading heading indentation and CRLF) to the stub reviewer, accepts `0 failed`, records
+        # completion cleanly, and reads back all 3 passes via read_findings.
         res = self.ok("completion", self.comp_sha)
         self.assertEqual(res["kind"], "completion")
         self.assertEqual(len(self.calls()), self.base_calls + 1)
         delivered_prompt = self.calls()[-1]["stdin"]
         self.assertIn("## Writer's Done-when check (verified by dispatcher)", delivered_prompt)
-        self.assertIn(fresh_block.strip(), delivered_prompt)
+        self.assertIn("  ## Done-when check:", delivered_prompt)
+        self.assertIn("0 failed, 0 skipped", delivered_prompt)
+        self.assertIn(fresh_block.replace("\r\n", "\n"), delivered_prompt.replace("\r\n", "\n"))
 
         import importlib.util
         spec = importlib.util.spec_from_file_location("rd_dw_check", self.repo / "scripts/review-dispatch.py")
         rd = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rd)
+        err, verbatim = rd.check_done_when_check(
+            self.record.read_bytes().decode("utf-8"),
+            rd._extract_section_checklist(self.TODO_TEXT),
+            self.comp_sha,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(verbatim, fresh_block)
         parsed = rd.read_findings(self.record.read_text(encoding="utf-8"))
         self.assertIsNotNone(parsed)
         self.assertEqual(len(parsed["plans"]), 1)
         self.assertEqual(len(parsed["rounds"]), 1)
         self.assertEqual(len(parsed["completions"]), 1)
+
+    def test_malformed_todo_checkbox_is_refused(self):
+        bad_todo = (
+            "# Demo\n\n"
+            "## 1. Demo section\n\n"
+            "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+            "- [README](README.md) link bullet is allowed\n"
+            "- [x] Add `forge.py` alpha parser validation. Done when: alpha unit test passes.\n"
+            "- [x Add `forge.py` beta emitter serializer. Done when: beta unit test passes.\n"
+            "- [ ] Commit: `demo: add alpha and beta`\n"
+        )
+        sha = self.commit("malformed-checkbox", {self.TODO_PATH: bad_todo})
+        w = self._write_dw(self._valid_block(sha=sha))
+        self.assertEqual(w.returncode, 0, w.stderr)
+        self.refused("completion", sha, "malformed checklist item")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+    def test_write_done_when_acquires_lock_before_source_validation_and_survives_replace_failure(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("rd_dw_lock", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        rd.ROOT = self.repo
+
+        orig_bytes = self.record.read_bytes()
+        bad_src = self.repo / "bad_dw.md"
+        bad_src.write_text("Not a done-when heading\n", encoding="utf-8")
+        with mock.patch.object(rd, "lock_section", side_effect=rd.Refused("section lock held by another pass")):
+            with self.assertRaises(rd.Refused) as ctx:
+                rd.write_done_when_block(str(self.record), str(bad_src), 10)
+        self.assertIn("section lock held", str(ctx.exception))
+        self.assertEqual(self.record.read_bytes(), orig_bytes)
+
+        good_src = self.repo / "good_dw.md"
+        good_src.write_text(self._valid_block(sha=self.comp_sha), encoding="utf-8")
+        before_files = set(self.record.parent.iterdir())
+        with mock.patch.object(rd, "lock_section", return_value=None), \
+             mock.patch.object(rd.os, "replace", side_effect=PermissionError("sharing violation")):
+            with self.assertRaises(PermissionError):
+                rd.write_done_when_block(str(self.record), str(good_src), 10)
+        self.assertEqual(self.record.read_bytes(), orig_bytes)
+        self.assertEqual(set(self.record.parent.iterdir()), before_files)
 
     def test_empty_committed_checklist_is_refused(self):
         empty_todo = "# Demo\n\n## 1. Empty section\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n- [ ] Commit: `demo: empty`\n"
