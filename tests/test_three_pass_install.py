@@ -515,8 +515,11 @@ class FreshInstall(unittest.TestCase):
         built = self.commit("x: the thing")
         rnd = self.review("round", built, "review-round-prompt.md", reply("round", lenses["round"]))
         self.assertEqual((rnd["lenses"], rnd["round"]), (lenses["round"], 1))
-        completion = self.review("completion", built, "completion-review-prompt.md",
-                                 reply("completion", lenses["completion"], "P2", True))
+        completion_body = reply("completion", lenses["completion"], "P2", True).replace(
+            "   Class: thin-impl",
+            "   Class: thin-impl\n2. **open, P3.** The later thing belongs in another section.\n   Class: later-thing",
+        )
+        completion = self.review("completion", built, "completion-review-prompt.md", completion_body)
         self.assertEqual((completion["highest"], completion["blocking"]), ("P2", True))
 
         # The completion review raised two gaps: one in scope, repaired in a new commit, and one out of scope, filed
@@ -525,7 +528,7 @@ class FreshInstall(unittest.TestCase):
         record = self.repo / RECORD
         with open(record, "a", encoding="utf-8", newline="") as handle:
             handle.write("\n- Implemented: gap 1, the thing is thicker, in the repair commit\n"
-                         "- Filed: D00 T01 §2 (gap 2, the later thing)\n")
+                         "- Filed: D00 T01 §2 (gap 2, the later thing) because a later section owns it\n")
         repaired = self.commit("x: repair the completion gap")
         reconciliation = self.review(
             "reconciliation", repaired, "reconciliation-review-prompt.md",
