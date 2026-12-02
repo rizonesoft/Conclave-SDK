@@ -933,7 +933,8 @@ class Dispatch(Harness):
         # as a writer meets them: exit 1, a summary with no reviewer, the step named in the reason.
         module = self.module()
         environment = {"PATH": f"{self.bin}{os.pathsep}{Path(sys.executable).parent}", "FAKE_LOG": str(self.log),
-                       "PATHEXT": ".CMD;.EXE", **{var: str(self.scratch) for var in ("TMP", "TEMP", "TMPDIR")}}
+                       "PATHEXT": ".CMD;.EXE", "CONCLAVE_WRITER_MODEL": "claude-opus-4-6",
+                       **{var: str(self.scratch) for var in ("TMP", "TEMP", "TMPDIR")}}
         for function, step in (("create_windows_job", "create job"), ("configure_windows_job", "configure job"),
                                ("assign_windows_job", "assign to job"), ("resume_windows_process", "resume")):
             with self.subTest(step=step):
