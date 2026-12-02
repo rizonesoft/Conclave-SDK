@@ -1172,11 +1172,11 @@ class ReplayAndRebuildTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
 
-        # 5. Temp dir pointing inside scanned repository refuses before creating scratch.
+        # 5. Temp dir pointing inside scanned repository refuses before creating scratch (via TMPDIR env var).
         inside_tmp = self.root / "tmp_inside"
         inside_tmp.mkdir()
-        with unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
-                unittest.mock.patch.object(census.tempfile, "gettempdir", return_value=str(inside_tmp)), \
+        with unittest.mock.patch.dict(os.environ, {"TMPDIR": str(inside_tmp)}), \
+                unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
                 unittest.mock.patch.object(census.dispatch, "run", side_effect=lambda *a: called.append(a)), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err := io.StringIO()):
             self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
@@ -1296,6 +1296,34 @@ class ReplayAndRebuildTests(unittest.TestCase):
         self.assertIn("disk full on prompt write", err_w.getvalue())
         self.assertEqual(len(allocated), 1)
         self.assertFalse(allocated[0].exists())
+
+        # 6. When OS temp dirs are unavailable/unwritable while cwd is inside a checkout, zero file-create attempts
+        # occur inside the checkout and tempfile.gettempdir() is never called (no cwd fallback probe).
+        attempted_dirs = []
+
+        def fail_mkdtemp(*args, **kwargs):
+            d = kwargs.get("dir")
+            attempted_dirs.append(Path(d).resolve() if d else None)
+            raise OSError("read-only temp fs")
+
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP", "LOCALAPPDATA")}
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            with unittest.mock.patch.dict(os.environ, clean_env, clear=True), \
+                    unittest.mock.patch.object(census.tempfile, "gettempdir",
+                                               side_effect=AssertionError("gettempdir must not be called")), \
+                    unittest.mock.patch.object(census.tempfile, "mkdtemp", fail_mkdtemp), \
+                    unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_no_tmp := io.StringIO()):
+                self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+        finally:
+            os.chdir(old_cwd)
+        self.assertIn("no writable temporary directory outside repositories", err_no_tmp.getvalue())
+        repo_res = self.root.resolve()
+        for d in attempted_dirs:
+            self.assertIsNotNone(d)
+            self.assertFalse(d == repo_res or d.is_relative_to(repo_res))
 
 
 if __name__ == "__main__":

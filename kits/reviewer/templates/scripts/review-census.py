@@ -904,10 +904,12 @@ def _dir_inside_any_repo(path, repo_root):
         cur = cur.parent
 
 
-def _resolve_safe_tempdir(repo_root):
-    """Select an OS temporary directory outside every Git worktree, `repo_root`, and `ROOT`, checking configured
-    environment variables (`TMPDIR`, `TEMP`, `TMP`) before calling `tempfile.gettempdir()` so Python never writes a
-    probe file inside a checkout."""
+def _create_safe_scratch(repo_root):
+    """Create a temporary scratch directory strictly outside every Git worktree, `repo_root`, and `ROOT`, without
+    ever calling `tempfile.gettempdir()` (which probes candidates including `os.getcwd()` by writing files).
+    Inspects `TMPDIR`/`TEMP`/`TMP` first (refusing immediately if any configured env var points inside a repository),
+    then OS standard temp directories (never `os.getcwd()`), validating every candidate before any write."""
+    candidates = []
     for env_name in ("TMPDIR", "TEMP", "TMP"):
         raw = os.environ.get(env_name)
         if not raw:
@@ -918,11 +920,32 @@ def _resolve_safe_tempdir(repo_root):
                 f"temporary directory {Path(raw).resolve()} ({env_name}) lies inside {inside}; "
                 "refusing to create scratch"
             )
-    temp_root = Path(tempfile.gettempdir()).resolve()
-    inside = _dir_inside_any_repo(temp_root, repo_root)
-    if inside:
-        raise ValueError(f"temporary directory {temp_root} lies inside {inside}; refusing to create scratch")
-    return str(temp_root)
+        candidates.append(raw)
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(os.path.join(local_app, "Temp"))
+        candidates.extend([r"C:\TEMP", r"C:\TMP", r"\TEMP", r"\TMP"])
+    else:
+        candidates.extend(["/tmp", "/var/tmp", "/usr/tmp"])
+    seen, errors = set(), []
+    for raw in candidates:
+        p = Path(raw)
+        if not p.is_dir():
+            continue
+        resolved = p.resolve()
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _dir_inside_any_repo(resolved, repo_root):
+            continue
+        try:
+            return Path(tempfile.mkdtemp(prefix="conclave-rebuild-", dir=key))
+        except OSError as exc:
+            errors.append(f"{key}: {exc}")
+    detail = f" ({'; '.join(errors[:2])})" if errors else ""
+    raise ValueError(f"no writable temporary directory outside repositories{detail}")
 
 
 def _invoke_rebuild_reviewer(prompt_text, repo_root, writer, timeout=300):
@@ -946,11 +969,10 @@ def _invoke_rebuild_reviewer(prompt_text, repo_root, writer, timeout=300):
     effort = reviewer.get("effort")
     if reviewer["cli"] == "agy" and dispatch.review_pin.is_agy_orchestrator(reviewer["model"]):
         effort = None
-    safe_temp = _resolve_safe_tempdir(repo_root)
     tmp = None
     cleanup_error = None
     try:
-        tmp = Path(tempfile.mkdtemp(prefix="conclave-rebuild-", dir=safe_temp))
+        tmp = _create_safe_scratch(repo_root)
         stdout_path = tmp / "stdout.txt"
         message_path = tmp / "last-message.md"
         stderr_path = tmp / "stderr.txt"
