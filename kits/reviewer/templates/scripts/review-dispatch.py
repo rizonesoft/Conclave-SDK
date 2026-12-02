@@ -2843,21 +2843,21 @@ def _strip_parentheticals(text):
 
 def _filed_line_has_because(line, ref_defs=None):
     """Return True iff `line` matches `FILED_LINE` and carries a non-empty, non-placeholder plain-text
-    `because <out-of-scope reason>` clause outside parentheses, Markdown links, and HTML comments."""
+    `because <out-of-scope reason>` clause outside all parentheses, Markdown links, and HTML comments."""
     m = FILED_LINE.match(line)
     if not m:
         return False
     rest = line[m.end():]
     visible_rest, _ = _strip_comments_line(rest, in_comment=False, allow_multiline=False)
-    after_paren = _strip_leading_parens(visible_rest)
-    if not after_paren.strip():
+    if not visible_rest.strip():
         return False
-    segments = _unwrap_markdown_segments(after_paren, ref_defs or {})
+    segments = _unwrap_markdown_segments(visible_rest, ref_defs or {})
     _all, outer = _strip_inline_emphasis_segments(segments, {})
-    bm = FILED_BECAUSE_RE.search(outer)
+    outside_parens = _strip_parentheticals(outer)
+    bm = FILED_BECAUSE_RE.search(outside_parens)
     if not bm:
         return False
-    reason_raw = _strip_parentheticals(outer[bm.end():])
+    reason_raw = outside_parens[bm.end():]
     reason_plain = _visible_markdown_text(reason_raw)
     reason_norm = reason_plain.strip(" \t.,;:!?-_()[]\"'`")
     if not reason_norm or not any(c.isalnum() for c in reason_norm):
