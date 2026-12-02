@@ -2810,48 +2810,123 @@ def _writer_tails_after(found, last_returned):
 FILED_BECAUSE_RE = re.compile(r"\bbecause\b", re.IGNORECASE)
 
 
-def _strip_parentheticals(text):
-    """Replace every balanced `(...)` parenthetical span, any unclosed `(`, and any stray `)` with a space so
-    removed parentheses never join adjacent word fragments into `because`."""
-    out = []
-    depth = 0
-    for ch in text:
-        if ch == "(":
+def _mask_span(chars, start, end):
+    """Replace `chars[start:end]` in place with spaces, preserving every source index."""
+    for i in range(start, min(end, len(chars))):
+        chars[i] = " "
+
+
+def _mask_filed_hidden_spans(rest, ref_defs=None):
+    """Return a length-preserving copy of `rest` where every HTML comment, Markdown link/image/autolink, and
+    parenthetical span (plus stray `)` or unclosed `(`) is replaced with spaces at its exact source indices.
+    Because `len(out) == len(rest)` and `out[i] in (rest[i], ' ')`, no two non-adjacent characters can ever join."""
+    chars = list(rest)
+    n = len(chars)
+    # 1. Mask HTML comments (`<!--...-->` and unclosed `<!--...`).
+    i = 0
+    while i < n:
+        if rest.startswith("<!--", i):
+            close = rest.find("-->", i + 4)
+            end = close + 3 if close != -1 else n
+            _mask_span(chars, i, end)
+            i = end
+            continue
+        i += 1
+    # 2. Mask Markdown autolinks (`<scheme:...>` / `<a@b>`) and inline/reference links/images.
+    masked_now = "".join(chars)
+    for am in re.finditer(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+>", masked_now):
+        _mask_span(chars, am.start(), am.end())
+    refs = ref_defs or {}
+    i = 0
+    while i < n:
+        if chars[i] == "\\" and i + 1 < n and chars[i + 1] in ASCII_PUNCT:
+            i += 2
+            continue
+        if chars[i] == "[" or (chars[i] == "!" and i + 1 < n and chars[i + 1] == "["):
+            open_pos = i
+            j = i + (2 if chars[i] == "!" else 1)
+            depth = 1
+            while j < n and depth > 0:
+                if chars[j] == "\\" and j + 1 < n and chars[j + 1] in ASCII_PUNCT:
+                    j += 2
+                    continue
+                if chars[j] == "[":
+                    depth += 1
+                elif chars[j] == "]":
+                    depth -= 1
+                j += 1
             if depth == 0:
-                out.append(" ")
+                close_bracket = j - 1
+                if j < n and chars[j] == "(":
+                    # Inline link/image `[...](...)`: scan balanced parens to closing `)`.
+                    p = j + 1
+                    pdepth = 1
+                    while p < n and pdepth > 0:
+                        if chars[p] == "\\" and p + 1 < n and chars[p + 1] in ASCII_PUNCT:
+                            p += 2
+                            continue
+                        if chars[p] == "(":
+                            pdepth += 1
+                        elif chars[p] == ")":
+                            pdepth -= 1
+                        p += 1
+                    if pdepth == 0:
+                        _mask_span(chars, open_pos, p)
+                        i = p
+                        continue
+                elif j < n and chars[j] == "[":
+                    # Reference link `[text][label]` or `[text][]`.
+                    r = j + 1
+                    while r < n and chars[r] != "]":
+                        if chars[r] == "\\" and r + 1 < n and chars[r + 1] in ASCII_PUNCT:
+                            r += 2
+                            continue
+                        r += 1
+                    if r < n and chars[r] == "]":
+                        label = rest[j + 1:r] or rest[open_pos + (2 if chars[open_pos] == "!" else 1):close_bracket]
+                        if _norm_ref_label(label) in refs:
+                            _mask_span(chars, open_pos, r + 1)
+                            i = r + 1
+                            continue
+                else:
+                    label = rest[open_pos + (2 if chars[open_pos] == "!" else 1):close_bracket]
+                    if _norm_ref_label(label) in refs:
+                        _mask_span(chars, open_pos, j)
+                        i = j
+                        continue
+        i += 1
+    # 3. Mask all parenthetical spans `(...)`, unclosed `(`, and stray `)`.
+    depth = 0
+    for idx in range(n):
+        ch = chars[idx]
+        if ch == "(":
             depth += 1
+            chars[idx] = " "
         elif ch == ")":
             if depth > 0:
                 depth -= 1
-            else:
-                out.append(" ")
-        elif depth == 0:
-            out.append(ch)
-    return "".join(out)
+            chars[idx] = " "
+        elif depth > 0:
+            chars[idx] = " "
+    return "".join(chars)
 
 
 def _filed_line_has_because(line, ref_defs=None):
-    """Return True iff `line` matches `FILED_LINE` and carries a literal standalone `because` keyword (never
-    synthesized by stripping comments, links, emphasis, or parentheses) followed by a non-empty, non-placeholder
-    plain-text reason outside all parentheses, Markdown links, and HTML comments."""
+    """Return True iff `line` matches `FILED_LINE` and carries a literal standalone `because` keyword at the same
+    visible source span (outside all HTML comments, Markdown links/images/autolinks, and parentheses, without
+    stripping emphasis before matching) followed by a non-empty, non-placeholder plain-text reason."""
     m = FILED_LINE.match(line)
     if not m:
         return False
     rest = line[m.end():]
-    if not FILED_BECAUSE_RE.search(rest):
-        return False
-    # Replace inline HTML comments with a space (never empty string) before unwrapping links and parentheses.
-    rest_spaced = re.sub(r"<!--.*?-->", " ", rest)
-    visible_rest, _ = _strip_comments_line(rest_spaced, in_comment=False, allow_multiline=False)
-    if not visible_rest.strip():
-        return False
-    segments = _unwrap_markdown_segments(visible_rest, ref_defs or {})
-    _all, outer = _strip_inline_emphasis_segments(segments, {})
-    outside_parens = _strip_parentheticals(outer)
-    bm = FILED_BECAUSE_RE.search(outside_parens)
+    masked = _mask_filed_hidden_spans(rest, ref_defs=ref_defs)
+    bm = FILED_BECAUSE_RE.search(masked)
     if not bm:
         return False
-    reason_raw = outside_parens[bm.end():]
+    # Verify the exact same source span in `rest` is the literal standalone word `because`.
+    if rest[bm.start():bm.end()].lower() != "because":
+        return False
+    reason_raw = masked[bm.end():]
     reason_plain = _visible_markdown_text(reason_raw)
     reason_norm = reason_plain.strip(" \t.,;:!?-_()[]\"'`")
     if not reason_norm or not any(c.isalnum() for c in reason_norm):

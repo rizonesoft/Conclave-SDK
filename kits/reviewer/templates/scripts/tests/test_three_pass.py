@@ -3242,6 +3242,8 @@ class FiledBecauseResolutionTests(ThreePass):
             ("keyword_synthesis_across_paren", "- Filed: D00 T01 §2 (gap 1) be(note)cause another kit owns it"),
             ("keyword_synthesis_unmatched_rparen", "- Filed: D00 T01 §2 (gap 1) be)cause another kit owns it"),
             ("keyword_synthesis_html_comment", "- Filed: D00 T01 §2 (gap 1) be<!-- note -->cause another kit owns it"),
+            ("keyword_synthesis_hidden_comment_plus_emphasis",
+             "- Filed: D00 T01 §2 (gap 1) <!-- because --> be**ca**use another kit owns it"),
             ("link_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because [link](https://example.com)"),
             ("comment_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because <!-- hidden -->"),
             ("mixed_impl_then_bad_filed",
