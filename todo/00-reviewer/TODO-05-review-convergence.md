@@ -252,25 +252,31 @@ The caps exist and nobody turned them on. The SDK turns on `recurrence_cap = 3` 
 
 ## 6. Proof on the SDK: replays, recall set and live sections
 
+> **Started:** 2026-12-02T01:30Z
+
 The rules leave the SDK only if they stop the spirals and keep the real defects. Replay the ledger, blame and threat-model rules over the SDK's worst chains and the `D00 T01 §11` recall set, then run the SDK's next real sections under them, before the kits' defaults change or any repository gets them.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in a git repository; `review-census.py` is strictly read-only on scanned repositories and findings files (writes only to OS temporary scratch deleted in `finally:`, never leaves bytecode or modifies findings files); inputs are recorded findings files, `.conclave/reviewers.toml`, CLI flags, and untrusted JSON replies from the pinned reviewer (invalid slugs, missing passes, or malformed JSON are refused cleanly with exit 2); no hostile symlinks or junctions beyond existing `review_layout.is_link` / `linked` refusals.
 
 **Build order:**
 
-1. Replay `D06 T03 §1`, `D00 T01 §12` chain 1, `D02 T02 §12` and `D07 T01 §7` chain 1. Done when: a table here gives each chain's actual passes and the pass the new rules stop or force a redesign at.
-2. Replay the 12 recall findings. Done when: all 12 stay `P1` or `P2`.
+1. Add replay cap-stop columns (`replay`: `redesign_at`, `cap_stop_at`, `cap`, `source`) and `--rebuild-ledger <findings-file>` (repeatable, read-only against the pinned reviewer via `dispatch.command` and `dispatch.run`) to `kits/reviewer/templates/scripts/review-census.py`, with deterministic unit tests in `kits/reviewer/templates/scripts/tests/test_review_census.py`, and run `python forge.py self-sync`. Done when: `test_review_census.py` proves both replay columns on classified/unclassified chains and `--rebuild-ledger` grouping, cap-stop computation, read-only guarantee, and malformed-reply refusal, and `self-sync` matches.
+2. Run `--rebuild-ledger` over the four replay chains (`D06 T03 §1`, `D00 T01 §12` chain 1, `D02 T02 §12`, `D07 T01 §7` chain 1), run the threat-model re-grades over `D06 T03 §1` and the 12 recall findings (`R1` to `R12`), and record all four tables (replays, `D06 T03 §1` threat-model re-grade, recall set, and the three live SDK sections `D00 T05 §9`, `D00 T06 §1`, `D00 T06 §2`) in this section. Done when: all four tables are recorded with exact numbers, `D06 T03 §1` groups ignore-rule findings into one class, out-of-model findings grade `P3` while in-model ones keep their grade, 12 of 12 recall findings stay blocking, and all three live sections satisfy `recurrence_cap` with no un-redesigned pass past cap.
 
-- [ ] Rebuild each replay chain's ledger with `review-census.py --rebuild-ledger` against the reviewer, assigning classes from the recorded findings. Done when: the ledger for `D06 T03 §1` groups the ignore-rule findings into one class.
+- [ ] Add `replay` columns (`redesign_at`, `cap_stop_at`, `cap`, `source`) to `count_chain` and `table` and add `--rebuild-ledger <file>` (repeatable, with `--replay-cap N` defaulting to 3 and `--writer` defaulting to `agy`) in `kits/reviewer/templates/scripts/review-census.py`, reusing `dispatch.redesign_needed`, `dispatch.terminal_recurrence`, `dispatch.command`, `dispatch.run`, and `dispatch.CLASS_SLUG` without modifying the findings file or scanned repository; test both in `kits/reviewer/templates/scripts/tests/test_review_census.py` and run `python forge.py self-sync`. Done when: `test_review_census.py` passes with stub-reviewer tests for `--rebuild-ledger` (grouping, `redesign_at`, `stop_at`, read-only byte equality, and exit-2 refusal on invalid slugs/malformed JSON) and classified/unclassified `replay` column tests, `python scripts/review-census.py --json` shows the `replay` columns on every chain, and `tests/test_forge.py -k self_sync` passes.
+- [ ] Rebuild each replay chain's ledger (`docs/reviews/06-global/D06-T03-s1.md`, `docs/reviews/00-reviewer/D00-T01-s12-chain1.md`, `docs/reviews/02-unattended/D02-T02-s12.md`, `docs/reviews/07-launchers/D07-T01-s7-chain1.md`) with `python scripts/review-census.py --rebuild-ledger` against the pinned reviewer, assigning classes from the recorded findings. Done when: the ledger for `D06 T03 §1` groups the ignore-rule findings into one class.
 - [ ] Record in this section each chain's actual reconciliations and the pass at which §3 forces a redesign or §5 stops it. Done when: the table names both for all four chains.
-- [ ] Re-grade the `D06 T03 §1` junction, FIFO, hard-link and concurrent-save findings against a threat model written from that section's plan. Done when: each out-of-model finding grades `P3` and each in-model one keeps its grade.
-- [ ] Re-grade the `D00 T01 §11` recall set R1 to R12 under the new rubric with each section's threat model. Done when: all 12 stay blocking; a loss stops the rollout until the rule is fixed.
-- [ ] Run the next three SDK sections that reach review under the new rules and record each chain's passes, classes and any redesign in this section. Done when: the census shows each, and none passed `recurrence_cap` without a `## Redesign:` note.
+- [ ] Re-grade the `D06 T03 §1` junction, FIFO, hard-link and concurrent-save findings (plus in-model controls) against a threat model written from `D06 T03 §1`'s plan using `review_pin.severity_rubric` (`threat_model = true`) on the pinned reviewer. Done when: each out-of-model finding grades `P3` and each in-model one keeps its grade.
+- [ ] Re-grade the `D00 T01 §11` recall set R1 to R12 under `review_pin.severity_rubric` (`threat_model = true`) with each section's threat model on the pinned reviewer. Done when: all 12 stay blocking (`P1` or `P2`); a loss stops the rollout until the rule is fixed.
+- [ ] Record the three live SDK sections run under `recurrence_cap = 3` and `replan_cap = 2` (`D00 T05 §9`, `D00 T06 §1`, `D00 T06 §2`) with each chain's passes, reconciliations, classes opened/reopened/closed, redesign notes, and outcome in this section. Done when: `python scripts/review-census.py --json` shows each, and none passed `recurrence_cap` without a `## Redesign:` note.
 - [ ] Commit: `reviewer: convergence proven on the SDK's record and live sections`
 
-**Test checkpoint:** `python scripts/review-census.py --json` shows the replay columns, the recall table here shows 12 of 12 blocking, and the live-section table holds three rows.
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_census.py"`, `python -m unittest tests.test_forge -k self_sync -k markdown_table`, and `python scripts/review-census.py --json` pass, the JSON output shows the `replay` columns, the recall table here shows 12 of 12 blocking, and the live-section table holds three rows.
+
+**Corrected 2026-12-02:** before plan review, added `> **Started:**` and `**Threat model:**`, specified the missing `replay` columns and `--rebuild-ledger` CLI flag in `kits/reviewer/templates/scripts/review-census.py` with unit tests in `test_review_census.py` and `self-sync`, and named the three live SDK sections already run under §5's active caps (`D00 T05 §9`, `D00 T06 §1`, `D00 T06 §2`).
 
 ## 7. Kit defaults: template pin, README and section template
 
