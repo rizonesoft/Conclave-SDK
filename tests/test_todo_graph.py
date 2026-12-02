@@ -6746,6 +6746,54 @@ class WriterModelStampTests(ThreePassStamp):
         self.assertEqual(stamped["reconciliations"], [])
         tg.graph(self.root)
 
+    def test_writer_model_freeze_legacy_lock_contention(self):
+        self._tick_work()
+        self.passed("plan", self.start, writer_model="claude-opus-4-6")
+        b1 = self.build("impl")
+        self.passed("round", b1, writer_model="claude-opus-4-6")
+        self.passed("completion", b1, writer_model="claude-opus-4-6")
+        old_data = self.stamp3(b1)
+        receipt_path = self.root / "docs/reviews/d00-t01-s1.json"
+        for k in ("writer_model", "reconciliations"):
+            old_data.pop(k, None)
+        old_data["plan"].pop("writer_model", None)
+        old_data["completion"].pop("writer_model", None)
+        for r in old_data["reviews"]:
+            r.pop("writer_model", None)
+        receipt_path.write_text(json.dumps(old_data, indent=2) + "\n", encoding="utf-8")
+        pre_rev = self.commit("pre-adoption receipt")
+        legacy_path = self.root / "docs/reviews/legacy-receipts.json"
+        self.assertFalse(legacy_path.exists())
+
+        # Hold the real repo lock while a competing freeze_legacy in a worker thread attempts the update.
+        d = tg._todo_lock_backend()
+        lk, owned = tg._acquire_repo_lock(d, self.root, action="hold")
+        t_res = []
+        t_err = []
+
+        def run_competing():
+            try:
+                t_res.append(tg.freeze_legacy(self.root, pre_rev))
+            except BaseException as exc:
+                t_err.append(exc)
+
+        worker = threading.Thread(target=run_competing)
+        try:
+            worker.start()
+            time.sleep(0.5)
+            self.assertEqual(t_err, [])
+            self.assertTrue(worker.is_alive(), "freeze_legacy did not block while the repository lock was held")
+            self.assertFalse(legacy_path.exists(), "freeze_legacy wrote legacy-receipts.json while lock was held")
+        finally:
+            tg._release_todo_lock(d, lk, owned)
+
+        # Once the lock is released, the waiting freeze_legacy finishes cleanly and writes the registry.
+        worker.join(timeout=15.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(t_err, [])
+        self.assertEqual(t_res[0]["added"], 1)
+        self.assertTrue(legacy_path.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
