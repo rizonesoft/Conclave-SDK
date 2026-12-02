@@ -271,7 +271,7 @@ class FreshInstall(unittest.TestCase):
             say=reply("plan", ["plan"]),
         )
         self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-        self.assertIn("**Threat model:**", refused.stderr)
+        self.assertIn("has no **Threat model:** line", refused.stderr)
         self.assertFalse(self.log.exists(), "refused plan must not invoke the reviewer")
 
         # Positive control: section 1 carries a valid committed **Threat model:** and succeeds on the same untouched pin.
@@ -285,21 +285,31 @@ class FreshInstall(unittest.TestCase):
         try:
             for label, old_line, new_line, check_fn in (
                 ("recurrence_cap", "recurrence_cap = 3\n", "",
-                 lambda s: self.assertNotIn("recurrence_cap", s) or self.assertEqual(s["replan_cap"], 2)),
+                 lambda s, caps_out: (self.assertNotIn("recurrence_cap", s),
+                                      self.assertIn("recurrence_cap none", caps_out),
+                                      self.assertIn("replan_cap 2", caps_out))),
                 ("replan_cap", "replan_cap = 2\n", "",
-                 lambda s: self.assertNotIn("replan_cap", s) or self.assertEqual(s["recurrence_cap"], 3)),
+                 lambda s, caps_out: (self.assertNotIn("replan_cap", s),
+                                      self.assertIn("replan_cap none", caps_out),
+                                      self.assertIn("recurrence_cap 3", caps_out))),
                 ("finding_classes", "finding_classes = true\n", "finding_classes = false\n",
-                 lambda s: self.assertIs(s["finding_classes"], False) or self.assertIs(s["threat_model"], True)),
+                 lambda s, caps_out: (self.assertIs(s["finding_classes"], False),
+                                      self.assertIs(s["threat_model"], True),
+                                      self.assertIn("recurrence_cap 3", caps_out))),
                 ("threat_model", "threat_model = true\n", "threat_model = false\n",
-                 lambda s: self.assertIs(s["threat_model"], False) or self.assertIs(s["finding_classes"], True)),
+                 lambda s, caps_out: (self.assertIs(s["threat_model"], False),
+                                      self.assertIs(s["finding_classes"], True),
+                                      self.assertIn("replan_cap 2", caps_out))),
             ):
                 with self.subTest(reverse=label):
                     self.assertIn(old_line, original)
                     pin_path.write_text(original.replace(old_line, new_line, 1), encoding="utf-8")
                     chk = self.run_script("scripts/review_pin.py", "--check")
                     self.assertEqual((chk.returncode, chk.stdout.strip()), (0, "ok"), chk.stderr)
+                    caps_res = self.run_script("scripts/review_pin.py", "--caps")
+                    self.assertEqual(caps_res.returncode, 0, caps_res.stderr)
                     sched = tomllib.loads(pin_path.read_text(encoding="utf-8"))["schedule"]
-                    check_fn(sched)
+                    check_fn(sched, caps_res.stdout)
             # With threat_model = false committed, model-free section 2 reaches the stub reviewer cleanly.
             pin_path.write_text(original.replace("threat_model = true\n", "threat_model = false\n", 1),
                                 encoding="utf-8")
