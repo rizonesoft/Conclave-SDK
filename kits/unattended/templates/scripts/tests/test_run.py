@@ -1688,6 +1688,73 @@ class RunTest(unittest.TestCase):
         self.assertTrue(self.tmux_has("demo-run"))
         self.assertTrue((self.root / "build" / "unattended-run.json").exists())
 
+    def test_start_after_agent_ended_run_before_heartbeat_tick_starts_fresh_and_survives_heartbeat(self):
+        # Found 2026-12-02: an agent ended its guard cleanly (writing claude-campaign-ended.json), then tmux died
+        # (reboot) before the heartbeat's next tick removed unattended-run.json. The next `start` resumed the ended
+        # session with the same tag and agent_session, and the heartbeat's first tick killed it immediately.
+        self.with_runners()
+        done = self.launcher("start", "--agent", "agy", "--ships", "2", heartbeat=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        first = self.marker()
+        self.calls(1)
+        self.acquire("conv-agy-1", tag=first["session"])
+        # Crash once and resume so the marker holds agent_session as in a multi-day run.
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-heartbeat"], timeout=30, creationflags=windowless())
+        resumed = self.launcher("start", "--agent", "agy", heartbeat=True)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(self.marker()["agent_session"], "conv-agy-1")
+        # Agent ends its guard cleanly, then the machine reboots before any heartbeat tick removes the marker.
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-heartbeat"], timeout=30, creationflags=windowless())
+        end = subprocess.run([sys.executable, str(self.root / "scripts" / "campaign_guard.py"), "end",
+                              "--session", "conv-agy-1", "--reason", "operator-stop", "--root", str(self.root)],
+                             capture_output=True, text=True, timeout=60, env=self.env, creationflags=windowless())
+        self.assertEqual(end.returncode, 0, end.stdout + end.stderr)
+        notice = self.root / "build" / "unattended-needs-operator.md"
+        notice.write_text(f"# Stalled\n\nRun: {first['session']}\n", encoding="utf-8")
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        # Starting again with a different --ships limit must retire the finished run and start fresh, never resume it.
+        restarted = self.launcher("start", "--agent", "agy", "--ships", "5", heartbeat=True)
+        self.assertEqual(restarted.returncode, 0, restarted.stdout + restarted.stderr)
+        self.assertIn("already ended (operator-stop); starting a fresh session", restarted.stdout)
+        fresh = self.marker()
+        self.assertFalse(fresh["resumed"])
+        self.assertNotEqual(fresh["session"], first["session"])
+        self.assertIsNone(fresh["agent_session"])
+        self.assertEqual(fresh["ship_limit"], 5)
+        self.assertFalse(notice.exists(), "the ended run's stall notice was not cleared")
+        call = self.calls(3)[-1]
+        self.assertEqual(call["cli"], "agy")
+        self.assertFalse([a for a in call["argv"] if a.startswith("--conversation=")], call["argv"])
+        # Heartbeat tick must keep the fresh run alive rather than killing it on the old run's end record.
+        beat = self.heartbeat_cli("--once")
+        self.assertEqual(beat.returncode, 0, beat.stdout + beat.stderr)
+        self.assertTrue(self.tmux_has("demo-run"), "heartbeat killed the fresh run on the prior run's end record")
+        self.assertEqual(self.marker()["session"], fresh["session"])
+        self.assert_stopped()
+
+    def test_start_after_interrupted_guard_end_clears_guard_and_starts_fresh(self):
+        # When campaign_guard.py end wrote claude-campaign-ended.json and died before unlinking the guard, run_finished
+        # is still True (matching run_id). The next start must end that interrupted guard and start fresh.
+        self.assertEqual(self.launcher("start").returncode, 0)
+        first = self.marker()
+        self.calls(1)
+        self.acquire(first["session"], tag=first["session"])
+        guard = self.guard()
+        (self.root / "build" / "claude-campaign-ended.json").write_text(
+            json.dumps({"run_id": guard["run_id"], "session_id": first["session"],
+                        "launch_tag": first["session"], "reason": "park", "at": "2026-12-02T06:12:04Z"}),
+            encoding="utf-8")
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        restarted = self.launcher("start")
+        self.assertEqual(restarted.returncode, 0, restarted.stdout + restarted.stderr)
+        self.assertIn("already ended (park); starting a fresh session", restarted.stdout)
+        fresh = self.marker()
+        self.assertFalse(fresh["resumed"])
+        self.assertNotEqual(fresh["session"], first["session"])
+        self.assertIsNone(self.guard())
+        self.assert_stopped()
+
 
 class HeartbeatTickTest(unittest.TestCase):
     """The heartbeat's decisions, with an injected clock and tmux answers, on any system."""
@@ -1919,6 +1986,30 @@ class HeartbeatTickTest(unittest.TestCase):
             json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "reason": "closeout"}), encoding="utf-8")
         self.assertEqual(self.tick(1.0, self.state()), self.run.FINISHED)
         self.assertEqual(self.ended, ["the run ended itself"])
+
+    def test_update_kits_proceeds_for_finished_marker_and_skips_crashed_or_live_marker(self):
+        missing_pointer = self.root / "build" / "no-sdk.json"
+        env = {**os.environ, self.run.SDK_POINTER_ENV: str(missing_pointer)}
+        env.pop(self.run.KITS_CHECKED, None)
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            # A crashed run (no end record) keeps its kits for resume.
+            out = __import__("io").StringIO()
+            with unittest.mock.patch.object(self.run, "run_alive", return_value=False):
+                self.assertFalse(self.run.update_kits(self.root, out))
+            self.assertIn("a run is marked, and a resume keeps the kits it ran with", out.getvalue())
+            # A finished run whose tmux session is still live also skips kit updates.
+            (self.root / "build" / "claude-campaign-ended.json").write_text(
+                json.dumps({"launch_tag": "tag-1", "session_id": "tag-1", "reason": "operator-stop"}),
+                encoding="utf-8")
+            out = __import__("io").StringIO()
+            with unittest.mock.patch.object(self.run, "run_alive", return_value=True):
+                self.assertFalse(self.run.update_kits(self.root, out))
+            self.assertIn("a run is marked, and a resume keeps the kits it ran with", out.getvalue())
+            # A dead run whose agent already ended it proceeds to the SDK pointer check (fresh start).
+            out = __import__("io").StringIO()
+            with unittest.mock.patch.object(self.run, "run_alive", return_value=False):
+                self.assertFalse(self.run.update_kits(self.root, out))
+            self.assertIn("no Conclave-SDK pointer", out.getvalue())
 
     def test_a_live_guard_with_a_newer_run_id_supersedes_a_stale_end_record(self):
         # A stale end record from an earlier phase (same launch_tag/session, older run_id) must not kill a live guard

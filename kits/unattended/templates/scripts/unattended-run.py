@@ -515,17 +515,29 @@ SDK_POINTER = Path.home() / ".conclave" / "config" / "sdk.json"
 SDK_POINTER_ENV = "CONCLAVE_SDK_POINTER"
 
 
+def _probe_marker(root: Path, marker: dict) -> dict:
+    """`marker`, carrying its live guard's agent session when the marker itself has none yet (Codex, Antigravity)."""
+    if marker.get("agent_session"):
+        return marker
+    guard = owned_guard(root, marker)
+    if guard and guard.get("session_id"):
+        return {**marker, "agent_session": str(guard["session_id"])}
+    return marker
+
+
 def update_kits(root: Path, out) -> bool:
     """Bring every kit this project has up to date before a fresh start, through the SDK's `forge.py fleet-update`:
     each kit whose files are still standard is updated, tested and committed; one the project fine-tuned, or whose
     tests fail, is left as it was and named. It never blocks a start: whatever goes wrong is said and the run starts
     on the kits it has. True when a kit was committed, so the start runs again on the new code. A marked run (a resume)
-    keeps the kits it ran with."""
+    keeps the kits it ran with, unless its session is already gone and its own agent ended it."""
     if os.environ.get(KITS_CHECKED):
         return False
     if (root / MARKER).exists():
-        print("kits: not updated: a run is marked, and a resume keeps the kits it ran with", file=out, flush=True)
-        return False
+        marked, problem = read_marker(root)
+        if problem or not marked or run_alive(marked) is not False or not run_finished(root, _probe_marker(root, marked)):
+            print("kits: not updated: a run is marked, and a resume keeps the kits it ran with", file=out, flush=True)
+            return False
     pointer = Path(os.environ.get(SDK_POINTER_ENV) or SDK_POINTER)
     try:
         forge = Path(json.loads(pointer.read_text(encoding="utf-8"))["path"]) / "forge.py"
@@ -619,6 +631,29 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if live:
             raise RunError(f"tmux session {run_session} is already running: attach with "
                            "'python3 scripts/unattended-run.py attach', or stop it first")
+        if marker and run_finished(root, _probe_marker(root, marker)):
+            # Its own agent already ended this run (build/claude-campaign-ended.json), and the machine or tmux stopped
+            # before the heartbeat's next tick removed the marker. Retire it and start fresh instead of resuming an
+            # ended session whose first heartbeat tick would immediately kill it.
+            left = end_run_processes(marker["session"], marker["pgid"], grace=2)
+            if left:
+                raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
+            why = (read_json(root / ENDED) or {}).get("reason") or "ended"
+            _end_old_guard(root, marker, out)
+            lib.clear_claim(root, marker["session"], lock_held=True)
+            remove_own_notice(root, marker["session"], out)
+            (root / MARKER).unlink(missing_ok=True)
+            print(f"start: previous run {marker['session']} already ended ({why}); starting a fresh session", file=out)
+            prev_session = marker["tmux_session"]
+            marker = None
+            run_session, heartbeat = names(profile)
+            if run_session != prev_session:
+                live = _alive(run_session)
+                if live is None:
+                    raise RunError(f"whether tmux session {run_session} is running cannot be told: tmux could not be asked")
+                if live:
+                    raise RunError(f"tmux session {run_session} is already running: attach with "
+                                   "'python3 scripts/unattended-run.py attach', or stop it first")
         old = marker
         # The bound belongs to the run: a resume keeps it, and only the heartbeat enforces it (run.sh:91).
         kept = old["ship_limit"] if old else None
