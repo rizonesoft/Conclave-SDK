@@ -2985,6 +2985,8 @@ class DoneWhenCheckTests(ThreePass):
                 2: "[PASS] alpha beta -> probe -> ok",
             }), "other checklist item"),
             ("nonzero_exit_code", self._valid_block(overrides={1: "[PASS] alpha parser -> probe -> exit code 1"}), "records a failure"),
+            ("negative_signal_exit_code", self._valid_block(overrides={1: "[PASS] alpha parser -> probe -> exit code -9"}), "records a failure"),
+            ("negative_returncode", self._valid_block(overrides={2: "[PASS] beta emitter -> probe -> returncode=-15"}), "records a failure"),
             ("nonzero_returncode", self._valid_block(overrides={2: "[PASS] beta emitter -> probe -> returncode=2"}), "records a failure"),
             ("missing_result_field", self._valid_block(overrides={1: "[PASS] alpha parser -> python -m unittest"}), "must follow"),
             ("fail_status_marker", self._valid_block(overrides={1: "[FAIL] alpha parser -> python -m unittest -> 1 failure"}), "non-passing status"),
@@ -3094,6 +3096,52 @@ class DoneWhenCheckTests(ThreePass):
                 rd.write_done_when_block(str(self.record), str(good_src), 10)
         self.assertEqual(self.record.read_bytes(), orig_bytes)
         self.assertEqual(set(self.record.parent.iterdir()), before_files)
+
+    def test_shared_vocabulary_word_order_requires_unambiguous_phrase(self):
+        swap_todo = (
+            "# Demo\n\n"
+            "## 1. Demo section\n\n"
+            "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+            "- [x] Convert JSON to YAML. Done when: JSON to YAML round-trip passes.\n"
+            "- [x] Convert YAML to JSON. Done when: YAML to JSON round-trip passes.\n"
+            "- [ ] Commit: `demo: add converters`\n"
+        )
+        sha = self.commit("shared-vocab-items", {self.TODO_PATH: swap_todo})
+        ambiguous = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] JSON -> python -m unittest test_j2y -> Ran 1 test OK\n"
+            "2. [PASS] YAML -> python -m unittest test_y2j -> Ran 1 test OK\n"
+        )
+        w1 = self._write_dw(ambiguous)
+        self.assertEqual(w1.returncode, 0, w1.stderr)
+        before = self.record.read_bytes()
+        self.refused("completion", sha, "ambiguous across items")
+        self.assertEqual(self.record.read_bytes(), before)
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        swapped = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert YAML to JSON -> python -m unittest test_j2y -> Ran 1 test OK\n"
+            "2. [PASS] Convert JSON to YAML -> python -m unittest test_y2j -> Ran 1 test OK\n"
+        )
+        w2 = self._write_dw(swapped)
+        self.assertEqual(w2.returncode, 0, w2.stderr)
+        self.refused("completion", sha, "ambiguous across items")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        unambiguous = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert JSON to YAML -> python -m unittest test_j2y -> Ran 1 test OK\n"
+            "2. [PASS] Convert YAML to JSON -> python -m unittest test_y2j -> Ran 1 test OK\n"
+        )
+        w3 = self._write_dw(unambiguous)
+        self.assertEqual(w3.returncode, 0, w3.stderr)
+        res = self.ok("completion", sha)
+        self.assertEqual(res["kind"], "completion")
+        self.assertEqual(len(self.calls()), self.base_calls + 1)
 
     def test_empty_committed_checklist_is_refused(self):
         empty_todo = "# Demo\n\n## 1. Empty section\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n- [ ] Commit: `demo: empty`\n"

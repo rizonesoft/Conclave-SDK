@@ -4842,8 +4842,8 @@ DONE_WHEN_FAIL_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 DONE_WHEN_NONZERO_EXIT_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:exit(?:ed)?(?:[ \t]+with)?(?:[ \t]+(?:code|status))?[ \t]*[:=]?[ \t]*[1-9]\d*"
-    r"|(?:return[ _]?code|rc|status)[ \t]*[:=][ \t]*[1-9]\d*"
+    r"(?<![A-Za-z0-9_])(?:exit(?:ed)?(?:[ \t]+with)?(?:[ \t]+(?:code|status))?[ \t]*[:=]?[ \t]*[+-]?0*[1-9]\d*"
+    r"|(?:return[ _]?code|rc|status)[ \t]*[:=][ \t]*[+-]?0*[1-9]\d*"
     r"|non-?zero[ \t]+exit)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
@@ -4901,7 +4901,21 @@ def _checklist_item_tokens(text):
     """Lowercase distinguishing tokens from visible plain text (excluding generic stopwords)."""
     plain = _visible_markdown_text(text).lower()
     raw = set(re.findall(r"[a-z0-9_./-]{3,}", plain)) | set(re.findall(r"[a-z0-9]{3,}", plain))
-    return {tok for tok in raw if tok not in _DONE_WHEN_STOPWORDS and any(c.isalnum() for c in tok)}
+    cleaned = {tok.strip("._/-") for tok in raw}
+    return {tok for tok in cleaned if len(tok) >= 3 and tok not in _DONE_WHEN_STOPWORDS and any(c.isalnum() for c in tok)}
+
+
+def _checklist_item_ngrams(text):
+    """Ordered 2-grams and 3-grams of lowercase words from visible plain text, preserving word order for items that
+    share identical single-word vocabularies (e.g. 'Convert JSON to YAML' vs 'Convert YAML to JSON')."""
+    plain = _visible_markdown_text(text).lower()
+    words = [w.strip("._/-") for w in re.findall(r"[a-z0-9_./-]+", plain)]
+    words = [w for w in words if w and any(c.isalnum() for c in w)]
+    ngrams = set()
+    for size in (2, 3):
+        for i in range(len(words) - size + 1):
+            ngrams.add(tuple(words[i:i + size]))
+    return ngrams
 
 
 def _read_committed_section_checklist(candidate, ref):
@@ -5047,6 +5061,11 @@ def check_done_when_check(text, checklist_items, candidate):
     for idx, toks in enumerate(all_tokens):
         others = set().union(*(all_tokens[j] for j in range(expected_count) if j != idx)) if expected_count > 1 else set()
         unique_tokens.append(toks - others)
+    all_ngrams = [_checklist_item_ngrams(item) for item in checklist_items]
+    unique_ngrams = []
+    for idx, ngs in enumerate(all_ngrams):
+        other_ngs = set().union(*(all_ngrams[j] for j in range(expected_count) if j != idx)) if expected_count > 1 else set()
+        unique_ngrams.append(ngs - other_ngs)
 
     problems = []
     seen_refs = {}
@@ -5097,17 +5116,27 @@ def check_done_when_check(text, checklist_items, candidate):
         seen_refs[ref_key] = n
 
         ref_toks = _checklist_item_tokens(ref_part)
+        ref_ngs = _checklist_item_ngrams(ref_part)
         expected_all = all_tokens[n - 1]
         expected_uniq = unique_tokens[n - 1]
+        expected_uniq_ng = unique_ngrams[n - 1]
         if expected_all and not (ref_toks & expected_all):
             problems.append(f"item {n} reference does not match checklist item {n}")
             continue
-        if expected_uniq and not (ref_toks & expected_uniq):
-            problems.append(f"item {n} reference only shares generic tokens; include a distinguishing phrase from checklist item {n}")
-            continue
+        if expected_uniq:
+            if not (ref_toks & expected_uniq):
+                problems.append(f"item {n} reference only shares generic tokens; include a distinguishing phrase from checklist item {n}")
+                continue
+        elif expected_uniq_ng:
+            if not (ref_ngs & expected_uniq_ng):
+                problems.append(f"item {n} reference is ambiguous across items with shared vocabulary; include an ordered distinguishing phrase from checklist item {n}")
+                continue
         other_matches = [
             j + 1 for j in range(expected_count)
-            if j != n - 1 and unique_tokens[j] and (ref_toks & unique_tokens[j])
+            if j != n - 1 and (
+                (unique_tokens[j] and (ref_toks & unique_tokens[j]))
+                or (not unique_tokens[j] and unique_ngrams[j] and (ref_ngs & unique_ngrams[j]))
+            )
         ]
         if other_matches:
             others_str = ", ".join(str(k) for k in other_matches)
