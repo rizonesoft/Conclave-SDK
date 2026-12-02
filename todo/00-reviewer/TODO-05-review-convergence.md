@@ -47,7 +47,7 @@ title: "TODO-05 -- Review chains that converge"
 | 4 | §4 | Threat model fixed at plan review | §2 | [x] |
 | 5 | §5 | Convergence caps on in the SDK's own pin | §3, §4 | [x] |
 | 6 | §6 | Proof on the SDK: replays, recall set and live sections | §5 | [x] |
-| 7 | §7 | Kit defaults: template pin, README and section template | §6 | [ ] |
+| 7 | §7 | Kit defaults: template pin, README and section template | §6 | [x] |
 | 8 | §8 | Hand merges and census after the reviewer kit update | §7 | [ ] |
 | 9 | §9 | Blame citation and redesign-note edge-case follow-up | §5 | [x] |
 
@@ -360,6 +360,9 @@ Only after the SDK has proven the rules do the kits ship them as defaults, so a 
 **Corrected 2026-12-02 (plan review):** addressed plan-review findings (`docs/reviews/00-reviewer/D00-T05-s7.md`): (1) asserted all four defaults directly in `tests/test_three_pass_install.py:test_the_installed_pin_is_the_three_pass_one` as well as `tests/test_forge.py`; (2) verified the exact missing-`**Threat model:**` diagnostic with zero stub calls plus a modeled positive control and class-aware chain fixtures; (3) tested every documented reverse edit in `test_fresh_install_enforces_threat_model_and_documented_reverses` (including `threat_model = false` allowing a model-free plan) and updated `kits/reviewer/README.md:44-47,180` including when pin edits take effect; (4) placed all four keys under `[schedule]` before `[schedule.plan]` and removed the obsolete commented `recurrence_cap` example.
 
 **Corrected 2026-12-02:** before plan review, added `> **Started:**`, `**Depends:** D00 T05 §6`, and `**Threat model:**`, named the pre-§7 template assertion at `tests/test_forge.py:1132-1138` and fresh-install suite `tests/test_three_pass_install.py`, and confirmed `**Threat model:**` is already in `kits/todo/templates/todo/templates/TODO-template.md:43,64`.
+
+> **Verified:** 2026-12-02 | §7 | f1f4e27d542cfecaaf9e2dfdf3c40deb729cdcfe
+> **Review:** `docs/reviews/d00-t05-s7.json`
 
 ## 8. Hand merges and census after the reviewer kit update
 
