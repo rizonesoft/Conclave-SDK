@@ -1204,6 +1204,99 @@ class ReplayAndRebuildTests(unittest.TestCase):
             for p in leaked:
                 shutil.rmtree(p, ignore_errors=True)
 
+    def test_rebuild_ledger_round1_regressions(self):
+        # 1. TMPDIR/TEMP pointing inside a third Git worktree refuses BEFORE tempfile.gettempdir() is ever called.
+        third_repo = Path(self.tmp.name) / "third_repo"
+        third_repo.mkdir()
+        git(third_repo, "init", "-q")
+        unclass_sha = commit_pin(self.root, CLASSIFIED_PIN.replace("finding_classes = true\n", ""), "unclass")
+        write_chain(self.live, reconciliations=1, plan_sha=unclass_sha, blocking=("1. **P2.** A.",))
+        gettemp_calls = []
+        with unittest.mock.patch.dict(os.environ, {"TMPDIR": str(third_repo)}), \
+                unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                unittest.mock.patch.object(census.tempfile, "gettempdir",
+                                           side_effect=lambda: gettemp_calls.append(1) or str(third_repo)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err := io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+        self.assertEqual(gettemp_calls, [])
+        self.assertIn("Git worktree", err.getvalue())
+
+        # 2. Rebuilding an already-classified chain replaces prior Class: lines cleanly without dual-class conflict.
+        comp = "## Gap list\n\n1. **open, P2.** Bug.\n   Class: old-name"
+        rec1 = "1. **open, P2.** Bug.\n   Class: old-name"
+        rec2 = "1. **open, P2.** Bug.\n   Class: old-name"
+        rec3 = "1. **open, P2.** Bug.\n   Class: old-name"
+        _write_classified_chain(self.live, self.plan_sha, comp, [
+            (self.plan_sha, rec1, "P2", "gaps", ""),
+            (self.plan_sha, rec2, "P2", "gaps", ""),
+            (self.plan_sha, rec3, "P2", "gaps", ""),
+        ])
+
+        def reassign_run(argv, stdin_text, timeout, out_paths):
+            out_paths[1].write_text(json.dumps({
+                "p1-f1": "new-name", "p2-f1": "new-name", "p3-f1": "new-name", "p4-f1": "new-name",
+            }), encoding="utf-8")
+            return 0, None
+
+        out_re = io.StringIO()
+        with unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                unittest.mock.patch.object(census.dispatch, "run", reassign_run), \
+                contextlib.redirect_stdout(out_re):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 0)
+        re_data = json.loads(out_re.getvalue())["rebuilds"][0]
+        self.assertEqual(list(re_data["classes"].keys()), ["new-name"])
+        self.assertEqual(re_data["replay"]["redesign_at"], "reconciliation 2")
+        self.assertEqual(re_data["replay"]["cap_stop_at"], "reconciliation 3")
+
+        # 3. Peer heading after ## Gap list stops extraction (does not include trailing ## Notes example).
+        comp_notes = (
+            "## Gap list\n\n1. **open, P2.** Real gap.\n\n"
+            "## Notes\n\n1. **open, P2.** Example outside gap list.\n\nHIGHEST: P2\nCOMPLETION: gaps"
+        )
+        items = census._extract_pass_findings(comp_notes, "completion", ["P1", "P2"], 1)
+        self.assertEqual([i["id"] for i in items], ["p1-f1"])
+
+        # 4. Unlabelled blocking pass (HIGHEST: P2 with prose only, no labelled finding) is refused with exit 2.
+        self.live.unlink()
+        dispatch.record_completion(self.live, reply("plan", "Plan holds.", "none", "complete"),
+                                   "2026-12-01T10:00:00Z", unclass_sha, kind="plan")
+        dispatch.record(self.live, reply("round", "Clean.", "none", "approve"),
+                        "2026-12-01T10:05:00Z", unclass_sha)
+        dispatch.record_completion(
+            self.live,
+            reply("completion", "Prose describing a blocker with no label.", "P2", "gaps"),
+            "2026-12-01T10:10:00Z", unclass_sha,
+        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_unlab := io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+        self.assertIn("no recognizable finding label", err_unlab.getvalue())
+
+        # 5. Post-allocation scratch write failure (prompt.md.tmp write_text raises OSError) cleans up allocated dir.
+        self.live.unlink()
+        write_chain(self.live, reconciliations=1, plan_sha=unclass_sha, blocking=("1. **P2.** A.",))
+        allocated = []
+        real_mkdtemp = census.tempfile.mkdtemp
+        real_write_text = Path.write_text
+
+        def track_mkdtemp(*args, **kwargs):
+            d = real_mkdtemp(*args, **kwargs)
+            allocated.append(Path(d))
+            return d
+
+        def fail_prompt_write(p, *args, **kwargs):
+            if p.name == "prompt.md.tmp":
+                raise OSError("disk full on prompt write")
+            return real_write_text(p, *args, **kwargs)
+
+        with unittest.mock.patch.object(census.tempfile, "mkdtemp", track_mkdtemp), \
+                unittest.mock.patch.object(Path, "write_text", fail_prompt_write), \
+                unittest.mock.patch.object(census.dispatch, "find_cli", return_value="codex"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_w := io.StringIO()):
+            self.assertEqual(census.main(["--json", "--rebuild-ledger", str(self.live)]), 2)
+        self.assertIn("disk full on prompt write", err_w.getvalue())
+        self.assertEqual(len(allocated), 1)
+        self.assertFalse(allocated[0].exists())
+
 
 if __name__ == "__main__":
     unittest.main()

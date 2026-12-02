@@ -781,8 +781,22 @@ def _resolve_rebuild_repo(file_path, explicit_repo=None):
 
 
 def _extract_pass_findings(review, kind, levels, pass_num):
-    """Extract open blocking findings of one returned pass as dicts with pass-local IDs `p<pass>-f<item>`."""
-    lines = counted_lines(review, kind)
+    """Extract open blocking findings of one returned pass as dicts with pass-local IDs `p<pass>-f<item>`. For a
+    completion with a `## Gap list` boundary, scanning stops at the next peer heading (`# ` or `## `) so trailing
+    notes never enter the gap list."""
+    all_lines = unfenced_lines(review)
+    if kind == "completion":
+        start = max((i for i, line in enumerate(all_lines) if GAP_LIST.match(line)), default=None)
+        if start is not None:
+            lines = []
+            for line in all_lines[start + 1:]:
+                if re.match(r"^[ ]{0,3}#{1,2}[ \t]+\S", line):
+                    break
+                lines.append(line)
+        else:
+            lines = all_lines
+    else:
+        lines = all_lines
     starts = []
     for idx, line in enumerate(lines):
         sev, _, label_kind = read_label(line)
@@ -871,15 +885,44 @@ def _parse_class_assignments(reply_text, expected_ids):
     return parsed
 
 
-def _check_temp_outside_repos(repo_root):
-    """Refuse to create scratch if the OS temporary directory lies inside the scanned repository or script repository."""
-    temp_root = Path(tempfile.gettempdir()).resolve()
+def _dir_inside_any_repo(path, repo_root):
+    """Return a label describing the repository containing `path`, or None when `path` is outside every Git worktree,
+    the scanned repository, and the script repository (checked purely by reading directory entries, never writing)."""
+    resolved = Path(path).resolve()
     for label, candidate in (("scanned repository", repo_root), ("script repository", ROOT)):
         if candidate is None:
             continue
         bound = Path(candidate).resolve()
-        if temp_root == bound or temp_root.is_relative_to(bound):
-            raise ValueError(f"temporary directory {temp_root} lies inside {label} {bound}; refusing to create scratch")
+        if resolved == bound or resolved.is_relative_to(bound):
+            return f"{label} {bound}"
+    cur = resolved
+    while True:
+        if (cur / ".git").exists():
+            return f"Git worktree {cur}"
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _resolve_safe_tempdir(repo_root):
+    """Select an OS temporary directory outside every Git worktree, `repo_root`, and `ROOT`, checking configured
+    environment variables (`TMPDIR`, `TEMP`, `TMP`) before calling `tempfile.gettempdir()` so Python never writes a
+    probe file inside a checkout."""
+    for env_name in ("TMPDIR", "TEMP", "TMP"):
+        raw = os.environ.get(env_name)
+        if not raw:
+            continue
+        inside = _dir_inside_any_repo(raw, repo_root)
+        if inside:
+            raise ValueError(
+                f"temporary directory {Path(raw).resolve()} ({env_name}) lies inside {inside}; "
+                "refusing to create scratch"
+            )
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    inside = _dir_inside_any_repo(temp_root, repo_root)
+    if inside:
+        raise ValueError(f"temporary directory {temp_root} lies inside {inside}; refusing to create scratch")
+    return str(temp_root)
 
 
 def _invoke_rebuild_reviewer(prompt_text, repo_root, writer, timeout=300):
@@ -903,11 +946,11 @@ def _invoke_rebuild_reviewer(prompt_text, repo_root, writer, timeout=300):
     effort = reviewer.get("effort")
     if reviewer["cli"] == "agy" and dispatch.review_pin.is_agy_orchestrator(reviewer["model"]):
         effort = None
-    _check_temp_outside_repos(repo_root)
+    safe_temp = _resolve_safe_tempdir(repo_root)
     tmp = None
     cleanup_error = None
     try:
-        tmp = Path(tempfile.mkdtemp(prefix="conclave-rebuild-"))
+        tmp = Path(tempfile.mkdtemp(prefix="conclave-rebuild-", dir=safe_temp))
         stdout_path = tmp / "stdout.txt"
         message_path = tmp / "last-message.md"
         stderr_path = tmp / "stderr.txt"
@@ -949,9 +992,13 @@ def _invoke_rebuild_reviewer(prompt_text, repo_root, writer, timeout=300):
     return result
 
 
+CLASS_DECL_RE = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?Class(?:\*\*|__)?[ \t]*:", re.IGNORECASE)
+
+
 def _synthesize_classified_found(found, pass_records, assignments):
     """Build an in-memory copy of `found` with canonical numbered items carrying `Class: <slug>` (preserving
-    original `file:line` citations, footers, and writer tails) so `dispatch.ledger_from_findings`,
+    original `file:line` citations, footers, and writer tails, and stripping any prior `Class:` line so the
+    rebuilt assignment is never duplicated or conflicted) so `dispatch.ledger_from_findings`,
     `dispatch.redesign_needed`, and `dispatch.terminal_recurrence` run identically to a live classified chain."""
     cloned = copy.deepcopy(found)
     chain_entries = [e for e in cloned.get("completions", []) if returned("completion", e)][:1]
@@ -965,7 +1012,7 @@ def _synthesize_classified_found(found, pass_records, assignments):
             body.append(f"{idx}. **open, {item['severity']}.** {first_line.strip()}")
             body.append(f"   Class: {slug}")
             for extra in rest_lines:
-                if extra.strip():
+                if extra.strip() and not CLASS_DECL_RE.match(extra):
                     body.append(f"   {extra.strip()}")
         highest = dispatch.declared_highest(entry.get("review")) or (
             min((i["severity"] for i in rec["items"]), default="none")
@@ -1015,6 +1062,12 @@ def rebuild_ledger_file(file_path, *, explicit_repo=None, replay_cap=None, write
     for p_idx, (pass_name, entry) in enumerate(chain_entries, 1):
         kind = "completion" if pass_name == "completion" else "reconciliation"
         items = _extract_pass_findings(entry.get("review"), kind, levels, p_idx)
+        declared = dispatch.declared_highest(entry.get("review"))
+        if declared in levels and not items:
+            raise ValueError(
+                f"{file_path}: {pass_name} declares blocking HIGHEST: {declared} with no recognizable finding label; "
+                "cannot rebuild ledger"
+            )
         pass_records.append({"pass": pass_name, "kind": kind, "candidate": entry.get("candidate"), "items": items})
         expected_ids.extend(item["id"] for item in items)
     file_label = resolved.relative_to(repo_root).as_posix() if repo_root else resolved.name
