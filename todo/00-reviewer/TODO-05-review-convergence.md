@@ -334,24 +334,30 @@ The rules leave the SDK only if they stop the spirals and keep the real defects.
 
 ## 7. Kit defaults: template pin, README and section template
 
+> **Started:** 2026-12-02T03:20Z
+
 Only after the SDK has proven the rules do the kits ship them as defaults, so a new install and the rollout start from the same proven settings.
 
 **Phase:** 0
+**Depends:** D00 T05 §6
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only in a git repository; `kits/reviewer/templates/.conclave/reviewers.toml` is a static tracked TOML template installed into target repositories by `forge.py` and strictly validated by `review_pin.py` and `review-dispatch.py`; fresh-install tests run in isolated temporary directories with stubbed or non-invoked reviewers (zero network or external CLI calls); no hostile symlinks or junctions beyond standard repository files.
 
 **Build order:**
 
-1. Set the proven caps in `kits/reviewer/templates/.conclave/reviewers.toml`. Done when: `review_pin.py --caps` on the template prints the values §6 proved.
-2. Document the caps, the ledger, the redesign gate and the threat model in the kit's README. Done when: `markdown_table` passes.
+1. Enable `recurrence_cap = 3`, `replan_cap = 2`, `finding_classes = true`, and `threat_model = true` in `kits/reviewer/templates/.conclave/reviewers.toml`, and update the fresh-install and template-pin assertions in `tests/test_three_pass_install.py` and `tests/test_forge.py`. Done when: `review_pin.py --check` prints `ok`, `review_pin.py --caps` prints `recurrence_cap 3` and `replan_cap 2`, and fresh-install tests prove `--kind plan` refuses a model-free section without manual pin edits.
+2. Document both caps, how to switch each off (the reverse), the `Class:` field, the `## Redesign:` note, and the `**Threat model:**` line in `kits/reviewer/README.md`, verify `**Threat model:**` in `kits/todo/templates/todo/templates/TODO-template.md`, and run `python forge.py self-sync` and `python forge.py skill-copies --check`. Done when: `markdown_table`, `self-sync`, `skill-copies --check`, and the tests pass.
 
-- [ ] Uncomment and set `recurrence_cap`, add `replan_cap`, and enable `finding_classes = true` and `threat_model = true` in `kits/reviewer/templates/.conclave/reviewers.toml` with the values §6 proved and comments describing the ledger-based count and threat-model opt-out. Done when: `python scripts/review_pin.py --check` prints `ok` on the template and a fresh-install test proves `--kind plan` refuses a model-free section without manual pin edits.
-- [ ] Document both caps, how to switch one off, the `Class:` field, the `## Redesign:` note and the `**Threat model:**` line in `kits/reviewer/README.md`. Done when: the README names each cap's reverse and `markdown_table` passes.
-- [ ] Add `**Threat model:**` to the section template in `kits/todo/templates/todo/templates/` if §4 did not already ship it there. Done when: a new TODO file from the template carries the line.
-- [ ] Run `python forge.py self-sync` and `python forge.py skill-copies --check`. Done when: both pass.
+- [ ] Uncomment and set `recurrence_cap = 3`, add `replan_cap = 2`, and enable `finding_classes = true` and `threat_model = true` in `kits/reviewer/templates/.conclave/reviewers.toml` with comments describing the ledger-based count and threat-model opt-out; update `tests/test_forge.py:1132-1138` (replacing the pre-§7 `assertNotIn("threat_model", template_pin)` assertion with assertions on all four proven defaults) and add a fresh-install test in `tests/test_three_pass_install.py` proving `--kind plan` refuses a model-free section without manual pin edits while existing fresh-install tests pass under the new defaults. Done when: `python scripts/review_pin.py --check --pin kits/reviewer/templates/.conclave/reviewers.toml` prints `ok`, `python scripts/review_pin.py --caps --pin kits/reviewer/templates/.conclave/reviewers.toml` prints `recurrence_cap 3` and `replan_cap 2`, and `tests/test_three_pass_install.py` and `tests/test_forge.py -k threat_model` pass.
+- [ ] Document `recurrence_cap`, `replan_cap`, how to switch each off (the reverse), the `Class:` field, the `## Redesign:` note and the `**Threat model:**` line in `kits/reviewer/README.md`. Done when: the README names each cap's and feature's reverse and `python -m unittest tests.test_forge -k markdown_table` passes.
+- [ ] Verify `**Threat model:**` is present in `kits/todo/templates/todo/templates/TODO-template.md` (shipped in §4 at lines 43 and 64). Done when: a new TODO file from the template carries the line on both sections.
+- [ ] Run `python forge.py self-sync` and `python forge.py skill-copies --check`. Done when: both exit 0 and `tests/test_forge.py -k self_sync` passes.
 - [ ] Commit: `reviewer: the kits ship the convergence caps by default`
 
-**Test checkpoint:** `python forge.py check-all --only kit-reviewer` and `python -m unittest tests.test_forge -k markdown_table` pass.
+**Test checkpoint:** `python forge.py check-all --only kit-reviewer`, `python -m unittest tests.test_three_pass_install`, and `python -m unittest tests.test_forge -k markdown_table -k self_sync` pass.
+
+**Corrected 2026-12-02:** before plan review, added `> **Started:**`, `**Depends:** D00 T05 §6`, and `**Threat model:**`, named the pre-§7 template assertion at `tests/test_forge.py:1132-1138` and fresh-install suite `tests/test_three_pass_install.py`, and confirmed `**Threat model:**` is already in `kits/todo/templates/todo/templates/TODO-template.md:43,64`.
 
 ## 8. Hand merges and census after the reviewer kit update
 
