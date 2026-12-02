@@ -1824,11 +1824,17 @@ class RunTest(unittest.TestCase):
         self.assertTrue((self.root / "build" / "unattended-run.json").exists())
         self.assertTrue(notice.exists())
         # 4. Once notice can be removed, even if preflight then fails (dirty tree), retirement records alive=False
-        # and honors an operator-stop flag still present in the heartbeat session.
+        # and reads an operator-stop flag directly from the real tmux heartbeat session.
         (self.root / "docs" / "unattended-prompt.md").write_text(PROMPT + "dirty\n", encoding="utf-8")
-        with unittest.mock.patch.object(run, "_stopped_in_heartbeat", return_value=first["session"]):
-            code = run.start(self.root, out=__import__("io").StringIO(), supervise=False)
-        self.assertEqual(code, 1)
+        subprocess.run([*TMUX, "new-session", "-d", "-s", "demo-heartbeat", "sleep 60"],
+                       timeout=30, check=True, creationflags=windowless())
+        self.addCleanup(lambda: subprocess.run([*TMUX, "kill-session", "-t", "=demo-heartbeat"],
+                                               timeout=30, creationflags=windowless()))
+        subprocess.run([*TMUX, "set-environment", "-t", "=demo-heartbeat", run.STOPPED, first["session"]],
+                       timeout=30, check=True, creationflags=windowless())
+        failed_preflight = self.launcher("start")
+        self.assertEqual(failed_preflight.returncode, 1, failed_preflight.stdout + failed_preflight.stderr)
+        self.assertIn("already ended (operator-stop)", failed_preflight.stdout)
         self.assertFalse((self.root / "build" / "unattended-run.json").exists())
         self.assertFalse(notice.exists())
         health = json.loads((self.root / "build" / "unattended-health.json").read_text(encoding="utf-8"))
@@ -2132,6 +2138,7 @@ class HeartbeatTickTest(unittest.TestCase):
         ended_path.write_text(json.dumps(original), encoding="utf-8")
         observed, _ = self.run.read_marker(self.root)
         with unittest.mock.patch.object(self.run, "HERE", TODO / "scripts"), \
+                unittest.mock.patch.object(self.run, "owned_guard", side_effect=AssertionError("must not re-read guard")), \
                 unittest.mock.patch.object(self.run, "tmux"), \
                 unittest.mock.patch.object(self.run, "end_run_processes", return_value=[]):
             outcome = self.real_end_run(self.root, observed, "the run ended itself", self.state(), 1.0,
@@ -2139,6 +2146,27 @@ class HeartbeatTickTest(unittest.TestCase):
         self.assertEqual(outcome, self.run.OVER)
         self.assertIsNone(guard_mod.read_guard(str(self.root)))
         self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original)
+
+    def test_pgid_for_cleanup_skips_pre_boot_pgid_and_stopped_in_heartbeat_refuses_tmux_error(self):
+        # Round 4 findings: a marker from before system boot must not SIGKILL a reused numeric PGID, and a transient
+        # tmux failure querying the stop flag must raise RunError instead of mapping to None.
+        marker = {**self.marker, "started": "2026-12-02T06:00:00Z", "pgid": 4321}
+        boot_after = self.run._epoch("2026-12-02T06:14:00Z")
+        boot_before = self.run._epoch("2026-12-02T05:00:00Z")
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=boot_after):
+            self.assertIsNone(self.run._pgid_for_cleanup(marker))
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=boot_before):
+            self.assertEqual(self.run._pgid_for_cleanup(marker), 4321)
+        with unittest.mock.patch.object(self.run, "tmux",
+                                        return_value=subprocess.CompletedProcess(["tmux"], 1, "", "unknown variable")):
+            self.assertIsNone(self.run._stopped_in_heartbeat("demo-heartbeat"))
+        with unittest.mock.patch.object(self.run, "tmux",
+                                        return_value=subprocess.CompletedProcess(["tmux"], 1, "", "can't find session")):
+            self.assertIsNone(self.run._stopped_in_heartbeat("demo-heartbeat"))
+        with unittest.mock.patch.object(self.run, "tmux",
+                                        return_value=subprocess.CompletedProcess(["tmux"], 1, "", "permission denied")):
+            with self.assertRaises(self.run.RunError):
+                self.run._stopped_in_heartbeat("demo-heartbeat")
 
     def test_end_run_aborts_teardown_if_acquire_lands_before_kill(self):
         (self.root / "build" / "claude-campaign-ended.json").write_text(

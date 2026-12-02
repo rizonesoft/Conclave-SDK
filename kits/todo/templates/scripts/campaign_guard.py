@@ -375,10 +375,10 @@ def _run_markers_text(root: str, run_rel: str, guard: dict) -> str:
     return "\n".join(keep)
 
 
-def end(root: str, session: str, reason: str) -> str:
+def end(root: str, session: str, reason: str, run_id: str | None = None) -> str:
     """End the run on one of its end paths: check the path's marker, then delete the guard file and the state file.
     The heartbeat job lives in the session, not on disk, so the caller deletes it (`CronDelete`) and the returned line
-    names it."""
+    names it. When `run_id` is given, only a guard holding that exact run id is ended."""
     if reason not in END_REASONS:
         raise GuardError(f"reason {reason!r} is not one of {', '.join(END_REASONS)}")
     if not session:
@@ -387,16 +387,19 @@ def end(root: str, session: str, reason: str) -> str:
     ready = ready_rows(root)[0] if reason == "plan-done" else None
     still_open = open_rows(root) if reason == "plan-done" else None
     with _Lock(root):
-        return _end_locked(root, session, reason, ready, still_open)
+        return _end_locked(root, session, reason, ready, still_open, run_id=run_id)
 
 
-def _end_locked(root: str, session: str, reason: str, ready: int | None, still_open: int | None = None) -> str:
+def _end_locked(root: str, session: str, reason: str, ready: int | None, still_open: int | None = None,
+                run_id: str | None = None) -> str:
     guard_path, state_path = _paths(root)
     guard = read_guard(root)
     if guard is None:
         raise GuardError("no guard file: the run is already over")
     if str(guard.get("session_id", "")) != session:
         raise GuardError(f"the guard belongs to session {guard.get('session_id')}, not {session}")
+    if run_id and guard.get("run_id") != run_id:
+        raise GuardError(f"the guard belongs to run {guard.get('run_id')}, not {run_id}")
     run_rel = str(guard.get("run_file", ""))
     text = _run_markers_text(root, run_rel, guard)
     rid = guard.get("run_id")
@@ -1273,7 +1276,7 @@ def main(argv: list[str]) -> int:
                           opts.get("cron_id", ""), opts.get("handover"), opts.get("generation"), opts.get("scope")))
             return 0
         if argv[0] == "end":
-            print(end(root, opts.get("session", ""), opts.get("reason", "")))
+            print(end(root, opts.get("session", ""), opts.get("reason", ""), opts.get("run_id")))
             return 0
         if argv[0] == "hook-error" and set(opts) <= {"session", "ack"}:
             line = hook_error(root, opts.get("session"), opts.get("ack"))

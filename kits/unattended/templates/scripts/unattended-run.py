@@ -360,16 +360,34 @@ def tagged(session: str) -> list[int]:
     return found
 
 
+def _boot_time() -> float | None:
+    """When this system booted, in seconds since the epoch, read from /proc/stat; None where unavailable."""
+    try:
+        return next(float(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _pgid_for_cleanup(marker: dict) -> int | None:
+    """The marker's process group when it could still belong to this run, or None when the system booted after the run
+    started (a numeric PGID from before a reboot can now belong to an unrelated process group)."""
+    boot = _boot_time()
+    started = _epoch(marker.get("started"))
+    if boot is not None and started is not None and started < boot:
+        return None
+    return marker["pgid"]
+
+
 def _started_at(pid: str) -> float | None:
     """When process `pid` started, in seconds since the epoch, read from /proc; None where /proc cannot say."""
     try:
         ticks = int(Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace").rpartition(")")[2]
                     .split()[19])
-        boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
-                    if line.startswith("btime "))
-    except (OSError, ValueError, IndexError, StopIteration):
+    except (OSError, ValueError, IndexError):
         return None
-    return boot + ticks / os.sysconf("SC_CLK_TCK")
+    boot = _boot_time()
+    return (boot + ticks / os.sysconf("SC_CLK_TCK")) if boot is not None else None
 
 
 def processes_gone(session: str, pgid: int | None, started: str) -> bool:
@@ -631,7 +649,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
                 # stopped before the heartbeat's next tick removed the marker. Retire it (recording its end in health
                 # and heartbeat state and preserving its end record) so start launches a fresh run instead of resuming
                 # an ended session whose first heartbeat tick would immediately kill it.
-                left = end_run_processes(marker["session"], marker["pgid"], grace=2)
+                left = end_run_processes(marker["session"], _pgid_for_cleanup(marker), grace=2)
                 if left:
                     raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
                 _end_finished_guard(root, owned_guard_doc, out)
@@ -678,7 +696,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if marker:
             # The tmux session is gone, but that does not prove its processes are: a crashed run's leftovers are
             # ended before anything starts in its place.
-            left = end_run_processes(marker["session"], marker["pgid"], grace=2)
+            left = end_run_processes(marker["session"], _pgid_for_cleanup(marker), grace=2)
             if left:
                 raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
         # The agent session to resume: Claude Code's is the tag; Codex's and Antigravity's is what the run's guard
@@ -771,10 +789,16 @@ def handoff_pending(root: Path) -> str | None:
 
 
 def _stopped_in_heartbeat(heartbeat_session: str) -> str | None:
-    """The run `stop` flagged in `heartbeat_session`'s tmux environment, if that session is still alive."""
+    """The run `stop` flagged in `heartbeat_session`'s tmux environment, None when the session or variable is confirmed
+    absent, or raises RunError when tmux could not be asked."""
     shown = tmux("show-environment", "-t", f"={heartbeat_session}", STOPPED)
-    value = shown.stdout.strip().partition("=")[2] if shown.returncode == 0 else ""
-    return value or None
+    if shown.returncode == 0:
+        return shown.stdout.strip().partition("=")[2] or None
+    said = (shown.stderr or "").lower()
+    if "unknown variable" in said or any(phrase in said for phrase in lib.TMUX_ABSENT):
+        return None
+    raise RunError(f"whether tmux session {heartbeat_session} carries a stop flag cannot be told: "
+                   f"{(shown.stderr or shown.stdout).strip()[-200:] or f'exit {shown.returncode}'}")
 
 
 def stopped_run() -> str | None:
@@ -1023,18 +1047,22 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
                                        "lock; nothing ended, looked at again next tick")
                 print(f"heartbeat: {state['last_error']}", file=out)
                 return RETRY
-            if finished and not run_finished(root, marker):
-                state["last_error"] = (f"run {marker['session']} is no longer finished under the launch lock; "
-                                       "nothing ended, looked at again next tick")
-                print(f"heartbeat: {state['last_error']}", file=out)
-                return RETRY
+            finished_guard = None
+            if finished:
+                finished_ok, _, finished_guard, _ = _read_finished(root, marker)
+                if finished_ok is not True:
+                    state["last_error"] = (f"run {marker['session']} is no longer finished under the launch lock; "
+                                           "nothing ended, looked at again next tick")
+                    print(f"heartbeat: {state['last_error']}", file=out)
+                    return RETRY
             if marker.get("tmux_socket") == lib.tmux_socket_path():
                 tmux("kill-session", "-t", f"={marker['tmux_session']}")
-            left = end_run_processes(marker["session"], marker["pgid"])
-            guard = owned_guard(root, marker)
+            left = end_run_processes(marker["session"], _pgid_for_cleanup(marker))
+            guard = finished_guard if finished else owned_guard(root, marker)
             failed = None
             if guard:
-                done = _end_guard(root, str(guard.get("session_id")))
+                done = _end_guard(root, str(guard.get("session_id")),
+                                  run_id=guard.get("run_id") if finished else None)
                 if done.returncode != 0:
                     failed = f"its guard did not end ({(done.stdout or done.stderr).strip()[-200:]})"
             if left:
@@ -1241,11 +1269,12 @@ def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep,
 def _end_finished_guard(root: Path, guard: dict | None, out) -> None:
     """Remove an already-identified guard left behind by an interrupted `campaign_guard.py end`, without re-reading
     the guard through `read_json` (which would turn a transient I/O error into None and drop the guard) and without
-    deleting `ENDED` (which `campaign_guard.py end` preserves under its lock)."""
+    deleting `ENDED` (which `campaign_guard.py end` preserves under its lock). Passing `run_id` ensures a replacement
+    guard acquired for another run id is never ended."""
     if not guard:
         return
     owner = str(guard.get("session_id"))
-    done = _end_guard(root, owner)
+    done = _end_guard(root, owner, run_id=guard.get("run_id"))
     said = (done.stdout or done.stderr).strip()[-300:]
     if done.returncode != 0:
         raise RunError(f"the ended run's guard (session {owner}) could not be ended ({said}); nothing was "
@@ -1272,10 +1301,12 @@ def _end_old_guard(root: Path, old: dict, out) -> None:
         print(f"start: the crashed run's guard ended: {said}", file=out)
 
 
-def _end_guard(root: Path, session: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(HERE / "campaign_guard.py"), "end", "--session", session,
-                           "--reason", "operator-stop", "--root", str(root)],
-                          capture_output=True, text=True, timeout=120, creationflags=lib.windowless())
+def _end_guard(root: Path, session: str, run_id: str | None = None) -> subprocess.CompletedProcess:
+    argv = [sys.executable, str(HERE / "campaign_guard.py"), "end", "--session", session,
+            "--reason", "operator-stop", "--root", str(root)]
+    if run_id:
+        argv += ["--run-id", str(run_id)]
+    return subprocess.run(argv, capture_output=True, text=True, timeout=120, creationflags=lib.windowless())
 
 
 def status(root: Path, out=None) -> int:

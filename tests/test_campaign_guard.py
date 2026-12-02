@@ -930,6 +930,15 @@ class Lifecycle(Workspace):
         self.assertIsNone(guard.read_guard(self.root))
         self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original)
 
+    def test_end_with_mismatched_run_id_refuses_replacement_guard(self):
+        self.acquire()
+        rid = self.run_id()
+        with self.assertRaises(guard.GuardError):
+            guard.end(self.root, SESSION, "operator-stop", run_id="000000000000")
+        self.assertEqual(guard.read_guard(self.root)["run_id"], rid)
+        guard.end(self.root, SESSION, "operator-stop", run_id=rid)
+        self.assertIsNone(guard.read_guard(self.root))
+
     def test_acquire_clears_a_stale_end_record(self):
         with mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_TAG": "tag-7"}):
             self.acquire()
