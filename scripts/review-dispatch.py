@@ -2810,28 +2810,15 @@ def _writer_tails_after(found, last_returned):
 FILED_BECAUSE_RE = re.compile(r"\bbecause\b", re.IGNORECASE)
 
 
-def _strip_leading_parens(text):
-    """Strip one optional leading balanced `(...)` parenthetical summary from `text`."""
-    s = text.lstrip(" \t")
-    if not s.startswith("("):
-        return s
-    depth = 0
-    for idx, ch in enumerate(s):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return s[idx + 1:]
-    return ""
-
-
 def _strip_parentheticals(text):
-    """Remove all balanced `(...)` parenthetical spans (and any unclosed `(` to end of line) from `text`."""
+    """Replace every balanced `(...)` parenthetical span (and any unclosed `(` to end of line) with a space so
+    removed parentheticals never join adjacent word fragments into `because`."""
     out = []
     depth = 0
     for ch in text:
         if ch == "(":
+            if depth == 0:
+                out.append(" ")
             depth += 1
         elif ch == ")":
             if depth > 0:
