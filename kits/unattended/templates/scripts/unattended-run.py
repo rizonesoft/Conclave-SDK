@@ -515,16 +515,6 @@ SDK_POINTER = Path.home() / ".conclave" / "config" / "sdk.json"
 SDK_POINTER_ENV = "CONCLAVE_SDK_POINTER"
 
 
-def _probe_marker(root: Path, marker: dict) -> dict:
-    """`marker`, carrying its live guard's agent session when the marker itself has none yet (Codex, Antigravity)."""
-    if marker.get("agent_session"):
-        return marker
-    guard = owned_guard(root, marker)
-    if guard and guard.get("session_id"):
-        return {**marker, "agent_session": str(guard["session_id"])}
-    return marker
-
-
 def update_kits(root: Path, out) -> bool:
     """Bring every kit this project has up to date before a fresh start, through the SDK's `forge.py fleet-update`:
     each kit whose files are still standard is updated, tested and committed; one the project fine-tuned, or whose
@@ -535,7 +525,7 @@ def update_kits(root: Path, out) -> bool:
         return False
     if (root / MARKER).exists():
         marked, problem = read_marker(root)
-        if problem or not marked or run_alive(marked) is not False or not run_finished(root, _probe_marker(root, marked)):
+        if problem or not marked or run_alive(marked) is not False or _read_finished(root, marked)[0] is not True:
             print("kits: not updated: a run is marked, and a resume keeps the kits it ran with", file=out, flush=True)
             return False
     pointer = Path(os.environ.get(SDK_POINTER_ENV) or SDK_POINTER)
@@ -631,29 +621,41 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if live:
             raise RunError(f"tmux session {run_session} is already running: attach with "
                            "'python3 scripts/unattended-run.py attach', or stop it first")
-        if marker and run_finished(root, _probe_marker(root, marker)):
-            # Its own agent already ended this run (build/claude-campaign-ended.json), and the machine or tmux stopped
-            # before the heartbeat's next tick removed the marker. Retire it and start fresh instead of resuming an
-            # ended session whose first heartbeat tick would immediately kill it.
-            left = end_run_processes(marker["session"], marker["pgid"], grace=2)
-            if left:
-                raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
-            why = (read_json(root / ENDED) or {}).get("reason") or "ended"
-            _end_old_guard(root, marker, out)
-            lib.clear_claim(root, marker["session"], lock_held=True)
-            remove_own_notice(root, marker["session"], out)
-            (root / MARKER).unlink(missing_ok=True)
-            print(f"start: previous run {marker['session']} already ended ({why}); starting a fresh session", file=out)
-            prev_session = marker["tmux_session"]
-            marker = None
-            run_session, heartbeat = names(profile)
-            if run_session != prev_session:
-                live = _alive(run_session)
-                if live is None:
-                    raise RunError(f"whether tmux session {run_session} is running cannot be told: tmux could not be asked")
-                if live:
-                    raise RunError(f"tmux session {run_session} is already running: attach with "
-                                   "'python3 scripts/unattended-run.py attach', or stop it first")
+        if marker:
+            finished, ended_doc, ended_raw, ended_problem = _read_finished(root, marker)
+            if ended_problem:
+                raise RunError(f"whether previous run {marker['session']} ended cannot be told ({ended_problem}); "
+                               "retry or stop the run")
+            if finished:
+                # Its own agent already ended this run (build/claude-campaign-ended.json), and the machine or tmux
+                # stopped before the heartbeat's next tick removed the marker. Retire it (recording its end in health
+                # and heartbeat state and preserving its end record) so start launches a fresh run instead of resuming
+                # an ended session whose first heartbeat tick would immediately kill it.
+                left = end_run_processes(marker["session"], marker["pgid"], grace=2)
+                if left:
+                    raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
+                _end_finished_guard(root, marker, ended_raw, out)
+                try:
+                    _record_end(root, marker["session"], "the run ended itself", time.time(), out)
+                except OSError as exc:
+                    raise RunError(f"previous run {marker['session']} could not be retired ({exc}); {MARKER} is kept") \
+                        from None
+                lib.clear_claim(root, marker["session"], lock_held=True)
+                (root / MARKER).unlink(missing_ok=True)
+                why = (ended_doc or {}).get("reason") or "ended"
+                print(f"start: previous run {marker['session']} already ended ({why}); starting a fresh session",
+                      file=out)
+                prev_session = marker["tmux_session"]
+                marker = None
+                run_session, heartbeat = names(profile)
+                if run_session != prev_session:
+                    live = _alive(run_session)
+                    if live is None:
+                        raise RunError(f"whether tmux session {run_session} is running cannot be told: tmux could not "
+                                       "be asked")
+                    if live:
+                        raise RunError(f"tmux session {run_session} is already running: attach with "
+                                       "'python3 scripts/unattended-run.py attach', or stop it first")
         old = marker
         # The bound belongs to the run: a resume keeps it, and only the heartbeat enforces it (run.sh:91).
         kept = old["ship_limit"] if old else None
@@ -882,29 +884,56 @@ def _clear_stall_notice(root: Path, out, reason: str) -> None:
         print(f"start: the previous run's stall notice could not be removed ({exc})", file=out)
 
 
-def run_finished(root: Path, marker: dict) -> bool:
-    """Whether the run's own agent ended it: the guard's end record names the run's tag or its agent session, and no
-    live guard owned by this run holds a different run_id. A guard that is merely absent proves nothing (the agent may
-    not have taken it yet); an unreadable guard defers teardown to the next tick."""
-    ended = read_json(root / ENDED)
-    if not ended:
-        return False
-    matches = ended.get("launch_tag") == marker["session"] or bool(
-        marker.get("agent_session") and ended.get("session_id") == marker["agent_session"])
-    if not matches:
-        return False
+def _read_finished(root: Path, marker: dict) -> tuple[bool | None, dict | None, str | None, str | None]:
+    """(finished, ended, raw_ended, problem): True when the run's own agent ended it (the guard's end record names the
+    run's tag or its agent session, and no live guard owned by this run holds a different run_id), False when it did
+    not, and None with `problem` when `ENDED` or a relevant `GUARD` exists but cannot be read or parsed."""
+    try:
+        raw = (root / ENDED).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False, None, None, None
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, None, None, f"{ENDED} cannot be read ({exc})"
+    try:
+        ended = json.loads(raw)
+    except ValueError as exc:
+        return None, None, None, f"{ENDED} is not valid JSON ({exc})"
+    if not isinstance(ended, dict):
+        return None, None, None, f"{ENDED} is not a JSON object"
+    agent_session = marker.get("agent_session")
+    tag_matches = ended.get("launch_tag") == marker["session"]
+    if agent_session and not (tag_matches or ended.get("session_id") == agent_session):
+        return False, None, None, None
+    if not agent_session and not tag_matches and not ended.get("session_id"):
+        return False, None, None, None
     try:
         guard_data = json.loads((root / GUARD).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return True
-    except (OSError, ValueError):
-        return False
-    if isinstance(guard_data, dict):
-        owned = guard_data.get("launch_tag") == marker["session"] or bool(
-            marker.get("agent_session") and str(guard_data.get("session_id")) == marker["agent_session"])
-        if owned and (not ended.get("run_id") or guard_data.get("run_id") != ended.get("run_id")):
-            return False
-    return True
+        guard_data = None
+    except (OSError, ValueError) as exc:
+        return None, ended, raw, f"{GUARD} cannot be read ({exc})"
+    if guard_data is not None and not isinstance(guard_data, dict):
+        return None, ended, raw, f"{GUARD} is not a JSON object"
+    if (not agent_session and guard_data and guard_data.get("launch_tag") == marker["session"]
+            and guard_data.get("session_id")):
+        agent_session = str(guard_data["session_id"])
+    matches = tag_matches or bool(agent_session and ended.get("session_id") == agent_session)
+    if not matches:
+        return False, None, None, None
+    if guard_data is None:
+        return True, ended, raw, None
+    owned = guard_data.get("launch_tag") == marker["session"] or bool(
+        agent_session and str(guard_data.get("session_id")) == agent_session)
+    if owned and (not ended.get("run_id") or guard_data.get("run_id") != ended.get("run_id")):
+        return False, None, None, None
+    return True, ended, raw, None
+
+
+def run_finished(root: Path, marker: dict) -> bool:
+    """Whether the run's own agent ended it: the guard's end record names the run's tag or its agent session, and no
+    live guard owned by this run holds a different run_id. A guard that is merely absent proves nothing (the agent may
+    not have taken it yet); an unreadable guard or end record defers teardown to the next tick."""
+    return _read_finished(root, marker)[0] is True
 
 
 def _nudge(root: Path, run_session: str, profile: dict, state: dict, now: float, out,
@@ -1090,16 +1119,22 @@ def remove_own_notice(root: Path, tag: str | None, out, strict: bool = False) ->
             raise
 
 
-def record_stop(root: Path, tag: str, now: float, out) -> None:
-    """The operator's stop, recorded where the heartbeat would have: the run's state says it ended, its health says it
-    is not alive and its stall notice goes (the heartbeat was stopped first, so it cannot). Raises OSError when any of
-    it fails, so `stop` keeps the run's marker and a second stop records it."""
+def _record_end(root: Path, tag: str, reason: str, now: float, out) -> None:
+    """Record a run's end where the heartbeat would have: health says not alive, the run's stall notice is removed
+    strictly, and heartbeat state holds the end record. Raises OSError when any step fails so callers keep the marker."""
     state = read_state(root, tag)
-    state.update(ended={"reason": STOP_REASON, "at": _iso(now)}, alive=False)
+    state.update(ended={"reason": reason, "at": _iso(now)}, alive=False)
     # The state last: its end record says the whole record landed, which is what a heartbeat left to finish it reads.
     lib.write_atomic(root / HEALTH, json.dumps(health_of(state, now), indent=2) + "\n")
     remove_own_notice(root, tag, out, strict=True)
     lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+
+
+def record_stop(root: Path, tag: str, now: float, out) -> None:
+    """The operator's stop, recorded where the heartbeat would have: the run's state says it ended, its health says it
+    is not alive and its stall notice goes (the heartbeat was stopped first, so it cannot). Raises OSError when any of
+    it fails, so `stop` keeps the run's marker and a second stop records it."""
+    _record_end(root, tag, STOP_REASON, now, out)
 
 
 def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep, out=None) -> int:
@@ -1189,6 +1224,27 @@ def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep,
         except lib.ProfileError as exc:
             print(f"heartbeat: {exc}; the last tick of {seconds}s is kept", file=out or sys.stdout)
         sleep(seconds)
+
+
+def _end_finished_guard(root: Path, old: dict, ended_raw: str | None, out) -> None:
+    """Remove a guard left behind by an interrupted `campaign_guard.py end`, preserving the agent's original end record
+    (`ENDED`, which `campaign_guard.py end` would otherwise overwrite with `operator-stop`)."""
+    guard = owned_guard(root, old)
+    if not guard:
+        return
+    owner = str(guard.get("session_id"))
+    done = _end_guard(root, owner)
+    said = (done.stdout or done.stderr).strip()[-300:]
+    if ended_raw is not None:
+        try:
+            lib.write_atomic(root / ENDED, ended_raw)
+        except OSError as exc:
+            raise RunError(f"the ended run's end record ({ENDED}) could not be restored ({exc}); nothing was started, "
+                           f"and {MARKER} still names that run") from None
+    if done.returncode != 0:
+        raise RunError(f"the ended run's guard (session {owner}) could not be ended ({said}); nothing was "
+                       f"started, and {MARKER} still names that run")
+    print(f"start: the ended run's interrupted guard ended: {said}", file=out)
 
 
 def _end_old_guard(root: Path, old: dict, out) -> None:

@@ -328,7 +328,12 @@ class RunTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("installed_run", self.root / "scripts" / "unattended-run.py")
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        prior = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = prior
         return module
 
     def marker(self):
@@ -1735,25 +1740,83 @@ class RunTest(unittest.TestCase):
 
     def test_start_after_interrupted_guard_end_clears_guard_and_starts_fresh(self):
         # When campaign_guard.py end wrote claude-campaign-ended.json and died before unlinking the guard, run_finished
-        # is still True (matching run_id). The next start must end that interrupted guard and start fresh.
+        # is still True (matching run_id). The next start must end that interrupted guard while preserving the original
+        # end record so an interrupted retirement still retires on retry instead of resuming the ended session.
         self.assertEqual(self.launcher("start").returncode, 0)
         first = self.marker()
         self.calls(1)
         self.acquire(first["session"], tag=first["session"])
         guard = self.guard()
-        (self.root / "build" / "claude-campaign-ended.json").write_text(
-            json.dumps({"run_id": guard["run_id"], "session_id": first["session"],
-                        "launch_tag": first["session"], "reason": "park", "at": "2026-12-02T06:12:04Z"}),
-            encoding="utf-8")
+        ended_path = self.root / "build" / "claude-campaign-ended.json"
+        original_ended = {"run_id": guard["run_id"], "session_id": first["session"],
+                          "launch_tag": first["session"], "reason": "park", "at": "2026-12-02T06:12:04Z"}
+        ended_path.write_text(json.dumps(original_ended), encoding="utf-8")
         subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        # Interrupt retirement after guard cleanup and before unlinking the marker: the preserved end record keeps the
+        # retry on the fresh-start path instead of resuming the ended Claude session.
+        run = self.run_module()
+        out = __import__("io").StringIO()
+        with unittest.mock.patch.object(run.lib, "clear_claim", side_effect=run.lib.LaunchError("interrupted")):
+            with self.assertRaises(run.lib.LaunchError):
+                run.start(self.root, out=out, supervise=False)
+        self.assertIsNone(self.guard())
+        self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original_ended)
+        self.assertTrue((self.root / "build" / "unattended-run.json").exists())
         restarted = self.launcher("start")
         self.assertEqual(restarted.returncode, 0, restarted.stdout + restarted.stderr)
         self.assertIn("already ended (park); starting a fresh session", restarted.stdout)
+        self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original_ended)
         fresh = self.marker()
         self.assertFalse(fresh["resumed"])
         self.assertNotEqual(fresh["session"], first["session"])
         self.assertIsNone(self.guard())
         self.assert_stopped()
+
+    def test_start_refuses_unreadable_end_record_and_records_retired_health_and_strict_notice(self):
+        # Round 1 review findings: an unreadable claude-campaign-ended.json must refuse start instead of resuming an
+        # ended session; an undeletable stall notice must abort retirement keeping the marker; and a retirement whose
+        # subsequent preflight fails must still leave health/heartbeat state recording the ended run as not alive.
+        self.assertEqual(self.launcher("start").returncode, 0)
+        first = self.marker()
+        self.calls(1)
+        run = self.run_module()
+        # Simulate a live healthy tick so health/state currently say alive=True for the prior run.
+        state = run.read_state(self.root, first["session"])
+        state["alive"] = True
+        run.lib.write_atomic(self.root / run.HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+        run.lib.write_atomic(self.root / run.HEALTH, json.dumps(run.health_of(state, time.time()), indent=2) + "\n")
+        notice = self.root / "build" / "unattended-needs-operator.md"
+        notice.write_text(f"# Stalled\n\nRun: {first['session']}\n", encoding="utf-8")
+        subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
+        ended_path = self.root / "build" / "claude-campaign-ended.json"
+        # 1. Corrupt/unreadable end record must refuse start rather than resuming.
+        ended_path.write_text("{broken", encoding="utf-8")
+        bad = self.launcher("start")
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn("cannot be told", bad.stderr)
+        self.assertEqual(self.marker()["session"], first["session"])
+        # 2. Valid end record with undeletable stall notice keeps marker and aborts retirement.
+        ended_path.write_text(
+            json.dumps({"run_id": "r1", "session_id": first["session"], "launch_tag": first["session"],
+                        "reason": "operator-stop", "at": "2026-12-02T06:12:04Z"}),
+            encoding="utf-8")
+        with unittest.mock.patch.object(run, "remove_own_notice", side_effect=PermissionError("busy")):
+            with self.assertRaises(run.RunError) as ctx:
+                run.start(self.root, out=__import__("io").StringIO(), supervise=False)
+        self.assertIn("could not be retired", str(ctx.exception))
+        self.assertTrue((self.root / "build" / "unattended-run.json").exists())
+        self.assertTrue(notice.exists())
+        # 3. Once notice can be removed, even if preflight then fails (dirty tree), retirement records alive=False.
+        (self.root / "docs" / "unattended-prompt.md").write_text(PROMPT + "dirty\n", encoding="utf-8")
+        failed_preflight = self.launcher("start")
+        self.assertEqual(failed_preflight.returncode, 1, failed_preflight.stdout + failed_preflight.stderr)
+        self.assertIn("already ended (operator-stop)", failed_preflight.stdout)
+        self.assertFalse((self.root / "build" / "unattended-run.json").exists())
+        self.assertFalse(notice.exists())
+        health = json.loads((self.root / "build" / "unattended-health.json").read_text(encoding="utf-8"))
+        self.assertEqual((health["alive"], health["run"]), (False, first["session"]))
+        saved = json.loads((self.root / "build" / "unattended-heartbeat.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["alive"], saved["ended"]["reason"]), (False, "the run ended itself"))
 
 
 class HeartbeatTickTest(unittest.TestCase):
