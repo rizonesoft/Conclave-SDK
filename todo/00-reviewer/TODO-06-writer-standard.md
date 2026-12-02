@@ -180,24 +180,32 @@ Claude's plans draw 7.7 findings with a `P1` in 93% of plan reviews; Gemini's 6.
 
 ## 4. Done-when check before the completion review
 
+> **Started:** 2026-12-02
+
 Gemini asks for completion too early: a `P1` gap in 37% of completion reviews against Claude's 25%. Before a completion review is dispatched, the writer runs every `Done when:` of the section and records the result; the dispatcher refuses without it.
 
 **Phase:** 0
+**Depends:** D00 T06 §3
 **Needs:** none
 **Surface:** no
+**Threat model:** trusted local writer and repository checkout; hostile inputs are malformed, truncated, fenced, commented, link-aliased, failing, mismatched, or placeholder `## Done-when check:` blocks in findings files and malformed checklists in TODO files; every refusal must occur under the section lock before spawning any reviewer CLI subprocess without mutating the findings file.
 
 **Build order:**
 
-1. Define the `## Done-when check:` writer block: one line per checklist item with the command or observation and its result. Done when: the skill shows the format with an example.
-2. Refuse `--kind completion` without a block covering every non-Commit item. Done when: the dispatcher test refuses a block missing one item.
+1. Define the `## Done-when check:` writer block: one numbered `[PASS]` line per non-`Commit:` checklist item referencing that item's anchor, the command or observation, and its observed result. Done when: the skill shows the format with an example in all three agent copies.
+2. Add optional `[schedule] done_when_check` (bool, default off when absent; activated in §11 SDK pin and §13 template pin) to `review_pin.py`, and refuse `--kind completion` under `done_when_check = true` without a valid passing block matching every non-`Commit:` item in the committed section at `--candidate`. Done when: dispatcher tests refuse missing/mismatched/failing/placeholder/fenced/commented/link-aliased blocks and accept a full passing block.
+3. Hand the `## Done-when check:` block verbatim into the completion prompt via `review-prompt.py --kind completion` so the reviewer can check the claims. Done when: a filled completion prompt holds the block verbatim.
 
-- [ ] Add the block format and the rule "run it yourself, every item must pass" to `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` before the completion step. Done when: a `tests/test_forge.py` check finds it in all three agent copies.
-- [ ] Parse the section's checklist and the block in `review-dispatch.py` and refuse a completion dispatch when an item has no line or a line records a failure. Done when: tests refuse a missing item and a `fail` line and accept a full passing block. Cheaper substitute: counting lines without matching items.
-- [ ] Hand the block to the completion prompt so the reviewer can check the claims. Done when: a filled completion prompt holds the block verbatim.
+- [ ] Add the `#### Done-when check (before --kind completion)` block format, example, and rule "run it yourself, every item must pass" to `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` before the completion step (clarifying behavior when `done_when_check` is off vs on). Done when: a `tests/test_forge.py` check (`test_done_when_check_present_across_all_agents`) finds the heading, rule, and example in all three generated agent copies.
+- [ ] Add optional `[schedule] done_when_check` (bool, off when absent) to `THREE_PASS_OPTIONAL` and `done_when_check(schedule)` helper in `kits/reviewer/templates/scripts/review_pin.py`. Done when: `test_review_pin.py` tests default `False`, `true`/`false`, and non-bool refusal.
+- [ ] Parse the committed section's non-`Commit:` checklist items at `--candidate` and the findings file's `## Done-when check:` block under the section lock in `kits/reviewer/templates/scripts/review-dispatch.py` (`check_done_when_check` + `check_section_done_when_check`), refusing `--kind completion` when `done_when_check = true` and any item is missing, mismatched against its checklist item's anchor tokens, records a failure or placeholder, or has duplicate/fenced/commented/link-aliased/unreadable input, with zero reviewer calls and zero file mutation. Done when: `test_three_pass.py` (`DoneWhenCheckTests`) refuses each failure mode, preserves off-by-default behavior, and accepts a full passing block on retry. Cheaper substitute: counting lines without matching items.
+- [ ] Hand the findings file's `## Done-when check:` block verbatim into the filled completion prompt in `kits/reviewer/templates/scripts/review-prompt.py` (when `--kind completion` has a findings file holding a valid unfenced `## Done-when check:` block, and in `kits/reviewer/templates/docs/completion-review-prompt.md` as an optional section). Done when: `test_review_prompt.py` verifies a filled completion prompt holds the block verbatim and omits the section cleanly when absent.
 - [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both checks pass.
 - [ ] Commit: `reviewer: a completion review waits for the writer's Done-when check`
 
-**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes with the new refusals.
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_pin.py"`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_prompt.py"`, and `python -m unittest tests.test_forge -k done_when_check -k self_sync -k markdown_table` pass.
+
+**Corrected 2026-12-02:** before plan review, added `> **Started:**`, `**Depends:** D00 T06 §3`, and `**Threat model:**`, gated the completion check behind optional `[schedule] done_when_check = true` in `review_pin.py` (activated in §11/§13, matching `plan_self_check` and `threat_model`), and specified item-anchor matching, link/UTF-8 safety, and verbatim `review-prompt.py` inclusion.
 
 ## 5. In-scope findings fixed, not filed
 
@@ -339,7 +347,7 @@ The SDK turns the standard on for itself first: its own `AGENTS.md` states it fo
 2. Set `audit_rate = 0.1` in the SDK's `.conclave/reviewers.toml` in a commit between sections. Done when: `review_pin.py --check --all` prints `ok`.
 
 - [ ] Write the standard into `AGENTS.md` (read by Claude through `CLAUDE.md` and by Gemini through `GEMINI.md`). Done when: `markdown_table` passes and each rule names its check. Cheaper substitute: a line in `CLAUDE.md` only.
-- [ ] Set `audit_rate = 0.1` and `plan_self_check = true` in the SDK's pin. Done when: the check prints `ok` and the template pin is unchanged.
+- [ ] Set `audit_rate = 0.1`, `plan_self_check = true` and `done_when_check = true` in the SDK's pin. Done when: the check prints `ok` and the template pin is unchanged.
 - [ ] Commit: `sdk: the writer standard is on for the SDK's own work`
 
 **Test checkpoint:** `python scripts/review_pin.py --check --all` prints `ok` and `python -m unittest tests.test_forge -k markdown_table` passes.
@@ -379,7 +387,7 @@ With the SDK's proof in hand, the kits ship the standard: the base kit's entrypo
 2. Set `audit_rate` in `kits/reviewer/templates/.conclave/reviewers.toml` and document it. Done when: `review_pin.py --check` on the template prints `ok`.
 
 - [ ] Copy the SDK's proven "Writer standard" section into `kits/base/templates/AGENTS.md`, with no SDK path in it. Done when: a forge test installs base into an empty project and finds the section.
-- [ ] Set `audit_rate = 0.1` and `plan_self_check = true` in the template pin with comments. Done when: the template check prints `ok` and a fresh-install test refuses a missing `## Plan self-check:` block.
+- [ ] Set `audit_rate = 0.1`, `plan_self_check = true` and `done_when_check = true` in the template pin with comments. Done when: the template check prints `ok` and a fresh-install test refuses a missing `## Plan self-check:` or `## Done-when check:` block.
 - [ ] Document `--writer-model`, the plan self-check, the Done-when check, the `because` rule, the fix-note format, `audit_rate`, the stall nudge and how to reverse each in `kits/reviewer/README.md` and `kits/unattended/README.md`. Done when: `markdown_table` passes.
 - [ ] Run `python forge.py self-sync` and `python forge.py check-all --only kit-reviewer`. Done when: both pass.
 - [ ] Commit: `kits: ship the writer standard by default`
