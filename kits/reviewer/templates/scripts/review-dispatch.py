@@ -4464,6 +4464,21 @@ def _strip_html_comments_and_tags(text):
     return cleaned.strip()
 
 
+def _visible_markdown_text(text):
+    """Extract visible plain text from inline Markdown for placeholder detection: strips HTML comments/tags, unwraps
+    inline and reference links/images to their visible label, unwraps inline code spans, and removes inline emphasis
+    markers (`*`, `_`, `~`, `` ` ``) anywhere in the text."""
+    cleaned = _strip_html_comments_and_tags(text)
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = re.sub(r"!?\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])", r"\1", cleaned)
+    cleaned = re.sub(r"`+([^`]*)`+", r"\1", cleaned)
+    cleaned = re.sub(r"[*_~`]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def _strip_line_comments(line, in_comment):
     """Return `(visible_text, new_in_comment)` after removing every HTML comment span on `line`, including multiple
     open/close markers on one line such as `<!-- one --> <!--`."""
@@ -4560,8 +4575,8 @@ def check_plan_self_check(text, expected_count=PLAN_SELF_CHECK_COUNT):
         return f"`## Plan self-check:` is missing item(s): {', '.join(str(n) for n in missing)}"
     invalid = []
     for n in range(1, expected_count + 1):
-        plain = _strip_html_comments_and_tags(" ".join(items[n]))
-        normalized = plain.strip(" \t.,;:!?-_()[]\"'`*~")
+        plain = _visible_markdown_text(" ".join(items[n]))
+        normalized = plain.strip(" \t.,;:!?-_()[]\"'`")
         has_word = any(ch.isalnum() for ch in plain)
         if not plain or not has_word or not normalized or PLAN_SELF_CHECK_PLACEHOLDER_RE.fullmatch(normalized):
             invalid.append(n)

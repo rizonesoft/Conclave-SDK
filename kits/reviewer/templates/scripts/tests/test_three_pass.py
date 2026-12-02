@@ -2822,6 +2822,9 @@ class PlanSelfCheckTests(ThreePass):
             ("placeholder_item_5", self._valid_block({5: "TBD"}), "empty or placeholder answer(s) for item(s): 5"),
             ("punctuated_placeholder_6", self._valid_block({6: "TBD."}), "empty or placeholder answer(s) for item(s): 6"),
             ("emphasized_placeholder_8", self._valid_block({8: "**TODO**"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("split_emphasis_placeholder_8", self._valid_block({8: "**TO**DO"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("linked_placeholder_8", self._valid_block({8: "[TODO](#task)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("nested_linked_placeholder_8", self._valid_block({8: "[**N/A**](#ref)"}), "empty or placeholder answer(s) for item(s): 8"),
             ("empty_item_9", self._valid_block({9: ""}), "empty or placeholder answer(s) for item(s): 9"),
         ]
         for label, content, needle in cases:
