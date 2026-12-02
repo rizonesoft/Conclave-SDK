@@ -622,7 +622,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
             raise RunError(f"tmux session {run_session} is already running: attach with "
                            "'python3 scripts/unattended-run.py attach', or stop it first")
         if marker:
-            finished, ended_doc, ended_raw, ended_problem = _read_finished(root, marker)
+            finished, ended_doc, ended_problem = _read_finished(root, marker)
             if ended_problem:
                 raise RunError(f"whether previous run {marker['session']} ended cannot be told ({ended_problem}); "
                                "retry or stop the run")
@@ -634,7 +634,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
                 left = end_run_processes(marker["session"], marker["pgid"], grace=2)
                 if left:
                     raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
-                _end_finished_guard(root, marker, ended_raw, out)
+                _end_finished_guard(root, marker, out)
                 try:
                     _record_end(root, marker["session"], "the run ended itself", time.time(), out)
                 except OSError as exc:
@@ -884,49 +884,51 @@ def _clear_stall_notice(root: Path, out, reason: str) -> None:
         print(f"start: the previous run's stall notice could not be removed ({exc})", file=out)
 
 
-def _read_finished(root: Path, marker: dict) -> tuple[bool | None, dict | None, str | None, str | None]:
-    """(finished, ended, raw_ended, problem): True when the run's own agent ended it (the guard's end record names the
-    run's tag or its agent session, and no live guard owned by this run holds a different run_id), False when it did
-    not, and None with `problem` when `ENDED` or a relevant `GUARD` exists but cannot be read or parsed."""
+def _read_finished(root: Path, marker: dict) -> tuple[bool | None, dict | None, str | None]:
+    """(finished, ended, problem): True when the run's own agent ended it (the guard's end record names the run's tag
+    or its agent session, and no live guard owned by this run holds a different run_id), False when it did not, and
+    None with `problem` when `ENDED` or a relevant `GUARD` exists but cannot be read or parsed."""
     try:
         raw = (root / ENDED).read_text(encoding="utf-8")
     except FileNotFoundError:
-        return False, None, None, None
+        return False, None, None
     except (OSError, UnicodeDecodeError) as exc:
-        return None, None, None, f"{ENDED} cannot be read ({exc})"
+        return None, None, f"{ENDED} cannot be read ({exc})"
     try:
         ended = json.loads(raw)
     except ValueError as exc:
-        return None, None, None, f"{ENDED} is not valid JSON ({exc})"
+        return None, None, f"{ENDED} is not valid JSON ({exc})"
     if not isinstance(ended, dict):
-        return None, None, None, f"{ENDED} is not a JSON object"
+        return None, None, f"{ENDED} is not a JSON object"
     agent_session = marker.get("agent_session")
     tag_matches = ended.get("launch_tag") == marker["session"]
     if agent_session and not (tag_matches or ended.get("session_id") == agent_session):
-        return False, None, None, None
+        return False, None, None
     if not agent_session and not tag_matches and not ended.get("session_id"):
-        return False, None, None, None
+        return False, None, None
     try:
-        guard_data = json.loads((root / GUARD).read_text(encoding="utf-8"))
+        parsed = json.loads((root / GUARD).read_text(encoding="utf-8"))
     except FileNotFoundError:
         guard_data = None
     except (OSError, ValueError) as exc:
-        return None, ended, raw, f"{GUARD} cannot be read ({exc})"
-    if guard_data is not None and not isinstance(guard_data, dict):
-        return None, ended, raw, f"{GUARD} is not a JSON object"
+        return None, ended, f"{GUARD} cannot be read ({exc})"
+    else:
+        if not isinstance(parsed, dict):
+            return None, ended, f"{GUARD} is not a JSON object"
+        guard_data = parsed
     if (not agent_session and guard_data and guard_data.get("launch_tag") == marker["session"]
             and guard_data.get("session_id")):
         agent_session = str(guard_data["session_id"])
     matches = tag_matches or bool(agent_session and ended.get("session_id") == agent_session)
     if not matches:
-        return False, None, None, None
+        return False, None, None
     if guard_data is None:
-        return True, ended, raw, None
+        return True, ended, None
     owned = guard_data.get("launch_tag") == marker["session"] or bool(
         agent_session and str(guard_data.get("session_id")) == agent_session)
     if owned and (not ended.get("run_id") or guard_data.get("run_id") != ended.get("run_id")):
-        return False, None, None, None
-    return True, ended, raw, None
+        return False, None, None
+    return True, ended, None
 
 
 def run_finished(root: Path, marker: dict) -> bool:
@@ -1226,21 +1228,16 @@ def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep,
         sleep(seconds)
 
 
-def _end_finished_guard(root: Path, old: dict, ended_raw: str | None, out) -> None:
-    """Remove a guard left behind by an interrupted `campaign_guard.py end`, preserving the agent's original end record
-    (`ENDED`, which `campaign_guard.py end` would otherwise overwrite with `operator-stop`)."""
+def _end_finished_guard(root: Path, old: dict, out) -> None:
+    """Remove a guard left behind by an interrupted `campaign_guard.py end`, without deleting `ENDED` (unlike
+    `_end_old_guard`, which deletes its own operator-stop record for a crashed run). `campaign_guard.py end` preserves
+    the matching original end record under its own lock."""
     guard = owned_guard(root, old)
     if not guard:
         return
     owner = str(guard.get("session_id"))
     done = _end_guard(root, owner)
     said = (done.stdout or done.stderr).strip()[-300:]
-    if ended_raw is not None:
-        try:
-            lib.write_atomic(root / ENDED, ended_raw)
-        except OSError as exc:
-            raise RunError(f"the ended run's end record ({ENDED}) could not be restored ({exc}); nothing was started, "
-                           f"and {MARKER} still names that run") from None
     if done.returncode != 0:
         raise RunError(f"the ended run's guard (session {owner}) could not be ended ({said}); nothing was "
                        f"started, and {MARKER} still names that run")

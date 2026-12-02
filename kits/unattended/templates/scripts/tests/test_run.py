@@ -1795,18 +1795,33 @@ class RunTest(unittest.TestCase):
         self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
         self.assertIn("cannot be told", bad.stderr)
         self.assertEqual(self.marker()["session"], first["session"])
-        # 2. Valid end record with undeletable stall notice keeps marker and aborts retirement.
+        # 2. Valid end record with JSON null in guard must refuse start rather than treating null as absent.
         ended_path.write_text(
             json.dumps({"run_id": "r1", "session_id": first["session"], "launch_tag": first["session"],
                         "reason": "operator-stop", "at": "2026-12-02T06:12:04Z"}),
             encoding="utf-8")
-        with unittest.mock.patch.object(run, "remove_own_notice", side_effect=PermissionError("busy")):
+        guard_path = self.root / "build" / "claude-campaign-guard.json"
+        guard_path.write_text("null", encoding="utf-8")
+        null_guard = self.launcher("start")
+        self.assertEqual(null_guard.returncode, 1, null_guard.stdout + null_guard.stderr)
+        self.assertIn("is not a JSON object", null_guard.stderr)
+        self.assertEqual(self.marker()["session"], first["session"])
+        guard_path.unlink()
+        # 3. Valid end record with undeletable stall notice exercises strict=True inside remove_own_notice and keeps marker.
+        real_unlink = Path.unlink
+
+        def deny_notice(path, *args, **kwargs):
+            if path == notice:
+                raise PermissionError("busy")
+            return real_unlink(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "unlink", deny_notice):
             with self.assertRaises(run.RunError) as ctx:
                 run.start(self.root, out=__import__("io").StringIO(), supervise=False)
         self.assertIn("could not be retired", str(ctx.exception))
         self.assertTrue((self.root / "build" / "unattended-run.json").exists())
         self.assertTrue(notice.exists())
-        # 3. Once notice can be removed, even if preflight then fails (dirty tree), retirement records alive=False.
+        # 4. Once notice can be removed, even if preflight then fails (dirty tree), retirement records alive=False.
         (self.root / "docs" / "unattended-prompt.md").write_text(PROMPT + "dirty\n", encoding="utf-8")
         failed_preflight = self.launcher("start")
         self.assertEqual(failed_preflight.returncode, 1, failed_preflight.stdout + failed_preflight.stderr)
@@ -2095,6 +2110,32 @@ class HeartbeatTickTest(unittest.TestCase):
         self.assertTrue(self.run.run_finished(self.root, self.marker))
         guard_path.write_text("{broken", encoding="utf-8")
         self.assertFalse(self.run.run_finished(self.root, self.marker))
+        guard_path.write_text("null", encoding="utf-8")
+        self.assertEqual(self.run._read_finished(self.root, self.marker)[0], None)
+        self.assertFalse(self.run.run_finished(self.root, self.marker))
+
+    def test_heartbeat_retiring_interrupted_end_preserves_original_end_record(self):
+        # Round 2 integration finding: when the heartbeat retires an interrupted park end before start runs,
+        # campaign_guard.py end --reason operator-stop preserves the original park record and timestamp.
+        guard_mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_file_location("campaign_guard_hb_test", TODO / "scripts" / "campaign_guard.py"))
+        guard_mod.__spec__.loader.exec_module(guard_mod)
+        with unittest.mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_TAG": "tag-1"}):
+            guard_mod.acquire(str(self.root), "tag-1", 8, "docs/phase-runs/phase-8.md", "job-2", scope="plan")
+        rid = guard_mod.read_guard(str(self.root))["run_id"]
+        ended_path = self.root / "build" / "claude-campaign-ended.json"
+        original = {"run_id": rid, "session_id": "tag-1", "launch_tag": "tag-1",
+                    "reason": "park", "at": "2026-12-02T06:12:04Z"}
+        ended_path.write_text(json.dumps(original), encoding="utf-8")
+        observed, _ = self.run.read_marker(self.root)
+        with unittest.mock.patch.object(self.run, "HERE", TODO / "scripts"), \
+                unittest.mock.patch.object(self.run, "tmux"), \
+                unittest.mock.patch.object(self.run, "end_run_processes", return_value=[]):
+            outcome = self.real_end_run(self.root, observed, "the run ended itself", self.state(), 1.0,
+                                        self.out, finished=True)
+        self.assertEqual(outcome, self.run.OVER)
+        self.assertIsNone(guard_mod.read_guard(str(self.root)))
+        self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original)
 
     def test_end_run_aborts_teardown_if_acquire_lands_before_kill(self):
         (self.root / "build" / "claude-campaign-ended.json").write_text(

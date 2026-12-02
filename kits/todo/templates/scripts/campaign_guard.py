@@ -424,10 +424,25 @@ def _end_locked(root: str, session: str, reason: str, ready: int | None, still_o
     jobs = [j for j in _pending_jobs(root) if j.get("cron_id") != guard.get("cron_id")]
     # The durable record of how the run ended, for the unattended kit's heartbeat, which polls and so can miss a guard
     # held and released between two ticks. Written before the guard goes, so an end interrupted here errs toward
-    # "this run is over", which never revives a run its agent ended.
-    _write_json(os.path.join(os.path.dirname(guard_path), ENDED_FILE),
-                {"run_id": guard.get("run_id"), "session_id": guard.get("session_id"),
-                 "launch_tag": guard.get("launch_tag"), "reason": reason, "at": _utc_now()})
+    # "this run is over", which never revives a run its agent ended. When a cleanup caller finishes an already
+    # interrupted end of this exact guard with operator-stop, preserve the agent's original end record under the lock.
+    ended_path = os.path.join(os.path.dirname(guard_path), ENDED_FILE)
+    preserve_end = False
+    if reason == "operator-stop" and guard.get("run_id"):
+        try:
+            with open(ended_path, encoding="utf-8") as fh:
+                prior_end = json.load(fh)
+        except (OSError, ValueError):
+            prior_end = None
+        preserve_end = (isinstance(prior_end, dict)
+                        and prior_end.get("run_id") == guard.get("run_id")
+                        and str(prior_end.get("session_id", "")) == str(guard.get("session_id", ""))
+                        and prior_end.get("launch_tag") == guard.get("launch_tag")
+                        and prior_end.get("reason") in END_REASONS)
+    if not preserve_end:
+        _write_json(ended_path,
+                    {"run_id": guard.get("run_id"), "session_id": guard.get("session_id"),
+                     "launch_tag": guard.get("launch_tag"), "reason": reason, "at": _utc_now()})
     try:
         os.unlink(guard_path)
     except FileNotFoundError:

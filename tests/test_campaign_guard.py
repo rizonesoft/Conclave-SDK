@@ -904,6 +904,18 @@ class Lifecycle(Workspace):
         self.assertEqual((ended["run_id"], ended["session_id"], ended["launch_tag"], ended["reason"]),
                          (rid, SESSION, "tag-7", "park"))
 
+    def test_operator_stop_preserves_matching_interrupted_end_record(self):
+        with mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_TAG": "tag-7"}):
+            self.acquire()
+        rid = self.run_id()
+        ended_path = Path(self.root, "build", guard.ENDED_FILE)
+        original = {"run_id": rid, "session_id": SESSION, "launch_tag": "tag-7",
+                    "reason": "park", "at": "2026-12-02T06:12:04Z"}
+        ended_path.write_text(json.dumps(original), encoding="utf-8")
+        guard.end(self.root, SESSION, "operator-stop")
+        self.assertIsNone(guard.read_guard(self.root))
+        self.assertEqual(json.loads(ended_path.read_text(encoding="utf-8")), original)
+
     def test_acquire_clears_a_stale_end_record(self):
         with mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_TAG": "tag-7"}):
             self.acquire()
