@@ -3244,6 +3244,10 @@ class FiledBecauseResolutionTests(ThreePass):
             ("keyword_synthesis_html_comment", "- Filed: D00 T01 §2 (gap 1) be<!-- note -->cause another kit owns it"),
             ("keyword_synthesis_hidden_comment_plus_emphasis",
              "- Filed: D00 T01 §2 (gap 1) <!-- because --> be**ca**use another kit owns it"),
+            ("link_with_quoted_title_paren",
+             '- Filed: D00 T01 §2 [because another kit owns it](https://example.org "owner (team")'),
+            ("placeholder_split_by_comment", "- Filed: D00 T01 §2 because T<!--hidden-->BD"),
+            ("email_autolink_single_label", "- Filed: D00 T01 §2 because <dev@localhost>"),
             ("link_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because [link](https://example.com)"),
             ("comment_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because <!-- hidden -->"),
             ("mixed_impl_then_bad_filed",
@@ -3268,6 +3272,16 @@ class FiledBecauseResolutionTests(ThreePass):
         res = self.ok("reconciliation", repair)
         self.assertEqual(res["kind"], "reconciliation")
         self.assertEqual(len(self.calls()), base_calls + 1)
+
+        # Linear-time refusal on long unmatched `[` runs (no quadratic rescan).
+        import importlib.util
+        import time
+        spec = importlib.util.spec_from_file_location("rd_filed_lin", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        t0 = time.perf_counter()
+        self.assertFalse(rd._filed_line_has_because("- Filed: D00 T01 §2 " + ("[" * 16000)))
+        self.assertLess(time.perf_counter() - t0, 0.5)
 
 
 if __name__ == "__main__":

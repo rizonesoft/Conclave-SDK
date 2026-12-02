@@ -2810,16 +2810,74 @@ def _writer_tails_after(found, last_returned):
 FILED_BECAUSE_RE = re.compile(r"\bbecause\b", re.IGNORECASE)
 
 
+_AUTOLINK_RE = re.compile(
+    r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
+)
+
+
+def _strip_comments_compact(text):
+    """Remove HTML comments (`<!--...-->` and unclosed `<!--...`) without inserting spaces so split placeholders
+    like `T<!--hidden-->BD` normalize to `TBD`."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("<!--", i):
+            close = text.find("-->", i + 4)
+            if close == -1:
+                break
+            i = close + 3
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def _mask_span(chars, start, end):
     """Replace `chars[start:end]` in place with spaces, preserving every source index."""
     for i in range(start, min(end, len(chars))):
         chars[i] = " "
 
 
+def _parse_inline_link_tail(text, pos):
+    """Parse `(dest [title])` starting at `pos` (`text[pos] == '('`) using CommonMark §6.3 `_parse_link_dest` and
+    `_parse_link_title`. Returns index right after `)` or None when malformed."""
+    n = len(text)
+    if pos >= n or text[pos] != "(":
+        return None
+    j = pos + 1
+    while j < n and text[j] in " \t":
+        j += 1
+    if j < n and text[j] == ")":
+        return j + 1
+    dest_end = _parse_link_dest(text, j)
+    if dest_end is None:
+        return None
+    j = dest_end
+    ws_start = j
+    while j < n and text[j] in " \t":
+        j += 1
+    if j < n and text[j] == ")":
+        return j + 1
+    if j > ws_start and j < n and text[j] in "\"'(":
+        title_end = _parse_link_title(text, j)
+        if title_end is None:
+            return None
+        j = title_end
+        while j < n and text[j] in " \t":
+            j += 1
+        if j < n and text[j] == ")":
+            return j + 1
+    return None
+
+
 def _mask_filed_hidden_spans(rest, ref_defs=None):
-    """Return a length-preserving copy of `rest` where every HTML comment, Markdown link/image/autolink, and
-    parenthetical span (plus stray `)` or unclosed `(`) is replaced with spaces at its exact source indices.
-    Because `len(out) == len(rest)` and `out[i] in (rest[i], ' ')`, no two non-adjacent characters can ever join."""
+    """Return a length-preserving copy of `rest` where every HTML comment, Markdown autolink (URI or email),
+    inline/reference link or image (using CommonMark §6.3 `_parse_link_dest` and `_parse_link_title` in a single
+    O(N) stack pass), and parenthetical span (plus stray `)` or unclosed `(`) is replaced with spaces at its exact
+    source indices. Because `len(out) == len(rest)` and `out[i] in (rest[i], ' ')`, no two non-adjacent characters
+    can ever join."""
     chars = list(rest)
     n = len(chars)
     # 1. Mask HTML comments (`<!--...-->` and unclosed `<!--...`).
@@ -2832,70 +2890,63 @@ def _mask_filed_hidden_spans(rest, ref_defs=None):
             i = end
             continue
         i += 1
-    # 2. Mask Markdown autolinks (`<scheme:...>` / `<a@b>`) and inline/reference links/images.
+    # 2. Mask Markdown autolinks (URI and CommonMark §6.5 email autolinks, including single-label domains).
     masked_now = "".join(chars)
-    for am in re.finditer(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+>", masked_now):
+    for am in _AUTOLINK_RE.finditer(masked_now):
         _mask_span(chars, am.start(), am.end())
+    # 3. Single-pass O(N) stack-based CommonMark link/image masking.
     refs = ref_defs or {}
+    openers = []  # list of [open_pos, is_image, active]
     i = 0
     while i < n:
-        if chars[i] == "\\" and i + 1 < n and chars[i + 1] in ASCII_PUNCT:
+        ch = chars[i]
+        if ch == "\\" and i + 1 < n and chars[i + 1] in ASCII_PUNCT:
             i += 2
             continue
-        if chars[i] == "[" or (chars[i] == "!" and i + 1 < n and chars[i + 1] == "["):
-            open_pos = i
-            j = i + (2 if chars[i] == "!" else 1)
-            depth = 1
-            while j < n and depth > 0:
-                if chars[j] == "\\" and j + 1 < n and chars[j + 1] in ASCII_PUNCT:
-                    j += 2
-                    continue
-                if chars[j] == "[":
-                    depth += 1
-                elif chars[j] == "]":
-                    depth -= 1
-                j += 1
-            if depth == 0:
-                close_bracket = j - 1
-                if j < n and chars[j] == "(":
-                    # Inline link/image `[...](...)`: scan balanced parens to closing `)`.
-                    p = j + 1
-                    pdepth = 1
-                    while p < n and pdepth > 0:
-                        if chars[p] == "\\" and p + 1 < n and chars[p + 1] in ASCII_PUNCT:
-                            p += 2
-                            continue
-                        if chars[p] == "(":
-                            pdepth += 1
-                        elif chars[p] == ")":
-                            pdepth -= 1
-                        p += 1
-                    if pdepth == 0:
-                        _mask_span(chars, open_pos, p)
-                        i = p
+        if ch == "!" and i + 1 < n and chars[i + 1] == "[":
+            openers.append([i, True, True])
+            i += 2
+            continue
+        if ch == "[":
+            openers.append([i, False, True])
+            i += 1
+            continue
+        if ch == "]" and openers:
+            open_pos, is_image, active = openers.pop()
+            if not active:
+                i += 1
+                continue
+            label_start = open_pos + (2 if is_image else 1)
+            label_text = rest[label_start:i]
+            matched_end = None
+            nxt = i + 1
+            if nxt < n and chars[nxt] == "(":
+                tail_end = _parse_inline_link_tail(rest, nxt)
+                if tail_end is not None:
+                    matched_end = tail_end
+            elif nxt < n and chars[nxt] == "[":
+                r = nxt + 1
+                while r < n and chars[r] != "]" and chars[r] != "[":
+                    if chars[r] == "\\" and r + 1 < n and chars[r + 1] in ASCII_PUNCT:
+                        r += 2
                         continue
-                elif j < n and chars[j] == "[":
-                    # Reference link `[text][label]` or `[text][]`.
-                    r = j + 1
-                    while r < n and chars[r] != "]":
-                        if chars[r] == "\\" and r + 1 < n and chars[r + 1] in ASCII_PUNCT:
-                            r += 2
-                            continue
-                        r += 1
-                    if r < n and chars[r] == "]":
-                        label = rest[j + 1:r] or rest[open_pos + (2 if chars[open_pos] == "!" else 1):close_bracket]
-                        if _norm_ref_label(label) in refs:
-                            _mask_span(chars, open_pos, r + 1)
-                            i = r + 1
-                            continue
-                else:
-                    label = rest[open_pos + (2 if chars[open_pos] == "!" else 1):close_bracket]
-                    if _norm_ref_label(label) in refs:
-                        _mask_span(chars, open_pos, j)
-                        i = j
-                        continue
+                    r += 1
+                if r < n and chars[r] == "]":
+                    ref_label = rest[nxt + 1:r] or label_text
+                    if _norm_ref_label(ref_label) in refs:
+                        matched_end = r + 1
+            if matched_end is None and _norm_ref_label(label_text) in refs:
+                matched_end = nxt
+            if matched_end is not None:
+                _mask_span(chars, open_pos, matched_end)
+                if not is_image:
+                    for op in openers:
+                        if not op[1]:
+                            op[2] = False
+                i = matched_end
+                continue
         i += 1
-    # 3. Mask all parenthetical spans `(...)`, unclosed `(`, and stray `)`.
+    # 4. Mask all parenthetical spans `(...)`, unclosed `(`, and stray `)`.
     depth = 0
     for idx in range(n):
         ch = chars[idx]
@@ -2926,8 +2977,10 @@ def _filed_line_has_because(line, ref_defs=None):
     # Verify the exact same source span in `rest` is the literal standalone word `because`.
     if rest[bm.start():bm.end()].lower() != "because":
         return False
-    reason_raw = masked[bm.end():]
-    reason_plain = _visible_markdown_text(reason_raw)
+    # Evaluate the reason after `because` with HTML comments removed compactly so `T<!--hidden-->BD` -> `TBD`.
+    reason_compact = _strip_comments_compact(rest[bm.end():])
+    reason_masked = _mask_filed_hidden_spans(reason_compact, ref_defs=ref_defs)
+    reason_plain = _visible_markdown_text(reason_masked)
     reason_norm = reason_plain.strip(" \t.,;:!?-_()[]\"'`")
     if not reason_norm or not any(c.isalnum() for c in reason_norm):
         return False
