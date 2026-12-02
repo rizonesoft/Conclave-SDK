@@ -940,7 +940,8 @@ class Dispatch(Harness):
                 printed = io.StringIO()
                 with unittest.mock.patch.object(module, function, side_effect=OSError("injected failure")), \
                         unittest.mock.patch.dict(os.environ, environment), contextlib.redirect_stdout(printed):
-                    code = module.main(["--writer", "claude", "--prompt", str(self.prompt), "--pin",
+                    code = module.main(["--writer", "claude", "--writer-model", "claude-opus-4-6",
+                                        "--prompt", str(self.prompt), "--pin",
                                         str(self.repo / ".conclave/reviewers.toml")])
                 summary = json.loads(printed.getvalue())
                 self.assertEqual(code, 1)

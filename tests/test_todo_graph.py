@@ -6765,33 +6765,21 @@ class WriterModelStampTests(ThreePassStamp):
         legacy_path = self.root / "docs/reviews/legacy-receipts.json"
         self.assertFalse(legacy_path.exists())
 
-        # Hold the real repo lock while a competing freeze_legacy in a worker thread attempts the update.
+        # Hold the real repo lock and invoke freeze_legacy with a short lock timeout: it must hit the OS lock,
+        # refuse with Refused, and leave legacy-receipts.json absent (removing lock acquisition fails immediately).
         d = tg._todo_lock_backend()
         lk, owned = tg._acquire_repo_lock(d, self.root, action="hold")
-        t_res = []
-        t_err = []
-
-        def run_competing():
-            try:
-                t_res.append(tg.freeze_legacy(self.root, pre_rev))
-            except BaseException as exc:
-                t_err.append(exc)
-
-        worker = threading.Thread(target=run_competing)
         try:
-            worker.start()
-            time.sleep(0.5)
-            self.assertEqual(t_err, [])
-            self.assertTrue(worker.is_alive(), "freeze_legacy did not block while the repository lock was held")
+            with unittest.mock.patch.object(tg, "TODO_LOCK_WAIT_SECONDS", 0.25):
+                with self.assertRaisesRegex(tg.Refused, "another freeze-legacy is updating todo/"):
+                    tg.freeze_legacy(self.root, pre_rev)
             self.assertFalse(legacy_path.exists(), "freeze_legacy wrote legacy-receipts.json while lock was held")
         finally:
             tg._release_todo_lock(d, lk, owned)
 
-        # Once the lock is released, the waiting freeze_legacy finishes cleanly and writes the registry.
-        worker.join(timeout=15.0)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(t_err, [])
-        self.assertEqual(t_res[0]["added"], 1)
+        # Once the lock is released, freeze_legacy succeeds cleanly and writes the registry.
+        res = tg.freeze_legacy(self.root, pre_rev)
+        self.assertEqual(res["added"], 1)
         self.assertTrue(legacy_path.is_file())
 
 
