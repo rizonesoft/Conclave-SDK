@@ -37,7 +37,7 @@ title: "TODO-06 -- One standard for both writers"
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Writer scorecard over receipts and findings | D00 T05 §1 | [x] |
 | 2 | §2 | Exact writer model on every receipt | -- | [x] |
-| 3 | §3 | Plan self-check before the plan review | §1 | [ ] |
+| 3 | §3 | Plan self-check before the plan review | §1 | [x] |
 | 4 | §4 | Done-when check before the completion review | -- | [ ] |
 | 5 | §5 | In-scope findings fixed, not filed | -- | [ ] |
 | 6 | §6 | Evidence on every fix note | -- | [ ] |
@@ -174,6 +174,9 @@ Claude's plans draw 7.7 findings with a `P1` in 93% of plan reviews; Gemini's 6.
 **Corrected 2026-12-02 (plan review):** addressed all 8 plan-review findings (`docs/reviews/00-reviewer/D00-T06-s3.md`): (1) wired `plan_self_check = true` activation explicitly into §11 (SDK pin) and §13 (template pin) and clarified skill behavior when off; (2) enforced omitted `--record`, block boundary at next `# `/`## ` heading (blocking borrowed items), duplicate heading rejection, and fenced/commented heading rejection; (3) enforced link-ancestor, regular-file, and UTF-8 read refusals under the section lock with zero reviewer calls; (4) added full retry acceptance test through a stub reviewer with block preservation and `read_findings` read-back; (5) tested empty scans, `< 10` classes without padding, and partial error recovery in `test_writer_scorecard.py`; (6) tested explicit `Class:` precedence, ordered fallback, `other-plan-p1`, and stable tie-breaks with verified example refs; (7) ran `--plan-classes` from the kit source before authoring skill questions; (8) checked all 13 questions, source counts, and `## Plan self-check:` across all three generated agent copies after `skill-copies` and `self-sync`.
 
 **Corrected 2026-12-02:** before plan review, added `> **Started:**`, `**Depends:** D00 T06 §1`, and `**Threat model:**`, specified the missing `--plan-classes` flag in `writer-scorecard.py` with unit tests, and gated the dispatcher's `## Plan self-check:` check behind optional `[schedule] plan_self_check = true` in `review_pin.py` (activated in §11/§13, matching `finding_classes` and `threat_model`).
+
+> **Verified:** 2026-12-02 | §3 | 24969aa13f409f41cb042316fdcb4c2a736313b9
+> **Review:** `docs/reviews/d00-t06-s3.json`
 
 ## 4. Done-when check before the completion review
 

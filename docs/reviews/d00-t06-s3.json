@@ -1,0 +1,113 @@
+{
+  "ref": "D00 T06 \u00a73",
+  "title": "Plan self-check before the plan review",
+  "implementation_sha": "24969aa13f409f41cb042316fdcb4c2a736313b9",
+  "date": "2026-12-02",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/00-reviewer/D00-T06-s3.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "CI run 46816257864 green 7/7 on 24969aa13f409f41cb042316fdcb4c2a736313b9; local kit-reviewer 365 tests PASS"
+  ],
+  "completion": {
+    "report": "docs/reviews/00-reviewer/D00-T06-s3.md",
+    "verdict": "capped",
+    "candidate": "c64d3e6b9ece5c7f2914d9de866177faead9b5a7",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/00-reviewer/D00-T06-s3.md",
+    "candidate": "e1b10ee9f084eaa69010dd21958b6a8d1c2deec1",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "e1b10ee9f084eaa69010dd21958b6a8d1c2deec1",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 6,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-02T04:56:56Z",
+      "candidate": "29f4094499cfbb7ba9d33affc68989104627cf48",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-02T05:06:11Z",
+      "candidate": "bc17a74a8febfaf6e923525be5e8f74793b00fe7",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-02T05:15:26Z",
+      "candidate": "c64d3e6b9ece5c7f2914d9de866177faead9b5a7",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}
