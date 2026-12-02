@@ -3148,7 +3148,7 @@ class DoneWhenCheckTests(ThreePass):
             "# Demo\n\n"
             "## 1. Demo section\n\n"
             "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
-            "- [x] Convert JSON to YAML. Done when: conversion passes.\n"
+            "- [x] Convert JSON to YAML. Done when: output round-trips to JSON.\n"
             "- [x] Convert JSON to YAML recursively. Done when: conversion passes.\n"
             "- [ ] Commit: `demo: add recursive converter`\n"
         )

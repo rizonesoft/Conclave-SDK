@@ -4905,12 +4905,31 @@ def _ordered_words(text):
     return [w for w in words if w and any(c.isalnum() for c in w)]
 
 
+def _ordered_clauses(text):
+    """Split visible plain text into clause-level ordered word lists (never spanning `Done when:`, `Cheaper
+    substitute:`, or sentence boundaries) so a reference cannot splice words from the action and acceptance criteria."""
+    plain = _visible_markdown_text(text).lower()
+    raw_clauses = re.split(r"(?:\bdone\s+when:|\bcheaper\s+substitute:|[.!?](?=\s|$)|[;:\r\n]+)", plain)
+    clauses = []
+    for clause in raw_clauses:
+        words = [w.strip("._/-") for w in re.findall(r"[a-z0-9_./-]+", clause)]
+        words = [w for w in words if w and any(c.isalnum() for c in w)]
+        if words:
+            clauses.append(words)
+    return clauses
+
+
 def _is_ordered_subseq(needle, haystack):
     """Return True iff non-empty `needle` appears in `haystack` in the exact same relative word order."""
     if not needle:
         return False
     it = iter(haystack)
     return all(word in it for word in needle)
+
+
+def _matches_item_clauses(ref_words, clauses):
+    """Return True iff `ref_words` is an ordered subsequence of a single clause in `clauses`."""
+    return any(_is_ordered_subseq(ref_words, clause) for clause in clauses)
 
 
 def _read_committed_section_checklist(candidate, ref):
@@ -5051,10 +5070,10 @@ def check_done_when_check(text, checklist_items, candidate):
     if missing:
         return f"`## Done-when check:` is missing item(s): {', '.join(str(n) for n in missing)}", None
 
-    item_words = [_ordered_words(item) for item in checklist_items]
+    item_clauses = [_ordered_clauses(item) for item in checklist_items]
     action_words = [
         _ordered_words(re.split(r"\b(?:Done when|Cheaper substitute):", item, maxsplit=1, flags=re.IGNORECASE)[0])
-        or item_words[idx]
+        or (item_clauses[idx][0] if item_clauses[idx] else [])
         for idx, item in enumerate(checklist_items)
     ]
 
@@ -5107,24 +5126,24 @@ def check_done_when_check(text, checklist_items, candidate):
         seen_refs[ref_key] = n
 
         ref_words = _ordered_words(ref_part)
-        expected_words = item_words[n - 1]
+        expected_clauses = item_clauses[n - 1]
         expected_action = action_words[n - 1]
         if not ref_words or not any(w not in _DONE_WHEN_STOPWORDS for w in ref_words):
             problems.append(f"item {n} reference only shares generic tokens; include a distinguishing phrase from checklist item {n}")
             continue
-        if not _is_ordered_subseq(ref_words, expected_words):
+        if not _matches_item_clauses(ref_words, expected_clauses):
             problems.append(f"item {n} reference does not match checklist item {n} in word order")
             continue
         other_hits = [
             j + 1 for j in range(expected_count)
-            if j != n - 1 and _is_ordered_subseq(ref_words, item_words[j])
+            if j != n - 1 and _matches_item_clauses(ref_words, item_clauses[j])
         ]
         if other_hits:
             strictly_contained = (
                 bool(expected_action)
                 and _is_ordered_subseq(expected_action, ref_words)
                 and all(
-                    _is_ordered_subseq(expected_action, item_words[j - 1])
+                    _matches_item_clauses(expected_action, item_clauses[j - 1])
                     and expected_action != action_words[j - 1]
                     for j in other_hits
                 )
