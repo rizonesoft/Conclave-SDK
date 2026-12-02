@@ -974,6 +974,20 @@ class CommandLine(unittest.TestCase):
                 review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\nthreat_model = {bad}').encode("utf-8"))
             self.assertIn("threat_model needs true or false", str(ctx.exception))
 
+    def test_plan_self_check_pin_key(self):
+        base = review_pin.load_pin(data=THREE_PASS.encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.plan_self_check(base))
+        enabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\nplan_self_check = true').encode("utf-8"))["schedule"]
+        self.assertTrue(review_pin.plan_self_check(enabled))
+        disabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\nplan_self_check = false').encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.plan_self_check(disabled))
+        for bad in ('"yes"', "1"):
+            bad_pin = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\nplan_self_check = {bad}').encode("utf-8")
+            with self.assertRaises(review_pin.Refused) as ctx:
+                review_pin.load_pin(data=bad_pin)
+            self.assertIn("plan_self_check needs true or false", str(ctx.exception))
+            self.assertTrue(any("plan_self_check needs true or false" in f for f in review_pin.faults(data=bad_pin)))
+
 
 if __name__ == "__main__":
     unittest.main()

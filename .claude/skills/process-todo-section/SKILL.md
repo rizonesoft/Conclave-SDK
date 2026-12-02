@@ -77,6 +77,34 @@ A section that writes, moves or deletes files outside the repository (links, ico
 
 Every section also states its `**Threat model:**` line before its plan review, covering four parts: platforms and interpreter versions, concurrent writers, hostile or special filesystem objects, and input origin. The plan review accepts or widens that threat model (grading its adequacy against the governing contract and real use first); later passes treat a finding whose `Path:` requires a condition outside the accepted model as `P3` (reported in full and filed as its own section), while hostile input from outside the project stays in every model.
 
+#### Plan self-check (before `--kind plan`)
+
+Before running `--kind plan`, answer all 13 questions below in a top-level `## Plan self-check:` writer block in the section's findings file (`<receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md`). Under a pin with `[schedule] plan_self_check = true`, `review-dispatch.py` refuses `--kind plan` before starting any reviewer until all 13 numbered items carry non-empty plain-text answers (and writers may record this block on any section):
+
+1. **Unfalsifiable or weak checkpoint (116 plan P1s):** Can each `Done when:` and `**Test checkpoint:**` fail on a broken or hard-coded implementation rather than passing vacuously?
+2. **Missing refusal or error recovery (74 plan P1s):** Does the plan specify exact refusal diagnostics, exit codes, cleanup, and rollback for locked files, full disks, timeouts, and partial writes?
+3. **Unverified external or CLI contract (40 plan P1s):** Are every CLI flag, exit code, JSON/text schema, prompt rule, and downstream parser contract grounded against the current code?
+4. **Other plan P1 defects (36 plan P1s):** Are there any remaining internal contradictions, silent data losses, or unowned side effects in the section contract?
+5. **Contract or path drift (19 plan P1s):** Do every named file path, line number, symbol, dependency, and `Current state` claim match today's repository?
+6. **Missing backward compatibility or migration (14 plan P1s):** Does the plan protect existing installations, legacy receipts, older pins, and historical/shallow checkouts?
+7. **Missing lock or concurrency guard (11 plan P1s):** Where two writers or runs can race on a file or record, does the plan name the lock, atomic write, and contention test?
+8. **Cross-platform or OS edge (10 plan P1s):** Does the plan handle Windows and Linux/WSL differences (paths, CRLF, Unicode, process-tree teardown, permissions)?
+9. **Missing validation or edge case (10 plan P1s):** Are malformed inputs, duplicates, missing IDs, invalid UTF-8, fenced/commented Markdown, and boundary values explicitly refused?
+10. **Missing threat-model or link safety (7 plan P1s):** Are symlinks, Windows junctions, out-of-repo paths, and read-only guarantees checked before opening or creating files?
+11. **Five-part item rule:** Does every checklist item state one action, a backticked path/symbol, a falsifiable `Done when:`, a `Cheaper substitute:` on UI/write items, and its source citation?
+12. **Refusal and recovery paths:** Does every write, external call, and gate check name its refusal behavior, recovery path, and retry test?
+13. **Threat model (`D00 T05 §4`):** Does the section's `**Threat model:**` line cover platforms/interpreters, concurrent writers, hostile/special filesystem objects, and input origin?
+
+Record the answers in the findings file before `--kind plan` as:
+
+```markdown
+## Plan self-check:
+
+1. <concrete check and evidence for question 1>
+...
+13. <concrete check and evidence for question 13>
+```
+
 Anything unclear becomes a question answered from the source. Where the source is silent, take the industry-standard option, record that it is a default with the cost of changing it, and carry on.
 
 ### 3. Correct the section when validation fails

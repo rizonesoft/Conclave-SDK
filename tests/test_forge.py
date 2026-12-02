@@ -1065,6 +1065,28 @@ class ForgeProvisionTests(unittest.TestCase):
                         found.append(f"{name} dash at {path.relative_to(FORGE_ROOT).as_posix()}:{number}")
         self.assertEqual(found, [])
 
+    def test_plan_self_check_present_across_all_agents(self):
+        expected_fragments = (
+            "## Plan self-check:",
+            "Unfalsifiable or weak checkpoint (116 plan P1s)",
+            "Missing refusal or error recovery (74 plan P1s)",
+            "Unverified external or CLI contract (40 plan P1s)",
+            "Other plan P1 defects (36 plan P1s)",
+            "Contract or path drift (19 plan P1s)",
+            "Missing backward compatibility or migration (14 plan P1s)",
+            "Missing lock or concurrency guard (11 plan P1s)",
+            "Cross-platform or OS edge (10 plan P1s)",
+            "Missing validation or edge case (10 plan P1s)",
+            "Missing threat-model or link safety (7 plan P1s)",
+            "Five-part item rule:",
+            "Refusal and recovery paths:",
+            "Threat model (`D00 T05 §4`):",
+        )
+        for agent_dir in (".claude", ".agents", ".codex"):
+            skill_text = (FORGE_ROOT / agent_dir / "skills/process-todo-section/SKILL.md").read_text(encoding="utf-8")
+            for frag in expected_fragments:
+                self.assertIn(frag, skill_text, (agent_dir, frag))
+
     def test_micro_todo_and_complete_plan_rules_present_across_all_agents(self):
         forge.provision(self.target, agent="all", with_todo=True, overwrite_existing_docs=True)
         self.assertIn("docs/todo-workflow.md", (self.target / "AGENTS.md").read_text(encoding="utf-8"))

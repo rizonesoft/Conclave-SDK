@@ -602,6 +602,88 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertEqual(d_kc["writers"]["claude"]["writer_model_known_share"], 0.5)
             self.assertEqual(d_kc["writer_models"]["claude:claude-opus-4-6"]["passes"], 1)
 
+    def test_plan_classes_ranking_precedence_tie_break_filters_partial_errors_and_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            # 1. Empty repository with no findings files -> exit 0, empty list (never padded).
+            rc_e, out_e, err_e = self._run_cli("--repo", str(repo), "--plan-classes", "--json")
+            self.assertEqual(rc_e, 0, err_e)
+            de = json.loads(out_e)
+            self.assertEqual(de["plan_classes"], [])
+            self.assertEqual(de["total_plan_p1"], 0)
+            self.assertEqual(de["refused"], [])
+
+            # 2. Mixed fixture: explicit Class: beats keyword match, ordered fallback, unmatched -> other-plan-p1,
+            # non-P1 and non-plan passes ignored, stable tie-break (-count, slug), exact example refs.
+            _write(
+                repo / "docs" / "reviews" / "00-core" / "D00-T01-s1.md",
+                "# Review findings\n\n"
+                + _pass_block(
+                    "Plan review", writer="claude", model="gpt-6.2-astra", run="2026-11-15T09:00:00Z",
+                    body=(
+                        "1. **P1.** Checkpoint passes without testing.\n"
+                        "   Class: explicit-alpha\n"
+                        "2. **P1.** Checkpoint is unfalsifiable on broken input.\n"
+                        "3. **P1.** Missing refusal and rollback on full disk.\n"
+                        "4. **P1.** Subtle semantic flaw with no taxonomy words.\n"
+                        "5. **P2.** Non-P1 finding must be ignored.\n"
+                        "LENS plan: findings\nHIGHEST: P1\nPLAN: gaps\nOVERALL: needs-attention"
+                    ),
+                )
+                + _pass_block(
+                    "Round 1", writer="claude", model="gpt-6.2-astra", run="2026-11-15T10:00:00Z",
+                    body="1. **P1.** Round finding must be ignored.\nLENS adversarial: findings\nHIGHEST: P1\nOVERALL: needs-attention",
+                ),
+            )
+            _write(
+                repo / "docs" / "reviews" / "00-core" / "D00-T01-s2.md",
+                "# Review findings\n\n"
+                + _pass_block(
+                    "Plan review", writer="agy", model="other-model", run="2026-11-20T09:00:00Z",
+                    body=(
+                        "1. **P1.** Checkpoint is hollow.\n"
+                        "LENS plan: findings\nHIGHEST: P1\nPLAN: gaps\nOVERALL: needs-attention"
+                    ),
+                ),
+            )
+            rc_j, out_j, err_j = self._run_cli("--repo", str(repo), "--plan-classes", "--json")
+            self.assertEqual(rc_j, 0, err_j)
+            dj = json.loads(out_j)
+            self.assertEqual(dj["plan_passes"], 2)
+            self.assertEqual(dj["total_plan_p1"], 5)
+            # 4 classes (< 10, never padded): unfalsifiable-or-weak-checkpoint (2), then 3 tied at 1 sorted alphabetically.
+            self.assertEqual([(r["class"], r["count"]) for r in dj["plan_classes"]], [
+                ("unfalsifiable-or-weak-checkpoint", 2),
+                ("explicit-alpha", 1),
+                ("missing-refusal-or-error-recovery", 1),
+                ("other-plan-p1", 1),
+            ])
+            by_cls = {r["class"]: r for r in dj["plan_classes"]}
+            self.assertEqual(by_cls["explicit-alpha"]["examples"], ["D00 T01 §1 (00-core/D00-T01-s1.md)"])
+            self.assertEqual(by_cls["unfalsifiable-or-weak-checkpoint"]["examples"], [
+                "D00 T01 §1 (00-core/D00-T01-s1.md)",
+                "D00 T01 §2 (00-core/D00-T01-s2.md)",
+            ])
+
+            # Text output parity + model/date filter.
+            rc_t, out_t, err_t = self._run_cli(
+                "--repo", str(repo), "--plan-classes", "--reviewer-model", "gpt-6.2-astra",
+                "--since", "2026-11-15", "--until", "2026-11-16",
+            )
+            self.assertEqual(rc_t, 0, err_t)
+            self.assertIn("passes=1, total_plan_p1=4", out_t)
+            self.assertIn("explicit-alpha", out_t)
+
+            # 3. Partial error recovery: one corrupt file alongside good files -> keeps good counts, exits 2.
+            _write(repo / "docs" / "reviews" / "00-core" / "D00-T01-s3.md", "## Plan review: astra\n\nbroken\n")
+            rc_p, out_p, err_p = self._run_cli("--repo", str(repo), "--plan-classes", "--json")
+            self.assertEqual(rc_p, 2)
+            dp = json.loads(out_p)
+            self.assertEqual(dp["total_plan_p1"], 5)
+            self.assertEqual(len(dp["refused"]), 1)
+            self.assertIn("D00-T01-s3.md", err_p)
+
 
 if __name__ == "__main__":
     unittest.main()

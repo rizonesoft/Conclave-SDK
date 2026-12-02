@@ -4447,6 +4447,149 @@ def print_ledger(record, pin_path, as_json):
     return 0
 
 
+PLAN_SELF_CHECK_COUNT = 13
+PLAN_SELF_CHECK_HEADING_RE = re.compile(r"^[ ]{0,3}##[ \t]+Plan self-check:[ \t]*$", re.IGNORECASE)
+PLAN_SELF_CHECK_STOP_RE = re.compile(r"^[ ]{0,3}#{1,2}[ \t]+\S")
+PLAN_SELF_CHECK_ITEM_RE = re.compile(r"^[ ]{0,3}(\d{1,2})\.[ \t]*(.*)$")
+PLAN_SELF_CHECK_PLACEHOLDER_RE = re.compile(
+    r"^(?:todo|tbd|n/?a|changeme|none|placeholder|ok|yes|no|done|checked|pass|passed|x|\.+|-+|_+|\?+)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_html_comments_and_tags(text):
+    """Strip HTML comments and complete HTML tags for plain-text answer checks."""
+    cleaned = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    cleaned = re.sub(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?>", " ", cleaned)
+    return cleaned.strip()
+
+
+def check_plan_self_check(text, expected_count=PLAN_SELF_CHECK_COUNT):
+    """Validate that `text` contains exactly one top-level `## Plan self-check:` writer block (outside fenced code
+    blocks and HTML comments), bounded by the next top-level `# `/`## ` heading, with numbered items `1.` through
+    `expected_count.` each holding a non-empty, non-placeholder plain-text answer. Returns an error string naming the
+    exact missing or invalid item(s), or None when valid."""
+    lines = (text or "").splitlines()
+    fence = None
+    in_comment = False
+    headings = []
+    block_lines = []
+    collecting = False
+    for idx, line in enumerate(lines):
+        if fence is not None:
+            stripped = line.strip()
+            if stripped.startswith(fence[0] * len(fence)) and not stripped.strip(fence[0]):
+                fence = None
+            elif collecting:
+                block_lines.append(line)
+            continue
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        opened = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+        if opened:
+            fence = opened.group(1)
+            if collecting:
+                block_lines.append(line)
+            continue
+        if "<!--" in line:
+            before, _, after = line.partition("<!--")
+            if "-->" not in after:
+                in_comment = True
+            line_visible = before + (after.split("-->", 1)[1] if "-->" in after else "")
+        else:
+            line_visible = line
+        if PLAN_SELF_CHECK_HEADING_RE.match(line_visible):
+            headings.append(idx + 1)
+            collecting = len(headings) == 1
+            continue
+        if collecting and PLAN_SELF_CHECK_STOP_RE.match(line_visible):
+            collecting = False
+            continue
+        if collecting:
+            block_lines.append(line_visible)
+    if not headings:
+        return "missing `## Plan self-check:` writer block (record answers 1 through " \
+               f"{expected_count} in the findings file before running --kind plan)"
+    if len(headings) > 1:
+        return f"duplicate `## Plan self-check:` headings (lines {', '.join(str(n) for n in headings)})"
+    items, duplicates, out_of_range = {}, [], []
+    current_num = None
+    for line in block_lines:
+        m = PLAN_SELF_CHECK_ITEM_RE.match(line)
+        if m:
+            num = int(m.group(1))
+            if not 1 <= num <= expected_count:
+                out_of_range.append(num)
+                current_num = None
+                continue
+            if num in items:
+                duplicates.append(num)
+                current_num = None
+                continue
+            items[num] = [m.group(2)]
+            current_num = num
+        elif current_num is not None:
+            items[current_num].append(line)
+    if duplicates:
+        return f"`## Plan self-check:` has duplicate item number(s): {', '.join(str(n) for n in sorted(set(duplicates)))}"
+    if out_of_range:
+        return f"`## Plan self-check:` has out-of-range item number(s): {', '.join(str(n) for n in sorted(set(out_of_range)))}"
+    missing = [n for n in range(1, expected_count + 1) if n not in items]
+    if missing:
+        return f"`## Plan self-check:` is missing item(s): {', '.join(str(n) for n in missing)}"
+    invalid = []
+    for n in range(1, expected_count + 1):
+        plain = _strip_html_comments_and_tags(" ".join(items[n]))
+        words = re.findall(r"[A-Za-z0-9_]+", plain)
+        if not plain or not words or PLAN_SELF_CHECK_PLACEHOLDER_RE.fullmatch(plain):
+            invalid.append(n)
+    if invalid:
+        return f"`## Plan self-check:` has empty or placeholder answer(s) for item(s): {', '.join(str(n) for n in invalid)}"
+    return None
+
+
+def _path_has_link_ancestor(path):
+    """True if `path` or any existing ancestor component is a symlink or Windows junction."""
+    cur = Path(os.path.abspath(str(path)))
+    while True:
+        if review_layout.is_link(cur):
+            return True
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def check_section_plan_self_check(kind, record_path, schedule):
+    """Enforce `## Plan self-check:` before `--kind plan` when `[schedule] plan_self_check = true`."""
+    if kind != "plan" or not review_pin.plan_self_check(schedule):
+        return
+    if not record_path:
+        raise Refused("--kind plan under plan_self_check = true requires --record pointing to a findings file "
+                      "holding a `## Plan self-check:` writer block")
+    path = Path(record_path)
+    if _path_has_link_ancestor(path):
+        raise Refused(f"{record_path} is reached through a symbolic link or junction; refusing to read plan self-check")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise Refused(f"{record_path} does not exist: write a `## Plan self-check:` block answering items 1 through "
+                      f"{PLAN_SELF_CHECK_COUNT} before running --kind plan") from None
+    except OSError as exc:
+        raise Refused(f"cannot read {record_path} for plan self-check: {exc}") from None
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode):
+        raise Refused(f"{record_path} is not a regular file; refusing to read plan self-check")
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused(f"cannot read {record_path} as UTF-8 for plan self-check: {exc}") from None
+    problem = check_plan_self_check(text)
+    if problem:
+        raise Refused(f"{record_path}: {problem}")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -4582,6 +4725,8 @@ def main(argv=None):
             ledger = build_ledger(existing_findings(Path(args.record), "reconciliation"),
                                   schedule.get("blocking", list(review_pin.SEVERITIES)), repo_root=ROOT)
         threat_model_text = check_section_threat_model(args.kind, args.record, args.candidate, schedule) if three_pass else None
+        if three_pass:
+            check_section_plan_self_check(args.kind, args.record, schedule)
         result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger,
                         threat_model_text=threat_model_text)
         result["writer_model"] = writer_model

@@ -899,6 +899,185 @@ def build_report(repos, *, reviewer_model=None, since=None, until=None, matched=
     }
 
 
+PLAN_P1_TAXONOMY = (
+    ("unfalsifiable-or-weak-checkpoint", re.compile(
+        r"\b(?:checkpoint|unfalsifiable|hollow|hard-?coded|pass(?:es)?\s+(?:even|when|while|without)|"
+        r"fixture|regression|assertion|assert|test\s+(?:does\s+not|cannot|never|misses|skips|only))\b", re.IGNORECASE
+    )),
+    ("missing-lock-or-concurrency-guard", re.compile(
+        r"\b(?:lock|concurrent|race|atomic|contention|stale-?lock|queued|interleav|sharing\s+violation|parallel)\b",
+        re.IGNORECASE,
+    )),
+    ("missing-refusal-or-error-recovery", re.compile(
+        r"\b(?:refus(?:e|al)|rollback|recover(?:y|able)|corrupt|unreadable|disk\s+full|full\s+disk|"
+        r"permission|fail-?closed|cleanup|scratch|timeout|interrupted|partial\s+write|exit\s+2)\b", re.IGNORECASE
+    )),
+    ("missing-threat-model-or-link-safety", re.compile(
+        r"\b(?:threat\s+model|symlink|junction|reparse|traversal|out-?of-?repo|outside\s+the\s+repo|"
+        r"untrusted|hostile|sandbox|read-?only|probe|fifo|named\s+pipe|hard-?link)\b", re.IGNORECASE
+    )),
+    ("contract-or-path-drift", re.compile(
+        r"\b(?:drift|stale|conflict|contradict|mismatch|wrong\s+line|does\s+not\s+exist|unreachable|"
+        r"bypass|already\s+(?:exists|present|shipped)|out\s+of\s+date)\b", re.IGNORECASE
+    )),
+    ("missing-backward-compat-or-migration", re.compile(
+        r"\b(?:legacy|pre-?upgrade|backward|compatib|migrat|freeze|existing\s+(?:install|project|receipt|pin|test)|"
+        r"historical|shallow\s+checkout|older)\b", re.IGNORECASE
+    )),
+    ("missing-validation-or-edge-case", re.compile(
+        r"\b(?:validat|invalid|malformed|duplicate|missing\s+id|empty|null|truncat|utf-?8|non-?ascii|"
+        r"quoting|escap|fenced|comment|placeholder)\b", re.IGNORECASE
+    )),
+    ("cross-platform-or-os-edge", re.compile(
+        r"\b(?:windows|linux|wsl|posix|crlf|backslash|unicode|drive\s+root|powershell|cmd\.exe|"
+        r"process\s+tree|child\s+process|orphan)\b", re.IGNORECASE
+    )),
+    ("unverified-external-or-cli-contract", re.compile(
+        r"\b(?:cli|flag|option|exit\s+code|stdout|stderr|json|schema|prompt|rubric|parser|format|"
+        r"heading|boundary|record|stamp|dispatch)\b", re.IGNORECASE
+    )),
+    ("incomplete-or-ambiguous-spec", re.compile(
+        r"\b(?:ambiguous|undefined|unspecified|silent(?:ly)?|omit|incomplete|scope|owner|prerequisite|"
+        r"dependency|order(?:ing)?|missing)\b", re.IGNORECASE
+    )),
+)
+PLAN_CLASS_DECL_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?Class(?:\*\*|__)?[ \t]*:[ \t]*`?([a-z][a-z0-9]*(?:-[a-z0-9]+)*)`?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def classify_plan_p1(block_text):
+    """Classify one plan-review P1 finding block: explicit valid `Class: <slug>` takes precedence, then ordered
+    `PLAN_P1_TAXONOMY`, falling back to `other-plan-p1`."""
+    for line in (block_text or "").splitlines():
+        m = PLAN_CLASS_DECL_RE.match(line)
+        if m:
+            slug = m.group(1).lower()
+            if dispatch.CLASS_SLUG.fullmatch(slug):
+                return slug
+    for slug, pattern in PLAN_P1_TAXONOMY:
+        if pattern.search(block_text or ""):
+            return slug
+    return "other-plan-p1"
+
+
+def _extract_plan_p1_blocks(review_text):
+    """Extract open P1 finding blocks from one returned plan review using `review-census.py`'s label parser."""
+    lines = census.counted_lines(review_text, "plan")
+    starts = []
+    for idx, line in enumerate(lines):
+        sev, _, label_kind = census.read_label(line)
+        if label_kind is not None:
+            starts.append((idx, sev, label_kind))
+    blocks = []
+    for pos, (start_idx, sev, _label_kind) in enumerate(starts):
+        if sev != "P1":
+            continue
+        end_idx = starts[pos + 1][0] if pos + 1 < len(starts) else len(lines)
+        chunk = []
+        for ln in lines[start_idx:end_idx]:
+            if census.NOT_FINDING.match(ln.strip()):
+                break
+            chunk.append(ln)
+        text = "\n".join(chunk).strip()
+        if text:
+            blocks.append(text)
+    return blocks
+
+
+def build_plan_classes_report(repos, *, reviewer_model=None, since=None, until=None, top=10):
+    """Aggregate and rank the top plan-review P1 classes across `repos` (strictly read-only, per-file error recovery)."""
+    since_dt, _ = parse_cutoff(since, is_until=False)
+    until_dt, until_excl = parse_cutoff(until, is_until=True)
+    seen_repos = set()
+    counts, examples = {}, {}
+    total_plan_p1, plan_passes = 0, 0
+    refused = []
+    for raw_repo in repos:
+        if _has_linked_component(raw_repo):
+            refused.append({"repo": str(raw_repo), "refused": "repository path contains a symbolic link or junction"})
+            continue
+        repo_path = Path(raw_repo)
+        if not repo_path.is_dir():
+            refused.append({"repo": str(raw_repo), "refused": "not a folder"})
+            continue
+        resolved = repo_path.resolve()
+        if str(resolved) in seen_repos:
+            continue
+        seen_repos.add(str(resolved))
+        try:
+            receipts_rel = review_layout.receipts_folder(resolved)
+        except (review_layout.LayoutError, ValueError, OSError) as exc:
+            refused.append({"repo": str(raw_repo), "refused": str(exc)})
+            continue
+        if review_layout.linked(resolved, receipts_rel):
+            refused.append({"repo": str(raw_repo), "refused": f"linked receipts folder {receipts_rel}"})
+            continue
+        folder = resolved / receipts_rel
+        if folder.exists() and not folder.is_dir():
+            refused.append({"repo": str(raw_repo), "refused": f"receipts path {receipts_rel} is not a folder"})
+            continue
+        if not folder.is_dir():
+            continue
+        files, walk_problems = census.findings_files(folder)
+        for prob in walk_problems:
+            refused.append({"repo": str(resolved), "refused": prob})
+        for fpath in files:
+            m = census.FINDINGS_NAME.match(fpath.name)
+            if not m:
+                continue
+            ref = f"D{m.group(1)} T{m.group(2)} \u00a7{int(m.group(3))}"
+            rel_posix = fpath.relative_to(folder).as_posix()
+            try:
+                text = fpath.read_bytes().decode("utf-8")
+                found = dispatch.read_findings(text)
+            except (OSError, UnicodeDecodeError, dispatch.Refused) as exc:
+                refused.append({"repo": str(resolved), "refused": f"unreadable findings file {rel_posix}: {exc}"})
+                continue
+            if not found:
+                refused.append({"repo": str(resolved),
+                                "refused": f"unreadable findings file {rel_posix}: malformed or truncated review record"})
+                continue
+            for entry in found.get("plans", []):
+                if not dispatch.returned_one_pass(entry, "plan"):
+                    continue
+                if reviewer_model is not None and entry.get("model") != reviewer_model:
+                    continue
+                if since_dt is not None or until_dt is not None:
+                    dt = parse_utc(entry.get("run"))
+                    if not in_window(dt, since_dt, until_dt, until_excl):
+                        continue
+                plan_passes += 1
+                for block in _extract_plan_p1_blocks(entry.get("review")):
+                    slug = classify_plan_p1(block)
+                    counts[slug] = counts.get(slug, 0) + 1
+                    total_plan_p1 += 1
+                    ex = examples.setdefault(slug, [])
+                    label = f"{ref} ({rel_posix})"
+                    if label not in ex and len(ex) < 3:
+                        ex.append(label)
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+    return {
+        "filters": {"reviewer_model": reviewer_model, "since": since, "until": until, "top": top},
+        "plan_passes": plan_passes,
+        "total_plan_p1": total_plan_p1,
+        "plan_classes": [{"class": slug, "count": cnt, "examples": examples[slug]} for slug, cnt in ranked],
+        "refused": refused,
+    }
+
+
+def format_plan_classes_table(report):
+    """Format `--plan-classes` output as a compact plain-text table."""
+    lines = [
+        f"Plan-review P1 classes (passes={report['plan_passes']}, total_plan_p1={report['total_plan_p1']}):",
+        f"{'Rank':<5} {'Class':<40} {'Count':>6}  Examples",
+    ]
+    for rank, row in enumerate(report["plan_classes"], 1):
+        lines.append(f"{rank:<5} {row['class']:<40} {row['count']:>6}  {', '.join(row['examples'])}")
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Compare writers over receipts and findings under one reviewer model.")
     parser.add_argument("--repo", action="append", help="repository to scan (repeatable; current repo by default)")
@@ -907,9 +1086,27 @@ def main(argv=None):
     parser.add_argument("--until", help="end cutoff (YYYY-MM-DD inclusive, or YYYY-MM-DDTHH:MM[:SS]Z strict <)")
     parser.add_argument("--matched", action="store_true",
                         help="restrict to repositories where both claude and gemini have counted sections")
+    parser.add_argument("--plan-classes", action="store_true",
+                        help="rank the ten most frequent plan-review P1 finding classes across scanned repositories")
     parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     try:
+        if args.plan_classes:
+            report = build_plan_classes_report(
+                args.repo or [str(Path.cwd())],
+                reviewer_model=args.reviewer_model,
+                since=args.since,
+                until=args.until,
+            )
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(format_plan_classes_table(report))
+            for item in report["refused"]:
+                print(f"refused: {item['repo']}: {item['refused']}", file=sys.stderr)
+            return 2 if report["refused"] else 0
         report = build_report(
             args.repo or [str(Path.cwd())],
             reviewer_model=args.reviewer_model,
@@ -920,8 +1117,6 @@ def main(argv=None):
     except ValueError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if args.json:
         print(json.dumps(report, indent=2))
     else:

@@ -2765,5 +2765,88 @@ class ThreatModelDispatchTests(ThreePass):
         self.assertIn(self.TM_WIDENED, self.calls()[-1]["stdin"])
 
 
+class PlanSelfCheckTests(ThreePass):
+    def setUp(self):
+        super().setUp()
+        self.pin_text = PIN.replace('policy = "three-pass"', 'policy = "three-pass"\nplan_self_check = true')
+        (self.repo / ".conclave/reviewers.toml").write_text(self.pin_text, encoding="utf-8")
+        self.plan_sha = self.commit("enable-plan-self-check")
+
+    def _valid_block(self, overrides=None):
+        overrides = overrides or {}
+        lines = ["## Plan self-check:", ""]
+        for n in range(1, 14):
+            ans = overrides.get(n, f"Verified item {n} against repository files and tests.")
+            if ans is not None:
+                lines.append(f"{n}. {ans}")
+        return "\n".join(lines) + "\n"
+
+    def test_plan_self_check_refusals_and_retry_readback(self):
+        # 1. Omitted --record refused with zero reviewer calls.
+        self.refused("plan", self.plan_sha, "requires --record", record=False)
+        self.assertEqual(self.calls(), [])
+
+        # 2. Missing findings file refused with zero reviewer calls.
+        self.refused("plan", self.plan_sha, "does not exist")
+        self.assertEqual(self.calls(), [])
+
+        # 3. Invalid UTF-8 bytes refused with zero reviewer calls and unchanged bytes.
+        self.record.parent.mkdir(parents=True, exist_ok=True)
+        bad_bytes = b"\xff\xfe## Plan self-check:\n"
+        self.record.write_bytes(bad_bytes)
+        self.refused("plan", self.plan_sha, "utf-8")
+        self.assertEqual(self.record.read_bytes(), bad_bytes)
+        self.assertEqual(self.calls(), [])
+
+        # 4. Missing heading, duplicate heading, heading hidden in fence/comment, borrowed items after ## Notes,
+        # missing item number, duplicate item number, and placeholder/empty answers are all refused.
+        cases = [
+            ("missing_heading", "Just notes.\n", "missing `## Plan self-check:`"),
+            ("duplicate_heading", self._valid_block() + "\n" + self._valid_block(), "duplicate `## Plan self-check:`"),
+            ("fenced_heading", "```markdown\n" + self._valid_block() + "```\n", "missing `## Plan self-check:`"),
+            ("commented_heading", "<!--\n" + self._valid_block() + "-->\n", "missing `## Plan self-check:`"),
+            ("borrowed_after_notes",
+             self._valid_block({12: None, 13: None}) + "\n## Notes\n\n12. Borrowed answer.\n13. Borrowed answer.\n",
+             "missing item(s): 12, 13"),
+            ("missing_item_7", self._valid_block({7: None}), "missing item(s): 7"),
+            ("duplicate_item_3", self._valid_block() + "3. Duplicate answer for item 3.\n", "duplicate item number(s): 3"),
+            ("placeholder_item_5", self._valid_block({5: "TBD"}), "empty or placeholder answer(s) for item(s): 5"),
+            ("empty_item_9", self._valid_block({9: ""}), "empty or placeholder answer(s) for item(s): 9"),
+        ]
+        for label, content, needle in cases:
+            with self.subTest(case=label):
+                self.record.write_text(content, encoding="utf-8")
+                before = self.record.read_bytes()
+                self.refused("plan", self.plan_sha, needle)
+                self.assertEqual(self.record.read_bytes(), before)
+                self.assertEqual(self.calls(), [])
+
+        # 5. Retry after fixing the findings file invokes the reviewer once, preserves the writer block, appends
+        # exactly one plan pass, and reads back cleanly through review-dispatch's reader.
+        valid_text = self._valid_block()
+        self.record.write_text(valid_text, encoding="utf-8")
+        res = self.ok("plan", self.plan_sha)
+        self.assertEqual(res["kind"], "plan")
+        self.assertEqual(len(self.calls()), 1)
+        recorded = self.record.read_text(encoding="utf-8")
+        self.assertIn("## Plan self-check:", recorded)
+        self.assertIn("13. Verified item 13 against repository files and tests.", recorded)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rd_check", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        parsed = rd.read_findings(recorded)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(len(parsed["plans"]), 1)
+        self.assertEqual(parsed["plans"][0]["candidate"], self.plan_sha)
+
+    def test_plan_self_check_off_preserves_existing_behavior(self):
+        (self.repo / ".conclave/reviewers.toml").write_text(PIN, encoding="utf-8")
+        sha = self.commit("disable-plan-self-check")
+        self.assertFalse(self.record.exists())
+        self.ok("plan", sha)
+        self.assertEqual(len(self.calls()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
