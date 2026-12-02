@@ -6846,6 +6846,7 @@ class FiledInScopeStampTests(unittest.TestCase):
             ("missing_because", "- Filed: D00 T01 §2 (gap 1, out of scope)"),
             ("empty_because", "- Filed: D00 T01 §2 (gap 1, out of scope) because   "),
             ("placeholder_because", "- Filed: D00 T01 §2 (gap 1, out of scope) because TBD"),
+            ("reason_only_inside_parens", "- Filed: D00 T01 §2 (gap 1, out of scope) because (another kit owns it)"),
             ("link_only", "- Filed: D00 T01 §2 (gap 1, out of scope) because [link](https://example.com)"),
             ("comment_only", "- Filed: D00 T01 §2 (gap 1, out of scope) because <!-- hidden -->"),
             ("mixed_impl_and_bad_filed", f"- Implemented: fixed gap 1 in {fixed[:8]}\n- Filed: D00 T01 §2 (no reason)"),
@@ -6919,7 +6920,7 @@ class FiledInScopeStampTests(unittest.TestCase):
         real_git = tg._git
 
         def failing_diff(root, *args, **kwargs):
-            if args and args[0] == "diff":
+            if "diff" in args:
                 return subprocess.CompletedProcess(
                     ["git", *args], 128,
                     stdout=b"+++ b/app.py\n@@ -1,0 +1,1 @@\n",
@@ -7012,6 +7013,11 @@ class FiledInScopeStampTests(unittest.TestCase):
         changed = tg._diff_changed_lines(env.root, env.start, r1, "D00 T01 §1")
         self.assertEqual(changed.get("example.txt"), {1, 10})
         self.assertNotIn("count", changed)
+        # Force git color.diff=always and diff.noprefix=true and verify identical diff detection.
+        tg._git(env.root, "config", "color.diff", "always")
+        tg._git(env.root, "config", "diff.noprefix", "true")
+        changed_colored = tg._diff_changed_lines(env.root, env.start, r1, "D00 T01 §1")
+        self.assertEqual(changed_colored, changed)
 
         # 2. Repeated finding #1 across two lenses (adversarial P1 in-diff + integration P3 out-of-diff): filing
         # `gap 1` must inspect both and refuse the in-diff P1.

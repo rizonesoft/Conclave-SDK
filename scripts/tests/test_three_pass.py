@@ -3237,6 +3237,7 @@ class FiledBecauseResolutionTests(ThreePass):
             ("empty_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because   "),
             ("placeholder_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because TBD"),
             ("because_inside_parens", "- Filed: D00 T01 §2 (gap 1, because another kit owns it)"),
+            ("reason_only_inside_parens", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because (another kit owns it)"),
             ("link_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because [link](https://example.com)"),
             ("comment_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because <!-- hidden -->"),
             ("mixed_impl_then_bad_filed",

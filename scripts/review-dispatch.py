@@ -2826,9 +2826,24 @@ def _strip_leading_parens(text):
     return ""
 
 
+def _strip_parentheticals(text):
+    """Remove all balanced `(...)` parenthetical spans (and any unclosed `(` to end of line) from `text`."""
+    out = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
 def _filed_line_has_because(line, ref_defs=None):
     """Return True iff `line` matches `FILED_LINE` and carries a non-empty, non-placeholder plain-text
-    `because <out-of-scope reason>` clause outside the leading parenthetical, Markdown links, and HTML comments."""
+    `because <out-of-scope reason>` clause outside parentheses, Markdown links, and HTML comments."""
     m = FILED_LINE.match(line)
     if not m:
         return False
@@ -2842,7 +2857,7 @@ def _filed_line_has_because(line, ref_defs=None):
     bm = FILED_BECAUSE_RE.search(outer)
     if not bm:
         return False
-    reason_raw = outer[bm.end():]
+    reason_raw = _strip_parentheticals(outer[bm.end():])
     reason_plain = _visible_markdown_text(reason_raw)
     reason_norm = reason_plain.strip(" \t.,;:!?-_()[]\"'`")
     if not reason_norm or not any(c.isalnum() for c in reason_norm):

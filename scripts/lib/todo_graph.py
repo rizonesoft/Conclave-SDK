@@ -1284,9 +1284,19 @@ def _unquote_git_diff_path(raw):
 
 
 def _diff_changed_lines(root, base_sha, tip_sha, ref):
-    """Return `{posix_rel_path: set_of_changed_line_numbers}` for `git diff -U0 --no-renames base_sha tip_sha`.
-    Refuses on any nonzero git exit code (even when partial stdout was emitted)."""
-    proc = _git(root, "diff", "-U0", "--no-renames", base_sha, tip_sha)
+    """Return `{posix_rel_path: set_of_changed_line_numbers}` for `git diff -U0 --no-renames base_sha tip_sha` with
+    color, external diff drivers, and prefix overrides disabled. Refuses on any nonzero git exit code (even when
+    partial stdout was emitted)."""
+    proc = _git(
+        root,
+        "-c", "color.ui=false",
+        "-c", "color.diff=false",
+        "-c", "diff.noprefix=false",
+        "-c", "diff.mnemonicPrefix=false",
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--src-prefix=a/", "--dst-prefix=b/", "-U0", "--no-renames",
+        base_sha, tip_sha,
+    )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip() if isinstance(proc.stderr, bytes) else str(proc.stderr or "").strip()
         require(False, f"cannot compute candidate diff {base_sha[:8]}..{tip_sha[:8]} for filed-finding check "
