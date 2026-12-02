@@ -238,7 +238,7 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 25 | Checklist items: 153
+Sections: 28 | Checklist items: 165
 
 | Status | Reference   | Deliverable                                                  | Needs       | Items |
 | ------ | ----------- | ------------------------------------------------------------ | ----------- | ----- |
@@ -267,6 +267,9 @@ Sections: 25 | Checklist items: 153
 | [ ]    | D06 T05 §8  | Cadence job tracks opted-in repositories only                | third-party | 5     |
 | [ ]    | D06 T05 §9  | Impossible OS on the kit's caller and budget                 | third-party | 7     |
 | [ ]    | D06 T05 §6  | Rollout to opted-in repositories, report-only to acting      | third-party | 6     |
+| [ ]    | D06 T06 §1  | Daily $8 spend cap across uses and repositories              | none        | 4     |
+| [ ]    | D06 T06 §2  | Named API key per request and ledger attribution             | none        | 4     |
+| [ ]    | D06 T06 §3  | Ordered provider routing with fallback and logging           | none        | 4     |
 
 ### Phase 99: Manual, operator only
 
@@ -279,6 +282,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 151/189 verified sections, 11 ready to run now.
+Progress: 151/192 verified sections, 12 ready to run now.
 
-Checklist: 1179/1389 items completed (includes Commit items).
+Checklist: 1179/1401 items completed (includes Commit items).

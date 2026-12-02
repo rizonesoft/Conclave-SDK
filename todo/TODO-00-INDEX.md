@@ -15,6 +15,7 @@ Governing plans: [docs/plans/2026-11-11-sdk-audit-and-roadmap.md](../docs/plans/
 | 06 | 06-global/TODO-03-private-overlay.md | Public core, private overlay, and the owner material moved into it |
 | 06 | 06-global/TODO-04-findings-triage.md | Every open finding scheduled, fixed or closed with its reason |
 | 06 | 06-global/TODO-05-smart-mechanics-kits.md | Oliver Grant mechanics: optional kit, budgeted, opt-in rollout |
+| 06 | 06-global/TODO-06-mechanics-judge.md | Mechanics judge daily cap, named keys and provider routing |
 
 ## Completed TODOs
 
