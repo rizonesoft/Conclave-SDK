@@ -4501,8 +4501,7 @@ def check_plan_self_check(text, expected_count=PLAN_SELF_CHECK_COUNT):
     collecting = False
     for idx, line in enumerate(lines):
         if fence is not None:
-            stripped = line.strip()
-            if stripped.startswith(fence[0] * len(fence)) and not stripped.strip(fence[0]):
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
                 fence = None
             continue
         if in_comment:
@@ -4534,9 +4533,14 @@ def check_plan_self_check(text, expected_count=PLAN_SELF_CHECK_COUNT):
     for line in block_lines:
         m = PLAN_SELF_CHECK_ITEM_RE.match(line)
         if m:
-            num = int(m.group(1))
+            raw_num = m.group(1).lstrip("0") or "0"
+            if len(raw_num) > 6:
+                out_of_range.append(raw_num[:12] + "...")
+                current_num = None
+                continue
+            num = int(raw_num)
             if not 1 <= num <= expected_count:
-                out_of_range.append(num)
+                out_of_range.append(str(num))
                 current_num = None
                 continue
             if num in items:
@@ -4550,16 +4554,16 @@ def check_plan_self_check(text, expected_count=PLAN_SELF_CHECK_COUNT):
     if duplicates:
         return f"`## Plan self-check:` has duplicate item number(s): {', '.join(str(n) for n in sorted(set(duplicates)))}"
     if out_of_range:
-        return f"`## Plan self-check:` has out-of-range item number(s): {', '.join(str(n) for n in sorted(set(out_of_range)))}"
+        return f"`## Plan self-check:` has out-of-range item number(s): {', '.join(sorted(set(out_of_range)))}"
     missing = [n for n in range(1, expected_count + 1) if n not in items]
     if missing:
         return f"`## Plan self-check:` is missing item(s): {', '.join(str(n) for n in missing)}"
     invalid = []
     for n in range(1, expected_count + 1):
         plain = _strip_html_comments_and_tags(" ".join(items[n]))
-        normalized = plain.strip(" \t.,;:!?-_()[]\"'`")
-        words = re.findall(r"[A-Za-z0-9_]+", plain)
-        if not plain or not words or not normalized or PLAN_SELF_CHECK_PLACEHOLDER_RE.fullmatch(normalized):
+        normalized = plain.strip(" \t.,;:!?-_()[]\"'`*~")
+        has_word = any(ch.isalnum() for ch in plain)
+        if not plain or not has_word or not normalized or PLAN_SELF_CHECK_PLACEHOLDER_RE.fullmatch(normalized):
             invalid.append(n)
     if invalid:
         return f"`## Plan self-check:` has empty or placeholder answer(s) for item(s): {', '.join(str(n) for n in invalid)}"

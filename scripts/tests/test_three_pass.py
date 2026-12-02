@@ -2807,6 +2807,9 @@ class PlanSelfCheckTests(ThreePass):
             ("fenced_answers",
              "## Plan self-check:\n\n~~~\n" + "\n".join(f"{n}. Verified item {n}." for n in range(1, 14)) + "\n~~~\n",
              "missing item(s): 1"),
+            ("indented_fence_close",
+             "## Plan self-check:\n\n```\n    ```\n" + "\n".join(f"{n}. Verified item {n}." for n in range(1, 14)) + "\n```\n",
+             "missing item(s): 1"),
             ("commented_heading", "<!--\n" + self._valid_block() + "-->\n", "missing `## Plan self-check:`"),
             ("multi_comment_opener", "<!-- one --> <!--\n" + self._valid_block() + "-->\n", "missing `## Plan self-check:`"),
             ("borrowed_after_notes",
@@ -2815,8 +2818,10 @@ class PlanSelfCheckTests(ThreePass):
             ("missing_item_7", self._valid_block({7: None}), "missing item(s): 7"),
             ("duplicate_item_3", self._valid_block() + "3. Duplicate answer for item 3.\n", "duplicate item number(s): 3"),
             ("out_of_range_100", self._valid_block() + "100. Extra out-of-range item.\n", "out-of-range item number(s): 100"),
+            ("oversized_5000_digits", self._valid_block() + ("9" * 5000) + ". Oversized marker.\n", "out-of-range item number(s):"),
             ("placeholder_item_5", self._valid_block({5: "TBD"}), "empty or placeholder answer(s) for item(s): 5"),
             ("punctuated_placeholder_6", self._valid_block({6: "TBD."}), "empty or placeholder answer(s) for item(s): 6"),
+            ("emphasized_placeholder_8", self._valid_block({8: "**TODO**"}), "empty or placeholder answer(s) for item(s): 8"),
             ("empty_item_9", self._valid_block({9: ""}), "empty or placeholder answer(s) for item(s): 9"),
         ]
         for label, content, needle in cases:
@@ -2827,16 +2832,16 @@ class PlanSelfCheckTests(ThreePass):
                 self.assertEqual(self.record.read_bytes(), before)
                 self.assertEqual(self.calls(), [])
 
-        # 5. Retry after fixing the findings file invokes the reviewer once, preserves the writer block, appends
-        # exactly one plan pass, and reads back cleanly through review-dispatch's reader.
-        valid_text = self._valid_block()
+        # 5. Retry after fixing the findings file (including a substantive Unicode-only answer on item 13) invokes
+        # the reviewer once, preserves the writer block, appends exactly one plan pass, and reads back cleanly.
+        valid_text = self._valid_block({13: "已核对所有平台与文件系统威胁模型并补充回归测试"})
         self.record.write_text(valid_text, encoding="utf-8")
         res = self.ok("plan", self.plan_sha)
         self.assertEqual(res["kind"], "plan")
         self.assertEqual(len(self.calls()), 1)
         recorded = self.record.read_text(encoding="utf-8")
         self.assertIn("## Plan self-check:", recorded)
-        self.assertIn("13. Verified item 13 against repository files and tests.", recorded)
+        self.assertIn("13. 已核对所有平台与文件系统威胁模型并补充回归测试", recorded)
         import importlib.util
         spec = importlib.util.spec_from_file_location("rd_check", self.repo / "scripts/review-dispatch.py")
         rd = importlib.util.module_from_spec(spec)
