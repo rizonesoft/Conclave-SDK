@@ -65,6 +65,7 @@ title: "TODO-01 -- A"
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux hosts running Python 3.11+ stdlib only; single local writer on ordinary project files; no hostile symlinks or junctions; inputs are repository files and CLI arguments.
 
 **Build order:**
 
@@ -135,11 +136,23 @@ def end_tree(proc):
 
 def reply(kind, lenses, top="none", gaps=False):
     lines = [f"LENS {name}: {'findings' if gaps else 'clean'}" for name in lenses] + [f"HIGHEST: {top}"]
+    if kind == "reconciliation":
+        lines.append("RECURRING: none")
     if kind == "plan":
         lines.append("PLAN: gaps" if gaps else "PLAN: complete")
     lines.append(f"OVERALL: {'needs-attention' if gaps else 'approve'}" if kind in ("plan", "round")
                  else f"{kind.upper()}: {'gaps' if gaps else 'complete'}")
-    return "\n".join(["1. [P2] `src/thing.py:1` is thin." if gaps else "Nothing found.", *lines])
+    if kind == "completion" and gaps:
+        body = "## Gap list\n\n1. **open, P2.** `src/thing.py:1` is thin.\n   Class: thin-impl"
+    elif kind == "reconciliation" and gaps:
+        body = "1. **open, P2.** `src/thing.py:1` is thin.\n   Class: thin-impl"
+    elif kind == "reconciliation" and not gaps:
+        body = "1. **closed.** `src/thing.py:1` is fixed.\n   Class: thin-impl"
+    elif gaps:
+        body = "1. **P2.** `src/thing.py:1` is thin."
+    else:
+        body = "Nothing found."
+    return "\n".join([body, *lines])
 
 
 class FreshInstall(unittest.TestCase):
@@ -233,12 +246,74 @@ class FreshInstall(unittest.TestCase):
         schedule = tomllib.loads((self.repo / ".conclave/reviewers.toml").read_text(encoding="utf-8"))["schedule"]
         self.assertEqual(schedule["policy"], "three-pass")
         self.assertEqual((schedule["pass_cap"], schedule["blocking"]), (33, ["P1", "P2"]))
+        self.assertEqual(schedule["recurrence_cap"], 3)
+        self.assertEqual(schedule["replan_cap"], 2)
+        self.assertIs(schedule["finding_classes"], True)
+        self.assertIs(schedule["threat_model"], True)
         self.assertEqual(schedule["completion"]["lenses"], ["plan-delivery", "record"])
         self.assertEqual(len(schedule["rounds"]), 1)
         owned = schedule["plan"]["lenses"] + schedule["rounds"][0]["lenses"] + schedule["completion"]["lenses"]
         self.assertEqual(len(owned), len(set(owned)), "a lens has one owner among plan, the round and completion")
         check = self.run_script("scripts/review_pin.py", "--check")
         self.assertEqual((check.returncode, check.stdout.strip()), (0, "ok"), check.stderr)
+        caps = self.run_script("scripts/review_pin.py", "--caps")
+        self.assertEqual(caps.returncode, 0, caps.stderr)
+        self.assertIn("recurrence_cap 3", caps.stdout)
+        self.assertIn("replan_cap 2", caps.stdout)
+
+    def test_fresh_install_enforces_threat_model_and_documented_reverses(self):
+        # Section 2 has no **Threat model:** line; untouched installed pin must refuse --kind plan with zero stub calls.
+        s2_record = "docs/reviews/00-core/D00-T01-s2.md"
+        s2_prompt = self.fill("plan-review-prompt.md", self.start, **{"<DNN TNN §N>": "D00 T01 §2"})
+        refused = self.run_script(
+            "scripts/review-dispatch.py", "--kind", "plan", "--candidate", self.start,
+            "--writer", "claude", "--prompt", s2_prompt, "--record", s2_record,
+            say=reply("plan", ["plan"]),
+        )
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("**Threat model:**", refused.stderr)
+        self.assertFalse(self.log.exists(), "refused plan must not invoke the reviewer")
+
+        # Positive control: section 1 carries a valid committed **Threat model:** and succeeds on the same untouched pin.
+        ok = self.review("plan", self.start, "plan-review-prompt.md", reply("plan", ["plan"]))
+        self.assertEqual(ok["kind"], "plan")
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # Documented reverses: each edit disables only its target setting while keeping the other defaults intact.
+        pin_path = self.repo / ".conclave/reviewers.toml"
+        original = pin_path.read_text(encoding="utf-8")
+        try:
+            for label, old_line, new_line, check_fn in (
+                ("recurrence_cap", "recurrence_cap = 3\n", "",
+                 lambda s: self.assertNotIn("recurrence_cap", s) or self.assertEqual(s["replan_cap"], 2)),
+                ("replan_cap", "replan_cap = 2\n", "",
+                 lambda s: self.assertNotIn("replan_cap", s) or self.assertEqual(s["recurrence_cap"], 3)),
+                ("finding_classes", "finding_classes = true\n", "finding_classes = false\n",
+                 lambda s: self.assertIs(s["finding_classes"], False) or self.assertIs(s["threat_model"], True)),
+                ("threat_model", "threat_model = true\n", "threat_model = false\n",
+                 lambda s: self.assertIs(s["threat_model"], False) or self.assertIs(s["finding_classes"], True)),
+            ):
+                with self.subTest(reverse=label):
+                    self.assertIn(old_line, original)
+                    pin_path.write_text(original.replace(old_line, new_line, 1), encoding="utf-8")
+                    chk = self.run_script("scripts/review_pin.py", "--check")
+                    self.assertEqual((chk.returncode, chk.stdout.strip()), (0, "ok"), chk.stderr)
+                    sched = tomllib.loads(pin_path.read_text(encoding="utf-8"))["schedule"]
+                    check_fn(sched)
+            # With threat_model = false committed, model-free section 2 reaches the stub reviewer cleanly.
+            pin_path.write_text(original.replace("threat_model = true\n", "threat_model = false\n", 1),
+                                encoding="utf-8")
+            opt_out_sha = self.commit("opt out of threat_model")
+            s2_opt_prompt = self.fill("plan-review-prompt.md", opt_out_sha, **{"<DNN TNN §N>": "D00 T01 §2"})
+            allowed = self.run_script(
+                "scripts/review-dispatch.py", "--kind", "plan", "--candidate", opt_out_sha,
+                "--writer", "claude", "--prompt", s2_opt_prompt, "--record", s2_record,
+                say=reply("plan", ["plan"]),
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 2)
+        finally:
+            pin_path.write_text(original, encoding="utf-8")
 
     def test_a_section_runs_three_pass_to_its_stamp(self):
         self.three_pass_to_stamp("docs/reviews")
