@@ -4457,26 +4457,189 @@ PLAN_SELF_CHECK_PLACEHOLDER_RE = re.compile(
 )
 
 
-def _strip_html_comments_and_tags(text):
-    """Strip HTML comments and complete HTML tags for plain-text answer checks."""
-    cleaned = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
-    cleaned = re.sub(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?>", " ", cleaned)
-    return cleaned.strip()
+_COMMONMARK_ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
+def _strip_html_comments_linear(text):
+    """Strip HTML comments (`<!-- ... -->`) in a single linear pass."""
+    out = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find("<!--", pos)
+        if start < 0:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end < 0:
+            break
+        out.append(" ")
+        pos = end + 3
+    return "".join(out)
+
+
+def _precompute_inline_delimiters(text):
+    """Precompute O(N) balanced `(` -> `)` matches (respecting backslash escapes and `<...>` angle destinations),
+    simple `[` -> `]` reference-label matches, and exact-length backtick-run positions."""
+    n = len(text)
+    match_paren = {}
+    paren_stack = []
+    match_sq = {}
+    open_sq = None
+    bt_runs_by_len = {}
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in _COMMONMARK_ASCII_PUNCT:
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            bt_runs_by_len.setdefault(j - i, []).append(i)
+            i = j
+            continue
+        if ch == "<" and paren_stack:
+            j = i + 1
+            while j < n and text[j] not in ("<", ">", "\n", "\r"):
+                if text[j] == "\\" and j + 1 < n and text[j + 1] in _COMMONMARK_ASCII_PUNCT:
+                    j += 2
+                else:
+                    j += 1
+            if j < n and text[j] == ">":
+                i = j + 1
+                continue
+        if ch == "(":
+            paren_stack.append(i)
+        elif ch == ")" and paren_stack:
+            match_paren[paren_stack.pop()] = i
+        elif ch == "[":
+            open_sq = i
+        elif ch == "]" and open_sq is not None:
+            match_sq[open_sq] = i
+            open_sq = None
+        i += 1
+    return match_paren, match_sq, bt_runs_by_len
+
+
+def _flatten_parts(frames):
+    """Iteratively flatten nested frame lists into one string in O(N) time without recursion."""
+    out = []
+    stack = []
+    for opener, parts in reversed(frames):
+        stack.append(parts)
+        if opener:
+            stack.append(opener)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            out.append(item)
+        else:
+            for child in reversed(item):
+                stack.append(child)
+    return "".join(out)
 
 
 def _visible_markdown_text(text):
-    """Extract visible plain text from inline Markdown for placeholder detection: strips HTML comments/tags, unwraps
-    inline and reference links/images to their visible label, unwraps inline code spans, and removes inline emphasis
-    markers (`*`, `_`, `~`, `` ` ``) anywhere in the text."""
-    cleaned = _strip_html_comments_and_tags(text)
-    prev = None
-    while prev != cleaned:
-        prev = cleaned
-        cleaned = re.sub(r"!?\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])", r"\1", cleaned)
-    cleaned = re.sub(r"`+([^`]*)`+", r"\1", cleaned)
-    cleaned = re.sub(r"[*_~`]+", "", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    """Extract visible plain text from inline Markdown in a single linear-time O(N) pass: strips HTML comments
+    and inline HTML tags, resolves CommonMark ASCII-punctuation backslash escapes (`N\\/A` -> `N/A`), unwraps
+    code spans and inline/reference links and images (including balanced-parenthesis destinations such as
+    `[TODO](docs/API_(v2).md)`), and removes unescaped emphasis/strikethrough delimiters (`*`, `~`, boundary `_`)."""
+    s = _strip_html_comments_linear(text)
+    n = len(s)
+    match_paren, match_sq, bt_runs_by_len = _precompute_inline_delimiters(s)
+    bt_cursor = {k: 0 for k in bt_runs_by_len}
+    last_gt = s.rfind(">")
+    frames = [("", [])]
+    i = 0
+    while i < n:
+        ch = s[i]
+        buf = frames[-1][1]
+        if ch == "\\" and i + 1 < n and s[i + 1] in _COMMONMARK_ASCII_PUNCT:
+            buf.append(s[i + 1])
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and s[j] == "`":
+                j += 1
+            k = j - i
+            runs = bt_runs_by_len.get(k, ())
+            cur = bt_cursor.get(k, 0)
+            while cur < len(runs) and runs[cur] <= i:
+                cur += 1
+            bt_cursor[k] = cur
+            if cur < len(runs):
+                close_start = runs[cur]
+                bt_cursor[k] = cur + 1
+                inner = s[j:close_start]
+                if len(inner) >= 2 and inner[0] == " " and inner[-1] == " " and inner.strip(" "):
+                    inner = inner[1:-1]
+                buf.append(inner)
+                i = close_start + k
+                continue
+            buf.append(s[i:j])
+            i = j
+            continue
+        if ch == "<" and i < last_gt and i + 1 < n:
+            p = i + 1
+            if s[p] == "/":
+                p += 1
+            if p < n and s[p].isascii() and s[p].isalpha():
+                p += 1
+                while p < n and (s[p].isascii() and (s[p].isalnum() or s[p] == "-")):
+                    p += 1
+                if p < n and (s[p] == ">" or s[p].isspace() or s[p] == "/"):
+                    q = p
+                    while q < n and s[q] not in ("<", ">"):
+                        q += 1
+                    if q < n and s[q] == ">":
+                        i = q + 1
+                        continue
+        if ch == "!" and i + 1 < n and s[i + 1] == "[":
+            frames.append(("![", []))
+            i += 2
+            continue
+        if ch == "[":
+            frames.append(("[", []))
+            i += 1
+            continue
+        if ch == "]" and len(frames) > 1:
+            opener, label_parts = frames.pop()
+            parent = frames[-1][1]
+            if i + 1 < n and s[i + 1] == "(" and (i + 1) in match_paren:
+                parent.append(label_parts)
+                i = match_paren[i + 1] + 1
+                continue
+            if i + 1 < n and s[i + 1] == "[" and (i + 1) in match_sq:
+                parent.append(label_parts)
+                i = match_sq[i + 1] + 1
+                continue
+            parent.append(opener)
+            parent.append(label_parts)
+            parent.append("]")
+            i += 1
+            continue
+        if ch in ("*", "~"):
+            i += 1
+            continue
+        if ch == "_":
+            j = i
+            while j < n and s[j] == "_":
+                j += 1
+            left_alnum = i > 0 and s[i - 1].isalnum()
+            right_alnum = j < n and s[j].isalnum()
+            if not (left_alnum and right_alnum):
+                i = j
+                continue
+            buf.append(s[i:j])
+            i = j
+            continue
+        buf.append(ch)
+        i += 1
+    return re.sub(r"\s+", " ", _flatten_parts(frames)).strip()
 
 
 def _strip_line_comments(line, in_comment):

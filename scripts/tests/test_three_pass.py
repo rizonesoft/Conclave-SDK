@@ -2824,6 +2824,12 @@ class PlanSelfCheckTests(ThreePass):
             ("emphasized_placeholder_8", self._valid_block({8: "**TODO**"}), "empty or placeholder answer(s) for item(s): 8"),
             ("split_emphasis_placeholder_8", self._valid_block({8: "**TO**DO"}), "empty or placeholder answer(s) for item(s): 8"),
             ("linked_placeholder_8", self._valid_block({8: "[TODO](#task)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("balanced_paren_linked_placeholder_8", self._valid_block({8: "[TODO](docs/API_(v2).md)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("angle_dest_linked_placeholder_8", self._valid_block({8: "[TODO](<docs/API_(v2.md>)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("nested_image_link_escaped_placeholder_8", self._valid_block({8: "[![N\\/A](img_(1).png)](docs/API_(v2).md)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("escaped_punct_placeholder_8", self._valid_block({8: "N\\/A"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("inline_html_placeholder_8", self._valid_block({8: "<b>TO</b>DO"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("code_span_placeholder_8", self._valid_block({8: "`` TODO ``"}), "empty or placeholder answer(s) for item(s): 8"),
             ("nested_linked_placeholder_8", self._valid_block({8: "[**N/A**](#ref)"}), "empty or placeholder answer(s) for item(s): 8"),
             ("empty_item_9", self._valid_block({9: ""}), "empty or placeholder answer(s) for item(s): 9"),
         ]
@@ -2860,6 +2866,27 @@ class PlanSelfCheckTests(ThreePass):
         self.assertFalse(self.record.exists())
         self.ok("plan", sha)
         self.assertEqual(len(self.calls()), 1)
+
+    def test_visible_markdown_text_linear_time(self):
+        import importlib.util
+        import time
+        spec = importlib.util.spec_from_file_location("rd_linear", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        adversarial = [
+            ("unmatched_open_brackets_16k", "[" * 16000),
+            ("unmatched_link_openers_16k", "[](" * 5500),
+            ("nested_links_4k", ("[" * 4000) + "TODO" + ("]()" * 4000)),
+            ("unmatched_backticks_increasing", " ".join("`" * k for k in range(1, 180))),
+        ]
+        for label, payload in adversarial:
+            with self.subTest(payload=label):
+                t0 = time.perf_counter()
+                out = rd._visible_markdown_text(payload)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.5, f"{label} took {elapsed:.3f}s")
+                if label == "nested_links_4k":
+                    self.assertEqual(out, "TODO")
 
 
 if __name__ == "__main__":
