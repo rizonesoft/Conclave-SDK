@@ -212,24 +212,29 @@ Gemini asks for completion too early: a `P1` gap in 37% of completion reviews ag
 
 ## 5. In-scope findings fixed, not filed
 
+> **Started:** 2026-12-03
+
 Claude filed 8% of findings for a later section under the same reviewer (26% all-time) against Gemini's 3%. Only out-of-scope work becomes a new section. A `- Filed:` line must say why the finding is out of scope, and `stamp` refuses a filed `P1` or `P2` whose cited lines are in the section's own change.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ stdlib only in a git repository; hostile inputs are `- Filed:` lines omitting `because` or hiding placeholder/empty reasons inside Markdown links, fences, or HTML comments, and filed `P1`/`P2` findings citing lines modified by the section's own commits (`<plan_candidate>..<stamped_sha>` or `<plan_candidate>..<last_reviewed_sha>`) with or without explicit `gap <N>` labels; existing stamped receipts in `docs/reviews/` must stay valid under `todo-graph.py validate` (`building=False`).
 
 **Build order:**
 
-1. Require `- Filed: DNN TNN §N (gap N, <what>) because <out-of-scope reason>`. Done when: the dispatcher refuses a `- Filed:` line without `because`.
-2. Refuse at `stamp` a filed blocking finding whose `file:line` falls in the section's candidate diff. Done when: a stamp test refuses it.
+1. Require `- Filed: DNN TNN §N (gap N, <what>) because <out-of-scope reason>` in `review-todo-section/SKILL.md` and in `review-dispatch.py`'s resolution check (`_has_resolution_entry`) plus new `stamp` checks (`building=True`). Done when: all three generated agent copies carry both rules and `test_three_pass.py` refuses `- Filed:` without a non-empty plain-text `because` reason outside links/placeholders.
+2. Refuse at `stamp` (`building=True` in `kits/todo/templates/scripts/lib/todo_graph.py`) a `- Filed:` `P1` or `P2` whose cited `file:line` (parsed through `review-dispatch.py`'s `finding_items` and `_parse_item_citations`) falls in the section's own candidate diff (`git diff -U0 <plan_candidate>..<stamped_sha>` and `<plan_candidate>..<last_reviewed_sha>`), naming the finding and cited `file:line`. Done when: `tests/test_todo_graph.py` refuses in-diff filed `P1`/`P2` (writing no receipt), accepts out-of-diff filed `P2` and in-diff filed `P3`, and `todo-graph.py validate` passes on all existing receipts.
 
-- [ ] Add the `because` clause and the in-scope rule to `review-todo-section/SKILL.md` (`capped` and `filed` routes). Done when: a `tests/test_forge.py` check finds both in all three agent copies.
-- [ ] Refuse a `- Filed:` line without `because` in the resolution check of `review-dispatch.py` (`D00 T01 §12`). Done when: the dispatcher test refuses it.
-- [ ] Refuse in `stamp` a `- Filed:` `P1` or `P2` whose cited lines were changed by the section's own commits, naming the finding. Done when: a stamp test with an in-diff filed `P2` refuses and an out-of-diff one stamps. Cheaper substitute: trusting the writer's `because`.
-- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both checks pass.
+- [ ] Add the `- Filed: DNN TNN §N (gap N, <what>) because <out-of-scope reason>` clause and the in-scope rule (only out-of-scope findings are filed; in-scope `P1`/`P2` in the section's diff are fixed in the cycle) to `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` (`capped` and `filed` routes). Done when: `tests/test_forge.py` (`test_filed_because_and_in_scope_rule_across_all_agents`) finds both rules in all three generated agent copies.
+- [ ] Refuse a `- Filed:` line without a non-empty plain-text `because <out-of-scope reason>` (outside Markdown links/placeholders/fences/comments) in `_has_resolution_entry` of `kits/reviewer/templates/scripts/review-dispatch.py` (`D00 T01 §12`) and on new stamps (`building=True`) in `kits/todo/templates/scripts/lib/todo_graph.py`, updating any existing fixture lines in `test_three_pass.py` and `tests/test_todo_graph.py` that omit `because`. Done when: `test_three_pass.py` refuses `- Filed:` with missing `because`, empty/placeholder `because`, or `because` only inside parentheses/links, and accepts a valid `- Filed: D00 T01 §2 (gap 1, out-of-scope) because <reason>`.
+- [ ] Refuse in `stamp` (`building=True` in `kits/todo/templates/scripts/lib/todo_graph.py`) any `- Filed:` `P1` or `P2` finding whose cited `file:line` (from `review-dispatch.py`'s `finding_items` and `_parse_item_citations`) falls on a line changed by the section's own commits (`git diff -U0 <plan_candidate>..<stamped_sha>` and `<plan_candidate>..<last_reviewed_sha>`, handling both explicit `gap <N>` and unlabeled `- Filed:` lines), naming the finding number, severity, and `file:line` while leaving existing stamped receipts valid under `validate`. Done when: `tests/test_todo_graph.py` proves an in-diff filed `P1` or `P2` refuses with zero receipt/TODO mutation, an out-of-diff filed `P2` stamps cleanly, an in-diff filed `P3` stamps cleanly, and `python scripts/todo-graph.py validate` passes. Cheaper substitute: trusting the writer's `because`.
+- [ ] Run `python forge.py skill-copies`, `python forge.py skill-copies --check`, and `python forge.py self-sync`. Done when: `python forge.py skill-copies --check` exits 0 and `tests.test_forge -k self_sync` passes.
 - [ ] Commit: `todo: in-scope findings are fixed in the cycle, never filed`
 
-**Test checkpoint:** `python -m unittest tests.test_todo_graph -k filed` passes.
+**Test checkpoint:** `python -m unittest tests.test_todo_graph -k filed`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py" -k resolution`, `python forge.py skill-copies --check`, and `python -m unittest tests.test_forge -k filed_because -k self_sync -k markdown_table` pass.
+
+**Corrected 2026-12-03:** before plan review, added `> **Started:**` and `**Threat model:**`, grounded the citation parser reuse (`review-dispatch.py` `finding_items` and `_parse_item_citations`), scoped the new `stamp` checks to `building=True` so all existing stamped receipts stay valid under `validate`, specified diff range (`<plan_candidate>..<stamped_sha>` and `<plan_candidate>..<last_reviewed_sha>`), and added read-only `python forge.py skill-copies --check`.
 
 ## 6. Evidence on every fix note
 

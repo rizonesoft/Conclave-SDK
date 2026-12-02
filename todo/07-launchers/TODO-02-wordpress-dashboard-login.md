@@ -53,6 +53,7 @@ title: "TODO-02 -- WordPress dashboard login by one-use ticket"
 | 7 | §7 | Live proof on a staging site | §6 | [ ] |
 | 8 | §8 | Desktop-entry ID lookup and Exec unescaping in `open-dashboard.py` | §1 | [x] |
 | 9 | §9 | Shadow-audit repairs for `open-dashboard.py` and browser test | §1 | [x] |
+| 10 | §10 | Redeem-check, GET-only atomic claim and PHP harness in WordPress kit | §6 | [ ] |
 
 ## 1. Ticket login plugin in the WordPress kit
 
@@ -311,6 +312,30 @@ Filed 2026-11-22 from the `D00 T01 §10` shadow audit of `D07 T02 §2` chain 3 (
 
 > **Verified:** 2026-11-22 | §9 | 738206a42d871cab0129569ad9ce2550e0042b5e
 > **Review:** `docs/reviews/d07-t02-s9.json`
+
+## 10. Redeem-check, GET-only atomic claim and PHP harness in WordPress kit
+
+Port the hardened WordPress one-use ticket login improvements from the `swisshotelschool-coza` handoff into `kits/wordpress/`: `GET`-only atomic claim in the must-use plugin, `--redeem-check` end-to-end HTTPS redemption and replay verification in `open-dashboard.py`, and the standalone PHP callback harness (`ticket_login_harness.php`), keeping the owner decision that the token stays in the query string.
+
+Heliograph: 1796248786697752-ddda13
+
+**Phase:** 10
+**Depends:** D07 T02 §6
+**Needs:** none
+**Surface:** no
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ and PHP 8+ in a git repository; hostile inputs are non-GET (`HEAD`/`POST`) probes, concurrent replay requests racing to redeem one ticket, invalid redirects outside `/wp-admin/`, and uncleaned tickets or sessions on failure; no ticket token or auth cookie is printed or passed in argv.
+
+**Build order:**
+
+1. Harden the WordPress kit's must-use ticket login plugin for exact `REQUEST_METHOD === 'GET'` and atomic claim (`delete_transient` / delete-must-succeed before honouring) with a standalone PHP callback harness. Done when: `test_ticket_login.py` proves `HEAD` probes do not consume the ticket and concurrent/replayed claims fail with 403.
+2. Add `--redeem-check` to `kits/wordpress/templates/scripts/open-dashboard.py` (HTTPS redeem, `/wp-admin/` redirect and 200 check, fresh-jar 403 replay check with no auth `Set-Cookie`, session logout for every auth cookie, and `finally` ticket cleanup). Done when: `test_open_dashboard.py` covers every `--redeem-check` success and refusal path.
+
+- [ ] Harden the WordPress kit must-use plugin (`kits/wordpress/templates/`) so redemption requires exact `REQUEST_METHOD === 'GET'` (so `HEAD` probes never spend the ticket) and honours the ticket only when the delete/claim step succeeds, keeping the owner-decided query-string token contract. Done when: PHP harness tests prove `HEAD` leaves the ticket intact and a second claim returns 403. Cheaper substitute: checking only `isset($_GET[...])` without `REQUEST_METHOD`.
+- [ ] Add `kits/wordpress/templates/scripts/tests/ticket_login_harness.php` exercising the real plugin callback under `php` with WordPress stubs and wire mutation-catching tests in `kits/wordpress/templates/scripts/tests/test_ticket_login.py`. Done when: `python -m unittest discover -s kits/wordpress/templates/scripts/tests -p "test_ticket_login.py"` passes and fails if the GET check or claim check is mutated.
+- [ ] Add `--redeem-check` to `kits/wordpress/templates/scripts/open-dashboard.py`: store ticket inside `try`, redeem over HTTPS requiring redirect to the site's own `/wp-admin/`, fetch `/wp-admin/` with cookie jar requiring 200, verify fresh-jar replay returns 403 with no auth `Set-Cookie`, end every session named by auth cookies (reporting any logout failure after attempting all), and always drop the ticket in `finally`. Done when: `kits/wordpress/templates/scripts/tests/test_open_dashboard.py` covers every success, replay, redirect, logout-failure, and `finally`-cleanup path. Cheaper substitute: checking only the initial 302 without replay or session cleanup.
+- [ ] Commit: `wordpress: add --redeem-check, GET-only atomic claim and PHP harness`
+
+**Test checkpoint:** `python forge.py check-all --only kit-wordpress` passes.
 
 ## Verification
 
