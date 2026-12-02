@@ -700,7 +700,7 @@ def extract_writer_model_info(root, data, ref):
     models = set()
     reconciliations = []
     comp_report = data["completion"]["report"] if isinstance(data.get("completion"), dict) else None
-    valid_fn = getattr(dispatch, "valid_writer_model", lambda v: isinstance(v, str) and bool(v.strip()))
+    valid_fn = dispatch.valid_writer_model
     counted = 0
     for report in seen_reports:
         path = report_ok(root, report, ref)

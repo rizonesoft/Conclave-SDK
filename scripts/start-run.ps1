@@ -64,7 +64,7 @@ if ($env:CONCLAVE_AUTOMATION -and -not $InstallShortcut) {
 }
 $repo = Split-Path $PSScriptRoot
 $tokenName = 'CLAUDE_CODE_OAUTH_TOKEN'
-if (-not $Model) { $Model = if ($Runner -eq 'agy') { 'gemini-4-neon-medium' } else { 'opus' } }
+if (-not $Model) { $Model = if ($Runner -eq 'agy') { 'gemini-4-neon-medium' } else { 'claude-opus-4-6' } }
 if (-not $GuardFile) { $GuardFile = Join-Path $repo 'build\claude-campaign-guard.json' }
 
 # Each runner's shortcut: its name is also the window title, so the operator can tell the campaigns apart.
@@ -207,5 +207,6 @@ if ($agent -eq 'agy') {
 # claude.exe shows --name in its title; Antigravity emits terminal title sequences that overwrite the host title unless
 # Windows Terminal locks the tab with --suppressApplicationTitle (which -InstallShortcut sets on wt.exe).
 try { $Host.UI.RawUI.WindowTitle = $title } catch { Write-Verbose "window title not set: $($_.Exception.Message)" }
+[Environment]::SetEnvironmentVariable('CONCLAVE_WRITER_MODEL', $Model)
 Set-Location -LiteralPath $repo
 & $program @arguments

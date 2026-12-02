@@ -21,6 +21,7 @@ $report = [ordered]@{
   folder = (Get-Location).Path
   token_is_the_expected_one = ($env:CLAUDE_CODE_OAUTH_TOKEN -ceq $env:EXPECTED_TOKEN)
   has_token = [bool]$env:CLAUDE_CODE_OAUTH_TOKEN
+  writer_model = $env:CONCLAVE_WRITER_MODEL
   title = $Host.UI.RawUI.WindowTitle
 }
 $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $env:STUB_REPORT -Encoding utf8
@@ -74,7 +75,7 @@ class StartRunTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         first, command = proc.stdout.strip().splitlines()
         self.assertEqual(pathlib.Path(first.removeprefix("in ")).resolve(), ROOT)
-        self.assertRegex(command, r"^claude --session-id [0-9a-f-]{36} --dangerously-skip-permissions --model opus --effort medium --name Conclave-SDK Claude campaign \"/goal ")
+        self.assertRegex(command, r"^claude --session-id [0-9a-f-]{36} --dangerously-skip-permissions --model claude-opus-4-6 --effort medium --name Conclave-SDK Claude campaign \"/goal ")
         self.assertFalse(self.report.exists(), "a dry run must not start claude")
         self.assertNotIn(SENTINEL, proc.stdout + proc.stderr)
 
@@ -84,7 +85,8 @@ class StartRunTests(unittest.TestCase):
         got = self.received()
         self.assertEqual(len(got["arguments"]), 10)
         flag, session, skip, model_flag, model, effort_flag, effort, name_flag, name, goal = got["arguments"]
-        self.assertEqual((flag, skip, model_flag, model), ("--session-id", "--dangerously-skip-permissions", "--model", "opus"))
+        self.assertEqual((flag, skip, model_flag, model), ("--session-id", "--dangerously-skip-permissions", "--model", "claude-opus-4-6"))
+        self.assertEqual(got["writer_model"], "claude-opus-4-6")
         # The campaign runs at medium effort, never the user's interactive default (2026-11-12: it started at high).
         self.assertEqual((effort_flag, effort), ("--effort", "medium"))
         # The window shows which repo's campaign it is: claude.exe overwrites the host title with its own session
@@ -102,6 +104,13 @@ class StartRunTests(unittest.TestCase):
         self.assertTrue(got["token_is_the_expected_one"])
         self.assertIn("sign-in: the long-lived token this window already has", proc.stdout)
         self.assertNotIn(SENTINEL, proc.stdout + proc.stderr)
+
+    def test_explicit_model_override_replaces_stale_inherited_conclave_writer_model(self):
+        proc = self.launch("-Model", "claude-sonnet-4-6", environment={"CONCLAVE_WRITER_MODEL": "stale-model-1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = self.received()
+        self.assertEqual(got["writer_model"], "claude-sonnet-4-6")
+        self.assertIn("claude-sonnet-4-6", got["arguments"])
 
     def test_with_no_guard_the_session_is_told_never_to_take_one_over(self):
         self.launch()
