@@ -40,7 +40,7 @@ title: "TODO-06 -- One standard for both writers"
 | 3 | §3 | Plan self-check before the plan review | §1 | [x] |
 | 4 | §4 | Done-when check before the completion review | -- | [x] |
 | 5 | §5 | In-scope findings fixed, not filed | -- | [x] |
-| 6 | §6 | Evidence on every fix note | -- | [ ] |
+| 6 | §6 | Evidence on every fix note | -- | [x] |
 | 7 | §7 | Hook checks rerun in CI on every pushed commit | -- | [ ] |
 | 8 | §8 | One writer model per campaign | §2 | [ ] |
 | 9 | §9 | Equal audit sampling for both writers | §2 | [ ] |
@@ -266,13 +266,16 @@ Claude's fix notes cite evidence 30 to 38% of the time, median 130 characters; G
 - [x] Verify every cited `file:line` on each `- Implemented:` item exists as a git `blob` at a cited commit SHA on that item with `1 <= line <= line_count` (rejecting POSIX `/...` and Windows drive/UNC absolute paths on both OSes, `..` traversal, missing paths, directories/trees, submodules/gitlinks, line `<= 0`, lines past commit EOF including 0-line empty blobs, items mixing one valid and one invalid `file:line`, and git object-read failures with an explicit evidence-unverifiable refusal and zero reviewer calls). Done when: `test_three_pass.py` tests a file whose length differs between cited commit and working tree in both directions, refuses every invalid path/type/line/mixed-location case, refuses a simulated git blob-read failure before calling the reviewer and accepts the same note on retry once access returns, and accepts line 1 through commit EOF.
 - [x] Apply the same `- Implemented:` evidence validator to assembled multiline raw writer entries on new stamps (`building=True`) in `kits/todo/templates/scripts/lib/todo_graph.py` across `:capped`, three-pass `:filed`, and rotation `:completed`/`:filed` routes (preserving read-back of historical stamped receipts under `building=False`), using the assembled item and its parsed commit SHA for capped gap coverage and repair-commit ancestry, and update the capped missing-gap diagnostic (`todo_graph.py:833`) to advertise the full `- Implemented: gap N, what, in commit at file:line; check -> result` format. Done when: `tests/test_todo_graph.py` refuses commit-only and failed-check notes on capped, three-pass `:filed` (with a commit-only `- Implemented:` beside a valid `- Filed:`), and rotation stamps, accepts each after correcting the note, accepts multiline capped notes with the SHA on a continuation line, refuses an ineligible repair commit SHA on a continuation line, exercises the updated capped missing-gap diagnostic repair through `stamp`, and `python scripts/todo-graph.py validate` passes on all existing receipts.
 - [x] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both commands exit 0 and `tests.test_forge -k self_sync` passes.
-- [ ] Commit: `reviewer: every fix note carries its commit, line and check`
+- [x] Commit: `reviewer: every fix note carries its commit, line and check`
 
 **Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"`, `python -m unittest tests.test_todo_graph -k capped_evidence`, `python -m unittest tests.test_three_pass_install`, `python forge.py skill-copies --check`, `python -m unittest tests.test_forge -k implemented_evidence -k self_sync -k markdown_table`, and `python scripts/todo-graph.py validate` pass.
 
 **Corrected 2026-12-03 (plan review, chain 2):** addressed all 4 findings (`docs/reviews/00-reviewer/D00-T06-s6.md`): (1) enforced the `- Implemented:` evidence validator on three-pass `:filed` stamps alongside `:capped` and rotation `:completed`/`:filed` (`building=True` in `todo_graph.py`) and added mixed-tail refusal + corrected acceptance tests; (2) required numeric-zero exit codes (refusing `exit 01`), scoped `0 failed`/`0 errors` to their own count so mixed pass+fail results fail in both orders (`12 passed, 1 failed` / `1 failed, 12 passed`), and added `; -> passed` missing-check refusal; (3) updated `todo_graph.py:833` capped missing-gap diagnostic to advertise the full evidence format and exercised it through `stamp`; (4) updated the checkpoint to run the full `test_three_pass.py` module instead of case-sensitive `-k resolution`.
 
 **Corrected 2026-12-03 (plan review, replan chain 2):** addressed all 6 findings from `docs/reviews/00-reviewer/D00-T06-s6-chain2.md`: (1) enforced the evidence validator on rotation-pin regular-round dispatch and new rotation stamps (`:completed`/`:filed`) and added rotation to `**Threat model:**`; (2) defined passing-result verification rejecting explicit failure indicators (`2 failed`, nonzero exit) and added failed results to `**Threat model:**`; (3) switched capped-stamp gap coverage and repair-commit ancestry to assembled multiline items and their parsed SHAs (testing continuation-line SHA acceptance and ineligible-SHA refusal); (4) required substantive description text after stripping `gap N` prefixes and delimiters; (5) recognized bare `- Implemented:` markers (`^- Implemented:(?:\s|$)`) for both empty-item refusal and continuation-only acceptance; (6) removed duplicate `skill-copies --check` from the build step so it runs once in the checkpoint.
+
+> **Verified:** 2026-12-03 | §6 | dd0fa345234d44c1d3394fced793407e8429a939
+> **Review:** `docs/reviews/d00-t06-s6.json`
 
 ## 7. Hook checks rerun in CI on every pushed commit
 
