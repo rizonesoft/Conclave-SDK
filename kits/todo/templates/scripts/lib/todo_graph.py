@@ -4408,7 +4408,12 @@ def audit_sample(root=ROOT, seed="0", rate=None, persist=True):
     rel_dir = receipts_folder(root)
     rdir = _contained_path(root, rel_dir, "receipts folder")
     seed_str = str(seed)
+    store_key = f"{seed_str}|{effective_rate}|{rel_dir}"
+    saved_samples = _load_audit_samples_store(root) if persist else {}
+    saved_selection = saved_samples.get(store_key) if persist else None
     if not rdir.exists():
+        require(saved_selection is None,
+                f"receipts folder {rel_dir} is missing while a saved audit sample exists for seed {seed_str!r}")
         return {"seed": seed_str, "rate": effective_rate, "receipts_dir": rel_dir,
                 "drawn": [], "completed": [], "unaudited_counts": {}, "by_writer": {}}
     require(rdir.is_dir(), f"receipts folder {rel_dir} is not a directory")
@@ -4443,6 +4448,15 @@ def audit_sample(root=ROOT, seed="0", rate=None, persist=True):
         name = entry.name
         rvm = REVOKED_RECEIPT_RE.fullmatch(name)
         if rvm:
+            rel_entry = f"{rel_dir}/{name}"
+            require(not is_link(entry) and entry.is_file(),
+                    f"revoked receipt {rel_entry} is a symlink, junction or non-file: refusing to touch it")
+            try:
+                rv_text = _read_contained_bytes(root, rel_entry, "revoked receipt").decode("utf-8")
+                rv_data = json.loads(rv_text)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise Refused(f"unreadable revoked receipt {rel_entry}: {exc}") from None
+            require(isinstance(rv_data, dict), f"revoked receipt {rel_entry} root must be a JSON object")
             revoked_keys.add((int(rvm.group(1)), int(rvm.group(2)), int(rvm.group(3))))
             continue
         rm = LIVE_RECEIPT_RE.fullmatch(name)
@@ -4474,10 +4488,6 @@ def audit_sample(root=ROOT, seed="0", rate=None, persist=True):
             "receipt": rel_entry,
             "audit_path": f"{rel_dir}/audit-d{d_num:02d}-t{t_num:02d}-s{s_num}.md",
         })
-
-    store_key = f"{seed_str}|{effective_rate}|{rel_dir}"
-    saved_samples = _load_audit_samples_store(root) if persist else {}
-    saved_selection = saved_samples.get(store_key) if persist else None
 
     if saved_selection is not None:
         require(isinstance(saved_selection, list), f"malformed {AUDIT_SAMPLES_STATE}: entry {store_key!r} must be a list")

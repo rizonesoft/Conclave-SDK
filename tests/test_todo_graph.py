@@ -7461,6 +7461,26 @@ class AuditSampleTests(Tree):
         self.assertIn("d00-t01-s1.json", str(ctx_rev.exception))
         self.assertIn("must be a list", str(ctx_rev.exception))
 
+        # 7. Linked revoked-receipt marker refuses (never marks a pending audit completed).
+        rcpt_path.write_text(json.dumps({"ref": "D00 T01 §1", "writer": "claude"}) + "\n", encoding="utf-8")
+        saved = tg.audit_sample(self.root, seed="phase-link-rev", rate=1.0)
+        self.assertEqual(len(saved["drawn"]), 1)
+        rcpt_path.unlink()
+        fake_rev = self.root / "docs/reviews/d00-t01-s1.revoked-2026-12-03.json"
+        fake_rev.write_text(json.dumps({"ref": "D00 T01 §1"}) + "\n", encoding="utf-8")
+        with mock.patch.object(tg, "is_link", side_effect=lambda p: pathlib.Path(p) == fake_rev):
+            with self.assertRaises(tg.Refused) as ctx_rl:
+                tg.audit_sample(self.root, seed="phase-link-rev", rate=1.0)
+            self.assertIn("revoked receipt", str(ctx_rl.exception))
+            self.assertIn("symlink, junction or non-file", str(ctx_rl.exception))
+        fake_rev.unlink()
+
+        # 8. Missing receipts folder refuses when a saved audit sample exists for that seed.
+        shutil.rmtree(self.root / "docs/reviews")
+        with self.assertRaises(tg.Refused) as ctx_miss:
+            tg.audit_sample(self.root, seed="phase-link-rev", rate=1.0)
+        self.assertIn("receipts folder docs/reviews is missing while a saved audit sample exists", str(ctx_miss.exception))
+
     def test_audit_sample_revocation_persistence_pass_order_rotation_nested_and_producer_receipts(self):
         dispatch = tg.review_dispatch()
         # 1. Revoking a drawn receipt via `unstamp` rename keeps remaining pending section and draws zero replacements.
