@@ -3159,12 +3159,16 @@ def _iter_implemented_items(lines):
 
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_EXIT_STATUS_CUE_RE = re.compile(
-    r"\b(?:exit(?:ed|ing)?|return(?:ed|ing)?(?:\s+with)?\s+(?:code|status)|rc|returncode)\b"
-    r"(?:[\s:=]+(?:with|code|status|was|is|of|to|as)){0,4}"
-    r"[\s:=]+([+-]?(?:0[xX][0-9a-fA-F]+|\d+))(?![A-Za-z0-9_])",
-    re.IGNORECASE,
+_EXIT_CLAUSE_SPLIT_RE = re.compile(r"[,;]+")
+_EXIT_TOKEN_RE = re.compile(
+    r"[+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?[A-Za-z]*)|[A-Za-z]+"
 )
+_EXIT_NUM_INT_RE = re.compile(r"^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$")
+_EXIT_CUE_WORDS = frozenset({
+    "exit", "exited", "exiting", "return", "returned", "returning",
+    "rc", "returncode", "exitcode", "exitstatus", "returnstatus",
+})
+_EXIT_STATUS_WORDS = frozenset({"status", "code"})
 _ZERO_FAIL_COUNT_RE = re.compile(r"(?<!\d)0\s+(?:failed|failures?|errors?)\b", re.IGNORECASE)
 _NEGATED_PASS_RE = re.compile(
     r"\b(?:not|no|never|without|didn'?t|did\s+not|failed\s+to)\s+(?:pass|passed|passing|passes|ok|okay|green|succeeded|success|clean)\b"
@@ -3184,18 +3188,42 @@ _PASS_WORD_RE = re.compile(
 
 
 def _extract_exit_statuses(result_clean):
-    """Parse every exit/return status code mentioned in `result_clean` (decimal or `0x...` hex, signed or unsigned)
-    as `(matched_phrase, is_zero)` tuples so refusal and acceptance share one parser."""
+    """Clause-and-token parser for every exit/return status code mentioned in `result_clean`.
+    Splits on clause boundaries (`,`, `;`) and tokenizes identifier words (splitting hyphens/underscores so
+    `exit-code: 1`, `return_status=2`, `process returned 1`, `exited with signal 9`, and `exit code 0xC0000005`
+    all parse uniformly) plus signed decimal and `0x...` hex integer literals. Returns `(phrase, is_zero)` tuples."""
     out = []
-    for m in _EXIT_STATUS_CUE_RE.finditer(result_clean):
-        raw_code = m.group(1)
-        body = raw_code.lstrip("+-")
-        if body.lower().startswith("0x"):
-            hex_digits = body[2:]
-            is_zero = len(hex_digits) <= 16 and int(raw_code, 16) == 0
-        else:
-            is_zero = len(body) <= 10 and int(raw_code, 10) == 0
-        out.append((m.group(0), is_zero))
+    for clause in _EXIT_CLAUSE_SPLIT_RE.split(result_clean):
+        tokens = _EXIT_TOKEN_RE.findall(clause)
+        low_tokens = [t.lower() for t in tokens]
+        is_http = any(t in ("http", "https") for t in low_tokens)
+        i, n = 0, len(tokens)
+        while i < n:
+            w = low_tokens[i]
+            is_cue = w in _EXIT_CUE_WORDS or (not is_http and w in _EXIT_STATUS_WORDS)
+            if not is_cue:
+                i += 1
+                continue
+            # Scan forward in this clause for the first standalone integer (decimal or 0x... hex), skipping
+            # connector words (was, is, with, code, status, signal, etc.) and stopping before another cue.
+            j = i + 1
+            while j < n:
+                if low_tokens[j] in _EXIT_CUE_WORDS:
+                    break
+                tok = tokens[j]
+                if _EXIT_NUM_INT_RE.fullmatch(tok):
+                    body = tok.lstrip("+-")
+                    if body.lower().startswith("0x"):
+                        hex_digits = body[2:]
+                        is_zero = len(hex_digits) <= 16 and int(tok, 16) == 0
+                    else:
+                        is_zero = len(body) <= 10 and int(tok, 10) == 0
+                    out.append((" ".join(tokens[i:j + 1]), is_zero))
+                    i = j + 1
+                    break
+                j += 1
+            else:
+                i += 1
     return out
 _GAP_PREFIX_RE = re.compile(r"\b(?:gaps?|findings?)\s+#?\d+\b|#\d+\b", re.IGNORECASE)
 _STRUCTURAL_WORD_RE = re.compile(r"^(?:in|at|on|and|to|of|for)$", re.IGNORECASE)

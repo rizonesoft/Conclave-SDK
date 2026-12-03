@@ -3354,6 +3354,10 @@ class ImplementedEvidenceTests(ThreePass):
             ("hex_exit_code_windows", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> exit code 0xC0000005", "nonzero exit"),
             ("exit_code_was_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit code was 1", "nonzero exit"),
             ("hex_exit_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit 0x1", "nonzero exit"),
+            ("process_returned_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, process returned 1", "nonzero exit"),
+            ("hyphenated_exit_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, exit-code: 1", "nonzero exit"),
+            ("underscored_return_status_2", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, return_status=2", "nonzero exit"),
+            ("exited_with_signal_9", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, exited with signal 9", "nonzero exit"),
             ("oversized_line_number", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:" + ("9" * 4301) + "; unittest -> passed", "past EOF"),
             ("genuine_commit_hiding_unknown_sha", f"- Implemented: fixed parsing in deadbeef and {repair[:8]} at src/app/a.py:1; unittest -> passed", "unknown or non-commit SHA"),
             ("extensionless_missing_second_file", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1 and MISSING:99; unittest -> passed", "does not exist"),
@@ -3371,6 +3375,7 @@ class ImplementedEvidenceTests(ThreePass):
         good_cases = (
             ("full_format", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:2; unittest -> 12 passed, 0 failed"),
             ("exit_zero", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit 0"),
+            ("exit_zero_with_duration", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit 0 in 1.2s"),
             ("hex_exit_zero", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit code 0x0"),
             ("bare_marker_continuation", f"- Implemented:\n  gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> ok"),
             ("fenced_invalid_plus_valid",
