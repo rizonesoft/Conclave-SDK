@@ -243,24 +243,29 @@ Claude filed 8% of findings for a later section under the same reviewer (26% all
 
 ## 6. Evidence on every fix note
 
+> **Started:** 2026-12-03T00:35Z
+
 Claude's fix notes cite evidence 30 to 38% of the time, median 130 characters; Gemini's 68%. Every `- Implemented:` line names the commit, the `file:line` and the check it passed, and the dispatcher refuses the next pass otherwise.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ stdlib only in a git repository; hostile inputs are unfenced, uncommented `- Implemented:` lines missing a resolving commit SHA, a `file:line` location, or a `; check -> result` clause, hiding any part inside Markdown links/autolinks/parentheses/HTML comments/fences, citing an unknown or non-commit SHA, a nonexistent or non-blob path, path traversal or absolute path, a line `<= 0` or past the end of the file at that commit, an empty or placeholder check/result (`TBD`, `TODO`, `N/A`, `none`, `pending`), or mixing a valid resolution (`- Implemented:`, `- Filed:`, `## Writer note:`) with an invalid `- Implemented:` line in either order.
 
 **Build order:**
 
-1. Define the line: `- Implemented: gap N, <what>, in <sha> at <file:line>; <check> -> <result>`. Done when: the skill shows it with an example.
-2. Refuse a reconciliation dispatch while a line lacks a resolving SHA, a `file:line` or a check. Done when: the dispatcher test refuses each missing part.
+1. Define the line format `- Implemented: gap N, what, in sha at file:line; check -> result` with a concrete example across every `- Implemented:` route in `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` and in `kits/reviewer/templates/docs/reconciliation-review-prompt.md`. Done when: all three generated agent copies and both prompt files carry the format and example, and zero evidence-less `- Implemented:` examples remain in the skill.
+2. Extend `_has_resolution_entry` and its pre-dispatch check in `kits/reviewer/templates/scripts/review-dispatch.py` to validate every unfenced, uncommented `- Implemented:` item (including continuation lines) before accepting any resolution: require plain-text description outside links, a git-resolving commit SHA (`rev-parse --verify sha^{commit}`), at least one `file:line` whose path is a blob at that commit with `1 <= line <= line_count` (refusing every cited `file:line` that does not exist or is out of range at a cited commit on that item), and a visible `; check -> result` clause outside links/comments/placeholders, naming the failing part in the refusal. Done when: dispatcher tests refuse every missing/malformed/out-of-range/unknown-SHA/mixed-order case and accept valid lines.
 
-- [ ] Add the line format to `review-todo-section/SKILL.md` and `kits/reviewer/templates/docs/reconciliation-review-prompt.md`. Done when: a `tests/test_forge.py` check finds it in all three agent copies and the prompt.
-- [ ] Extend the resolution check of `review-dispatch.py` to parse the three parts and resolve the SHA with git. Done when: tests refuse a missing part and an unknown SHA, and accept a full line. Cheaper substitute: a regex for any 7 hex characters.
-- [ ] Check the `file:line` exists at that commit. Done when: a test refuses a line past the end of the file.
-- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both checks pass.
+- [ ] Add the `- Implemented: gap N, what, in sha at file:line; check -> result` format and concrete example to every `- Implemented:` route in `kits/todo/templates/.claude/skills/review-todo-section/SKILL.md` (reconciliation after gaps, cap-ships `capped`, rotation completion) and to `kits/reviewer/templates/docs/reconciliation-review-prompt.md`. Done when: a `tests/test_forge.py` check (`test_implemented_evidence_format_across_all_agents`) finds the format and example in all three generated agent copies and the reconciliation prompt with zero legacy evidence-less `- Implemented:` examples in the skill.
+- [ ] Extend the resolution check in `kits/reviewer/templates/scripts/review-dispatch.py` (`_has_resolution_entry` and `check_reconciliation_resolution`) to parse and validate all three parts on every unfenced, uncommented `- Implemented:` item before accepting any resolution: git-resolving commit SHA, `file:line` reference, and visible non-placeholder `; check -> result` clause, updating existing reconciliation test fixtures in `test_three_pass.py` and `tests/test_three_pass_install.py` to supply full evidence lines. Done when: tests in `test_three_pass.py` refuse each missing part, unknown/non-commit SHA, empty/placeholder/link-only/comment-only check or result, and mixed valid+invalid entries in both orders, ignore fenced examples, and accept a full valid line. Cheaper substitute: a regex for any 7 hex characters or checking only the first `- Implemented:` line.
+- [ ] Verify every cited `file:line` on each `- Implemented:` item exists as a git blob at a cited commit SHA on that item (rejecting absolute paths, `..` traversal, missing paths, trees/submodules, line `<= 0`, and lines past the end of the file including 0-line empty files). Done when: `test_three_pass.py` refuses a line past EOF, line 0, a nonexistent path, a directory path, and a path traversal, and accepts line 1 through EOF on a committed file.
+- [ ] Run `python forge.py skill-copies`, `python forge.py skill-copies --check`, and `python forge.py self-sync`. Done when: `python forge.py skill-copies --check` exits 0 and `tests.test_forge -k self_sync` passes.
 - [ ] Commit: `reviewer: every fix note carries its commit, line and check`
 
-**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py"` passes with the evidence refusals.
+**Test checkpoint:** `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_three_pass.py" -k resolution`, `python -m unittest tests.test_three_pass_install`, `python forge.py skill-copies --check`, `python -m unittest tests.test_forge -k implemented_evidence -k self_sync -k markdown_table`, and `python scripts/todo-graph.py validate` pass.
+
+**Corrected 2026-12-03:** before plan review, added `> **Started:**` and `**Threat model:**`, grounded the three-part parser in `_has_resolution_entry` and `check_reconciliation_resolution` (validating every unfenced `- Implemented:` item before accepting any resolution, verifying git blob existence and line bounds against the cited commit SHA, and updating existing reconciliation fixtures), and added read-only `python forge.py skill-copies --check` and `todo-graph.py validate` to the checkpoint.
 
 ## 7. Hook checks rerun in CI on every pushed commit
 
