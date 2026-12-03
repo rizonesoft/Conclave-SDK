@@ -1012,7 +1012,7 @@ class CommandLine(unittest.TestCase):
                 self.assertEqual(review_pin.audit_rate(sched), expected)
                 done = self.run_cli(text, "--check")
                 self.assertEqual(done.returncode, 0, done.stderr)
-        for bad in ("1.5", "-0.1", '"0.1"', "true", "false", "nan", "inf", "-inf"):
+        for bad in ("1.5", "-0.1", '"0.1"', "true", "false", "nan", "inf", "-inf", "9" * 310):
             with self.subTest(invalid=bad):
                 text = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\naudit_rate = {bad}')
                 with self.assertRaises(review_pin.Refused) as ctx:

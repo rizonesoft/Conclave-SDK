@@ -695,7 +695,12 @@ def check_audit_rate(schedule):
     if "audit_rate" not in schedule:
         return
     val = schedule["audit_rate"]
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise Refused("[schedule] audit_rate needs a finite number from 0 to 1")
+    if isinstance(val, int):
+        if not (0 <= val <= 1):
+            raise Refused("[schedule] audit_rate needs a finite number from 0 to 1")
+    elif not math.isfinite(val) or not (0.0 <= val <= 1.0):
         raise Refused("[schedule] audit_rate needs a finite number from 0 to 1")
 
 

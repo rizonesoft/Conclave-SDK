@@ -755,6 +755,30 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertEqual(rows["gemini"]["Aud"], "0")
             self.assertEqual(rows["gemini"]["AudP1"], "--")
 
+            # Completion audit with a numbered P1 OUTSIDE `## Gap list` must not inflate AudP1.
+            comp_repo = Path(tmp) / "comp_audit"
+            _write(comp_repo / "docs" / "reviews" / "d00-t01-s1.json", json.dumps({
+                "ref": "D00 T01 §1", "date": "2026-12-01", "writer": "claude", "writer_model": "claude-opus-4-6",
+            }))
+            _write(
+                comp_repo / "docs" / "reviews" / "audit-d00-t01-s1.md",
+                "# Audit\n\n"
+                + _pass_block(
+                    "Completion review", writer="claude", writer_model="claude-opus-4-6", run="2026-12-01T10:00:00Z",
+                    body=(
+                        "## Gap list\n\nNo gaps.\n\n"
+                        "## Notes\n\n1. **P1.** Hypothetical discussion outside gap list.\n"
+                        "LENS plan-delivery: clean\nHIGHEST: none\nCOMPLETION: complete"
+                    ),
+                ),
+            )
+            rc_c, out_c, err_c = self._run_cli("--repo", str(comp_repo), "--json")
+            self.assertEqual(rc_c, 0, err_c)
+            dc = json.loads(out_c)
+            self.assertEqual(dc["writers"]["claude"]["audit_sections"], 1)
+            self.assertEqual(dc["writers"]["claude"]["audit_p1_sections"], 0)
+            self.assertEqual(dc["writers"]["claude"]["audit_p1_section_share"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -747,9 +747,10 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
             if not found:
                 problems.append(f"unreadable audit file {apath}: malformed or truncated review record")
                 continue
-            audit_entries = [e for e in found.get("rounds", []) if dispatch.returned_review(e)]
-            audit_entries += [e for e in found.get("completions", []) if dispatch.returned_one_pass(e, "completion")]
-            for entry in audit_entries:
+            audit_entries = [("round", e) for e in found.get("rounds", []) if dispatch.returned_review(e)]
+            audit_entries += [("completion", e) for e in found.get("completions", []) if dispatch.returned_one_pass(e, "completion")]
+            audit_entries += [("reconciliation", e) for e in found.get("reconciliations", []) if dispatch.returned_one_pass(e, "reconciliation")]
+            for akind, entry in audit_entries:
                 if not pass_matches(entry):
                     continue
                 w_fam = normalize_writer(entry.get("writer")) or receipt_writer
@@ -757,7 +758,7 @@ def scan_repo(repo, *, reviewer_model=None, since_dt=None, until_dt=None, until_
                     continue
                 w_mod = _pass_writer_model(entry, None if entry.get("_from_kept_chain") else receipt, w_fam)
                 wb, mb = get_buckets(w_fam, w_mod)
-                _tot, open_p1, _blk = _pass_counts(entry, "round", blocking_levels)
+                _tot, open_p1, _blk = _pass_counts(entry, akind, blocking_levels)
                 for b in (x for x in (wb, mb) if x is not None):
                     b["audit_passes"] += 1
                     if open_p1 > 0:

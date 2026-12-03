@@ -4206,7 +4206,9 @@ def suspects(root, ref):
 
 
 LIVE_RECEIPT_RE = re.compile(r"^d(\d{2})-t(\d{2})-s([1-9]\d*)\.json$", re.IGNORECASE)
+REVOKED_RECEIPT_RE = re.compile(r"^d(\d{2})-t(\d{2})-s([1-9]\d*)\.revoked-[^./\\]+\.json$", re.IGNORECASE)
 AUDIT_NAME_RE = re.compile(r"^audit-d(\d{2})-t(\d{2})-s([1-9]\d*)(?:-[^./\\]+)?\.md$", re.IGNORECASE)
+AUDIT_SAMPLES_STATE = "build/audit-samples.json"
 
 
 def _normalize_writer(raw):
@@ -4219,29 +4221,65 @@ def _normalize_writer(raw):
     return "gemini" if val in ("agy", "gemini") else val
 
 
-def _audit_file_finished(text, rel_path, dispatch, schedule):
-    """True when an audit findings file has at least one returned pass and its latest returned pass has no blocking
-    findings under `schedule`. Malformed audit files fail closed with Refused."""
+def _check_audit_rate_value(val, label="audit rate"):
+    """Validate an audit rate in [0, 1] without overflowing float() on oversized integers."""
+    require(not isinstance(val, bool) and isinstance(val, (int, float)),
+            f"invalid {label} {val!r}: expected a finite number between 0 and 1")
+    if isinstance(val, int):
+        require(0 <= val <= 1, f"invalid {label} {val!r}: expected a finite number between 0 and 1")
+        return float(val)
+    require(math.isfinite(val) and 0.0 <= val <= 1.0,
+            f"invalid {label} {val!r}: expected a finite number between 0 and 1")
+    return float(val)
+
+
+def _audit_passes_in_order(text, rel_path, dispatch):
+    """Return all returned audit passes in `text` as `(run_ts, rel_path, line_no, kind, entry)` tuples.
+    Fails closed with Refused when the file is malformed."""
     found = dispatch.read_findings(text)
     require(found is not None, f"malformed or unreadable audit file {rel_path}")
-    recons = [e for e in found.get("reconciliations", []) if dispatch.returned_one_pass(e, "reconciliation")]
-    comps = [e for e in found.get("completions", []) if dispatch.returned_one_pass(e, "completion")]
-    rounds = [e for e in found.get("rounds", []) if dispatch.returned_review(e)]
-    if recons:
-        last = recons[-1]
-    elif comps:
-        last = comps[-1]
-    elif rounds:
-        last = rounds[-1]
-    else:
-        return False
-    review_text = last.get("review") or ""
-    highest = dispatch.review_pin.declared_highest(review_text)
-    if highest is not None:
-        return not dispatch.review_pin.blocks(schedule, highest)
+    rounds = found.get("rounds", [])
+    comps = found.get("completions", [])
+    recons = found.get("reconciliations", [])
+    plans = found.get("plans", [])
+    r_i = c_i = rec_i = p_i = 0
+    ordered_passes = []
+    for line_no, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.rstrip("\r")
+        if line.startswith("## Round ") and r_i < len(rounds):
+            entry = rounds[r_i]
+            r_i += 1
+            if dispatch.returned_review(entry):
+                ordered_passes.append((entry.get("run") or "", rel_path, line_no, "round", entry))
+        elif line.startswith("## Completion review:") and c_i < len(comps):
+            entry = comps[c_i]
+            c_i += 1
+            if dispatch.returned_one_pass(entry, "completion"):
+                ordered_passes.append((entry.get("run") or "", rel_path, line_no, "completion", entry))
+        elif line.startswith("## Reconciliation review:") and rec_i < len(recons):
+            entry = recons[rec_i]
+            rec_i += 1
+            if dispatch.returned_one_pass(entry, "reconciliation"):
+                ordered_passes.append((entry.get("run") or "", rel_path, line_no, "reconciliation", entry))
+        elif line.startswith("## Plan review:") and p_i < len(plans):
+            p_i += 1
+    return ordered_passes
+
+
+def _audit_pass_finished(kind, entry, dispatch, schedule):
+    """True when one returned audit pass has no blocking findings under `schedule` (or ends `OVERALL: approve` /
+    `COMPLETION: complete` / `RECONCILIATION: complete` when the pin sets no `blocking` levels)."""
+    review_text = entry.get("review") or ""
     if "blocking" in schedule:
-        return False
-    return re.search(r"(?<![A-Za-z0-9])P[12](?![A-Za-z0-9])", review_text) is None
+        highest = dispatch.review_pin.declared_highest(review_text)
+        return highest is not None and not dispatch.review_pin.blocks(schedule, highest)
+    if kind == "completion":
+        return (bool(re.search(r"(?m)^COMPLETION:\s*complete\s*$", review_text))
+                and re.search(r"(?m)^OVERALL:\s*needs-attention\s*$", review_text) is None)
+    if kind == "reconciliation":
+        return (bool(re.search(r"(?m)^RECONCILIATION:\s*complete\s*$", review_text))
+                and re.search(r"(?m)^OVERALL:\s*needs-attention\s*$", review_text) is None)
+    return bool(re.search(r"(?m)^OVERALL:\s*approve\s*$", review_text))
 
 
 def _receipt_writer(root, data, rel_path, dispatch):
@@ -4251,14 +4289,21 @@ def _receipt_writer(root, data, rel_path, dispatch):
         return direct
     reports = []
     comp = data.get("completion")
-    if isinstance(comp, dict) and isinstance(comp.get("report"), str) and comp["report"].strip():
-        reports.append(comp["report"].strip())
-    for rev in reversed(data.get("reviews") or []):
-        if isinstance(rev, dict) and isinstance(rev.get("report"), str) and rev["report"].strip():
-            reports.append(rev["report"].strip())
+    if comp is not None:
+        require(isinstance(comp, dict), f"receipt {rel_path} field 'completion' must be an object")
+        if isinstance(comp.get("report"), str) and comp["report"].strip():
+            reports.append(comp["report"].strip())
+    reviews = data.get("reviews")
+    if reviews is not None:
+        require(isinstance(reviews, list), f"receipt {rel_path} field 'reviews' must be a list")
+        for rev in reversed(reviews):
+            if isinstance(rev, dict) and isinstance(rev.get("report"), str) and rev["report"].strip():
+                reports.append(rev["report"].strip())
     plan = data.get("plan")
-    if isinstance(plan, dict) and isinstance(plan.get("report"), str) and plan["report"].strip():
-        reports.append(plan["report"].strip())
+    if plan is not None:
+        require(isinstance(plan, dict), f"receipt {rel_path} field 'plan' must be an object")
+        if isinstance(plan.get("report"), str) and plan["report"].strip():
+            reports.append(plan["report"].strip())
     seen = set()
     for rep in reports:
         rep_norm = rep.replace("\\", "/")
@@ -4281,18 +4326,65 @@ def _receipt_writer(root, data, rel_path, dispatch):
     raise Refused(f"receipt {rel_path} has no identifiable writer")
 
 
-def audit_sample(root=ROOT, seed="0", rate=None):
+def _walk_audit_files(root, rel_dir, cur_dir, rel_prefix, out):
+    """Collect audit files under `rdir` (including domain subdirectories), refusing any symlink/junction."""
+    try:
+        entries = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise Refused(f"unreadable receipts folder {rel_prefix}: {exc}") from None
+    for entry in entries:
+        rel_entry = f"{rel_prefix}/{entry.name}"
+        if is_link(entry):
+            if AUDIT_NAME_RE.fullmatch(entry.name) or entry.is_dir():
+                raise Refused(f"audit path {rel_entry} is a symlink or junction: refusing to touch it")
+            continue
+        if entry.is_dir():
+            _walk_audit_files(root, rel_dir, entry, rel_entry, out)
+            continue
+        am = AUDIT_NAME_RE.fullmatch(entry.name)
+        if am:
+            require(entry.is_file(), f"audit file {rel_entry} is not a regular file: refusing to touch it")
+            out.append((int(am.group(1)), int(am.group(2)), int(am.group(3)), rel_entry))
+
+
+def _load_audit_samples_store(root):
+    """Read `build/audit-samples.json` through containment checks, returning dict `samples` (or {} when absent)."""
+    state_path = root / AUDIT_SAMPLES_STATE
+    if not linked(root, AUDIT_SAMPLES_STATE) and not state_path.exists():
+        return {}
+    _contained_path(root, AUDIT_SAMPLES_STATE, "audit samples state")
+    require(state_path.is_file(), f"audit samples state {AUDIT_SAMPLES_STATE} is not a file")
+    try:
+        data = json.loads(_read_contained_bytes(root, AUDIT_SAMPLES_STATE, "audit samples state").decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise Refused(f"unreadable {AUDIT_SAMPLES_STATE}: {exc}") from None
+    require(isinstance(data, dict) and isinstance(data.get("samples"), dict),
+            f"malformed {AUDIT_SAMPLES_STATE}: expected object with 'samples' map")
+    return data["samples"]
+
+
+def _save_audit_samples_store(root, samples):
+    """Atomically persist `build/audit-samples.json`, refusing symlinked `build/` or state file."""
+    build_dir = root / "build"
+    require(not linked(root, "build"), "build directory is a symlink or junction: refusing to touch it")
+    if build_dir.exists():
+        require(build_dir.is_dir(), "build exists and is not a directory")
+    else:
+        build_dir.mkdir(parents=True, exist_ok=True)
+    _contained_path(root, AUDIT_SAMPLES_STATE, "audit samples state")
+    atomic(root / AUDIT_SAMPLES_STATE, json.dumps({"samples": samples}, indent=2, ensure_ascii=False) + "\n")
+
+
+def audit_sample(root=ROOT, seed="0", rate=None, persist=True):
     """Deterministically draw stamped sections per normalized writer (`agy` -> `gemini`) for independent audit.
 
-    Draws independently per writer from that writer's full stamped pool using `seed`, then partitions the selected
-    subset into `completed` (already having a finished audit pass with no blocking findings) and `drawn` (pending).
-    Retrying a phase closeout with the same seed never draws a second batch. Fails closed on invalid rates, escaping
-    or symlinked layout/receipt/audit paths, and malformed receipt or audit files."""
+    Draws independently per writer from that writer's full stamped pool using `seed`, persists the boundary selection
+    in `build/audit-samples.json` when `persist=True`, and partitions the selected subset into `completed` (latest
+    returned audit pass has no blocking findings, or receipt was revoked via `unstamp`) and `drawn` (pending).
+    Retrying a phase closeout with the same seed never drops pending work or draws replacements, even after an audit
+    unstamps a section. Fails closed on invalid rates, escaping or symlinked paths, and malformed files."""
     root = Path(root)
-    if rate is not None:
-        require(not isinstance(rate, bool) and isinstance(rate, (int, float))
-                and math.isfinite(rate) and 0.0 <= float(rate) <= 1.0,
-                f"invalid audit rate {rate!r}: expected a finite number between 0 and 1")
+    checked_rate = None if rate is None else _check_audit_rate_value(rate, "audit rate")
     dispatch = review_dispatch()
     pin_path = root / PIN
     if linked(root, PIN) or pin_path.exists():
@@ -4306,12 +4398,12 @@ def audit_sample(root=ROOT, seed="0", rate=None):
         require(isinstance(schedule, dict), f"reviewer pin {PIN} [schedule] must be a table")
         try:
             dispatch.review_pin.check_audit_rate(schedule)
-            effective_rate = float(rate) if rate is not None else dispatch.review_pin.audit_rate(schedule)
+            effective_rate = checked_rate if checked_rate is not None else dispatch.review_pin.audit_rate(schedule)
         except dispatch.review_pin.Refused as exc:
             raise Refused(str(exc)) from None
     else:
         schedule = {"blocking": ["P1", "P2"]}
-        effective_rate = 0.0 if rate is None else float(rate)
+        effective_rate = 0.0 if checked_rate is None else checked_rate
 
     rel_dir = receipts_folder(root)
     rdir = _contained_path(root, rel_dir, "receipts folder")
@@ -4325,22 +4417,33 @@ def audit_sample(root=ROOT, seed="0", rate=None):
     except OSError as exc:
         raise Refused(f"unreadable receipts folder {rel_dir}: {exc}") from None
 
-    finished_audits = {}
+    # Walk rdir and its subdirectories for audit files so both <receipts>/audit-*.md and <receipts>/<domain>/audit-*.md match.
+    audit_paths = []
+    _walk_audit_files(root, rel_dir, rdir, rel_dir, audit_paths)
+    audit_passes_by_key = {}
+    for d_num, t_num, s_num, rel_entry in audit_paths:
+        try:
+            text = _read_contained_bytes(root, rel_entry, "audit file").decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Refused(f"unreadable audit file {rel_entry}: {exc}") from None
+        passes = _audit_passes_in_order(text, rel_entry, dispatch)
+        if passes:
+            audit_passes_by_key.setdefault((d_num, t_num, s_num), []).extend(passes)
+
+    finished_keys = set()
+    for key, passes in audit_passes_by_key.items():
+        latest = max(passes, key=lambda item: (item[0], item[1], item[2]))
+        if _audit_pass_finished(latest[3], latest[4], dispatch, schedule):
+            finished_keys.add(key)
+
     receipt_rows = []
+    live_keys = set()
+    revoked_keys = set()
     for entry in entries:
         name = entry.name
-        am = AUDIT_NAME_RE.fullmatch(name)
-        if am:
-            rel_entry = f"{rel_dir}/{name}"
-            require(not is_link(entry) and entry.is_file(),
-                    f"audit file {rel_entry} is a symlink, junction or non-file: refusing to touch it")
-            try:
-                text = _read_contained_bytes(root, rel_entry, "audit file").decode("utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise Refused(f"unreadable audit file {rel_entry}: {exc}") from None
-            key = (int(am.group(1)), int(am.group(2)), int(am.group(3)))
-            if _audit_file_finished(text, rel_entry, dispatch, schedule):
-                finished_audits.setdefault(key, []).append(rel_entry)
+        rvm = REVOKED_RECEIPT_RE.fullmatch(name)
+        if rvm:
+            revoked_keys.add((int(rvm.group(1)), int(rvm.group(2)), int(rvm.group(3))))
             continue
         rm = LIVE_RECEIPT_RE.fullmatch(name)
         if rm:
@@ -4354,6 +4457,7 @@ def audit_sample(root=ROOT, seed="0", rate=None):
                 raise Refused(f"unreadable receipt {rel_entry}: {exc}") from None
             require(isinstance(data, dict), f"receipt {rel_entry} root must be a JSON object")
             d_num, t_num, s_num = int(rm.group(1)), int(rm.group(2)), int(rm.group(3))
+            live_keys.add((d_num, t_num, s_num))
             receipt_rows.append((d_num, t_num, s_num, name, rel_entry, data))
 
     pools = {}
@@ -4363,36 +4467,68 @@ def audit_sample(root=ROOT, seed="0", rate=None):
         ref = data.get("ref") if isinstance(data.get("ref"), str) and data["ref"].strip() else f"D{d_num:02d} T{t_num:02d} §{s_num}"
         pools.setdefault(writer, []).append({
             "_key": (d_num, t_num, s_num, name),
-            "_audited": key in finished_audits,
+            "_sec": key,
+            "_audited": key in finished_keys,
             "ref": ref,
             "writer": writer,
             "receipt": rel_entry,
             "audit_path": f"{rel_dir}/audit-d{d_num:02d}-t{t_num:02d}-s{s_num}.md",
         })
 
+    store_key = f"{seed_str}|{effective_rate}|{rel_dir}"
+    saved_samples = _load_audit_samples_store(root) if persist else {}
+    saved_selection = saved_samples.get(store_key) if persist else None
+
+    if saved_selection is not None:
+        require(isinstance(saved_selection, list), f"malformed {AUDIT_SAMPLES_STATE}: entry {store_key!r} must be a list")
+        selected_by_writer = {}
+        for item in saved_selection:
+            require(isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k]
+                                                   for k in ("ref", "writer", "receipt", "audit_path")),
+                    f"malformed {AUDIT_SAMPLES_STATE}: invalid saved selection item")
+            selected_by_writer.setdefault(item["writer"], []).append(dict(item))
+        all_writers = sorted(set(pools) | set(selected_by_writer))
+    else:
+        selected_by_writer = {}
+        all_writers = sorted(pools)
+        for writer in all_writers:
+            pool = sorted(pools[writer], key=lambda item: item["_key"])
+            n = len(pool)
+            rng = random.Random(f"{seed_str}:{writer}")
+            exact = n * effective_rate
+            base = math.floor(exact)
+            rem = exact - base
+            k = base + (1 if rem > 0.0 and rng.random() < rem else 0)
+            k = max(0, min(n, k))
+            picked = sorted(rng.sample(pool, k), key=lambda item: item["_key"]) if k > 0 else []
+            selected_by_writer[writer] = [{k2: v2 for k2, v2 in item.items() if not k2.startswith("_")}
+                                          for item in picked]
+        if persist:
+            flat_selected = [item for w in all_writers for item in selected_by_writer.get(w, [])]
+            if flat_selected:
+                saved_samples[store_key] = flat_selected
+                _save_audit_samples_store(root, saved_samples)
+
     drawn = []
     completed = []
     unaudited_counts = {}
     by_writer = {}
-    for writer in sorted(pools):
-        pool = sorted(pools[writer], key=lambda item: item["_key"])
+    for writer in all_writers:
+        pool = pools.get(writer, [])
         n = len(pool)
         unaudited = sum(1 for item in pool if not item["_audited"])
-        rng = random.Random(f"{seed_str}:{writer}")
-        exact = n * effective_rate
-        base = math.floor(exact)
-        rem = exact - base
-        k = base + (1 if rem > 0.0 and rng.random() < rem else 0)
-        k = max(0, min(n, k))
-        selected = sorted(rng.sample(pool, k), key=lambda item: item["_key"]) if k > 0 else []
+        selected = selected_by_writer.get(writer, [])
         w_drawn = []
         w_completed = []
         for item in selected:
-            public = {k2: v2 for k2, v2 in item.items() if not k2.startswith("_")}
-            if item["_audited"]:
-                w_completed.append(public)
+            m_rec = LIVE_RECEIPT_RE.search(Path(item["receipt"]).name)
+            sec_key = (int(m_rec.group(1)), int(m_rec.group(2)), int(m_rec.group(3))) if m_rec else None
+            is_revoked = sec_key is not None and sec_key not in live_keys and sec_key in revoked_keys
+            is_done = (sec_key in finished_keys) or is_revoked
+            if is_done:
+                w_completed.append(item)
             else:
-                w_drawn.append(public)
+                w_drawn.append(item)
         drawn.extend(w_drawn)
         completed.extend(w_completed)
         unaudited_counts[writer] = unaudited

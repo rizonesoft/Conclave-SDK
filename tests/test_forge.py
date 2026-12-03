@@ -8236,3 +8236,9 @@ class DocsMatchTheTreeTests(unittest.TestCase):
             "never treat a sampler error as an empty draw",
         ):
             self.assertIn(needle, step4, f"process-phase closeout missing {needle!r}")
+        rts = (
+            FORGE_ROOT / "kits" / "todo" / "templates" / ".claude" / "skills" / "review-todo-section" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        stance = rts.split("### 8. Audit stance", 1)[1]
+        self.assertIn("`<receipts>/audit-d<NN>-t<NN>-s<N>.md` beside the receipt", stance)
+        self.assertNotIn("`<receipts>/<NN-domain>/audit-d<NN>-t<NN>-s<N>.md`", stance)

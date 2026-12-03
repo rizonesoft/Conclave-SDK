@@ -7286,8 +7286,8 @@ class AuditSampleTests(Tree):
         (self.root / "docs/reviews/legacy-receipts.json").write_text('{"before_plan": {}}\n', encoding="utf-8")
         (self.root / "docs/reviews/d00-t01-s1.revoked-2026-12-01.json").write_text('{"writer": "claude"}\n', encoding="utf-8")
 
-        res1 = tg.audit_sample(self.root, seed="phase-0")
-        res2 = tg.audit_sample(self.root, seed="phase-0")
+        res1 = tg.audit_sample(self.root, seed="phase-0", persist=False)
+        res2 = tg.audit_sample(self.root, seed="phase-0", persist=False)
         self.assertEqual(res1, res2)
         self.assertEqual(res1["rate"], 0.1)
         claude_drawn = [item for item in res1["drawn"] if item["writer"] == "claude"]
@@ -7307,26 +7307,26 @@ class AuditSampleTests(Tree):
             return iter(list(real_iterdir(path_self))[::-1])
 
         with mock.patch.object(pathlib.Path, "iterdir", reversed_iterdir):
-            res_rev = tg.audit_sample(self.root, seed="phase-0")
+            res_rev = tg.audit_sample(self.root, seed="phase-0", persist=False)
         self.assertEqual(res_rev, res1)
 
         # Distinct seeds produce different draws on 20 receipts.
-        other_seeds = [tg.audit_sample(self.root, seed=f"phase-{k}")["drawn"] for k in range(1, 6)]
+        other_seeds = [tg.audit_sample(self.root, seed=f"phase-{k}", persist=False)["drawn"] for k in range(1, 6)]
         self.assertTrue(any(d != res1["drawn"] for d in other_seeds))
 
         # Per-writer RNG independence: adding 10 more Claude receipts does NOT perturb Gemini's draw.
         for s in range(21, 31):
             self._write_receipt(0, 1, s, "claude")
-        res_added = tg.audit_sample(self.root, seed="phase-0")
+        res_added = tg.audit_sample(self.root, seed="phase-0", persist=False)
         gemini_after = [item for item in res_added["drawn"] if item["writer"] == "gemini"]
         self.assertEqual(gemini_after, gemini_drawn)
         claude_after = [item for item in res_added["drawn"] if item["writer"] == "claude"]
         self.assertEqual(len(claude_after), 3)
 
         # Rate 0.0 and 1.0 edge cases.
-        res_zero = tg.audit_sample(self.root, seed="phase-0", rate=0.0)
+        res_zero = tg.audit_sample(self.root, seed="phase-0", rate=0.0, persist=False)
         self.assertEqual(res_zero["drawn"], [])
-        res_all = tg.audit_sample(self.root, seed="phase-0", rate=1.0)
+        res_all = tg.audit_sample(self.root, seed="phase-0", rate=1.0, persist=False)
         self.assertEqual(len(res_all["drawn"]), 50)
 
     def test_audit_sample_idempotent_closeout_and_outcome_based_completion(self):
@@ -7448,6 +7448,120 @@ class AuditSampleTests(Tree):
             with self.assertRaises(tg.Refused) as ctx_l:
                 tg.audit_sample(self.root, seed="phase-0")
             self.assertIn("symlink, junction or non-file", str(ctx_l.exception))
+
+        # 5. Oversized integer rate refuses without OverflowError.
+        with self.assertRaises(tg.Refused) as ctx_ovf:
+            tg.audit_sample(self.root, seed="phase-0", rate=int("9" * 310))
+        self.assertIn("invalid audit rate", str(ctx_ovf.exception))
+
+        # 6. Non-list `reviews` field in receipt with no direct writer refuses naming receipt path.
+        rcpt_path.write_text(json.dumps({"ref": "D00 T01 §1", "reviews": True}) + "\n", encoding="utf-8")
+        with self.assertRaises(tg.Refused) as ctx_rev:
+            tg.audit_sample(self.root, seed="phase-0")
+        self.assertIn("d00-t01-s1.json", str(ctx_rev.exception))
+        self.assertIn("must be a list", str(ctx_rev.exception))
+
+    def test_audit_sample_revocation_persistence_pass_order_rotation_nested_and_producer_receipts(self):
+        dispatch = tg.review_dispatch()
+        # 1. Revoking a drawn receipt via `unstamp` rename keeps remaining pending section and draws zero replacements.
+        self._write_pin("audit_rate = 0.1")
+        for s in range(1, 21):
+            self._write_receipt(0, 1, s, "claude")
+        initial = tg.audit_sample(self.root, seed="phase-rev")
+        self.assertEqual(len(initial["drawn"]), 2)
+        first_item, second_item = initial["drawn"]
+        first_path = self.root / first_item["receipt"]
+        first_path.rename(first_path.with_name(f"{first_path.stem}.revoked-2026-12-03.json"))
+        after_revoke = tg.audit_sample(self.root, seed="phase-rev")
+        self.assertEqual([i["ref"] for i in after_revoke["drawn"]], [second_item["ref"]])
+        self.assertEqual([i["ref"] for i in after_revoke["completed"]], [first_item["ref"]])
+
+        # 2. Earlier clean completion followed by later blocking round (same file OR suffixed file) stays pending.
+        m2 = re.search(r"d(\d{2})-t(\d{2})-s(\d+)\.json$", second_item["receipt"])
+        d2, t2, s2 = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+        aud_path = self.root / second_item["audit_path"]
+        comp_res = {"writer": "claude", "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+                    "effort": "low", "lenses": ["plan-delivery"], "failover": [],
+                    "review": "Clean.\nLENS plan-delivery: clean\nHIGHEST: none\nCOMPLETION: complete"}
+        dispatch.record_completion(aud_path, comp_res, "2026-12-03T08:00:00Z", "a" * 40, kind="completion")
+        self.assertEqual(tg.audit_sample(self.root, seed="phase-rev")["drawn"], [])
+        blk_res = {"writer": "claude", "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+                   "effort": "medium", "lenses": ["adversarial"], "failover": [],
+                   "review": "1. **P1.** Regression.\nLENS adversarial: findings\nHIGHEST: P1\nOVERALL: needs-attention"}
+        dispatch.record(aud_path, blk_res, "2026-12-03T09:00:00Z")
+        self.assertEqual([i["ref"] for i in tg.audit_sample(self.root, seed="phase-rev")["drawn"]], [second_item["ref"]])
+        # Clean canonical file + later blocking suffixed file in nested <receipts>/<domain>/ also stays pending.
+        aud_path.unlink()
+        self._write_audit(d2, t2, s2, "Clean.\nLENS adversarial: clean\nHIGHEST: none\nOVERALL: approve")
+        nested_dir = self.root / "docs/reviews/00-core"
+        nested_dir.mkdir(parents=True, exist_ok=True)
+        nested_aud = nested_dir / f"audit-d{d2:02d}-t{t2:02d}-s{s2}-r2.md"
+        dispatch.record(nested_aud, blk_res, "2026-12-03T10:00:00Z")
+        self.assertEqual([i["ref"] for i in tg.audit_sample(self.root, seed="phase-rev")["drawn"]], [second_item["ref"]])
+        # Later clean pass in nested file completes it (verifying nested audit discovery too).
+        ok_res = {"writer": "claude", "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+                  "effort": "medium", "lenses": ["adversarial"], "failover": [],
+                  "review": "Clean.\nLENS adversarial: clean\nHIGHEST: none\nOVERALL: approve"}
+        dispatch.record(nested_aud, ok_res, "2026-12-03T11:00:00Z")
+        self.assertEqual(tg.audit_sample(self.root, seed="phase-rev")["drawn"], [])
+
+        # 3. Pin without `blocking`: OVERALL: needs-attention stays pending, OVERALL: approve completes.
+        rot_root = self.root / "rot_repo"
+        rot_root.mkdir()
+        (rot_root / ".conclave").mkdir()
+        (rot_root / ".conclave/reviewers.toml").write_text(UNIFORM_PIN, encoding="utf-8")
+        (rot_root / "docs/reviews").mkdir(parents=True)
+        (rot_root / "docs/reviews/d00-t01-s1.json").write_text(
+            json.dumps({"ref": "D00 T01 §1", "writer": "claude"}) + "\n", encoding="utf-8")
+        rot_aud = rot_root / "docs/reviews/audit-d00-t01-s1.md"
+        dispatch.record(rot_aud, {
+            "writer": "claude", "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+            "effort": "medium", "lenses": ["adversarial"], "failover": [],
+            "review": "Needs attention on edge case.\nOVERALL: needs-attention",
+        }, "2026-12-03T08:00:00Z")
+        self.assertEqual(len(tg.audit_sample(rot_root, seed="r0", rate=1.0, persist=False)["drawn"]), 1)
+        dispatch.record(rot_aud, {
+            "writer": "claude", "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+            "effort": "medium", "lenses": ["adversarial"], "failover": [],
+            "review": "Looks good.\nOVERALL: approve",
+        }, "2026-12-03T09:00:00Z")
+        self.assertEqual(tg.audit_sample(rot_root, seed="r0", rate=1.0, persist=False)["drawn"], [])
+
+        # 4. Producer-shaped receipts (no top-level `writer`; resolved from referenced findings files) via CLI.
+        prod_root = self.root / "prod_repo"
+        (prod_root / "docs/reviews/00-core").mkdir(parents=True)
+        f1 = prod_root / "docs/reviews/00-core/D00-T01-s1.md"
+        f2 = prod_root / "docs/reviews/00-core/D00-T01-s2.md"
+        dispatch.record(f1, {
+            "writer": "agy", "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+            "effort": "medium", "lenses": ["adversarial"], "failover": [],
+            "review": "Clean.\nHIGHEST: none\nOVERALL: approve",
+        }, "2026-12-03T08:00:00Z")
+        dispatch.record(f2, {
+            "writer": "claude", "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+            "effort": "medium", "lenses": ["adversarial"], "failover": [],
+            "review": "Clean.\nHIGHEST: none\nOVERALL: approve",
+        }, "2026-12-03T08:05:00Z")
+        (prod_root / "docs/reviews/d00-t01-s1.json").write_text(json.dumps({
+            "ref": "D00 T01 §1", "reviews": [{"round": 1, "report": "docs/reviews/00-core/D00-T01-s1.md", "verdict": "clean"}],
+        }) + "\n", encoding="utf-8")
+        (prod_root / "docs/reviews/d00-t01-s2.json").write_text(json.dumps({
+            "ref": "D00 T01 §2", "completion": {"report": "docs/reviews/00-core/D00-T01-s2.md", "verdict": "complete"},
+        }) + "\n", encoding="utf-8")
+        repo_cli = pathlib.Path(__file__).resolve().parents[1] / "scripts/todo-graph.py"
+        proc = subprocess.run(
+            [sys.executable, str(repo_cli), "--root", str(prod_root), "audit-sample", "--seed", "p0", "--rate", "1.0", "--no-save"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        prod_out = json.loads(proc.stdout)
+        self.assertEqual(
+            {(i["ref"], i["writer"], i["receipt"], i["audit_path"]) for i in prod_out["drawn"]},
+            {
+                ("D00 T01 §1", "gemini", "docs/reviews/d00-t01-s1.json", "docs/reviews/audit-d00-t01-s1.md"),
+                ("D00 T01 §2", "claude", "docs/reviews/d00-t01-s2.json", "docs/reviews/audit-d00-t01-s2.md"),
+            },
+        )
 
 
 if __name__ == "__main__":

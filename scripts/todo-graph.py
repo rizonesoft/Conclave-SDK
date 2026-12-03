@@ -113,6 +113,7 @@ def main():
     au = sub.add_parser("audit-sample", help="draw stamped sections per writer for independent audit")
     au.add_argument("--seed", default="0", help="deterministic seed (for example phase-0)")
     au.add_argument("--rate", default=None, help="override [schedule].audit_rate (0..1)")
+    au.add_argument("--no-save", action="store_true", help="do not persist the boundary draw in build/audit-samples.json")
     args = p.parse_args()
     target_root = Path(args.root).resolve() if args.root else ROOT
     if args.command == "audit-sample":
@@ -125,7 +126,7 @@ def main():
                 raise Refused(f"invalid --rate {args.rate!r}: expected a finite number between 0 and 1") from None
             require(math.isfinite(rate_val) and 0.0 <= rate_val <= 1.0,
                     f"invalid --rate {args.rate!r}: expected a finite number between 0 and 1")
-        result = audit_sample(target_root, seed=args.seed, rate=rate_val)
+        result = audit_sample(target_root, seed=args.seed, rate=rate_val, persist=not args.no_save)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     if args.command == "receipts":  # read by scripts/hooks/pre-commit; the configuration alone, not the graph
