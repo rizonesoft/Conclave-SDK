@@ -1,0 +1,110 @@
+{
+  "ref": "D00 T06 \u00a77",
+  "title": "Hook checks rerun in CI on every pushed commit",
+  "implementation_sha": "c2f112c38c7581e1a9495c320927288ba17645a9",
+  "date": "2026-12-03",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/00-reviewer/D00-T06-s7.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "python forge.py check-all --only kit-base -> 1 of 1 suites passed (10 tests)",
+    "GitHub Actions pre-commit-commits.yml on c2f112c3 -> green https://github.com/rizonesoft/Conclave-SDK/actions/runs/47036029693",
+    "GitHub Actions tests.yml (c2f112c3 run https://github.com/rizonesoft/Conclave-SDK/actions/runs/47036029761 red on Windows bin/sh.exe shim, fixed in be0b230f) -> green 7/7 https://github.com/rizonesoft/Conclave-SDK/actions/runs/47039215593 and pre-commit-commits.yml green https://github.com/rizonesoft/Conclave-SDK/actions/runs/47039215420"
+  ],
+  "completion": {
+    "report": "docs/reviews/00-reviewer/D00-T06-s7.md",
+    "verdict": "reconciled",
+    "candidate": "c2f112c38c7581e1a9495c320927288ba17645a9",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/00-reviewer/D00-T06-s7.md",
+    "candidate": "0e2b1af1ff3f40ab6d127f1a242e90e6d45a75c8",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "0e2b1af1ff3f40ab6d127f1a242e90e6d45a75c8",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 5,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-03T04:28:27Z",
+      "candidate": "a73167f51e73b06dea078e961717f71a9b15cd37",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-03T04:35:13Z",
+      "candidate": "c2f112c38c7581e1a9495c320927288ba17645a9",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}

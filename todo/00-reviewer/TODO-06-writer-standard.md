@@ -41,7 +41,7 @@ title: "TODO-06 -- One standard for both writers"
 | 4 | §4 | Done-when check before the completion review | -- | [x] |
 | 5 | §5 | In-scope findings fixed, not filed | -- | [x] |
 | 6 | §6 | Evidence on every fix note | -- | [x] |
-| 7 | §7 | Hook checks rerun in CI on every pushed commit | -- | [ ] |
+| 7 | §7 | Hook checks rerun in CI on every pushed commit | -- | [x] |
 | 8 | §8 | One writer model per campaign | §2 | [ ] |
 | 9 | §9 | Equal audit sampling for both writers | §2 | [ ] |
 | 10 | §10 | Stall nudge for a live Gemini session | -- | [ ] |
@@ -306,6 +306,9 @@ Claude's logged slips: a refused commit swept a fix in under the wrong message, 
 **Test checkpoint:** `python -m unittest tests.test_pre_commit_hook`, `python -m unittest tests.test_forge -k self_sync -k markdown_table`, `python forge.py skill-copies --check`, and `python scripts/todo-graph.py validate` pass, and the push's CI run shows the dedicated `pre-commit-commits` workflow green.
 
 **Corrected 2026-12-03:** after `D00-T06-s7-chain1.md` plan review (`replan`), added design-lint `--commit` parity and trusted `--root` validator boundary, dedicated `.github/workflows/pre-commit-commits.yml` without shared concurrency, full push range enumeration (`--commit-range`) for new branches and force-pushes, shared fresh-tree exemption, recoverable scoped worktree cleanup (no repo-wide prune), lazy worktree creation, full fixture coverage (root, merge, relocated layout, stubbed validator, UI-only, both flag spellings, tag/blob/extra args), and staged-diff inspection plus unstaging unintended files in the commit hygiene rule.
+
+> **Verified:** 2026-12-03 | §7 | c2f112c38c7581e1a9495c320927288ba17645a9
+> **Review:** `docs/reviews/d00-t06-s7.json`
 
 ## 8. One writer model per campaign
 
