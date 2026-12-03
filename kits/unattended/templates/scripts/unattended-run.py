@@ -1151,11 +1151,15 @@ def _probe_agent_pane(run_session: str) -> tuple[str | None, bool | None, int | 
     return parts[0], parts[1] == "1", int(parts[2]), None
 
 
+def _line_hashes(lines: list[str]) -> list[str]:
+    """Compact per-line hashes (8 hex chars each) for suffix-invariant pane comparison."""
+    return [hashlib.sha256(ln.encode("utf-8")).hexdigest()[:8] for ln in lines]
+
+
 def _capture_pane_snapshot(pane_id: str) -> tuple[dict | None, str | None]:
     """Capture the pane's full joined scrollback (`capture-pane -p -J -S -`) and return `(snapshot, error)`.
-    `snapshot` holds `text` (in-memory only, never persisted), `line_count`, `pane_hash`, and `prompt_counts` for each
-    injected prompt so episode checks distinguish echo-only scrollback from genuine post-prompt output without any
-    fixed window size or tail truncation."""
+    `snapshot` holds `text` (in-memory only), `line_count`, `pane_hash`, `line_hashes` (up to the last 250 non-blank
+    lines for suffix-invariant echo checks), and `prompt_counts`."""
     cap = tmux("capture-pane", "-p", "-J", "-S", "-", "-t", pane_id)
     if cap.returncode != 0:
         detail = (cap.stderr or cap.stdout).strip()[-200:] or f"exit {cap.returncode}"
@@ -1164,7 +1168,13 @@ def _capture_pane_snapshot(pane_id: str) -> tuple[dict | None, str | None]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
     prompt_counts = {p: text.count(p) for p in (AGY_STALL_PROMPT, STALL_PROMPT, NUDGE_PROMPT)}
-    return {"text": text, "line_count": len(lines), "pane_hash": digest, "prompt_counts": prompt_counts}, None
+    return {
+        "text": text,
+        "line_count": len(lines),
+        "pane_hash": digest,
+        "line_hashes": _line_hashes(lines[-250:]),
+        "prompt_counts": prompt_counts,
+    }, None
 
 
 def _non_bookkeeping_diff_lines(root: Path, rel_path: str) -> tuple[list[str] | None, str | None]:
@@ -1404,29 +1414,40 @@ def _flush_pending_agy_log(root: Path, marker: dict, state: dict, out) -> None:
 def _same_agy_episode(prev: object, probe: dict) -> bool:
     """Whether `probe` belongs to the same already-claimed/delivered `agy` stall episode as `prev`.
 
-    When the injected prompt echoed into the pane (`cur_count > prompt_count_before`), only non-blank text after the
-    last occurrence of that prompt counts as genuine output (immune to scrollback eviction and wrapped echo). When the
-    prompt has not echoed, compare the full-history `(line_count, pane_hash)` so repeated identical lines still rearm."""
+    When the injected prompt is present in the capture, strip its last occurrence and check whether the remaining
+    non-blank lines are an exact suffix of the pre-send lines (closing scrollback eviction of older prompt copies and
+    static status lines below the input while still rearming on any genuinely appended line). When the prompt did not
+    echo, rearm if full-history `(line_count, pane_hash)` changed OR if `window_activity` advanced past the echo window
+    (closing saturated identical-line scrollback)."""
     if not isinstance(prev, dict) or prev.get("status") not in ("attempted", "partial", "delivered"):
         return False
     if prev.get("dirty_sig") != probe["dirty_sig"]:
         return False
     snap = probe.get("pane_snapshot")
+    after = prev.get("activity_after")
     if isinstance(snap, dict):
         prompt = prev.get("prompt")
-        prev_count = prev.get("prompt_count_before")
-        if isinstance(prompt, str) and prompt and isinstance(prev_count, int):
-            cur_count = snap["prompt_counts"].get(prompt, snap["text"].count(prompt))
-            if cur_count > prev_count:
-                after_prompt = snap["text"].rsplit(prompt, 1)[1]
-                return not after_prompt.strip()
+        prev_hashes = prev.get("line_hashes")
+        if isinstance(prompt, str) and prompt and prompt in snap["text"] and isinstance(prev_hashes, list):
+            before_p, after_p = snap["text"].rsplit(prompt, 1)
+            stripped_lines = [ln.strip() for ln in (before_p + after_p).splitlines() if ln.strip()]
+            cur_hashes = _line_hashes(stripped_lines[-250:])
+            if not cur_hashes:
+                return True
+            if len(cur_hashes) <= len(prev_hashes) and prev_hashes[-len(cur_hashes):] == cur_hashes:
+                return True
+            return False
         prev_hash = prev.get("pane_hash")
         prev_lines = prev.get("line_count")
         if prev_hash is not None and prev_lines is not None:
-            return snap["pane_hash"] == prev_hash and snap["line_count"] == prev_lines
+            if snap["pane_hash"] != prev_hash or snap["line_count"] != prev_lines:
+                return False
+            # Capture is byte-identical with no visible prompt echo: rearm if activity advanced past the echo window.
+            if after is not None and probe["activity"] > after + ECHO_WINDOW_SECONDS:
+                return False
+            return True
         if prev_hash is not None:
             return snap["pane_hash"] == prev_hash
-    after = prev.get("activity_after")
     return after is None or probe["activity"] <= after + ECHO_WINDOW_SECONDS
 
 
@@ -1511,6 +1532,7 @@ def _locked_nudge_pane(root: Path, marker: dict, profile: dict, state: dict, now
                 "activity_after": int(now),
                 "pane_hash": probe.get("pane_hash"),
                 "line_count": snap.get("line_count"),
+                "line_hashes": snap.get("line_hashes"),
                 "prompt": prompt,
                 "prompt_count_before": (snap.get("prompt_counts") or {}).get(prompt, 0),
                 "status": "attempted",
@@ -1575,6 +1597,7 @@ def _agy_stall_nudge(root: Path, marker: dict, profile: dict, state: dict, now: 
                 "activity_after": int(now),
                 "pane_hash": probe.get("pane_hash"),
                 "line_count": snap.get("line_count"),
+                "line_hashes": snap.get("line_hashes"),
                 "prompt": AGY_STALL_PROMPT,
                 "prompt_count_before": (snap.get("prompt_counts") or {}).get(AGY_STALL_PROMPT, 0),
                 "status": "attempted",

@@ -827,6 +827,44 @@ class AgyStallNudgeTests(unittest.TestCase):
             self.run.heartbeat(self.root, once=True, clock=lambda: rep_now[0], out=io.StringIO())
             self.assertEqual(len(rep_sends), 4)
 
+        # 8. Reconciliation 3 capped fixes:
+        # (a) Evicting an older prompt at row 0 while echoing the new prompt at row 199 stays same episode.
+        evict_before = [self.run.AGY_STALL_PROMPT] + ["retrying"] * 199
+        evict_after = ["retrying"] * 199 + [self.run.AGY_STALL_PROMPT]
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok("\n".join(evict_before) + "\n")):
+            snap_b, _ = self.run._capture_pane_snapshot("%1")
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok("\n".join(evict_after) + "\n")):
+            snap_a, _ = self.run._capture_pane_snapshot("%1")
+        prev_evict = {
+            "status": "delivered", "dirty_sig": "sig1", "prompt": self.run.AGY_STALL_PROMPT,
+            "pane_hash": snap_b["pane_hash"], "line_count": snap_b["line_count"],
+            "line_hashes": snap_b["line_hashes"], "activity_after": t0 + 400,
+        }
+        self.assertTrue(self.run._same_agy_episode(prev_evict, {"dirty_sig": "sig1", "pane_snapshot": snap_a, "activity": t0 + 401}))
+
+        # (b) Static status line below input (`["input", "status"]` -> `["input " + prompt, "status"]`) stays same episode.
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok("input\nstatus\n")):
+            snap_sb, _ = self.run._capture_pane_snapshot("%1")
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(f"input {self.run.AGY_STALL_PROMPT}\nstatus\n")):
+            snap_sa, _ = self.run._capture_pane_snapshot("%1")
+        prev_stat = {
+            "status": "delivered", "dirty_sig": "sig1", "prompt": self.run.AGY_STALL_PROMPT,
+            "pane_hash": snap_sb["pane_hash"], "line_count": snap_sb["line_count"],
+            "line_hashes": snap_sb["line_hashes"], "activity_after": t0 + 400,
+        }
+        self.assertTrue(self.run._same_agy_episode(prev_stat, {"dirty_sig": "sig1", "pane_snapshot": snap_sa, "activity": t0 + 401}))
+
+        # (c) Saturated 200-row identical `retrying` pane with no prompt echo rearms when activity advances past echo window.
+        sat_text = "\n".join(["retrying"] * 200) + "\n"
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(sat_text)):
+            snap_sat, _ = self.run._capture_pane_snapshot("%1")
+        prev_sat = {
+            "status": "delivered", "dirty_sig": "sig1", "prompt": self.run.AGY_STALL_PROMPT,
+            "pane_hash": snap_sat["pane_hash"], "line_count": snap_sat["line_count"],
+            "line_hashes": snap_sat["line_hashes"], "activity_after": t0 + 400,
+        }
+        self.assertFalse(self.run._same_agy_episode(prev_sat, {"dirty_sig": "sig1", "pane_snapshot": snap_sat, "activity": t0 + 430}))
+
 
 if __name__ == "__main__":
     unittest.main()
