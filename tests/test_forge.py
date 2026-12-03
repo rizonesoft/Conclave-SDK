@@ -1116,6 +1116,26 @@ class ForgeProvisionTests(unittest.TestCase):
                 self.assertIn(phrase, skill_text, (agent_dir, phrase))
             self.assertIsNone(reasonless.search(skill_text), (agent_dir, "found reasonless - Filed: example"))
 
+    def test_implemented_evidence_format_across_all_agents(self):
+        import re
+        canonical = "`- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>`"
+        concrete = "`- Implemented: gap 1, verify exact commit object type, in a1b2c3d at scripts/review-dispatch.py:3772; unittest test_three_pass -> 12 passed`"
+        legacy = re.compile(r"`- Implemented: (?:repaired <gap> in <commit>|gap <N>, <what>, in <commit>|<gap> in <commit>)`")
+        for agent_dir in (".claude", ".agents", ".codex"):
+            skill_text = (FORGE_ROOT / agent_dir / "skills/review-todo-section/SKILL.md").read_text(encoding="utf-8")
+            self.assertIn(concrete, skill_text, (agent_dir, "missing concrete canonical - Implemented: example"))
+            self.assertGreaterEqual(skill_text.count(canonical), 3,
+                                    (agent_dir, "expected canonical format in reconciliation, capped, and rotation routes"))
+            self.assertGreaterEqual(skill_text.count("canonical fix-note format from **Reconciliation after gaps**"), 2,
+                                    (agent_dir, "expected explicit references from capped and rotation routes"))
+            self.assertIsNone(legacy.search(skill_text), (agent_dir, "found legacy evidence-less - Implemented: example"))
+        for prompt_path in (
+            FORGE_ROOT / "kits/reviewer/templates/docs/reconciliation-review-prompt.md",
+            FORGE_ROOT / "docs/reconciliation-review-prompt.md",
+        ):
+            prompt_text = prompt_path.read_text(encoding="utf-8")
+            self.assertIn("- Implemented: gap N, what, in sha at path:line; check -> result", prompt_text, prompt_path)
+
     def test_micro_todo_and_complete_plan_rules_present_across_all_agents(self):
         forge.provision(self.target, agent="all", with_todo=True, overwrite_existing_docs=True)
         self.assertIn("docs/todo-workflow.md", (self.target / "AGENTS.md").read_text(encoding="utf-8"))

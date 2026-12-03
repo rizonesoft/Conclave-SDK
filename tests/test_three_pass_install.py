@@ -525,11 +525,11 @@ class FreshInstall(unittest.TestCase):
         # The completion review raised two gaps: one in scope, repaired in a new commit, and one out of scope, filed
         # as §2. Both are noted under the review, and the reconciliation prompt tells the reviewer how each closes.
         (self.repo / "src/thing.py").write_text("THING = 2\n", encoding="utf-8")
+        repaired = self.commit("x: repair the completion gap")
         record = self.repo / RECORD
         with open(record, "a", encoding="utf-8", newline="") as handle:
-            handle.write("\n- Implemented: gap 1, the thing is thicker, in the repair commit\n"
+            handle.write(f"\n- Implemented: gap 1, the thing is thicker, in {repaired[:8]} at src/thing.py:1; unittest -> 1 passed\n"
                          "- Filed: D00 T01 §2 (gap 2, the later thing) because a later section owns it\n")
-        repaired = self.commit("x: repair the completion gap")
         reconciliation = self.review(
             "reconciliation", repaired, "reconciliation-review-prompt.md",
             reply("reconciliation", lenses["reconciliation"]),

@@ -3019,7 +3019,7 @@ class ThreePassStamp(Stamp):
             self.passed("round", sha)
             self.passed("completion", sha, "P2", True)
             with open(own, "a", encoding="utf-8", newline="") as fh:
-                fh.write(f"\n- Implemented: gap 1 in {sha}\n")
+                fh.write(f"\n- Implemented: gap 1, fixed work, in {sha} at work.txt:1; pytest -> 1 passed\n")
             sha2 = self.build("fix gap 1")
             self.passed("reconciliation", sha2, "P2", True)
             before_own, before_todo = own.read_bytes(), todo.read_bytes()
@@ -3032,7 +3032,7 @@ class ThreePassStamp(Stamp):
             todo.write_text(todo.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
             sha3 = self.build("final post-cap fix")
             with open(own, "a", encoding="utf-8", newline="") as fh:
-                fh.write(f"\n- Implemented: gap 1 in {sha3}\n")
+                fh.write(f"\n- Implemented: gap 1, fixed work, in {sha3} at work.txt:1; pytest -> 1 passed\n")
             receipt = self.stamp3(sha3, verdict="capped")
             self.assertEqual(receipt["completion"]["verdict"], "capped")
 
@@ -4952,7 +4952,7 @@ class ThreePassStamp(Stamp):
             # At the 3rd open report (2nd reopen) without a redesign note, capped must be REFUSED (redesign is due first).
             fixed = self.build("ordinary fix")
             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                handle.write(f"\n- Implemented: gap 1 in {fixed[:8]}\n")
+                handle.write(f"\n- Implemented: gap 1, fixed bug, in {fixed[:8]} at work.txt:1; pytest -> 1 passed\n")
             self.stamp3_refuses(fixed, "stall cap reached", verdict="capped")
         finally:
             type(self).PIN_TEXT = THREE_PASS_PIN
@@ -5015,10 +5015,10 @@ class ThreePassStamp(Stamp):
                         repair = self.build("fix in-model bug")
                         if mode == "intermediate-completion-filed":
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write(f"\n- Implemented: fixed gap 1 in {repair[:8]}\n- Filed: D00 T01 §2 (gap 2, concurrent writers) because out of accepted threat model\n")
+                                handle.write(f"\n- Implemented: fixed gap 1 in {repair[:8]} at work.txt:1; pytest -> 1 passed\n- Filed: D00 T01 §2 (gap 2, concurrent writers) because out of accepted threat model\n")
                         else:
                             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                                handle.write(f"\n- Implemented: fixed P2 in {repair[:8]}\n")
+                                handle.write(f"\n- Implemented: fixed P2 in {repair[:8]} at work.txt:1; pytest -> 1 passed\n")
                         self.passed("reconciliation", repair, "none", False)
                         if mode == "intermediate-completion-unfiled":
                             self.stamp3_refuses(repair, "out-of-model P3 finding(s)", verdict="reconciled")
@@ -5184,7 +5184,7 @@ class ThreePassStamp(Stamp):
                         self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
                 finally:
                     type(self).PIN_TEXT = THREE_PASS_PIN
-    def capped_case(self, keys, notes="- Implemented: the gap in {fixed}", tops=("P2", "P2"), later=None,
+    def capped_case(self, keys, notes="- Implemented: gap 1, fixed the gap, in {fixed} at work.txt:1; pytest -> 1 passed", tops=("P2", "P2"), later=None,
                     review=None, reconciled=True):
         """A chain of plan, round, completion and one reconciliation, each with gaps, under a pin with `keys`, then a
         commit that holds the last fixes (and `later`'s pin, if given) and `notes` under the last pass. Returns the
@@ -5241,7 +5241,7 @@ class ThreePassStamp(Stamp):
         review = "\n".join(["1. **closed.** done, was P1.", "2. **open, P1.** a", "3. **New, P2. b**", "4. P3 c", "5. **open** (P2) d",
                             "6. **P2, closed: e.**", "7. **open: f.**", "8. **Gap 11, open, P2.** g",
                             *[f"LENS {n}: findings" for n in names], "HIGHEST: P1", "RECONCILIATION: gaps"])
-        lines = [f"- Implemented: gap {n} in {{fixed}}" for n in (2, 3, 4, 5, 7, 11)]
+        lines = [f"- Implemented: gap {n}, fixed item, in {{fixed}} at work.txt:1; pytest -> 1 passed" for n in (2, 3, 4, 5, 7, 11)]
         _, fixed = self.capped_case(self.SHIP, notes="\n".join([lines[0]] * 3), review=review)
         self.stamp3_refuses(fixed, "(missing: 3, 4, 5, 7, 11)", verdict="capped")
         # Under a heading of the writer's own, they are the same lines.
@@ -5290,7 +5290,7 @@ class ThreePassStamp(Stamp):
             restored = self.commit("restore the promise")
             self.stamp3_refuses(restored, "needs each finding of the last returned review", verdict="capped")
             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                handle.write(f"\n- Implemented: restored the promise in {restored}\n")
+                handle.write(f"\n- Implemented: restored the promise in {restored} at work.txt:1; pytest -> 1 passed\n")
             self.stamp3_refuses(narrowed, "", verdict="capped")
             self.stamp3(restored, verdict="capped")
         finally:
@@ -5313,7 +5313,7 @@ class ThreePassStamp(Stamp):
             todo.write_text(text, encoding="utf-8")
             restored = self.commit("restore the promise")
             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                handle.write(f"\n- Implemented: gap 1 and the promise restored in {restored}\n")
+                handle.write(f"\n- Implemented: gap 1 and the promise restored in {restored} at work.txt:1; pytest -> 1 passed\n")
             self.stamp3(restored, verdict="capped")
         finally:
             type(self).PIN_TEXT = THREE_PASS_PIN
@@ -5532,7 +5532,7 @@ class ThreePassStamp(Stamp):
             changed = self.build("repair")
         if ask:
             with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
-                handle.write(f"\n- Implemented: repaired gap in {changed[:8]}\n")
+                handle.write(f"\n- Implemented: repaired gap in {changed[:8]} at work.txt:1; pytest -> 1 passed\n")
             ask("reconciliation", changed)
         self.passed("reconciliation", changed)
         if restore:
@@ -7092,6 +7092,155 @@ class FiledInScopeStampTests(unittest.TestCase):
             handle.write("\n- Filed: D00 T01 §2 (gap 1, untouched line 1) because pre-existing outside this section\n")
         data_d = env_del.stamp3(fixed_d, verdict="capped")
         self.assertEqual(data_d["completion"]["filed"], ["D00 T01 §2"])
+
+
+class ImplementedEvidenceStampTests(unittest.TestCase):
+    """D00 T06 §6: new stamps (`:capped`, three-pass `:filed`, rotation `:completed`/`:filed`) enforce full
+    `- Implemented:` evidence and multiline capped SHA/gap accounting while keeping historical receipts valid."""
+
+    def _new_three_pass_env(self, pin_extra, extra_files=None):
+        env = ThreePassStamp("test_filed_is_for_a_last_pass_below_the_blocking_levels")
+        ThreePassStamp.PIN_TEXT = THREE_PASS_PIN.replace("pass_cap = 45", pin_extra)
+        try:
+            env.setUp()
+        finally:
+            ThreePassStamp.PIN_TEXT = THREE_PASS_PIN
+        self.addCleanup(env.tearDown)
+        if extra_files:
+            for rel, content in extra_files.items():
+                p = env.root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            tg._git(env.root, "add", *extra_files.keys())
+            tg._git(env.root, "commit", "--amend", "--no-edit")
+            env.start = tg._git(env.root, "rev-parse", "HEAD").stdout.decode().strip()
+        return env
+
+    def _new_rot_env(self):
+        env = Stamp("test_a_rotation_round_runs_its_one_lens")
+        env.setUp()
+        self.addCleanup(env.tearDown)
+        return env
+
+    def test_capped_evidence_multiline_accounting_and_three_pass_filed_and_rotation_stamps(self):
+        # 1. Capped stamp: diagnostic format, commit-only refusal, failed-check refusal, ineligible continuation SHA
+        # refusal, and valid multiline continuation SHA acceptance.
+        env = self._new_three_pass_env(
+            'pass_cap = 4\nat_cap = "ship"\nblocking = ["P1", "P2"]',
+            {"app.py": "a = 1\nb = 2\n"},
+        )
+        env.passed("plan", env.start)
+        env.tick_work()
+        (env.root / "app.py").write_text("a = 1\nb = 20\n", encoding="utf-8")
+        r1 = env.commit("round 1")
+        env.passed("round", r1)
+        env.passed("completion", r1, "P2", True)
+        recon_sha = env.build("recon repair")
+        recon_rev = (
+            "1. **open, P2.** Bug at `app.py:2`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env.LENSES["reconciliation"])
+            + "\nHIGHEST: P2\nRECONCILIATION: gaps"
+        )
+        env.passed("reconciliation", recon_sha, review=recon_rev)
+        base_findings = (env.root / env.FILE).read_bytes()
+        fixed = env.build("post-cap repair")
+
+        # Missing gap diagnostic must advertise the full evidence format.
+        env.stamp3_refuses(
+            fixed,
+            "- Implemented: gap <N>, <what>, in <commit> at <file:line>; <check> -> <result>",
+            verdict="capped",
+        )
+        # Commit-only note refused at stamp.
+        (env.root / env.FILE).write_bytes(base_findings + f"\n- Implemented: gap 1, fixed bug, in {fixed[:8]}\n".encode("utf-8"))
+        env.stamp3_refuses(fixed, "invalid '- Implemented:' entry", verdict="capped")
+        # Failed-check note refused at stamp.
+        (env.root / env.FILE).write_bytes(
+            base_findings + f"\n- Implemented: gap 1, fixed bug, in {fixed[:8]} at app.py:2; unittest -> 2 failed\n".encode("utf-8")
+        )
+        env.stamp3_refuses(fixed, "failure", verdict="capped")
+        # Ineligible repair commit SHA (from BEFORE the last reviewed pass `recon_sha`) placed on a continuation line refused.
+        (env.root / env.FILE).write_bytes(
+            base_findings + f"\n- Implemented: gap 1, fixed bug,\n  in {r1[:8]} at app.py:2; unittest -> 1 passed\n".encode("utf-8")
+        )
+        env.stamp3_refuses(fixed, "not a commit after the last reviewed one", verdict="capped")
+        # Valid multiline note with eligible repair SHA on a continuation line accepted!
+        (env.root / env.FILE).write_bytes(
+            base_findings + f"\n- Implemented: gap 1, fixed bug,\n  in {fixed[:8]} at app.py:2; unittest -> 1 passed\n".encode("utf-8")
+        )
+        data = env.stamp3(fixed, verdict="capped")
+        self.assertEqual(data["completion"]["verdict"], "capped")
+
+        # 2. Three-pass `:filed` stamp with a commit-only `- Implemented:` beside a valid `- Filed:` refused, then
+        # accepted after fixing the `- Implemented:` line.
+        env_f = self._new_three_pass_env(
+            'pass_cap = 10\nblocking = ["P1", "P2"]',
+            {"app.py": "a = 1\n"},
+        )
+        env_f.passed("plan", env_f.start)
+        env_f.tick_work()
+        r1_f = env_f.build("build")
+        env_f.passed("round", r1_f)
+        p3_rev = (
+            "1. **P3.** Minor polish in untouched module.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env_f.LENSES["completion"])
+            + "\nHIGHEST: P3\nCOMPLETION: gaps"
+        )
+        env_f.passed("completion", r1_f, review=p3_rev)
+        base_f = (env_f.root / env_f.FILE).read_bytes()
+        (env_f.root / env_f.FILE).write_bytes(
+            base_f
+            + f"\n- Implemented: cleaned helper in {r1_f[:8]}\n"
+              "- Filed: D00 T01 §2 (gap 1, minor polish) because another module owns it\n".encode("utf-8")
+        )
+        env_f.stamp3_refuses(r1_f, "invalid '- Implemented:' entry", verdict="filed")
+        (env_f.root / env_f.FILE).write_bytes(
+            base_f
+            + f"\n- Implemented: cleaned helper in {r1_f[:8]} at app.py:1; unittest -> 1 passed\n"
+              "- Filed: D00 T01 §2 (gap 1, minor polish) because another module owns it\n".encode("utf-8")
+        )
+        data_f = env_f.stamp3(r1_f, verdict="filed")
+        self.assertEqual(data_f["completion"]["verdict"], "filed")
+
+        # 3. Rotation `:completed` and `:filed` stamps refuse commit-only / failed-check `- Implemented:` and accept
+        # once corrected; historical pre-rule receipt (`building=False`) stays valid.
+        rot = self._new_rot_env()
+        rot.tick_work()
+        (rot.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        rot_built = rot.commit("build app")
+        rot.write_completion(review="1. **P2.** Fix app.\n2. **P3.** Later polish.\n\nCOMPLETION: gaps", candidate=rot_built)
+        rot_comp = rot.root / rot.COMPLETION
+        rot_base = rot_comp.read_bytes()
+        for label, bad_note, needle in (
+            ("rot_commit_only", f"\n- Implemented: gap 1, commit only in {rot_built[:8]}\n", "invalid '- Implemented:' entry"),
+            ("rot_failed_check", f"\n- Implemented: gap 1, fixed bug, in {rot_built[:8]} at app.py:1; pytest -> 2 failed\n", "failure"),
+        ):
+            with self.subTest(rotation_case=label):
+                rot_comp.write_bytes(rot_base + bad_note.encode("utf-8"))
+                with self.assertRaises(tg.Refused) as ctx:
+                    rot.stamp("D00 T01 §1", rot_built, rot.reviews, ["pytest -> passed"], "2026-10-24",
+                              completion={"report": rot.COMPLETION, "verdict": "completed"})
+                self.assertIn(needle, str(ctx.exception))
+        # Rotation `:filed` with commit-only `- Implemented:` beside valid `- Filed:` also refused.
+        rot_comp.write_bytes(
+            rot_base + f"\n- Implemented: gap 1, commit only in {rot_built[:8]}\n- Filed: D00 T01 §2 (gap 2) because later section\n".encode("utf-8")
+        )
+        with self.assertRaises(tg.Refused) as ctx_rf:
+            rot.stamp("D00 T01 §1", rot_built, rot.reviews, ["pytest -> passed"], "2026-10-24",
+                      completion={"report": rot.COMPLETION, "verdict": "filed"})
+        self.assertIn("invalid '- Implemented:' entry", str(ctx_rf.exception))
+        # Fixing the `- Implemented:` note allows rotation `:completed` stamp cleanly.
+        rot_comp.write_bytes(
+            rot_base + f"\n- Implemented: gap 1, fixed bug, in {rot_built[:8]} at app.py:1; pytest -> 1 passed\n".encode("utf-8")
+        )
+        rot.stamp("D00 T01 §1", rot_built, rot.reviews, ["pytest -> passed"], "2026-10-24",
+                  completion={"report": rot.COMPLETION, "verdict": "completed"})
+        # Historical read-back (`building=False` via graph) accepts a pre-rule commit-only `- Implemented:`.
+        rot_comp.write_bytes(
+            rot_base + f"\n- Implemented: gap 1, legacy note in {rot_built[:8]}\n".encode("utf-8")
+        )
+        rows = tg.graph(rot.root)
+        self.assertTrue(rows["D00 T01 §1"].done)
 
 
 if __name__ == "__main__":

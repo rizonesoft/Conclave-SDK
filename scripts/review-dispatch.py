@@ -68,6 +68,7 @@ a review outside a section, take the files from `--paths`. The summary of a retu
 `highest` and `blocking` (whether that severity holds the stamp).
 """
 import argparse
+import unicodedata
 import atexit
 import ctypes
 from datetime import datetime, timezone
@@ -769,6 +770,8 @@ SKIPPED = re.compile(r"^([a-z0-9][a-z0-9-]*) \((.*)\)$")
 COUNT = re.compile(r"[0-9]{1,%d}" % len(str(MAX_OUTPUT_BYTES + 1)))
 DIGEST = re.compile(r"[0-9a-f]{16}")
 IMPLEMENTED_LINE = re.compile(r"^- Implemented:\s*(.+)$")
+IMPLEMENTED_PREFIX = re.compile(r"^- Implemented:(?:\s|$)")
+IMPLEMENTED_FORMAT_HINT = "`- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>`"
 COMMIT_TOKEN = re.compile(r"[0-9a-fA-F]{4,40}")
 REVSPEC_SUFFIX = re.compile(r"(?:[~^](?:[0-9]+|[@!]|-[0-9]*)?)+$")
 REPO_QUALIFIED_REF = re.compile(r"^(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+@(.+)$")
@@ -2777,14 +2780,24 @@ def check_three_pass_order(kind, record_path, candidate, schedule):
                 raise Refused(
                     f"the findings file has no resolution entry (invalid `- Filed:` line {bad_filed[0]!r}: "
                     "every `- Filed:` line must name a section ref and a non-empty `because <out-of-scope reason>`); "
-                    "append `- Implemented: <plain-text description outside links> in <commit SHA>`, "
+                    f"append {IMPLEMENTED_FORMAT_HINT}, "
                     "`- Filed: <section ref> (<gap>) because <out-of-scope reason>`, or `## Writer note: "
                     "<plain-text reason>` (for a contested grade or rule-exempt finding) before dispatching "
                     "a reconciliation"
                 )
-            if not _tails_have_resolution(tails, doc_ref_defs=doc_ref_defs, filed_checked=True):
+            bad_impl = _invalid_implemented_items(tails, doc_ref_defs=doc_ref_defs)
+            if bad_impl:
+                snippet, why = bad_impl[0]
+                raise Refused(
+                    f"the findings file has an invalid `- Implemented:` entry ({snippet!r}: {why}); "
+                    f"append {IMPLEMENTED_FORMAT_HINT}, "
+                    "`- Filed: <section ref> (<gap>) because <out-of-scope reason>`, or `## Writer note: "
+                    "<plain-text reason>` (for a contested grade or rule-exempt finding) before dispatching "
+                    "a reconciliation"
+                )
+            if not _tails_have_resolution(tails, doc_ref_defs=doc_ref_defs, filed_checked=True, impl_checked=True):
                 raise Refused("the findings file has no resolution entry after the last returned gaps pass; append "
-                              "`- Implemented: <plain-text description outside links> in <commit SHA>`, "
+                              f"{IMPLEMENTED_FORMAT_HINT}, "
                               "`- Filed: <section ref> (<gap>) because <out-of-scope reason>`, or `## Writer note: "
                               "<plain-text reason>` (for a contested grade or rule-exempt finding) before dispatching "
                               "a reconciliation")
@@ -2872,7 +2885,7 @@ def _parse_inline_link_tail(text, pos):
     return None
 
 
-def _mask_filed_hidden_spans(rest, ref_defs=None):
+def _mask_filed_hidden_spans(rest, ref_defs=None, mask_parens=True):
     """Return a length-preserving copy of `rest` where every HTML comment, Markdown autolink (URI or email),
     inline/reference link or image (using CommonMark §6.3 `_parse_link_dest` and `_parse_link_title` in a single
     O(N) stack pass), and parenthetical span (plus stray `)` or unclosed `(`) is replaced with spaces at its exact
@@ -2946,19 +2959,20 @@ def _mask_filed_hidden_spans(rest, ref_defs=None):
                 i = matched_end
                 continue
         i += 1
-    # 4. Mask all parenthetical spans `(...)`, unclosed `(`, and stray `)`.
-    depth = 0
-    for idx in range(n):
-        ch = chars[idx]
-        if ch == "(":
-            depth += 1
-            chars[idx] = " "
-        elif ch == ")":
-            if depth > 0:
-                depth -= 1
-            chars[idx] = " "
-        elif depth > 0:
-            chars[idx] = " "
+    # 4. Mask all parenthetical spans `(...)`, unclosed `(`, and stray `)` when requested.
+    if mask_parens:
+        depth = 0
+        for idx in range(n):
+            ch = chars[idx]
+            if ch == "(":
+                depth += 1
+                chars[idx] = " "
+            elif ch == ")":
+                if depth > 0:
+                    depth -= 1
+                chars[idx] = " "
+            elif depth > 0:
+                chars[idx] = " "
     return "".join(chars)
 
 
@@ -3027,11 +3041,342 @@ def _invalid_filed_lines(tails, doc_ref_defs=None):
     return bad
 
 
-def _tails_have_resolution(tails, doc_ref_defs=None, filed_checked=False):
+def _git_bytes_in(repo_root, *args):
+    """Run git in `repo_root` returning raw bytes stdout, delegating to module `git(*args)` when targeting `ROOT` so
+    test monkeypatches apply."""
+    if repo_root is None or Path(repo_root).resolve() == ROOT.resolve():
+        return git(*args)
+    return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True)
+
+
+def _resolve_exact_commit_sha(tok, seen, repo_root=None):
+    """Resolve `tok` to a full 40-char commit SHA only when the cited object itself has git type `commit`
+    (refusing annotated tag SHAs that peel to a commit, trees, blobs, and unknown hashes)."""
+    root_key = str(ROOT if repo_root is None else Path(repo_root).resolve())
+    key = ("exact_commit", root_key, tok.lower())
+    if key not in seen:
+        t_done = _git_bytes_in(repo_root, "cat-file", "-t", tok)
+        if t_done.returncode != 0 or t_done.stdout.decode("ascii", "replace").strip() != "commit":
+            seen[key] = None
+        else:
+            r_done = _git_bytes_in(repo_root, "rev-parse", "--verify", "--quiet", tok)
+            sha = r_done.stdout.decode("ascii", "replace").strip() if r_done.returncode == 0 else ""
+            seen[key] = sha if CANDIDATE.fullmatch(sha) else None
+    return seen[key]
+
+
+def _check_blob_line_at_commit(sha, rel_path, line_num, seen, repo_root=None):
+    """Verify `rel_path` is a git `blob` at `sha` with `1 <= line_num <= line_count`.
+    Returns `(status, detail)` where status is one of `ok`, `missing`, `not_blob`, `out_of_range`, `io_error`.
+    Never caches `io_error` so retries after storage access returns succeed."""
+    root_key = str(ROOT if repo_root is None else Path(repo_root).resolve())
+    key = ("blob_lines", root_key, sha, rel_path)
+    if key in seen:
+        status, info = seen[key]
+    else:
+        ls = _git_bytes_in(repo_root, "ls-tree", sha, "--", rel_path)
+        if ls.returncode != 0:
+            return ("io_error", f"git could not read tree for {rel_path} at {sha[:8]}")
+        out = ls.stdout.decode("utf-8", "replace").strip()
+        if not out:
+            status, info = ("missing", f"{rel_path} does not exist at {sha[:8]}")
+        else:
+            first = out.splitlines()[0]
+            header = first.split("\t", 1)[0].split()
+            if len(header) < 3:
+                return ("io_error", f"unexpected git ls-tree output for {rel_path} at {sha[:8]}")
+            obj_type, obj_sha = header[1], header[2]
+            if obj_type != "blob":
+                status, info = ("not_blob", f"{rel_path} is a {obj_type} (not a file blob) at {sha[:8]}")
+            else:
+                blob = _git_bytes_in(repo_root, "cat-file", "blob", obj_sha)
+                if blob.returncode != 0:
+                    return ("io_error", f"git could not read blob for {rel_path} at {sha[:8]}")
+                status, info = ("ok", len(blob.stdout.splitlines()))
+        seen[key] = (status, info)
+    if status != "ok":
+        return (status, info)
+    if line_num > info:
+        return ("out_of_range", f"{rel_path}:{line_num} is past EOF ({info} lines) at {sha[:8]}")
+    return ("ok", info)
+
+
+def _iter_implemented_items(lines):
+    """Yield `(raw_first_line, assembled_body)` for every unfenced, uncommented `- Implemented:` item in `lines`
+    (including bare `- Implemented:` markers and multiline continuations up to the next blank line or block)."""
+    fence = None
+    in_comment = False
+    idx, total = 0, len(lines)
+    while idx < total:
+        line = lines[idx]
+        if in_comment:
+            _, in_comment = _strip_comments_line(line, in_comment=True, allow_multiline=True)
+            idx += 1
+            continue
+        if fence is not None:
+            stripped = _expand_leading_tabs(line, 0)
+            m_close = re.match(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$", stripped)
+            if m_close and m_close.group(1)[0] == fence[0] and len(m_close.group(1)) >= fence[1]:
+                fence = None
+            idx += 1
+            continue
+        expanded = _expand_leading_tabs(line, 0)
+        if HTML_TYPE2_OPEN.match(expanded):
+            _, in_comment = _strip_comments_line(expanded, in_comment=False, allow_multiline=True)
+            idx += 1
+            continue
+        fm = FENCE_OPEN.match(expanded)
+        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+            fence = (fm.group(1)[0], len(fm.group(1)))
+            idx += 1
+            continue
+        if IMPLEMENTED_PREFIX.match(line):
+            first_body = line[len("- Implemented:"):].lstrip(" \t")
+            item_lines = [first_body] if first_body else []
+            j = idx + 1
+            while j < total:
+                nxt = lines[j]
+                if not nxt.strip(" \t"):
+                    break
+                nxt_exp = _expand_leading_tabs(nxt, 0)
+                if (FENCE_OPEN.match(nxt_exp) or ATX_HEADING.match(nxt_exp)
+                        or BLOCKQUOTE_ONE.match(nxt_exp) or THEMATIC_BREAK.match(nxt_exp)
+                        or LIST_ITEM_ONE.match(nxt_exp) or HTML_TYPE1_OPEN.match(nxt_exp)
+                        or HTML_TYPE2_OPEN.match(nxt_exp) or HTML_TYPE3_OPEN.match(nxt_exp)
+                        or HTML_TYPE4_OPEN.match(nxt_exp) or HTML_TYPE5_OPEN.match(nxt_exp)
+                        or HTML_TYPE6_OPEN.match(nxt_exp) or HTML_TYPE7_OPEN.match(nxt_exp)):
+                    break
+                item_lines.append(nxt)
+                j += 1
+            yield (line.strip(), "\n".join(item_lines).strip())
+            idx = j
+            continue
+        idx += 1
+
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_EXIT_STATUS_RE = re.compile(r"\b(?:exit(?:\s+(?:code|status))?|rc|returncode)\s*[:=]?\s*(\d+)\b", re.IGNORECASE)
+_ZERO_FAIL_COUNT_RE = re.compile(r"(?<!\d)0\s+(?:failed|failures?|errors?)\b", re.IGNORECASE)
+_FAIL_WORD_RE = re.compile(
+    r"\b(?:fail|failed|failing|failure|failures|error|errors|errored|broken|red|refused|aborted|crashed|"
+    r"timed\s+out|timeout|xfail)\b",
+    re.IGNORECASE,
+)
+_PASS_WORD_RE = re.compile(
+    r"\b(?:pass|passed|passing|passes|ok|okay|green|succeeded|success|clean)\b"
+    r"|(?<!\d)0\s+(?:failed|failures?|errors?)\b"
+    r"|\b(?:exit(?:\s+(?:code|status))?|rc|returncode)\s*[:=]?\s*0+(?!\d)",
+    re.IGNORECASE,
+)
+_GAP_PREFIX_RE = re.compile(r"\b(?:gaps?|findings?)\s+#?\d+\b|#\d+\b", re.IGNORECASE)
+_STRUCTURAL_WORD_RE = re.compile(r"^(?:in|at|on|and|to|of|for)$", re.IGNORECASE)
+_FILE_LINE_TOKEN_RE = re.compile(r"(?:^|(?<=[\s,;`'\"(\[]))([^\s,;`'\"()\[\]]+):(-?\d+)(?=$|[\s,.;:`'\")\]])")
+_AT_FILE_LINE_RE = re.compile(r"\bat\s+`?([^\s,;`'\"()\[\]]+):(-?\d+)`?", re.IGNORECASE)
+
+
+def _extract_file_line_refs(masked_pre_semi):
+    """Extract `(raw_path, line_num, raw_token)` tuples from the masked pre-check portion of an `- Implemented:` item,
+    skipping URLs and non-path timestamps while preserving Windows/POSIX absolute paths and traversal attempts so the
+    caller explicitly refuses them."""
+    found = []
+    seen_spans = set()
+    for m in _FILE_LINE_TOKEN_RE.finditer(masked_pre_semi):
+        raw_path, num_s = m.group(1), m.group(2)
+        if "://" in raw_path or raw_path.lower().startswith("www."):
+            continue
+        is_path_like = (
+            "/" in raw_path or "\\" in raw_path or "." in raw_path
+            or bool(_WIN_DRIVE_RE.match(raw_path))
+        )
+        if not is_path_like:
+            continue
+        seen_spans.add((m.start(1), m.end(2)))
+        found.append((raw_path, int(num_s), f"{raw_path}:{num_s}"))
+    for m in _AT_FILE_LINE_RE.finditer(masked_pre_semi):
+        span = (m.start(1), m.end(2))
+        if span in seen_spans:
+            continue
+        raw_path, num_s = m.group(1), m.group(2)
+        if "://" in raw_path or raw_path.lower().startswith("www."):
+            continue
+        found.append((raw_path, int(num_s), f"{raw_path}:{num_s}"))
+    return found
+
+
+def _validate_check_result(check_raw, result_raw, ref_defs=None):
+    """Verify `; <check> -> <result>` has a non-empty non-placeholder check and an explicit passing result
+    (refusing nonzero exit codes including leading-zero `exit 01` and failure words overriding positive tokens)."""
+    def clean_part(raw):
+        compact = _strip_comments_compact(raw)
+        masked = _mask_filed_hidden_spans(compact, ref_defs=ref_defs, mask_parens=False)
+        plain = _visible_markdown_text(masked)
+        return plain.strip(" \t.,;:!?-_()[]\"'`")
+
+    check_clean = clean_part(check_raw)
+    if not check_clean or not any(c.isalnum() for c in check_clean) or DONE_WHEN_PLACEHOLDER_RE.fullmatch(check_clean):
+        return (False, "missing or placeholder check command before '->'")
+    result_clean = clean_part(result_raw)
+    if not result_clean or not any(c.isalnum() for c in result_clean) or DONE_WHEN_PLACEHOLDER_RE.fullmatch(result_clean):
+        return (False, "missing or placeholder check result after '->'")
+    for em in _EXIT_STATUS_RE.finditer(result_clean):
+        if int(em.group(1)) != 0:
+            return (False, f"check result reports nonzero exit status ({em.group(0)!r})")
+    neg_scan = _ZERO_FAIL_COUNT_RE.sub("", result_clean)
+    if _FAIL_WORD_RE.search(neg_scan):
+        return (False, f"check result reports failure ({result_clean!r})")
+    if not _PASS_WORD_RE.search(result_clean):
+        return (False, f"check result does not state that the check passed ({result_clean!r})")
+    return (True, "")
+
+
+def validate_implemented_item(item_text, ref_defs=None, seen=None, repo_root=None):
+    """Validate one assembled `- Implemented:` item. Returns `(ok, resolved_shas, reason)`.
+    Requires: (1) a resolving git commit SHA of exact type `commit` (no tag peeling), (2) a visible `; <check> ->
+    <result>` clause with a passing result, (3) at least one `file:line` location and every cited `file:line` verified
+    as a git `blob` with `1 <= line <= line_count` at a cited commit SHA, and (4) a plain-text description outside
+    Markdown links after stripping gap identifiers, SHAs, locations, and format delimiters."""
+    if seen is None:
+        seen = {}
+    if not item_text or not item_text.strip():
+        return (False, [], "missing description, commit SHA, file:line location, and passing '; <check> -> <result>'")
+    masked_strict = _mask_filed_hidden_spans(item_text, ref_defs=ref_defs, mask_parens=True)
+    # 1. Locate visible `; <check> -> <result>` clause outside links, autolinks, comments, and parentheses.
+    semi_pos = masked_strict.find(";")
+    if semi_pos == -1:
+        return (False, [], "missing '; <check> -> <result>' clause")
+    after_semi_raw = item_text[semi_pos + 1:]
+    after_semi_masked = _mask_filed_hidden_spans(after_semi_raw, ref_defs=ref_defs, mask_parens=False)
+    arrow_rel = after_semi_masked.rfind("->")
+    if arrow_rel == -1:
+        return (False, [], "missing '-> <result>' in '; <check> -> <result>' clause")
+    check_ok, check_why = _validate_check_result(after_semi_raw[:arrow_rel], after_semi_raw[arrow_rel + 2:],
+                                                 ref_defs=ref_defs)
+    if not check_ok:
+        return (False, [], check_why)
+
+    # 2. Extract commit-typed git SHAs from the pre-check portion (outside links/URLs/comments, allowing visible
+    #    Markdown-linked SHA text like `[abc1234](url)` per existing contract while rejecting hidden/tag SHAs).
+    pre_semi_raw = item_text[:semi_pos]
+    pre_semi_masked = masked_strict[:semi_pos]
+    segments = _unwrap_markdown_segments(pre_semi_raw.strip(), ref_defs)
+    visible_all, visible_outer = _strip_inline_emphasis_segments(segments, seen)
+    parts = _expand_commit_sep_tokens(_split_revspec_tokens(visible_all), seen)
+    shas = []
+    commit_toks = set()
+    for raw in parts:
+        if "/" in raw or _is_url_token(raw):
+            continue
+        tok = _strip_paired_md(raw)
+        if COMMIT_TOKEN.fullmatch(tok):
+            full = _resolve_exact_commit_sha(tok, seen, repo_root=repo_root)
+            if full:
+                commit_toks.add(tok.lower())
+                if full not in shas:
+                    shas.append(full)
+    if not shas:
+        return (False, [], "missing or non-commit SHA (must resolve to a git commit object, not a tag or unknown hash)")
+
+    # 3. Extract and verify every `file:line` location in `pre_semi_masked` against the cited commit SHA(s).
+    locs = _extract_file_line_refs(pre_semi_masked)
+    if not locs:
+        return (False, shas, "missing 'file:line' location")
+    for raw_path, line_num, raw_tok in locs:
+        if _WIN_DRIVE_RE.match(raw_path) or raw_path.startswith("\\\\") or raw_path.startswith("/"):
+            return (False, shas, f"invalid file:line path {raw_path!r} (must be repo-relative, not absolute)")
+        norm_path = raw_path.replace("\\", "/")
+        segs = norm_path.split("/")
+        if any(s in ("", ".", "..") for s in segs):
+            return (False, shas, f"invalid file:line path {raw_path!r} (traversal or empty segment)")
+        if line_num <= 0:
+            return (False, shas, f"invalid line number in {raw_tok!r} (must be >= 1)")
+        matched_any = False
+        last_detail = ""
+        for sha in shas:
+            status, detail = _check_blob_line_at_commit(sha, norm_path, line_num, seen, repo_root=repo_root)
+            if status == "io_error":
+                return (False, shas, f"could not verify file:line evidence for {raw_tok!r}: {detail}")
+            if status == "ok":
+                matched_any = True
+                break
+            last_detail = detail
+        if not matched_any:
+            return (False, shas, f"invalid file:line {raw_tok!r}: {last_detail}")
+
+    # 4. Verify substantive plain-text description outside Markdown links after removing gap labels, SHAs, file:line
+    #    tokens, and format delimiters.
+    loc_toks = {raw_tok.lower() for _, _, raw_tok in locs}
+    outer_clean = _GAP_PREFIX_RE.sub(" ", visible_outer)
+    outer_parts = _expand_commit_sep_tokens(_split_revspec_tokens(outer_clean), seen)
+    desc_tokens = []
+    for raw in outer_parts:
+        if _is_url_token(raw):
+            continue
+        stripped = _strip_paired_md(raw).strip(" \t.,;:!?-_()[]\"'`")
+        if not stripped:
+            continue
+        if stripped.lower() in commit_toks or stripped.lower() in loc_toks:
+            continue
+        if _STRUCTURAL_WORD_RE.fullmatch(stripped):
+            continue
+        if _is_commit_ref_token(raw, seen):
+            continue
+        if any(unicodedata.category(ch).startswith("L") for ch in stripped):
+            desc_tokens.append(stripped)
+    if not desc_tokens:
+        return (False, shas, "missing plain-text description of what changed")
+    return (True, shas, "")
+
+
+def _invalid_implemented_items(tails, doc_ref_defs=None, seen=None, repo_root=None):
+    """Return `[(snippet, reason), ...]` for every unfenced, uncommented `- Implemented:` item across `tails` that
+    fails `validate_implemented_item`."""
+    if seen is None:
+        seen = {}
+    bad = []
+    for nonblank, raw in tails:
+        lines = nonblank if raw is None else raw
+        ref_defs = doc_ref_defs if doc_ref_defs is not None else _collect_ref_defs(lines)
+        for first_line, body in _iter_implemented_items(lines):
+            ok, _shas, why = validate_implemented_item(body, ref_defs=ref_defs, seen=seen, repo_root=repo_root)
+            if not ok:
+                bad.append((first_line, why))
+    return bad
+
+
+def check_rotation_implemented_evidence(record_path):
+    """Under a rotation pin, validate every unfenced `- Implemented:` item across completion and round writer tails
+    before dispatching a regular round."""
+    if not record_path:
+        return
+    path = Path(record_path)
+    if not path.is_file():
+        return
+    raw_text = existing_findings(path, "round")
+    found = read_findings(raw_text)
+    if not found:
+        return
+    doc_ref_defs = _collect_ref_defs(raw_text.splitlines())
+    tails = []
+    for entry in found.get("completions", []) + found.get("rounds", []):
+        nonblank = list(entry.get("writer_lines", []))
+        raw = list(entry.get("writer_raw", nonblank))
+        tails.append((nonblank, raw))
+    bad_impl = _invalid_implemented_items(tails, doc_ref_defs=doc_ref_defs)
+    if bad_impl:
+        snippet, why = bad_impl[0]
+        raise Refused(
+            f"the findings file has an invalid `- Implemented:` entry ({snippet!r}: {why}); "
+            f"record fixes as {IMPLEMENTED_FORMAT_HINT} before dispatching a review round"
+        )
+
+
+def _tails_have_resolution(tails, doc_ref_defs=None, filed_checked=False, impl_checked=False):
+    seen = {}
     if not filed_checked and _invalid_filed_lines(tails, doc_ref_defs=doc_ref_defs):
         return False
-    seen = {}
-    return any(_has_resolution_entry(nonblank, seen, raw, ref_defs=doc_ref_defs, filed_checked=True)
+    if not impl_checked and _invalid_implemented_items(tails, doc_ref_defs=doc_ref_defs, seen=seen):
+        return False
+    return any(_has_resolution_entry(nonblank, seen, raw, ref_defs=doc_ref_defs, filed_checked=True, impl_checked=True)
                for nonblank, raw in tails)
 
 
@@ -3767,10 +4112,7 @@ def _strip_paired_md(raw):
 
 
 def _is_commit_in_git(tok, seen):
-    key = ("commit", tok.lower())
-    if key not in seen:
-        seen[key] = git("cat-file", "-e", f"{tok}^{{commit}}").returncode == 0
-    return seen[key]
+    return _resolve_exact_commit_sha(tok, seen) is not None
 
 
 def _is_revspec_in_git(expr, seen):
@@ -4495,13 +4837,13 @@ def _advance_html_tag_state(line, state):
     return (in_comment, in_open_tag, tag_quote, tag_buf, in_script_style, in_pi, in_cdata, in_decl)
 
 
-def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None, filed_checked=False):
+def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None, filed_checked=False,
+                          impl_checked=False):
     """True when one pass's writer-authored lines hold at least one valid resolution outside fenced code blocks and
-    HTML comment blocks: a populated `- Implemented:` list item (including continuation lines) with at least one
-    plain-text description word outside Markdown links (distinct from commit references, ranges, refs, reflog/search
-    selectors, and URLs/autolinks) and a standalone or Markdown-linked commit SHA resolving in git, a `- Filed: DNN
-    TNN §N` line matching `todo_graph.FILED` with a non-empty `because` reason, or a non-empty `## Writer note:`
-    section (title text or visible body before the next `## `), and zero malformed or reasonless `- Filed:` lines."""
+    HTML comment blocks: a valid `- Implemented:` item (including bare markers and continuation lines) passing
+    `validate_implemented_item`, a `- Filed: DNN TNN §N` line matching `todo_graph.FILED` with a non-empty `because`
+    reason, or a non-empty `## Writer note:` section (title text or visible body before the next `## `), and zero
+    malformed or invalid `- Filed:` or `- Implemented:` items."""
     if seen is None:
         seen = {}
     lines = writer_lines if raw_lines is None else raw_lines
@@ -4510,6 +4852,11 @@ def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None
     if not filed_checked and any(
         FILED_PREFIX.match(ln) and not _filed_line_has_because(ln, ref_defs=ref_defs)
         for ln in _iter_unfenced_writer_lines(lines)
+    ):
+        return False
+    if not impl_checked and any(
+        not validate_implemented_item(body, ref_defs=ref_defs, seen=seen)[0]
+        for _first, body in _iter_implemented_items(lines)
     ):
         return False
     fence = None  # (char, length)
@@ -4538,9 +4885,9 @@ def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None
             fence = (fm.group(1)[0], len(fm.group(1)))
             idx += 1
             continue
-        m = IMPLEMENTED_LINE.match(line)
-        if m:
-            item_lines = [m.group(1)]
+        if IMPLEMENTED_PREFIX.match(line):
+            first_body = line[len("- Implemented:"):].lstrip(" \t")
+            item_lines = [first_body] if first_body else []
             j = idx + 1
             while j < total:
                 nxt = lines[j]
@@ -4556,21 +4903,8 @@ def _has_resolution_entry(writer_lines, seen=None, raw_lines=None, ref_defs=None
                     break
                 item_lines.append(nxt)
                 j += 1
-            segments = _unwrap_markdown_segments("\n".join(item_lines).strip(), ref_defs)
-            visible_all, visible_outer = _strip_inline_emphasis_segments(segments, seen)
-            parts = _expand_commit_sep_tokens(_split_revspec_tokens(visible_all), seen)
-            commit_pos = set()
-            for pos, raw in enumerate(parts):
-                if "/" in raw or _is_url_token(raw):
-                    continue
-                tok = _strip_paired_md(raw)
-                if COMMIT_TOKEN.fullmatch(tok) and _is_commit_in_git(tok, seen):
-                    commit_pos.add(pos)
-            if commit_pos:
-                outer_parts = _expand_commit_sep_tokens(_split_revspec_tokens(visible_outer), seen)
-                outer_non_url = [tok for tok in outer_parts if not _is_url_token(tok)]
-                if outer_non_url and not _all_commit_refs(outer_non_url, seen):
-                    return True
+            if impl_checked or validate_implemented_item("\n".join(item_lines).strip(), ref_defs=ref_defs, seen=seen)[0]:
+                return True
             idx = j
             continue
         if FILED_PREFIX.match(line):
@@ -5674,6 +6008,8 @@ def main(argv=None):
             raise Refused("this section's pin has no reconciliation pass; only policy = \"three-pass\" takes one")
         elif paths:
             raise Refused("--paths goes with a three-pass pin; this pin's schedule has no conditional lenses")
+        if not three_pass and args.kind == "round" and args.record:
+            check_rotation_implemented_evidence(args.record)
         plan = None
         if "schedule" in pin:
             rounds = []

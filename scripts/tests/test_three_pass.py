@@ -194,7 +194,7 @@ class ThreePass(Harness):
 
     def resolve(self, sha, note=None):
         """Append a writer resolution entry naming commit `sha` to `self.record`."""
-        line = note if note is not None else f"- Implemented: repaired gap in {sha[:8]}"
+        line = note if note is not None else f"- Implemented: gap 1, repaired gap, in {sha[:8]} at src/app/a.py:1; unittest -> 1 passed"
         with open(self.record, "a", encoding="utf-8", newline="") as handle:
             handle.write(f"\n{line}\n")
 
@@ -1380,16 +1380,16 @@ class ResolutionGuard(ThreePass):
                 if note is not None:
                     self.resolve(repaired, note)
                 before_bytes = self.record.read_bytes()
-                res = self.refused("reconciliation", repaired, "has no resolution entry")
-                self.assertIn("plain-text description outside links", res.stderr)
+                res = self.refused("reconciliation", repaired, "review-dispatch refused:")
+                self.assertIn("- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>", res.stderr)
                 self.assertIn("## Writer note: <plain-text reason>", res.stderr)
                 self.assertEqual(self.record.read_bytes(), before_bytes, "refusal must leave findings file unchanged")
         if subprocess.run(["git", "rev-parse", "--verify", "--quiet", "fetch_head^{commit}"],
                           cwd=self.repo, capture_output=True).returncode == 0:
             self.record.write_bytes(baseline)
-            self.resolve(repaired, f"- Implemented: {repaired[:8]} fetch_head")
+            self.resolve(repaired, f"- Implemented: {repaired[:8]} fetch_head at src/app/a.py:1; unittest -> 1 passed")
             before_bytes = self.record.read_bytes()
-            self.refused("reconciliation", repaired, "has no resolution entry")
+            self.refused("reconciliation", repaired, "missing plain-text description")
             self.assertEqual(self.record.read_bytes(), before_bytes, "refusal must leave findings file unchanged")
         short4 = self.git("rev-parse", "--short=4", repaired)
         good_impl_cases = (
@@ -1511,7 +1511,10 @@ class ResolutionGuard(ThreePass):
         for label, note in good_impl_cases:
             with self.subTest(good_impl=label):
                 self.record.write_bytes(baseline)
-                self.resolve(repaired, note)
+                ev = " at src/app/a.py:1; unittest -> 1 passed"
+                head, sep, tail = note.partition("\n\n")
+                full_note = f"{head}{ev}{sep}{tail}" if sep else f"{note}{ev}"
+                self.resolve(repaired, full_note)
                 before_calls = len(self.calls())
                 self.ok("reconciliation", repaired)
                 self.assertEqual(len(self.calls()), before_calls + 1)
@@ -1540,7 +1543,7 @@ class ResolutionGuard(ThreePass):
             return real_git(*args)
 
         with unittest.mock.patch.object(module, "ROOT", self.repo), unittest.mock.patch.object(module, "git", counting_git):
-            line = "- Implemented: fixed " + " ".join(["deadbeef"] * 12)
+            line = "- Implemented: fixed " + " ".join(["deadbeef"] * 12) + " at src/app/a.py:1; unittest -> 1 passed"
             self.assertFalse(module._has_resolution_entry([line]))
         self.assertEqual(len(calls), 1, f"expected 1 deduplicated git lookup, got {len(calls)}")
         # Linear-time reference definition collection (no quadratic rescan across adjacent definitions).
@@ -1653,7 +1656,15 @@ class ResolutionGuard(ThreePass):
                 self.setUp()
                 self.to_completion(top="P2", gaps=True)
                 repaired = self.commit("repair", {"src/app/a.py": "x = 2\n"})
-                entry = template.replace("<gap>", "gap 1").replace("<commit>", repaired[:8])
+                entry = (template
+                         .replace("<N>", "1")
+                         .replace("<what>", "repaired guard")
+                         .replace("<gap>", "gap 1")
+                         .replace("<sha>", repaired[:8])
+                         .replace("<commit>", repaired[:8])
+                         .replace("<file:line>", "src/app/a.py:1")
+                         .replace("<check>", "unittest")
+                         .replace("<result>", "1 passed"))
                 self.resolve(repaired, entry)
                 before_calls = len(self.calls())
                 self.ok("reconciliation", repaired)
@@ -1676,14 +1687,14 @@ class ResolutionGuard(ThreePass):
         before_bytes = self.record.read_bytes()
         self.refused("reconciliation", repaired, "has no resolution entry")
         self.assertEqual(self.record.read_bytes(), before_bytes)
-        self.resolve(repaired, f"- Implemented: fixed gap 1 in {repaired[:8]}")
+        self.resolve(repaired, f"- Implemented: fixed gap 1 in {repaired[:8]} at src/app/a.py:1; unittest -> 1 passed")
         self.ok("reconciliation", repaired, gaps=True, top="P2")
         repaired2 = self.commit("repair 2", {"src/app/a.py": "x = 3\n"})
         # Completion's resolution entry must not satisfy Reconciliation 1's gaps.
         before_bytes = self.record.read_bytes()
         self.refused("reconciliation", repaired2, "has no resolution entry")
         self.assertEqual(self.record.read_bytes(), before_bytes)
-        self.resolve(repaired2, f"- Implemented: fixed gap 2 in {repaired2[:8]}")
+        self.resolve(repaired2, f"- Implemented: fixed gap 2 in {repaired2[:8]} at src/app/a.py:1; unittest -> 1 passed")
         before_calls = len(self.calls())
         self.ok("reconciliation", repaired2)
         self.assertEqual(len(self.calls()), before_calls + 1)
@@ -1691,19 +1702,19 @@ class ResolutionGuard(ThreePass):
     def test_document_level_ref_def_from_earlier_pass_resolves_in_later_reconciliation(self):
         self.to_completion(top="P2", gaps=True)
         repaired = self.commit("repair1", {"src/app/a.py": "x = 2\n"})
-        self.resolve(repaired, f"- Implemented: fixed gap 1 in {repaired[:8]}\n\n[repair]: /diff")
+        self.resolve(repaired, f"- Implemented: fixed gap 1 in {repaired[:8]} at src/app/a.py:1; unittest -> 1 passed\n\n[repair]: /diff")
         self.ok("reconciliation", repaired, top="P2", gaps=True)
         repaired2 = self.commit("repair2", {"src/app/a.py": "x = 3\n"})
-        self.resolve(repaired2, f"- Implemented: [repair] {repaired2[:8]}")
+        self.resolve(repaired2, f"- Implemented: [repair] {repaired2[:8]} at src/app/a.py:1; unittest -> 1 passed")
         before_bytes = self.record.read_bytes()
-        res = self.refused("reconciliation", repaired2, "has no resolution entry")
-        self.assertIn("plain-text description outside links", res.stderr)
+        res = self.refused("reconciliation", repaired2, "missing plain-text description")
+        self.assertIn("- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>", res.stderr)
         self.assertEqual(self.record.read_bytes(), before_bytes)
 
     def test_retry_after_no_review_reconciliation_keeps_resolution_and_accepts_post_attempt_note(self):
         self.to_completion(top="P2", gaps=True)
         repaired = self.commit("repair", {"src/app/a.py": "x = 2\n"})
-        self.resolve(repaired, f"- Implemented: fixed gap in {repaired[:8]}")
+        self.resolve(repaired, f"- Implemented: fixed gap in {repaired[:8]} at src/app/a.py:1; unittest -> 1 passed")
         res, _ = self.run_pass("reconciliation", repaired, say="no verdict lines")
         self.assertEqual(res.returncode, 1)
         # Retry still sees the resolution written before the failed no-review attempt.
@@ -1724,7 +1735,7 @@ class ResolutionGuard(ThreePass):
             "2026-11-22T00:00:00Z", repaired, "reconciliation",
         )
         self.refused("reconciliation", repaired, "has no resolution entry")
-        self.resolve(repaired, f"- Implemented: fixed gap in {repaired[:8]}")
+        self.resolve(repaired, f"- Implemented: fixed gap in {repaired[:8]} at src/app/a.py:1; unittest -> 1 passed")
         before_calls = len(self.calls())
         self.ok("reconciliation", repaired)
         self.assertEqual(len(self.calls()), before_calls + 1)
@@ -1772,7 +1783,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             ["1. **P2.** Initial bug at `src/app/a.py:1`.\n   Class: orig-class"],
         )
         rep1 = self.commit("repair 1", {"src/app/a.py": "a = 10\nb = 2\n"})
-        self.resolve(rep1, f"- Implemented: gap 1 in {rep1[:8]}")
+        self.resolve(rep1, f"- Implemented: gap 1, updated a, in {rep1[:8]} at src/app/a.py:1; unittest -> 1 passed")
         # Reconciliation 1 closes orig-class on the old case and opens a reworded slug on line 1 added by rep1.
         self.ok("reconciliation", rep1, say=_class_reply(
             "reconciliation",
@@ -1788,7 +1799,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         self.assertEqual(res_mid.returncode, 0, res_mid.stderr)
         self.assertEqual(data_mid["classes"]["orig-class"]["open_in"], ["completion", "reconciliation 1"])
         rep2 = self.commit("repair 2", {"src/app/a.py": "a = 20\nb = 2\n"})
-        self.resolve(rep2, f"- Implemented: gap 2 in {rep2[:8]}")
+        self.resolve(rep2, f"- Implemented: gap 2, updated a, in {rep2[:8]} at src/app/a.py:1; unittest -> 1 passed")
         self.ok("reconciliation", rep2, say=_class_reply(
             "reconciliation",
             [
@@ -1804,7 +1815,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         self.assertEqual(len(data["classes"]["orig-class"]["open_in"]), 3)
         self.assertEqual(set(data["classes"]["orig-class"]["aliases"]), {"reworded-a", "reworded-b"})
         rep3 = self.commit("repair 3", {"src/app/a.py": "a = 30\nb = 2\n"})
-        self.resolve(rep3, f"- Implemented: gap 1 in {rep3[:8]}")
+        self.resolve(rep3, f"- Implemented: gap 1, updated a, in {rep3[:8]} at src/app/a.py:1; unittest -> 1 passed")
         self.refused("reconciliation", rep3, "`orig-class` (open in completion, reconciliation 1, reconciliation 2)")
         # Adding the valid ## Redesign: orig-class note clears the refusal and grants the verification pass.
         self.resolve(rep3, "## Redesign: orig-class\nMechanism: replaced ad-hoc assignment with state machine\nRegression: `tests/test_app.py::test_state_machine`")
@@ -1825,12 +1836,12 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         # Shared repair commit fixes BOTH class-a and class-b in one commit.
         shared = self.commit("shared repair", {"src/app/a.py": "a = 10\nb = 20\nc = 3\n"})
-        self.resolve(shared, f"- Implemented: gap 1 and gap 2 in {shared[:8]}")
+        self.resolve(shared, f"- Implemented: gap 1 and gap 2, shared fix, in {shared[:8]} at src/app/a.py:1; unittest -> 1 passed")
         # Separate single-class repairs for class-a and class-b to test conflicting citations.
         fix_a = self.commit("fix a", {"src/app/a.py": "a = 11\nb = 20\nc = 3\n"})
         fix_b = self.commit("fix b", {"src/app/a.py": "a = 11\nb = 21\nc = 3\n"})
-        self.resolve(fix_a, f"- Implemented: gap 1 in {fix_a[:8]}")
-        self.resolve(fix_b, f"- Implemented: gap 2 in {fix_b[:8]}")
+        self.resolve(fix_a, f"- Implemented: gap 1, fixed a, in {fix_a[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        self.resolve(fix_b, f"- Implemented: gap 2, fixed b, in {fix_b[:8]} at src/app/a.py:2; unittest -> 1 passed")
         self.ok("reconciliation", fix_b, say=_class_reply(
             "reconciliation",
             [
@@ -1862,7 +1873,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             ],
         )
         shared2 = self.commit("shared only", {"src/app/a.py": "a = 10\nb = 20\n"})
-        self.resolve(shared2, f"- Implemented: gap 1 and gap 2 in {shared2[:8]}")
+        self.resolve(shared2, f"- Implemented: gap 1 and gap 2, shared fix, in {shared2[:8]} at src/app/a.py:1; unittest -> 1 passed")
         self.ok("reconciliation", shared2, say=_class_reply(
             "reconciliation",
             [
@@ -1892,7 +1903,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                     ["1. **P2.** Bug.\n   Class: flaky-io"],
                 )
                 r1 = self.commit("r1", {"src/app/a.py": "x = 2\n"})
-                self.resolve(r1, f"- Implemented: gap 1 in {r1[:8]}")
+                self.resolve(r1, f"- Implemented: gap 1, fixed flaky, in {r1[:8]} at src/app/a.py:1; unittest -> 1 passed")
                 if close_then_reopen:
                     # Close flaky-io in rec 1 while keeping another class open, then reopen in rec 2 and rec 3.
                     self.ok("reconciliation", r1, say=_class_reply(
@@ -1904,7 +1915,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                         recurring="none",
                     ))
                     r1b = self.commit("r1b", {"src/app/a.py": "x = 25\n"})
-                    self.resolve(r1b, f"- Implemented: gap 2 in {r1b[:8]}")
+                    self.resolve(r1b, f"- Implemented: gap 2, fixed other, in {r1b[:8]} at src/app/a.py:1; unittest -> 1 passed")
                     self.ok("reconciliation", r1b, say=_class_reply(
                         "reconciliation",
                         [
@@ -1920,7 +1931,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                         recurring="none",
                     ))
                 r2 = self.commit("r2", {"src/app/a.py": "x = 3\n"})
-                self.resolve(r2, f"- Implemented: gap 1 in {r2[:8]}")
+                self.resolve(r2, f"- Implemented: gap 1, fixed flaky, in {r2[:8]} at src/app/a.py:1; unittest -> 1 passed")
                 # 3rd open report (2nd reopen): reviewer marks RECURRING: none.
                 self.ok("reconciliation", r2, say=_class_reply(
                     "reconciliation",
@@ -1928,7 +1939,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                     recurring="none",
                 ))
                 r3 = self.commit("r3", {"src/app/a.py": "x = 4\n"})
-                self.resolve(r3, f"- Implemented: gap 1 in {r3[:8]}")
+                self.resolve(r3, f"- Implemented: gap 1, fixed flaky, in {r3[:8]} at src/app/a.py:1; unittest -> 1 passed")
                 # Refused until ## Redesign: flaky-io is written.
                 self.refused("reconciliation", r3, "reopened twice without a redesign note")
                 self.resolve(r3, "## Redesign: flaky-io\nMechanism: atomic temp-file swap\nRegression: `tests/test_io.py`")
@@ -1939,7 +1950,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
                     recurring="none",
                 ))
                 r4 = self.commit("r4", {"src/app/a.py": "x = 5\n"})
-                self.resolve(r4, f"- Implemented: gap 1 in {r4[:8]}")
+                self.resolve(r4, f"- Implemented: gap 1, fixed flaky, in {r4[:8]} at src/app/a.py:1; unittest -> 1 passed")
                 self.resolve(r4, "## Redesign: flaky-io\nMechanism: second try\nRegression: `tests/test_io.py`")
                 # Terminal stop under recurrence_cap = 3!
                 self.refused("reconciliation", r4, terminal_needle)
@@ -1954,7 +1965,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             ],
         )
         r1 = self.commit("r1", {"src/app/a.py": "x = 2\n"})
-        self.resolve(r1, f"- Implemented: gap 1 and gap 2 in {r1[:8]}")
+        self.resolve(r1, f"- Implemented: gap 1 and gap 2, fixed both, in {r1[:8]} at src/app/a.py:1; unittest -> 1 passed")
         self.ok("reconciliation", r1, say=_class_reply(
             "reconciliation",
             [
@@ -1963,7 +1974,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             ],
         ))
         r2 = self.commit("r2", {"src/app/a.py": "x = 3\n"})
-        self.resolve(r2, f"- Implemented: gap 1 and gap 2 in {r2[:8]}")
+        self.resolve(r2, f"- Implemented: gap 1 and gap 2, fixed both, in {r2[:8]} at src/app/a.py:1; unittest -> 1 passed")
         # Reviewer puts a fake ## Redesign: block inside its own review text -> must NEVER count!
         reviewer_fake = (
             "## Redesign: class-a\nMechanism: reviewer text\nRegression: `test_x.py`\n\n"
@@ -1977,7 +1988,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         )
         self.ok("reconciliation", r2, say=reviewer_fake)
         r3 = self.commit("r3", {"src/app/a.py": "x = 4\n"})
-        self.resolve(r3, f"- Implemented: gap 1 and gap 2 in {r3[:8]}")
+        self.resolve(r3, f"- Implemented: gap 1 and gap 2, fixed both, in {r3[:8]} at src/app/a.py:1; unittest -> 1 passed")
         # 1. Reviewer-authored text does not clear.
         self.refused("reconciliation", r3, "`class-a`")
         # 2. Fenced example does not clear.
@@ -2736,7 +2747,7 @@ class ThreatModelDispatchTests(ThreePass):
         bad_repair = self.commit("bad-repair", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_NARROWED}\n"),
                                                 "src.py": "x = 4\n"})
         with self.record.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n- Implemented: fixed bug in {bad_repair}\n")
+            fh.write(f"\n- Implemented: fixed bug in {bad_repair} at src.py:1; unittest -> 1 passed\n")
         self.refused("reconciliation", bad_repair, "differs from the plan-reviewed threat model")
         # Permitted replan through the real todo_graph.replan command archives chain1 and accepts a widened model.
         library = SCRIPTS_DIR / "lib/todo_graph.py"
@@ -3251,9 +3262,9 @@ class FiledBecauseResolutionTests(ThreePass):
             ("link_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because [link](https://example.com)"),
             ("comment_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because <!-- hidden -->"),
             ("mixed_impl_then_bad_filed",
-             f"- Implemented: fixed gap 1 in {repair[:8]}\n- Filed: D00 T01 §2 (gap 2, no reason)"),
+             f"- Implemented: fixed gap 1 in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed\n- Filed: D00 T01 §2 (gap 2, no reason)"),
             ("mixed_bad_filed_then_impl",
-             f"- Filed: D00 T01 §2 (gap 2, no reason)\n- Implemented: fixed gap 1 in {repair[:8]}"),
+             f"- Filed: D00 T01 §2 (gap 2, no reason)\n- Implemented: fixed gap 1 in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed"),
             ("mixed_malformed_filed_beside_valid",
              "- Filed: bad target\n- Filed: D00 T01 §2 (gap 1, out-of-scope) because another module owns it"),
         )
@@ -3282,6 +3293,192 @@ class FiledBecauseResolutionTests(ThreePass):
         t0 = time.perf_counter()
         self.assertFalse(rd._filed_line_has_because("- Filed: D00 T01 §2 " + ("[" * 16000)))
         self.assertLess(time.perf_counter() - t0, 0.5)
+
+
+class ImplementedEvidenceTests(ThreePass):
+    """D00 T06 §6: every unfenced `- Implemented:` item carries a distinct plain-text description, exact commit-typed
+    git SHA, commit-verified blob `file:line` location(s), and a passing `; <check> -> <result>` clause."""
+
+    def test_evidence_fields_hidden_tags_checks_and_diagnostics(self):
+        self.to_completion(top="P2", gaps=True)
+        repair = self.commit("repair", {"src/app/a.py": "x = 1\ny = 2\n", "src/app/empty.py": ""})
+        # Create an annotated tag pointing to `repair` (its object type is `tag`, not `commit`).
+        self.git("tag", "-a", "v1.0-fix", "-m", "annotated release tag", repair)
+        tag_sha = self.git("rev-parse", "v1.0-fix")
+        self.assertNotEqual(tag_sha, repair)
+        base = self.record.read_bytes()
+        base_calls = len(self.calls())
+
+        # Every bad case must be refused with zero reviewer calls and a diagnostic identifying the failing field.
+        bad_cases = (
+            ("missing_sha", "- Implemented: gap 1, fixed bug at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("unknown_sha", "- Implemented: gap 1, fixed bug in deadbeef at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("annotated_tag_sha", f"- Implemented: gap 1, fixed bug in {tag_sha[:8]} at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("hidden_sha_comment", f"- Implemented: gap 1, fixed bug <!-- {repair[:8]} --> at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("hidden_sha_link_url", f"- Implemented: gap 1, [fixed bug](https://example.com/{repair[:8]}) at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("missing_file_line", f"- Implemented: gap 1, fixed bug in {repair[:8]}; unittest -> 1 passed", "file:line"),
+            ("hidden_file_line_link", f"- Implemented: gap 1, fixed bug in {repair[:8]} at [src/app/a.py:1](https://example.com); unittest -> 1 passed", "file:line"),
+            ("hidden_file_line_comment", f"- Implemented: gap 1, fixed bug in {repair[:8]} <!-- src/app/a.py:1 -->; unittest -> 1 passed", "file:line"),
+            ("hidden_file_line_parens", f"- Implemented: gap 1, fixed bug in {repair[:8]} (src/app/a.py:1); unittest -> 1 passed", "file:line"),
+            ("missing_check_clause", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1", "'; <check> -> <result>'"),
+            ("hidden_check_in_parens", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1 (; unittest -> 1 passed)", "'; <check> -> <result>'"),
+            ("missing_arrow", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest passed", "'-> <result>'"),
+            ("empty_check_name", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; -> passed", "check command"),
+            ("placeholder_check", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; TBD -> passed", "check command"),
+            ("placeholder_split_comment", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> T<!--x-->BD", "check result"),
+            ("link_only_result", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> [passed](https://example.com)", "check result"),
+            ("comment_only_result", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> <!-- passed -->", "check result"),
+            ("explicit_failure", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> 2 failed", "failure"),
+            ("mixed_pass_then_fail", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, 1 failed", "failure"),
+            ("mixed_fail_then_pass", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> 1 failed, 12 passed", "failure"),
+            ("leading_zero_exit_01", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, exit 01", "nonzero exit"),
+            ("neutral_non_passing", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> ran tests", "passed"),
+            ("description_omitted_with_gap_prefix", f"- Implemented: gap 1, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed", "plain-text description"),
+            ("bare_marker_beside_valid_filed",
+             "- Implemented:\n- Filed: D00 T01 §2 (gap 1, deferred) because another module owns it", "missing description"),
+            ("mixed_valid_then_invalid_same_tail",
+             f"- Implemented: gap 1, fixed bug, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed\n"
+             f"- Implemented: gap 2, commit only in {repair[:8]}", "'; <check> -> <result>'"),
+            ("mixed_invalid_then_valid_same_tail",
+             f"- Implemented: gap 2, commit only in {repair[:8]}\n"
+             f"- Implemented: gap 1, fixed bug, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed", "'; <check> -> <result>'"),
+        )
+        for label, tail, needle in bad_cases:
+            with self.subTest(case=label):
+                self.record.write_bytes(base + ("\n" + tail + "\n").encode("utf-8"))
+                res = self.refused("reconciliation", repair, needle)
+                self.assertIn("- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>", res.stderr)
+                self.assertEqual(len(self.calls()), base_calls)
+
+        # Following the advertised diagnostic format (including adding description after gap 1, bare marker with
+        # continuation, and 0 failed / exit 0) clears the refusal.
+        good_cases = (
+            ("full_format", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:2; unittest -> 12 passed, 0 failed"),
+            ("exit_zero", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit 0"),
+            ("bare_marker_continuation", f"- Implemented:\n  gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> ok"),
+            ("fenced_invalid_plus_valid",
+             "```md\n- Implemented: commit only in deadbeef\n```\n"
+             f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> passed"),
+        )
+        for label, tail in good_cases:
+            with self.subTest(good=label):
+                self.record.write_bytes(base + ("\n" + tail + "\n").encode("utf-8"))
+                before = len(self.calls())
+                self.ok("reconciliation", repair)
+                self.assertEqual(len(self.calls()), before + 1)
+
+    def test_file_line_commit_revision_paths_submodules_and_blob_read_failure(self):
+        self.to_completion(top="P2", gaps=True)
+        # Commit a 2-line file, a 5-line file, an empty 0-line blob, a directory, and a gitlink (submodule) entry.
+        short_commit = self.commit("short commit", {
+            "src/app/short.py": "a = 1\nb = 2\n",
+            "src/app/long.py": "1\n2\n3\n4\n5\n",
+            "src/app/empty.py": "",
+        })
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{short_commit},submod")
+        self.git("commit", "-m", "add gitlink submodule")
+        repair = self.git("rev-parse", "HEAD")
+        # Now mutate the working tree in BOTH directions: make short.py 10 lines, and shrink long.py to 1 line!
+        (self.repo / "src/app/short.py").write_text("\n".join(f"line{i}" for i in range(1, 11)) + "\n", encoding="utf-8")
+        (self.repo / "src/app/long.py").write_text("only_one\n", encoding="utf-8")
+        base = self.record.read_bytes()
+        base_calls = len(self.calls())
+
+        bad_locs = (
+            ("past_commit_eof_even_though_worktree_longer", "src/app/short.py:5", "past EOF"),
+            ("line_zero", "src/app/short.py:0", ">= 1"),
+            ("negative_line", "src/app/short.py:-2", ">= 1"),
+            ("empty_blob_line_1", "src/app/empty.py:1", "past EOF (0 lines)"),
+            ("missing_path", "src/app/nope.py:1", "does not exist"),
+            ("directory_tree", "src/app:1", "not a file blob"),
+            ("submodule_gitlink", "submod:1", "not a file blob"),
+            ("posix_absolute", "/etc/passwd:1", "not absolute"),
+            ("windows_drive_backslash", r"C:\work\a.py:1", "not absolute"),
+            ("windows_drive_slash", "C:/work/a.py:1", "not absolute"),
+            ("windows_unc", r"\\server\share\a.py:1", "not absolute"),
+            ("traversal", "../escape.py:1", "traversal"),
+            ("mixed_valid_and_invalid_loc", "src/app/short.py:1 and src/app/short.py:99", "past EOF"),
+        )
+        for label, loc, needle in bad_locs:
+            with self.subTest(loc_case=label):
+                note = f"- Implemented: gap 1, fixed parser, in {repair[:8]} at {loc}; unittest -> 1 passed"
+                self.record.write_bytes(base + ("\n" + note + "\n").encode("utf-8"))
+                self.refused("reconciliation", repair, needle)
+                self.assertEqual(len(self.calls()), base_calls)
+
+        # Longer in commit (5 lines), shorter in working tree (1 line): line 5 MUST be accepted against commit!
+        good_note = f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/long.py:5; unittest -> 1 passed"
+        self.record.write_bytes(base + ("\n" + good_note + "\n").encode("utf-8"))
+        self.ok("reconciliation", repair)
+        self.assertEqual(len(self.calls()), base_calls + 1)
+
+        # Simulated git blob-read failure via module monkeypatch: refuses before calling reviewer, recovers on retry.
+        self.record.write_bytes(base + ("\n" + good_note + "\n").encode("utf-8"))
+        module = self.module()
+        orig_git = module.git
+
+        def failing_blob_git(*args):
+            if len(args) >= 2 and args[0] == "cat-file" and args[1] == "blob":
+                return subprocess.CompletedProcess(["git", *args], 128, b"", b"fatal: unable to read object\n")
+            return orig_git(*args)
+
+        module.git = failing_blob_git
+        try:
+            with self.assertRaises(module.Refused) as ctx:
+                module.check_three_pass_order("reconciliation", self.record, repair, module.load_pin(self.repo / ".conclave/reviewers.toml")["schedule"])
+            self.assertIn("could not verify file:line evidence", str(ctx.exception))
+        finally:
+            module.git = orig_git
+        # Once access returns, the exact same note succeeds.
+        before = len(self.calls())
+        self.ok("reconciliation", repair)
+        self.assertEqual(len(self.calls()), before + 1)
+
+    def test_separate_retry_tails_in_both_orders_and_rotation_round_dispatch(self):
+        self.to_completion(top="P2", gaps=True)
+        repair = self.commit("repair", {"src/app/a.py": "x = 2\n"})
+        valid_note = f"- Implemented: gap 1, fixed bug, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed"
+        invalid_note = f"- Implemented: gap 2, commit only in {repair[:8]}"
+        module = self.module()
+        base = self.record.read_bytes()
+        base_calls = len(self.calls())
+
+        for order, first_tail, second_tail in (
+            ("valid_then_invalid", valid_note, invalid_note),
+            ("invalid_then_valid", invalid_note, valid_note),
+        ):
+            with self.subTest(retry_order=order):
+                self.record.write_bytes(base + ("\n" + first_tail + "\n").encode("utf-8"))
+                module.record_completion(
+                    self.record,
+                    {"writer": "claude", "reviewer": None, "failover": [{"reviewer": "sol", "reason": "timed out"}],
+                     "review": None, "effort": "medium", "lenses": LENSES["reconciliation"]},
+                    "2026-12-03T00:00:00Z", repair, "reconciliation",
+                )
+                with open(self.record, "a", encoding="utf-8", newline="") as handle:
+                    handle.write("\n" + second_tail + "\n")
+                self.refused("reconciliation", repair, "invalid `- Implemented:` entry")
+                self.assertEqual(len(self.calls()), base_calls)
+
+        # Rotation pin: commit-only `- Implemented:` under completion refuses regular-round dispatch with zero calls,
+        # and fixing it allows the round.
+        self.tearDown()
+        self.setUp()
+        rot_pin = PIN.partition("[schedule]")[0]
+        self.base = self.commit("rot-pin", {".conclave/reviewers.toml": rot_pin})
+        built = self.commit("build", {"src/app/a.py": "x = 1\n"})
+        self.ok("completion", built, say="1. **P2.** Fix `src/app/a.py:1`.\nCOMPLETION: gaps")
+        rot_fix = self.commit("rot-fix", {"src/app/a.py": "x = 2\n"})
+        rot_base = self.record.read_bytes()
+        rot_calls = len(self.calls())
+        self.record.write_bytes(rot_base + f"\n- Implemented: gap 1, commit only in {rot_fix[:8]}\n".encode("utf-8"))
+        self.refused("round", None, "invalid `- Implemented:` entry")
+        self.assertEqual(len(self.calls()), rot_calls)
+        self.record.write_bytes(
+            rot_base + f"\n- Implemented: gap 1, fixed bug, in {rot_fix[:8]} at src/app/a.py:1; unittest -> 1 passed\n".encode("utf-8")
+        )
+        self.ok("round", None, say="Nothing found.\nOVERALL: approve")
+        self.assertEqual(len(self.calls()), rot_calls + 1)
 
 
 if __name__ == "__main__":

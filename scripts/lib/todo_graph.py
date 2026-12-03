@@ -762,12 +762,48 @@ def report_ok(root, raw_report, ref):
 
 
 def capped_lines(dispatch, found, final):
-    """The `- Implemented:` and `- Filed:` lines the writer added after the last returned pass, under a heading of the
-    writer's own or none, up to the next review the dispatcher recorded."""
+    """The `- Implemented:` (assembled multiline items) and `- Filed:` lines the writer added after the last returned
+    pass, under a heading of the writer's own or none, up to the next review the dispatcher recorded."""
     entry = next((e for e in found["reconciliations"] + found["completions"]
                   if (e["run"], e["candidate"]) == (final["run"], final["candidate"])), final)
-    return [line for lines, _ in dispatch._writer_tails_after(found, entry) for line in lines
-            if FILED.match(line) or IMPLEMENTED.match(line)]
+    out = []
+    for nonblank, raw in dispatch._writer_tails_after(found, entry):
+        lines = nonblank if raw is None else raw
+        for line in dispatch._iter_unfenced_writer_lines(lines):
+            if FILED.match(line):
+                out.append(line)
+        for _first, body in dispatch._iter_implemented_items(lines):
+            out.append("- Implemented: " + body)
+    return out
+
+
+def _capped_implemented_shas(dispatch, item_body, ref_defs, root):
+    """Extract resolving commit SHAs (and raw candidate commit tokens) from an assembled `- Implemented:` item body,
+    supporting SHAs placed on continuation lines as well as the first line."""
+    # Check the pre-check segment (before `;`) if present, else full body for historical receipts.
+    masked = dispatch._mask_filed_hidden_spans(item_body, ref_defs=ref_defs, mask_parens=True)
+    semi = masked.find(";")
+    pre_raw = item_body[:semi] if semi != -1 else item_body
+    segments = dispatch._unwrap_markdown_segments(pre_raw.strip(), ref_defs)
+    seen = {}
+    visible_all, _ = dispatch._strip_inline_emphasis_segments(segments, seen)
+    parts = dispatch._expand_commit_sep_tokens(dispatch._split_revspec_tokens(visible_all), seen)
+    shas = []
+    for raw in parts:
+        if "/" in raw or dispatch._is_url_token(raw):
+            continue
+        tok = dispatch._strip_paired_md(raw)
+        if dispatch.COMMIT_TOKEN.fullmatch(tok):
+            full = dispatch._resolve_exact_commit_sha(tok, seen, repo_root=root)
+            if full and full not in shas:
+                shas.append(full)
+    if not shas:
+        m = IMPLEMENTED.match("- Implemented: " + item_body)
+        if m:
+            full = _git(root, "rev-parse", "--verify", "--quiet", f"{m[1]}^{{commit}}").stdout.decode().strip()
+            if full:
+                shas.append(full)
+    return shas
 
 
 def completion_record(root, completion, ref, stamp_sha, commits=None):
@@ -830,7 +866,8 @@ def completion_record(root, completion, ref, stamp_sha, commits=None):
         silent = [n for n in owed if not any(re.search(rf"\b(?:gap|finding) {n}\b", line, re.I) for line in notes)]
         require(bool(notes) and not silent,
                 f"completion verdict capped needs each finding of the last returned review in {report} named, as "
-                f"'gap <N>', on an '- Implemented: <what> in <commit>' or '- Filed: DNN TNN §N' line after it"
+                f"'gap <N>', on an '- Implemented: gap <N>, <what>, in <commit> at <file:line>; <check> -> <result>' "
+                f"or '- Filed: DNN TNN §N' line after it"
                 f"{' (missing: ' + ', '.join(silent) + ')' if silent else ''}: {ref}")
     filed = list(dict.fromkeys(m[1] for m in (FILED.match(line) for line in notes) if m))
     require(verdict == "capped" or bool(filed) == (verdict == "filed"),
@@ -1438,6 +1475,42 @@ def filed_findings_ok(root, data, ref):
                                 f"cycle instead: {ref}")
 
 
+def implemented_evidence_ok(root, data, ref):
+    """Enforce on new stamps (`stamp()`) that every unfenced, uncommented `- Implemented:` item (including bare
+    markers and multiline continuations) across returned completion, reconciliation, and round writer tails carries a
+    plain-text description, an exact commit-typed git SHA, valid `file:line` blob locations at that commit, and a
+    passing `; <check> -> <result>` clause (covering `:capped`, three-pass `:filed`, and rotation `:completed`/`:filed`
+    while preserving read-back of historical stamped receipts under `validate`)."""
+    dispatch = review_dispatch()
+    report_rel = (data.get("completion") or {}).get("report") or (data.get("plan") or {}).get("report")
+    if not report_rel:
+        return
+    report_path = Path(root) / report_rel
+    raw_text = report_path.read_bytes().decode("utf-8")
+    found = dispatch.read_findings(raw_text)
+    if not found:
+        return
+    doc_ref_defs = dispatch._collect_ref_defs(raw_text.splitlines())
+    tails = []
+    for entry in found.get("rounds", []):
+        if dispatch.returned_review(entry):
+            nonblank = list(entry.get("writer_lines", []))
+            raw = list(entry.get("writer_raw", nonblank))
+            tails.append((nonblank, raw))
+    for entry in found.get("completions", []):
+        if dispatch.returned_one_pass(entry, "completion"):
+            tails.extend(dispatch._writer_tails_after(found, entry))
+    for entry in found.get("reconciliations", []):
+        if dispatch.returned_one_pass(entry, "reconciliation"):
+            tails.extend(dispatch._writer_tails_after(found, entry))
+    bad_impl = dispatch._invalid_implemented_items(tails, doc_ref_defs=doc_ref_defs, repo_root=root)
+    if bad_impl:
+        snippet, why = bad_impl[0]
+        require(False,
+                f"invalid '- Implemented:' entry ({snippet!r}: {why}); record fixes as "
+                f"'- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>': {ref}")
+
+
 def three_pass_ok(root, data, ref, found):
     """The three-pass chain: one plan review, exactly one returned round naming its candidate, one completion review,
     then reconciliations up to the section pin's `pass_cap` returned passes in all, each run after the pass before on
@@ -1594,13 +1667,17 @@ def three_pass_ok(root, data, ref, found):
                 f"the {newer_name} must run after the {older_name}, on a candidate at or after it: {ref}")
     last = chain[-1][1]["candidate"]
     if verdict == "capped":
-        for line in capped_lines(dispatch, found, chain[-1][1]):
-            fix = IMPLEMENTED.match(line)
-            if fix:
-                full = _git(root, "rev-parse", "--verify", "--quiet", f"{fix[1]}^{{commit}}").stdout.decode().strip()
-                require(bool(full) and full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha),
-                        f"the capped section's fix {fix[1]} is not a commit after the last reviewed one and at or "
-                        f"before the stamped one: {ref}")
+        raw_text = (Path(root) / data["completion"]["report"]).read_bytes().decode("utf-8")
+        doc_ref_defs = dispatch._collect_ref_defs(raw_text.splitlines())
+        for nonblank, raw in dispatch._writer_tails_after(found, chain[-1][1]):
+            lines = nonblank if raw is None else raw
+            for _first, body in dispatch._iter_implemented_items(lines):
+                shas = _capped_implemented_shas(dispatch, body, doc_ref_defs, root)
+                require(bool(shas) and all(
+                    full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)
+                    for full in shas
+                ), f"the capped section's fix ({_first!r}) is not a commit after the last reviewed one and at or "
+                   f"before the stamped one: {ref}")
     require(last == sha or (verdict == "capped" and is_ancestor(root, last, sha)),
             f"the last review ({chain[-1][0]}) reviewed {chain[-1][1]['candidate']}, not the stamped commit {sha}: {ref}")
     # The promise the stamp holds is the stamped candidate's: it must be the one the failed completion reviewed. A
@@ -3747,6 +3824,7 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
     data["reconciliations"] = recons
     receipt_data_ok(data, ref, sha, root=root, surface=field(row.body, "Surface") == "yes")
     filed_findings_ok(root, data, ref)
+    implemented_evidence_ok(root, data, ref)
     receipt_path = root / receipt
     plan_path = root / plan_file(root)
     path = root / row.path
