@@ -7247,6 +7247,209 @@ class ImplementedEvidenceStampTests(unittest.TestCase):
         self.assertTrue(rows["D00 T01 §1"].done)
 
 
+class AuditSampleTests(Tree):
+    """D00 T06 §9: equal per-writer deterministic audit sampling with idempotent phase-boundary closeout."""
+
+    def _write_pin(self, audit_rate_line='audit_rate = 0.1'):
+        text = THREE_PASS_PIN.replace('policy = "three-pass"', f'policy = "three-pass"\nblocking = ["P1", "P2"]\n{audit_rate_line}' if audit_rate_line else 'policy = "three-pass"\nblocking = ["P1", "P2"]')
+        pin = self.root / tg.PIN
+        pin.parent.mkdir(parents=True, exist_ok=True)
+        pin.write_text(text, encoding="utf-8")
+
+    def _write_receipt(self, d, t, s, writer, *, receipts_dir="docs/reviews"):
+        path = self.root / receipts_dir / f"d{d:02d}-t{t:02d}-s{s}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "ref": f"D{d:02d} T{t:02d} §{s}",
+            "date": "2026-12-03",
+            "writer": writer,
+        }) + "\n", encoding="utf-8")
+        return path
+
+    def _write_audit(self, d, t, s, body, *, suffix="", receipts_dir="docs/reviews", writer="claude"):
+        dispatch = tg.review_dispatch()
+        name = f"audit-d{d:02d}-t{t:02d}-s{s}{suffix}.md"
+        path = self.root / receipts_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        result = {"writer": writer, "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+                  "effort": "medium", "lenses": ["adversarial"], "review": body, "failover": []}
+        dispatch.record(path, result, "2026-12-03T08:00:00Z")
+        return path
+
+    def test_audit_sample_equal_per_writer_deterministic_independent_and_order_invariant(self):
+        self._write_pin("audit_rate = 0.1")
+        for s in range(1, 21):
+            self._write_receipt(0, 1, s, "claude")
+            # Mix `agy` and `gemini` in the same Gemini pool to verify normalization.
+            self._write_receipt(0, 2, s, "agy" if s % 2 == 1 else "gemini")
+        # Non-receipt JSON files must be ignored.
+        (self.root / "docs/reviews/legacy-receipts.json").write_text('{"before_plan": {}}\n', encoding="utf-8")
+        (self.root / "docs/reviews/d00-t01-s1.revoked-2026-12-01.json").write_text('{"writer": "claude"}\n', encoding="utf-8")
+
+        res1 = tg.audit_sample(self.root, seed="phase-0")
+        res2 = tg.audit_sample(self.root, seed="phase-0")
+        self.assertEqual(res1, res2)
+        self.assertEqual(res1["rate"], 0.1)
+        claude_drawn = [item for item in res1["drawn"] if item["writer"] == "claude"]
+        gemini_drawn = [item for item in res1["drawn"] if item["writer"] == "gemini"]
+        self.assertEqual(len(claude_drawn), 2)
+        self.assertEqual(len(gemini_drawn), 2)
+        self.assertEqual(res1["by_writer"]["claude"], {"pool": 20, "unaudited": 20, "selected": 2, "drawn": 2, "completed": 0})
+        self.assertEqual(res1["by_writer"]["gemini"], {"pool": 20, "unaudited": 20, "selected": 2, "drawn": 2, "completed": 0})
+        for item in res1["drawn"]:
+            self.assertTrue(item["audit_path"].startswith("docs/reviews/audit-d"))
+            self.assertTrue(item["audit_path"].endswith(".md"))
+
+        # Shuffled filesystem enumeration order yields identical sample.
+        real_iterdir = pathlib.Path.iterdir
+
+        def reversed_iterdir(path_self):
+            return iter(list(real_iterdir(path_self))[::-1])
+
+        with mock.patch.object(pathlib.Path, "iterdir", reversed_iterdir):
+            res_rev = tg.audit_sample(self.root, seed="phase-0")
+        self.assertEqual(res_rev, res1)
+
+        # Distinct seeds produce different draws on 20 receipts.
+        other_seeds = [tg.audit_sample(self.root, seed=f"phase-{k}")["drawn"] for k in range(1, 6)]
+        self.assertTrue(any(d != res1["drawn"] for d in other_seeds))
+
+        # Per-writer RNG independence: adding 10 more Claude receipts does NOT perturb Gemini's draw.
+        for s in range(21, 31):
+            self._write_receipt(0, 1, s, "claude")
+        res_added = tg.audit_sample(self.root, seed="phase-0")
+        gemini_after = [item for item in res_added["drawn"] if item["writer"] == "gemini"]
+        self.assertEqual(gemini_after, gemini_drawn)
+        claude_after = [item for item in res_added["drawn"] if item["writer"] == "claude"]
+        self.assertEqual(len(claude_after), 3)
+
+        # Rate 0.0 and 1.0 edge cases.
+        res_zero = tg.audit_sample(self.root, seed="phase-0", rate=0.0)
+        self.assertEqual(res_zero["drawn"], [])
+        res_all = tg.audit_sample(self.root, seed="phase-0", rate=1.0)
+        self.assertEqual(len(res_all["drawn"]), 50)
+
+    def test_audit_sample_idempotent_closeout_and_outcome_based_completion(self):
+        self._write_pin("audit_rate = 0.1")
+        for s in range(1, 21):
+            self._write_receipt(0, 1, s, "claude")
+        first = tg.audit_sample(self.root, seed="phase-0")
+        self.assertEqual(len(first["drawn"]), 2)
+        item0, item1 = first["drawn"]
+        m0 = re.search(r"d(\d{2})-t(\d{2})-s(\d+)\.json$", item0["receipt"])
+        m1 = re.search(r"d(\d{2})-t(\d{2})-s(\d+)\.json$", item1["receipt"])
+        d0, t0, s0 = int(m0.group(1)), int(m0.group(2)), int(m0.group(3))
+        d1, t1, s1 = int(m1.group(1)), int(m1.group(2)), int(m1.group(3))
+
+        # 1. Empty / stub audit file with no returned pass does NOT complete the audit.
+        (self.root / item0["audit_path"]).write_text("# Audit\n\nPending.\n", encoding="utf-8")
+        still_open = tg.audit_sample(self.root, seed="phase-0")
+        self.assertEqual([i["ref"] for i in still_open["drawn"]], [item0["ref"], item1["ref"]])
+        self.assertEqual(still_open["completed"], [])
+
+        # 2. Audit file whose latest pass has blocking P1 does NOT complete the audit.
+        (self.root / item0["audit_path"]).unlink()
+        self._write_audit(d0, t0, s0, "1. **P1.** Real bug.\nLENS adversarial: findings\nHIGHEST: P1\nOVERALL: needs-attention")
+        still_blocking = tg.audit_sample(self.root, seed="phase-0")
+        self.assertEqual([i["ref"] for i in still_blocking["drawn"]], [item0["ref"], item1["ref"]])
+
+        # 3. Clean returned audit (HIGHEST: none) moves item0 to completed WITHOUT drawing a replacement!
+        (self.root / item0["audit_path"]).unlink()
+        self._write_audit(d0, t0, s0, "Clean.\nLENS adversarial: clean\nHIGHEST: none\nOVERALL: approve")
+        half = tg.audit_sample(self.root, seed="phase-0")
+        self.assertEqual([i["ref"] for i in half["drawn"]], [item1["ref"]])
+        self.assertEqual([i["ref"] for i in half["completed"]], [item0["ref"]])
+        self.assertEqual(half["by_writer"]["claude"]["selected"], 2)
+        self.assertEqual(half["by_writer"]["claude"]["drawn"], 1)
+        self.assertEqual(half["by_writer"]["claude"]["completed"], 1)
+
+        # 4. Suffixed audit file with non-blocking P3 completes item1 -> drawn becomes [] (idempotent!).
+        self._write_audit(d1, t1, s1, "1. **P3.** Minor.\nLENS adversarial: findings\nHIGHEST: P3\nOVERALL: approve", suffix="-r2")
+        done = tg.audit_sample(self.root, seed="phase-0")
+        self.assertEqual(done["drawn"], [])
+        self.assertEqual([i["ref"] for i in done["completed"]], [item0["ref"], item1["ref"]])
+
+    def test_audit_sample_cli_pin_rate_override_fractional_and_custom_layout(self):
+        (self.root / "todo/plan.json").write_text(json.dumps({"layout": {"receipts": "custom/reviews"}}), encoding="utf-8")
+        self._write_pin("audit_rate = 0.2")
+        for s in range(1, 6):
+            self._write_receipt(0, 1, s, "claude", receipts_dir="custom/reviews")
+
+        repo_cli = pathlib.Path(__file__).resolve().parents[1] / "scripts/todo-graph.py"
+
+        def run_cli(*args):
+            return subprocess.run(
+                [sys.executable, str(repo_cli), "--root", str(self.root), "audit-sample", *args],
+                capture_output=True, text=True, encoding="utf-8", timeout=60,
+            )
+
+        # Reads pin's audit_rate=0.2 on custom layout -> 5 * 0.2 = 1 drawn.
+        r1 = run_cli("--seed", "phase-0")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = json.loads(r1.stdout)
+        self.assertEqual(d1["rate"], 0.2)
+        self.assertEqual(d1["receipts_dir"], "custom/reviews")
+        self.assertEqual(len(d1["drawn"]), 1)
+        self.assertTrue(d1["drawn"][0]["audit_path"].startswith("custom/reviews/audit-d"))
+
+        # Fractional sizing (5 * 0.1 = 0.5): deterministic per seed, 0 or 1 across seeds, both values observed.
+        counts = set()
+        for k in range(20):
+            rk = run_cli("--seed", f"frac-{k}", "--rate", "0.1")
+            self.assertEqual(rk.returncode, 0, rk.stderr)
+            cnt = len(json.loads(rk.stdout)["drawn"])
+            self.assertIn(cnt, (0, 1))
+            counts.add(cnt)
+        self.assertEqual(counts, {0, 1})
+
+        # Changing pin's audit_rate to absent reads as 0.0.
+        self._write_pin("")
+        r0 = run_cli("--seed", "phase-0")
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertEqual(json.loads(r0.stdout)["rate"], 0.0)
+        self.assertEqual(json.loads(r0.stdout)["drawn"], [])
+
+        # Invalid --rate values refuse cleanly with exit 2.
+        for bad in ("nan", "inf", "-inf", "-0.1", "1.5", "abc", "true"):
+            with self.subTest(bad_rate=bad):
+                rb = run_cli("--seed", "phase-0", f"--rate={bad}")
+                self.assertEqual(rb.returncode, 2)
+                self.assertIn("invalid --rate", rb.stderr)
+
+    def test_audit_sample_fail_closed_boundaries_and_malformed_files(self):
+        self._write_pin("audit_rate = 0.1")
+        self._write_receipt(0, 1, 1, "claude")
+
+        # 1. Escaping layout.receipts refuses.
+        (self.root / "todo/plan.json").write_text(json.dumps({"layout": {"receipts": "../outside"}}), encoding="utf-8")
+        with self.assertRaises(tg.Refused):
+            tg.audit_sample(self.root, seed="phase-0")
+        (self.root / "todo/plan.json").unlink()
+
+        # 2. Malformed receipt JSON refuses (never returns a biased sample).
+        bad_rcpt = self.root / "docs/reviews/d00-t01-s2.json"
+        bad_rcpt.write_text("{not json\n", encoding="utf-8")
+        with self.assertRaises(tg.Refused) as ctx_r:
+            tg.audit_sample(self.root, seed="phase-0")
+        self.assertIn("unreadable receipt", str(ctx_r.exception))
+        bad_rcpt.unlink()
+
+        # 3. Malformed audit file refuses.
+        bad_aud = self.root / "docs/reviews/audit-d00-t01-s1.md"
+        bad_aud.write_text("# Audit\n\n## Round 1: astra\n\n- Lines: 5\n\nonly 1 line\n", encoding="utf-8")
+        with self.assertRaises(tg.Refused) as ctx_a:
+            tg.audit_sample(self.root, seed="phase-0")
+        self.assertIn("malformed or unreadable audit file", str(ctx_a.exception))
+        bad_aud.unlink()
+
+        # 4. Linked receipt entry refuses.
+        rcpt_path = self.root / "docs/reviews/d00-t01-s1.json"
+        with mock.patch.object(tg, "is_link", side_effect=lambda p: pathlib.Path(p) == rcpt_path):
+            with self.assertRaises(tg.Refused) as ctx_l:
+                tg.audit_sample(self.root, seed="phase-0")
+            self.assertIn("symlink, junction or non-file", str(ctx_l.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
 

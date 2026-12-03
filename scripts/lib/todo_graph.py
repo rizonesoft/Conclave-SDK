@@ -11,15 +11,18 @@ from dataclasses import asdict, dataclass
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
+import random
 import re
 import stat
 import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAN = "todo/implementation-plan.md"  # the default; a project names its own in todo/plan.json (`layout.plan`)
@@ -4200,5 +4203,216 @@ def suspects(root, ref):
                 found.append(row.ref)
                 frontier.append(row.ref)
     return [r for r in found if rows[r].done]
+
+
+LIVE_RECEIPT_RE = re.compile(r"^d(\d{2})-t(\d{2})-s([1-9]\d*)\.json$", re.IGNORECASE)
+AUDIT_NAME_RE = re.compile(r"^audit-d(\d{2})-t(\d{2})-s([1-9]\d*)(?:-[^./\\]+)?\.md$", re.IGNORECASE)
+
+
+def _normalize_writer(raw):
+    """Normalize writer names (`agy` and `gemini` -> `gemini`, others lowercased; None when blank)."""
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if not val:
+        return None
+    return "gemini" if val in ("agy", "gemini") else val
+
+
+def _audit_file_finished(text, rel_path, dispatch, schedule):
+    """True when an audit findings file has at least one returned pass and its latest returned pass has no blocking
+    findings under `schedule`. Malformed audit files fail closed with Refused."""
+    found = dispatch.read_findings(text)
+    require(found is not None, f"malformed or unreadable audit file {rel_path}")
+    recons = [e for e in found.get("reconciliations", []) if dispatch.returned_one_pass(e, "reconciliation")]
+    comps = [e for e in found.get("completions", []) if dispatch.returned_one_pass(e, "completion")]
+    rounds = [e for e in found.get("rounds", []) if dispatch.returned_review(e)]
+    if recons:
+        last = recons[-1]
+    elif comps:
+        last = comps[-1]
+    elif rounds:
+        last = rounds[-1]
+    else:
+        return False
+    review_text = last.get("review") or ""
+    highest = dispatch.review_pin.declared_highest(review_text)
+    if highest is not None:
+        return not dispatch.review_pin.blocks(schedule, highest)
+    if "blocking" in schedule:
+        return False
+    return re.search(r"(?<![A-Za-z0-9])P[12](?![A-Za-z0-9])", review_text) is None
+
+
+def _receipt_writer(root, data, rel_path, dispatch):
+    """Resolve the normalized writer for one live receipt JSON, falling back to its recorded findings file."""
+    direct = _normalize_writer(data.get("writer"))
+    if direct:
+        return direct
+    reports = []
+    comp = data.get("completion")
+    if isinstance(comp, dict) and isinstance(comp.get("report"), str) and comp["report"].strip():
+        reports.append(comp["report"].strip())
+    for rev in reversed(data.get("reviews") or []):
+        if isinstance(rev, dict) and isinstance(rev.get("report"), str) and rev["report"].strip():
+            reports.append(rev["report"].strip())
+    plan = data.get("plan")
+    if isinstance(plan, dict) and isinstance(plan.get("report"), str) and plan["report"].strip():
+        reports.append(plan["report"].strip())
+    seen = set()
+    for rep in reports:
+        rep_norm = rep.replace("\\", "/")
+        if rep_norm in seen:
+            continue
+        seen.add(rep_norm)
+        _contained_path(root, rep_norm, "findings file")
+        try:
+            raw = _read_contained_bytes(root, rep_norm, "findings file")
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Refused(f"unreadable findings file {rep_norm} referenced by {rel_path}: {exc}") from None
+        found = dispatch.read_findings(text)
+        require(found is not None, f"malformed findings file {rep_norm} referenced by {rel_path}")
+        for key in ("reconciliations", "completions", "rounds", "plans"):
+            writers = [_normalize_writer(e.get("writer")) for e in found.get(key, [])]
+            writers = [w for w in writers if w]
+            if writers:
+                return writers[-1]
+    raise Refused(f"receipt {rel_path} has no identifiable writer")
+
+
+def audit_sample(root=ROOT, seed="0", rate=None):
+    """Deterministically draw stamped sections per normalized writer (`agy` -> `gemini`) for independent audit.
+
+    Draws independently per writer from that writer's full stamped pool using `seed`, then partitions the selected
+    subset into `completed` (already having a finished audit pass with no blocking findings) and `drawn` (pending).
+    Retrying a phase closeout with the same seed never draws a second batch. Fails closed on invalid rates, escaping
+    or symlinked layout/receipt/audit paths, and malformed receipt or audit files."""
+    root = Path(root)
+    if rate is not None:
+        require(not isinstance(rate, bool) and isinstance(rate, (int, float))
+                and math.isfinite(rate) and 0.0 <= float(rate) <= 1.0,
+                f"invalid audit rate {rate!r}: expected a finite number between 0 and 1")
+    dispatch = review_dispatch()
+    pin_path = root / PIN
+    if linked(root, PIN) or pin_path.exists():
+        _contained_path(root, PIN, "reviewer pin")
+        try:
+            pin_raw = _read_contained_bytes(root, PIN, "reviewer pin").decode("utf-8")
+            pin_data = tomllib.loads(pin_raw)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            raise Refused(f"unreadable reviewer pin {PIN}: {exc}") from None
+        schedule = pin_data.get("schedule", {})
+        require(isinstance(schedule, dict), f"reviewer pin {PIN} [schedule] must be a table")
+        try:
+            dispatch.review_pin.check_audit_rate(schedule)
+            effective_rate = float(rate) if rate is not None else dispatch.review_pin.audit_rate(schedule)
+        except dispatch.review_pin.Refused as exc:
+            raise Refused(str(exc)) from None
+    else:
+        schedule = {"blocking": ["P1", "P2"]}
+        effective_rate = 0.0 if rate is None else float(rate)
+
+    rel_dir = receipts_folder(root)
+    rdir = _contained_path(root, rel_dir, "receipts folder")
+    seed_str = str(seed)
+    if not rdir.exists():
+        return {"seed": seed_str, "rate": effective_rate, "receipts_dir": rel_dir,
+                "drawn": [], "completed": [], "unaudited_counts": {}, "by_writer": {}}
+    require(rdir.is_dir(), f"receipts folder {rel_dir} is not a directory")
+    try:
+        entries = sorted(rdir.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise Refused(f"unreadable receipts folder {rel_dir}: {exc}") from None
+
+    finished_audits = {}
+    receipt_rows = []
+    for entry in entries:
+        name = entry.name
+        am = AUDIT_NAME_RE.fullmatch(name)
+        if am:
+            rel_entry = f"{rel_dir}/{name}"
+            require(not is_link(entry) and entry.is_file(),
+                    f"audit file {rel_entry} is a symlink, junction or non-file: refusing to touch it")
+            try:
+                text = _read_contained_bytes(root, rel_entry, "audit file").decode("utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise Refused(f"unreadable audit file {rel_entry}: {exc}") from None
+            key = (int(am.group(1)), int(am.group(2)), int(am.group(3)))
+            if _audit_file_finished(text, rel_entry, dispatch, schedule):
+                finished_audits.setdefault(key, []).append(rel_entry)
+            continue
+        rm = LIVE_RECEIPT_RE.fullmatch(name)
+        if rm:
+            rel_entry = f"{rel_dir}/{name}"
+            require(not is_link(entry) and entry.is_file(),
+                    f"receipt {rel_entry} is a symlink, junction or non-file: refusing to touch it")
+            try:
+                text = _read_contained_bytes(root, rel_entry, "receipt").decode("utf-8")
+                data = json.loads(text)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise Refused(f"unreadable receipt {rel_entry}: {exc}") from None
+            require(isinstance(data, dict), f"receipt {rel_entry} root must be a JSON object")
+            d_num, t_num, s_num = int(rm.group(1)), int(rm.group(2)), int(rm.group(3))
+            receipt_rows.append((d_num, t_num, s_num, name, rel_entry, data))
+
+    pools = {}
+    for d_num, t_num, s_num, name, rel_entry, data in receipt_rows:
+        writer = _receipt_writer(root, data, rel_entry, dispatch)
+        key = (d_num, t_num, s_num)
+        ref = data.get("ref") if isinstance(data.get("ref"), str) and data["ref"].strip() else f"D{d_num:02d} T{t_num:02d} §{s_num}"
+        pools.setdefault(writer, []).append({
+            "_key": (d_num, t_num, s_num, name),
+            "_audited": key in finished_audits,
+            "ref": ref,
+            "writer": writer,
+            "receipt": rel_entry,
+            "audit_path": f"{rel_dir}/audit-d{d_num:02d}-t{t_num:02d}-s{s_num}.md",
+        })
+
+    drawn = []
+    completed = []
+    unaudited_counts = {}
+    by_writer = {}
+    for writer in sorted(pools):
+        pool = sorted(pools[writer], key=lambda item: item["_key"])
+        n = len(pool)
+        unaudited = sum(1 for item in pool if not item["_audited"])
+        rng = random.Random(f"{seed_str}:{writer}")
+        exact = n * effective_rate
+        base = math.floor(exact)
+        rem = exact - base
+        k = base + (1 if rem > 0.0 and rng.random() < rem else 0)
+        k = max(0, min(n, k))
+        selected = sorted(rng.sample(pool, k), key=lambda item: item["_key"]) if k > 0 else []
+        w_drawn = []
+        w_completed = []
+        for item in selected:
+            public = {k2: v2 for k2, v2 in item.items() if not k2.startswith("_")}
+            if item["_audited"]:
+                w_completed.append(public)
+            else:
+                w_drawn.append(public)
+        drawn.extend(w_drawn)
+        completed.extend(w_completed)
+        unaudited_counts[writer] = unaudited
+        by_writer[writer] = {
+            "pool": n,
+            "unaudited": unaudited,
+            "selected": len(selected),
+            "drawn": len(w_drawn),
+            "completed": len(w_completed),
+        }
+
+    return {
+        "seed": seed_str,
+        "rate": effective_rate,
+        "receipts_dir": rel_dir,
+        "drawn": drawn,
+        "completed": completed,
+        "unaudited_counts": unaudited_counts,
+        "by_writer": by_writer,
+    }
+
 
 M_FLAG = re.M

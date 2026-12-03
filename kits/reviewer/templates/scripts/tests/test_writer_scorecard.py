@@ -699,6 +699,62 @@ class WriterScorecardTests(unittest.TestCase):
             self.assertEqual(len(dp["refused"]), 1)
             self.assertIn("D00-T01-s3.md", err_p)
 
+    def test_audit_count_and_p1_rate_per_writer_counts_distinct_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            # Claude has 1 audited section with 2 audit passes (Round 1 P1, Round 2 clean) -> Aud=1, AudP1=100.0%
+            _write(repo / "docs" / "reviews" / "d00-t01-s1.json", json.dumps({
+                "ref": "D00 T01 §1", "date": "2026-12-01", "writer": "claude", "writer_model": "claude-opus-4-6",
+            }))
+            _write(
+                repo / "docs" / "reviews" / "audit-d00-t01-s1.md",
+                "# Audit\n\n"
+                + _pass_block(
+                    "Round 1", writer="claude", writer_model="claude-opus-4-6", run="2026-12-01T10:00:00Z",
+                    body="1. **P1.** Missed regression.\nLENS adversarial: findings\nHIGHEST: P1\nOVERALL: needs-attention",
+                )
+                + _pass_block(
+                    "Round 2", writer="claude", writer_model="claude-opus-4-6", run="2026-12-01T11:00:00Z",
+                    body="Clean.\nLENS adversarial: clean\nHIGHEST: none\nOVERALL: approve",
+                ),
+            )
+            # Gemini has 1 stamped section with 0 audits -> Aud=0, AudP1=--
+            _write(repo / "docs" / "reviews" / "d00-t01-s2.json", json.dumps({
+                "ref": "D00 T01 §2", "date": "2026-12-01", "writer": "agy", "writer_model": "gemini-4-neon-medium",
+            }))
+            _write(
+                repo / "docs" / "reviews" / "00-core" / "D00-T01-s2.md",
+                "# Review findings\n\n"
+                + _pass_block(
+                    "Completion review", writer="agy", writer_model="gemini-4-neon-medium", run="2026-12-01T12:00:00Z",
+                    body="Clean.\nLENS plan-delivery: clean\nHIGHEST: none\nCOMPLETION: complete",
+                ),
+            )
+            rc_j, out_j, err_j = self._run_cli("--repo", str(repo), "--json")
+            self.assertEqual(rc_j, 0, err_j)
+            dj = json.loads(out_j)
+            self.assertEqual(dj["writers"]["claude"]["audit_passes"], 2)
+            self.assertEqual(dj["writers"]["claude"]["audit_sections"], 1)
+            self.assertEqual(dj["writers"]["claude"]["audit_p1_sections"], 1)
+            self.assertEqual(dj["writers"]["claude"]["audit_p1_section_share"], 1.0)
+            self.assertEqual(dj["writers"]["gemini"]["audit_sections"], 0)
+            self.assertIsNone(dj["writers"]["gemini"]["audit_p1_section_share"])
+
+            rc_t, out_t, err_t = self._run_cli("--repo", str(repo))
+            self.assertEqual(rc_t, 0, err_t)
+            lines = [ln for ln in out_t.splitlines() if ln.strip()]
+            w_idx = next(i for i, ln in enumerate(lines) if ln.startswith("Writer ") and "Aud " in ln and "AudP1" in ln)
+            cols = lines[w_idx].split()
+            rows = {}
+            for ln in lines[w_idx + 2:]:
+                parts = ln.split()
+                if len(parts) == len(cols):
+                    rows[parts[0]] = dict(zip(cols, parts))
+            self.assertEqual(rows["claude"]["Aud"], "1")
+            self.assertEqual(rows["claude"]["AudP1"], "100.0%")
+            self.assertEqual(rows["gemini"]["Aud"], "0")
+            self.assertEqual(rows["gemini"]["AudP1"], "--")
+
 
 if __name__ == "__main__":
     unittest.main()

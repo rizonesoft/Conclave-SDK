@@ -19,19 +19,21 @@
         --review '<round>:<report path>:<clean|fixed|stopped-at-33|stopped-low-severity>' --check '<command> -> <result>' \
         [--cap-outcome '<what was done when the review cap was reached>']   # required with a stopped verdict
     python scripts/todo-graph.py unstamp 'D02 T01 §1' --reason '<what regressed, and the repair section>'
+    python scripts/todo-graph.py audit-sample [--seed N] [--rate R]
 
 Format and rules: todo/README.md. Stdlib only.
 """
 import argparse
 from datetime import date, datetime, timezone
 import json
+import math
 from pathlib import Path
 import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from todo_graph import (ROOT, Refused, adjacency_report, adopt_stamps, atomic, deferrals, disposition,  # noqa: E402
-                        extract_ref, filing_couplings, freeze_legacy, frozen_files, graph, longest_chain,
+from todo_graph import (ROOT, Refused, adjacency_report, adopt_stamps, atomic, audit_sample, deferrals,  # noqa: E402
+                        disposition, extract_ref, filing_couplings, freeze_legacy, frozen_files, graph, longest_chain,
                         missing_needs, ordered, plan_config, plan_file, plan_status, projections, receipts_folder,
                         replan, require, review_rounds, session_needs, settled, stamp, suspects, unstamp)
 
@@ -108,8 +110,24 @@ def main():
     u.add_argument("ref")
     u.add_argument("--reason", required=True)
     u.add_argument("--date", default=date.today().isoformat())
+    au = sub.add_parser("audit-sample", help="draw stamped sections per writer for independent audit")
+    au.add_argument("--seed", default="0", help="deterministic seed (for example phase-0)")
+    au.add_argument("--rate", default=None, help="override [schedule].audit_rate (0..1)")
     args = p.parse_args()
     target_root = Path(args.root).resolve() if args.root else ROOT
+    if args.command == "audit-sample":
+        rate_val = None
+        if args.rate is not None:
+            raw_rate = args.rate.strip()
+            try:
+                rate_val = float(raw_rate)
+            except ValueError:
+                raise Refused(f"invalid --rate {args.rate!r}: expected a finite number between 0 and 1") from None
+            require(math.isfinite(rate_val) and 0.0 <= rate_val <= 1.0,
+                    f"invalid --rate {args.rate!r}: expected a finite number between 0 and 1")
+        result = audit_sample(target_root, seed=args.seed, rate=rate_val)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
     if args.command == "receipts":  # read by scripts/hooks/pre-commit; the configuration alone, not the graph
         print(receipts_folder(target_root, text=sys.stdin.read() if args.config == "-" else None))
         return 0

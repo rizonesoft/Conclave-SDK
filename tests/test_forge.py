@@ -8220,3 +8220,19 @@ class DocsMatchTheTreeTests(unittest.TestCase):
                 if any(flag in cmd for flag in ro_flags):
                     continue
                 self.assertIn("--writer-model", cmd, f"{rel} dispatch command omits --writer-model: {cmd}")
+
+    def test_audit_sample_closeout_skill_contract(self):
+        canonical = (
+            FORGE_ROOT / "kits" / "todo" / "templates" / ".claude" / "skills" / "process-phase" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        step4 = canonical.split("## Step 4: closeout", 1)[1]
+        for needle in (
+            "python scripts/todo-graph.py audit-sample --seed phase-<N>",
+            "review-todo-section",
+            "audit stance",
+            "--record",
+            "audit-dNN-tNN-sN.md",
+            "`drawn` is empty",
+            "never treat a sampler error as an empty draw",
+        ):
+            self.assertIn(needle, step4, f"process-phase closeout missing {needle!r}")

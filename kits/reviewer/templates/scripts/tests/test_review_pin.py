@@ -1002,6 +1002,28 @@ class CommandLine(unittest.TestCase):
             self.assertIn("done_when_check needs true or false", str(ctx.exception))
             self.assertTrue(any("done_when_check needs true or false" in f for f in review_pin.faults(data=bad_pin)))
 
+    def test_audit_rate_pin_key_bounds_and_rejections(self):
+        base = review_pin.load_pin(data=THREE_PASS.encode("utf-8"))["schedule"]
+        self.assertEqual(review_pin.audit_rate(base), 0.0)
+        for raw, expected in (("0", 0.0), ("0.0", 0.0), ("0.1", 0.1), ("1", 1.0), ("1.0", 1.0)):
+            with self.subTest(valid=raw):
+                text = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\naudit_rate = {raw}')
+                sched = review_pin.load_pin(data=text.encode("utf-8"))["schedule"]
+                self.assertEqual(review_pin.audit_rate(sched), expected)
+                done = self.run_cli(text, "--check")
+                self.assertEqual(done.returncode, 0, done.stderr)
+        for bad in ("1.5", "-0.1", '"0.1"', "true", "false", "nan", "inf", "-inf"):
+            with self.subTest(invalid=bad):
+                text = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\naudit_rate = {bad}')
+                with self.assertRaises(review_pin.Refused) as ctx:
+                    review_pin.load_pin(data=text.encode("utf-8"))
+                self.assertIn("audit_rate needs a finite number from 0 to 1", str(ctx.exception))
+                self.assertTrue(any("audit_rate needs a finite number from 0 to 1" in f
+                                    for f in review_pin.faults(data=text.encode("utf-8"))))
+                done = self.run_cli(text, "--check")
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("audit_rate needs a finite number from 0 to 1", done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

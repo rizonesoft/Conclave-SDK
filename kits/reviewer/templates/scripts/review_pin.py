@@ -47,6 +47,7 @@ without one passes no effort to the reviewer's CLI, whose own configuration then
 reviewer's `effort` does, or the CLI's configuration when it has none. Standard library only.
 """
 import argparse
+import math
 from pathlib import Path
 import re
 import sys
@@ -371,6 +372,8 @@ def faults(path=PIN, data=None):
         into(per["plan_self_check"], check_plan_self_check, schedule)
     if "done_when_check" in schedule:
         into(per["done_when_check"], check_done_when_check, schedule)
+    if "audit_rate" in schedule:
+        into(per["audit_rate"], check_audit_rate, schedule)
     # The one-owner rule and a conditional entry's overlap read the steps' lens lists, not their efforts: a step
     # whose effort is at fault still has lenses to hold to the rule.
 
@@ -445,7 +448,8 @@ STEP_KEYS = {"effort", "lenses"}
 ROTATION_KEYS = {"plan", "completion", "rounds", "rotation", "escalation", "severity_stop_after"}
 THREE_PASS_KEYS = {"policy", "plan", "completion", "rounds", "reconciliation"}
 THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "replan_cap", "blocking", "lenses",
-                       "conditional", "finding_classes", "threat_model", "plan_self_check", "done_when_check"}
+                       "conditional", "finding_classes", "threat_model", "plan_self_check", "done_when_check",
+                       "audit_rate"}
 CONDITIONAL_KEYS = {"lenses", "passes", "paths"}
 
 
@@ -687,6 +691,22 @@ def done_when_check(schedule):
     return schedule.get("policy") == THREE_PASS and schedule.get("done_when_check") is True
 
 
+def check_audit_rate(schedule):
+    if "audit_rate" not in schedule:
+        return
+    val = schedule["audit_rate"]
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
+        raise Refused("[schedule] audit_rate needs a finite number from 0 to 1")
+
+
+def audit_rate(schedule):
+    """The fraction (0.0 to 1.0) of stamped sections per writer sampled for independent audit (absent reads as 0.0)."""
+    if schedule.get("policy") != THREE_PASS or "audit_rate" not in schedule:
+        return 0.0
+    check_audit_rate(schedule)
+    return float(schedule["audit_rate"])
+
+
 def class_rule(schedule):
     """The prompt section asking a completion or reconciliation for a class on every blocking finding, naming the
     pin's own blocking levels."""
@@ -797,6 +817,8 @@ def check_three_pass(schedule, efforts):
         check_plan_self_check(schedule)
     if "done_when_check" in schedule:
         check_done_when_check(schedule)
+    if "audit_rate" in schedule:
+        check_audit_rate(schedule)
     entries = schedule.get("conditional", [])
     check_conditional_table(entries)
     for n, entry in enumerate(entries, 1):
