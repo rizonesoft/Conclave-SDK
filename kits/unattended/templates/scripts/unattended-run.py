@@ -1438,7 +1438,13 @@ def _same_agy_episode(prev: object, probe: dict) -> bool:
         prev_hashes = prev.get("line_hashes")
         if isinstance(prompt, str) and prompt and prompt in snap["text"] and isinstance(prev_hashes, list):
             before_p, after_p = snap["text"].rsplit(prompt, 1)
+            after_lines = [ln.strip() for ln in after_p.splitlines() if ln.strip()]
             stripped_lines = [ln.strip() for ln in (before_p + after_p).splitlines() if ln.strip()]
+            if after_lines:
+                # Non-blank text below the echoed prompt is echo-only solely when stripping the prompt restores the
+                # exact pre-send capture (e.g. a static status row below an inline input with zero eviction/growth).
+                stripped_hash = hashlib.sha256("\n".join(stripped_lines).encode("utf-8")).hexdigest()[:16]
+                return prev_hash is not None and prev_lines is not None and len(stripped_lines) == prev_lines and stripped_hash == prev_hash
             if prev_lines is not None and len(stripped_lines) > prev_lines:
                 return False
             cur_hashes = _line_hashes(stripped_lines[-250:])

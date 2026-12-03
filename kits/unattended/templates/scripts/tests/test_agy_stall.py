@@ -891,6 +891,12 @@ class AgyStallNudgeTests(unittest.TestCase):
         }
         self.assertTrue(self.run._same_agy_episode(prev_hist, {"dirty_sig": "sig1", "pane_snapshot": snap_hb, "activity": t0 + 400}))
 
+        # (f) Saturated 250 `retrying` -> 248 `retrying` + prompt + 1 genuine `retrying` (2 rows evicted) rearms!
+        ev_retry_after = "\n".join(["retrying"] * 248 + [self.run.AGY_STALL_PROMPT, "retrying"]) + "\n"
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(ev_retry_after)):
+            snap_ev_retry, _ = self.run._capture_pane_snapshot("%1")
+        self.assertFalse(self.run._same_agy_episode(prev_250, {"dirty_sig": "sig1", "pane_snapshot": snap_ev_retry, "activity": t0 + 410}))
+
 
 if __name__ == "__main__":
     unittest.main()
