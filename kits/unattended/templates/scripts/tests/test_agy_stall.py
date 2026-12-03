@@ -854,7 +854,7 @@ class AgyStallNudgeTests(unittest.TestCase):
         }
         self.assertTrue(self.run._same_agy_episode(prev_stat, {"dirty_sig": "sig1", "pane_snapshot": snap_sa, "activity": t0 + 401}))
 
-        # (c) Saturated 200-row identical `retrying` pane with no prompt echo rearms when activity advances past echo window.
+        # (c) Saturated 200-row identical `retrying` pane with no prompt echo rearms even 2s after send (activity > after).
         sat_text = "\n".join(["retrying"] * 200) + "\n"
         with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(sat_text)):
             snap_sat, _ = self.run._capture_pane_snapshot("%1")
@@ -863,7 +863,33 @@ class AgyStallNudgeTests(unittest.TestCase):
             "pane_hash": snap_sat["pane_hash"], "line_count": snap_sat["line_count"],
             "line_hashes": snap_sat["line_hashes"], "activity_after": t0 + 400,
         }
-        self.assertFalse(self.run._same_agy_episode(prev_sat, {"dirty_sig": "sig1", "pane_snapshot": snap_sat, "activity": t0 + 430}))
+        self.assertTrue(self.run._same_agy_episode(prev_sat, {"dirty_sig": "sig1", "pane_snapshot": snap_sat, "activity": t0 + 400}))
+        self.assertFalse(self.run._same_agy_episode(prev_sat, {"dirty_sig": "sig1", "pane_snapshot": snap_sat, "activity": t0 + 402}))
+
+        # (d) 250 identical `retrying` rows + prompt echo + 1 genuine `retrying` row rearms (growth detected before tail cap).
+        r250_before = "\n".join(["retrying"] * 250) + "\n"
+        r250_after = "\n".join(["retrying"] * 250 + [self.run.AGY_STALL_PROMPT, "retrying"]) + "\n"
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(r250_before)):
+            snap_250b, _ = self.run._capture_pane_snapshot("%1")
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(r250_after)):
+            snap_250a, _ = self.run._capture_pane_snapshot("%1")
+        prev_250 = {
+            "status": "delivered", "dirty_sig": "sig1", "prompt": self.run.AGY_STALL_PROMPT,
+            "pane_hash": snap_250b["pane_hash"], "line_count": snap_250b["line_count"],
+            "line_hashes": snap_250b["line_hashes"], "activity_after": t0 + 400,
+        }
+        self.assertFalse(self.run._same_agy_episode(prev_250, {"dirty_sig": "sig1", "pane_snapshot": snap_250a, "activity": t0 + 410}))
+
+        # (e) Unchanged historical prompt in scrollback (`["starting", prompt, "work"]`) with no new echo stays same episode.
+        hist_text = f"starting\n{self.run.AGY_STALL_PROMPT}\nwork\n"
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(hist_text)):
+            snap_hb, _ = self.run._capture_pane_snapshot("%1")
+        prev_hist = {
+            "status": "delivered", "dirty_sig": "sig1", "prompt": self.run.AGY_STALL_PROMPT,
+            "pane_hash": snap_hb["pane_hash"], "line_count": snap_hb["line_count"],
+            "line_hashes": snap_hb["line_hashes"], "activity_after": t0 + 400,
+        }
+        self.assertTrue(self.run._same_agy_episode(prev_hist, {"dirty_sig": "sig1", "pane_snapshot": snap_hb, "activity": t0 + 400}))
 
 
 if __name__ == "__main__":

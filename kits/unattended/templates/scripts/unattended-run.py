@@ -1426,26 +1426,27 @@ def _same_agy_episode(prev: object, probe: dict) -> bool:
     snap = probe.get("pane_snapshot")
     after = prev.get("activity_after")
     if isinstance(snap, dict):
+        prev_hash = prev.get("pane_hash")
+        prev_lines = prev.get("line_count")
+        # 1. Byte-identical capture (no visible prompt echo): rearm on any post-send activity advancement.
+        if prev_hash is not None and prev_lines is not None and snap["pane_hash"] == prev_hash and snap["line_count"] == prev_lines:
+            if after is not None and probe["activity"] > after:
+                return False
+            return True
+        # 2. Changed capture containing the injected prompt: strip its last occurrence and check both growth and suffix.
         prompt = prev.get("prompt")
         prev_hashes = prev.get("line_hashes")
         if isinstance(prompt, str) and prompt and prompt in snap["text"] and isinstance(prev_hashes, list):
             before_p, after_p = snap["text"].rsplit(prompt, 1)
             stripped_lines = [ln.strip() for ln in (before_p + after_p).splitlines() if ln.strip()]
+            if prev_lines is not None and len(stripped_lines) > prev_lines:
+                return False
             cur_hashes = _line_hashes(stripped_lines[-250:])
             if not cur_hashes:
                 return True
             if len(cur_hashes) <= len(prev_hashes) and prev_hashes[-len(cur_hashes):] == cur_hashes:
                 return True
             return False
-        prev_hash = prev.get("pane_hash")
-        prev_lines = prev.get("line_count")
-        if prev_hash is not None and prev_lines is not None:
-            if snap["pane_hash"] != prev_hash or snap["line_count"] != prev_lines:
-                return False
-            # Capture is byte-identical with no visible prompt echo: rearm if activity advanced past the echo window.
-            if after is not None and probe["activity"] > after + ECHO_WINDOW_SECONDS:
-                return False
-            return True
         if prev_hash is not None:
             return snap["pane_hash"] == prev_hash
     return after is None or probe["activity"] <= after + ECHO_WINDOW_SECONDS
