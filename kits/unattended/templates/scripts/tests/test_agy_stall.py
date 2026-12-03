@@ -744,10 +744,15 @@ class AgyStallNudgeTests(unittest.TestCase):
             self.run._write_all_fd(1, b"hello world!")
         self.assertEqual(b"".join(chunks), b"hello world!")
 
-        # 6. Full 200-line scrollback window scrolled past the top by prompt echo alone sends ZERO second nudges.
+        # 6. Sparse 40 nonblank lines among 200 rows scrolled by echo alone sends ZERO second nudges,
+        # and 50 identical `retrying` lines + 1 genuine `retrying` line after echo DOES rearm!
         (self.root / self.run.HEARTBEAT_STATE).unlink(missing_ok=True)
         (self.root / "work.txt").write_text("dirty-scroll\n", encoding="utf-8")
-        history = [f"hist line {i}" for i in range(1, 205)]
+        # 40 nonblank lines interleaved with 160 blank rows (200 rows total).
+        sparse_history = []
+        for i in range(1, 41):
+            sparse_history.append(f"nonblank {i}")
+            sparse_history.extend(["", "", "", ""])
         scroll_sends = []
         scroll_activity = [t0]
         scroll_now = [t0 + 6 * 60]
@@ -758,12 +763,12 @@ class AgyStallNudgeTests(unittest.TestCase):
             if args[0] == "list-clients":
                 return self._ok("")
             if args[0] == "capture-pane":
-                # Simulate tmux `-S -200` returning only the newest 200 lines (evicting old lines at the top!).
-                return self._ok("\n".join(history[-200:]) + "\n")
+                # Simulate bounded scrollback eviction when echo pushes top row off!
+                return self._ok("\n".join(sparse_history[-200:]) + "\n")
             if args[0] == "send-keys":
                 scroll_sends.append(args)
                 if args[-1] != "Enter":
-                    history.append(args[-1])
+                    sparse_history.append(args[-1])
                 scroll_activity[0] = scroll_now[0] + 10
                 return self._ok("")
             return self._ok("")
@@ -776,10 +781,51 @@ class AgyStallNudgeTests(unittest.TestCase):
         ):
             self.run.heartbeat(self.root, once=True, clock=lambda: scroll_now[0], out=io.StringIO())
             self.assertEqual(len(scroll_sends), 2)
-            # Echo scrolled `hist line 1..5` past the 200-line capture window; second eligible tick must send NOTHING!
+            # Echo evicted `nonblank 1` past the 200-row cap; second eligible tick must send NOTHING!
             scroll_now[0] += 10 * 60
             self.run.heartbeat(self.root, once=True, clock=lambda: scroll_now[0], out=io.StringIO())
             self.assertEqual(len(scroll_sends), 2)
+
+        # 7. 50 identical `retrying` lines + prompt echo + 1 genuine `retrying` line rearms and sends 2nd nudge!
+        (self.root / self.run.HEARTBEAT_STATE).unlink(missing_ok=True)
+        rep_history = ["starting"] + ["retrying"] * 50
+        rep_sends = []
+        rep_activity = [t0]
+        rep_now = [t0 + 6 * 60]
+
+        def rep_tmux(*args, **kwargs):
+            if args[0] == "display-message":
+                return self._ok(f"%1 0 {rep_activity[0]}")
+            if args[0] == "list-clients":
+                return self._ok("")
+            if args[0] == "capture-pane":
+                return self._ok("\n".join(rep_history) + "\n")
+            if args[0] == "send-keys":
+                rep_sends.append(args)
+                if args[-1] != "Enter":
+                    rep_history.append(args[-1])
+                rep_activity[0] = rep_now[0] + 1
+                return self._ok("")
+            return self._ok("")
+
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=rep_tmux),
+            unittest.mock.patch.object(self.run, "note_resumption"),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            self.run.heartbeat(self.root, once=True, clock=lambda: rep_now[0], out=io.StringIO())
+            self.assertEqual(len(rep_sends), 2)
+            # Genuine identical `retrying` line appears after the prompt -> rearms and sends 2nd nudge!
+            rep_history.append("retrying")
+            rep_activity[0] = rep_now[0] + 5
+            rep_now[0] = rep_activity[0] + 6 * 60
+            self.run.heartbeat(self.root, once=True, clock=lambda: rep_now[0], out=io.StringIO())
+            self.assertEqual(len(rep_sends), 4)
+            # Prompt 2 echoed with NO new line after it -> ZERO 3rd nudge!
+            rep_now[0] += 10 * 60
+            self.run.heartbeat(self.root, once=True, clock=lambda: rep_now[0], out=io.StringIO())
+            self.assertEqual(len(rep_sends), 4)
 
 
 if __name__ == "__main__":

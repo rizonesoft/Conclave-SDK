@@ -1151,24 +1151,20 @@ def _probe_agent_pane(run_session: str) -> tuple[str | None, bool | None, int | 
     return parts[0], parts[1] == "1", int(parts[2]), None
 
 
-def _pane_output_hash(pane_id: str) -> tuple[str | None, str | None]:
-    """Hash the tail of joined scrollback+visible pane text (`-J -S -200`, last 50 non-blank lines after stripping
-    injected prompts) so prompt echo scrolling old lines past `-S -200` never changes the hash, while any new agent
-    output immediately changes it. Returns `(digest, error)` so a `capture-pane` failure fails closed."""
-    cap = tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", pane_id)
+def _capture_pane_snapshot(pane_id: str) -> tuple[dict | None, str | None]:
+    """Capture the pane's full joined scrollback (`capture-pane -p -J -S -`) and return `(snapshot, error)`.
+    `snapshot` holds `text` (in-memory only, never persisted), `line_count`, `pane_hash`, and `prompt_counts` for each
+    injected prompt so episode checks distinguish echo-only scrollback from genuine post-prompt output without any
+    fixed window size or tail truncation."""
+    cap = tmux("capture-pane", "-p", "-J", "-S", "-", "-t", pane_id)
     if cap.returncode != 0:
         detail = (cap.stderr or cap.stdout).strip()[-200:] or f"exit {cap.returncode}"
         return None, f"tmux capture-pane failed for {pane_id} ({detail})"
-    kept = []
-    for ln in cap.stdout.splitlines():
-        cleaned = ln
-        for injected in (AGY_STALL_PROMPT, STALL_PROMPT, NUDGE_PROMPT):
-            cleaned = cleaned.replace(injected, "")
-        cleaned = cleaned.strip()
-        if cleaned:
-            kept.append(cleaned)
-    tail = kept[-50:]
-    return hashlib.sha256("\n".join(tail).encode("utf-8")).hexdigest()[:16], None
+    text = cap.stdout
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+    prompt_counts = {p: text.count(p) for p in (AGY_STALL_PROMPT, STALL_PROMPT, NUDGE_PROMPT)}
+    return {"text": text, "line_count": len(lines), "pane_hash": digest, "prompt_counts": prompt_counts}, None
 
 
 def _non_bookkeeping_diff_lines(root: Path, rel_path: str) -> tuple[list[str] | None, str | None]:
@@ -1273,27 +1269,31 @@ def _git_non_bookkeeping_dirty(root: Path, run_file_rel: str | None) -> tuple[li
 
 
 def agy_stall_state(root: Path, run_session: str, now: float, *, run_file_rel: str | None = None) -> dict:
-    """Compute output silence, pane liveness/id, pane output hash, and non-bookkeeping dirty-tree state for `agy`."""
+    """Compute output silence, pane liveness/id, full-history pane snapshot, and non-bookkeeping dirty-tree state."""
     pane_id, pane_dead, activity, pane_err = _probe_agent_pane(run_session)
     if pane_err:
         return {"dead": None, "pane_id": None, "activity": None, "silence_seconds": None,
-                "silence_minutes": None, "dirty_files": [], "dirty_sig": None, "pane_hash": None, "error": pane_err}
+                "silence_minutes": None, "dirty_files": [], "dirty_sig": None, "pane_hash": None,
+                "pane_snapshot": None, "error": pane_err}
     silence_seconds = max(0, int(now) - activity)
     silence_minutes = round(silence_seconds / 60, 2)
     if pane_dead:
         return {"dead": True, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
-                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None, "error": None}
-    pane_hash, cap_err = _pane_output_hash(pane_id)
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None,
+                "pane_snapshot": None, "error": None}
+    snapshot, cap_err = _capture_pane_snapshot(pane_id)
     if cap_err:
         return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
-                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None, "error": cap_err}
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None,
+                "pane_snapshot": None, "error": cap_err}
     dirty_files, dirty_sig, git_err = _git_non_bookkeeping_dirty(root, run_file_rel)
     if git_err:
         return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
-                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": pane_hash, "error": git_err}
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None,
+                "pane_hash": snapshot["pane_hash"], "pane_snapshot": snapshot, "error": git_err}
     return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
             "silence_minutes": silence_minutes, "dirty_files": dirty_files, "dirty_sig": dirty_sig,
-            "pane_hash": pane_hash, "error": None}
+            "pane_hash": snapshot["pane_hash"], "pane_snapshot": snapshot, "error": None}
 
 
 def _write_all_fd(fd: int, payload: bytes) -> None:
@@ -1402,15 +1402,30 @@ def _flush_pending_agy_log(root: Path, marker: dict, state: dict, out) -> None:
 
 
 def _same_agy_episode(prev: object, probe: dict) -> bool:
-    """Whether `probe` belongs to the same already-claimed/delivered `agy` stall episode as `prev`."""
+    """Whether `probe` belongs to the same already-claimed/delivered `agy` stall episode as `prev`.
+
+    When the injected prompt echoed into the pane (`cur_count > prompt_count_before`), only non-blank text after the
+    last occurrence of that prompt counts as genuine output (immune to scrollback eviction and wrapped echo). When the
+    prompt has not echoed, compare the full-history `(line_count, pane_hash)` so repeated identical lines still rearm."""
     if not isinstance(prev, dict) or prev.get("status") not in ("attempted", "partial", "delivered"):
         return False
     if prev.get("dirty_sig") != probe["dirty_sig"]:
         return False
-    prev_hash = prev.get("pane_hash")
-    cur_hash = probe.get("pane_hash")
-    if prev_hash is not None and cur_hash is not None:
-        return cur_hash == prev_hash
+    snap = probe.get("pane_snapshot")
+    if isinstance(snap, dict):
+        prompt = prev.get("prompt")
+        prev_count = prev.get("prompt_count_before")
+        if isinstance(prompt, str) and prompt and isinstance(prev_count, int):
+            cur_count = snap["prompt_counts"].get(prompt, snap["text"].count(prompt))
+            if cur_count > prev_count:
+                after_prompt = snap["text"].rsplit(prompt, 1)[1]
+                return not after_prompt.strip()
+        prev_hash = prev.get("pane_hash")
+        prev_lines = prev.get("line_count")
+        if prev_hash is not None and prev_lines is not None:
+            return snap["pane_hash"] == prev_hash and snap["line_count"] == prev_lines
+        if prev_hash is not None:
+            return snap["pane_hash"] == prev_hash
     after = prev.get("activity_after")
     return after is None or probe["activity"] <= after + ECHO_WINDOW_SECONDS
 
@@ -1486,6 +1501,7 @@ def _locked_nudge_pane(root: Path, marker: dict, profile: dict, state: dict, now
                 return
             if pane_dead or cur_pane != probe["pane_id"] or now - activity < idle:
                 return
+            snap = probe.get("pane_snapshot") or {}
             episode = {
                 "id": uuid.uuid4().hex[:12],
                 "dirty_sig": probe["dirty_sig"],
@@ -1494,6 +1510,9 @@ def _locked_nudge_pane(root: Path, marker: dict, profile: dict, state: dict, now
                 "activity_before": activity,
                 "activity_after": int(now),
                 "pane_hash": probe.get("pane_hash"),
+                "line_count": snap.get("line_count"),
+                "prompt": prompt,
+                "prompt_count_before": (snap.get("prompt_counts") or {}).get(prompt, 0),
                 "status": "attempted",
                 "at": _iso(now),
                 "logged": True,
@@ -1546,6 +1565,7 @@ def _agy_stall_nudge(root: Path, marker: dict, profile: dict, state: dict, now: 
                 return
             if pane_dead or pane_id != probe["pane_id"] or max(0, int(now) - activity) < limit_seconds:
                 return
+            snap = probe.get("pane_snapshot") or {}
             episode = {
                 "id": uuid.uuid4().hex[:12],
                 "dirty_sig": probe["dirty_sig"],
@@ -1553,8 +1573,10 @@ def _agy_stall_nudge(root: Path, marker: dict, profile: dict, state: dict, now: 
                 "silence_minutes": round(max(0, int(now) - activity) / 60, 2),
                 "activity_before": activity,
                 "activity_after": int(now),
-                # Keep pre-send pane_hash baseline so wrapped echo stays identical while immediate genuine output rearms.
                 "pane_hash": probe.get("pane_hash"),
+                "line_count": snap.get("line_count"),
+                "prompt": AGY_STALL_PROMPT,
+                "prompt_count_before": (snap.get("prompt_counts") or {}).get(AGY_STALL_PROMPT, 0),
                 "status": "attempted",
                 "at": _iso(now),
                 "logged": False,
