@@ -279,24 +279,29 @@ Claude's fix notes cite evidence 30 to 38% of the time, median 130 characters; G
 
 ## 7. Hook checks rerun in CI on every pushed commit
 
+> **Started:** 2026-12-03T03:25Z
+
 Claude's logged slips: a refused commit swept a fix in under the wrong message, and one `--no-verify` commit. A local hook cannot see a commit made around it, so CI reruns the pre-commit checks on each pushed commit, and the skills say to check `git log -1` after every commit.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows (Git Bash / `sh`) and Linux/WSL hosts running POSIX `sh` and Python 3.11+ stdlib only in a git repository; hostile inputs are commits created with `git commit --no-verify` that stage TODO/receipts/plan changes with a stale generated plan or invalid TODO graph (including root commits, merge commits, commits moving `layout.plan` or `layout.receipts`, and commits pushed mid-range before a later fix), invalid/unknown/non-commit `--commit` arguments (such as a tag or blob SHA or extra args), dirty working trees or staged indexes that `--commit` must never mutate, and interrupted runs that must clean up their temporary detached worktree on exit without leaving stale worktree registrations.
 
 **Build order:**
 
-1. Add a CI job that runs `scripts/hooks/pre-commit`'s checks against each commit of a push. Done when: a pushed commit that skipped the hook turns the job red, naming the commit.
-2. Add the commit rule to the skills. Done when: the rule is in all three agent copies.
+1. Add `--commit sha` mode to `kits/todo/templates/scripts/hooks/pre-commit` that validates the commit's tree in an isolated temporary detached git worktree (cleaned up via `trap` on exit/signal, never modifying the caller's working tree or index), checks whether the commit touched `todo/`, receipts, or plan paths (reading both the commit's and parent's `todo/plan.json` layouts), and runs `todo-graph.py validate` and `todo-graph.py plan --check` against that worktree, exiting 1 and naming the commit SHA on failure. Done when: `tests/test_forge.py` tests pass for clean commits, non-TODO commits, `--no-verify` stale-plan and invalid-graph commits, unknown/non-commit refs, dirty-tree preservation, and worktree cleanup.
+2. Add a `pre-commit-commits` job to `.github/workflows/tests.yml` running `sh scripts/hooks/pre-commit --commit sha` over every commit in `github.event.before..github.sha` (with `pull_request` base..head and all-zero `before` / `workflow_dispatch` fallback), and add the commit hygiene rule to `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md`. Done when: `tests/test_forge.py` verifies the workflow job and all three generated agent copies, and the SDK's push CI run shows `pre-commit-commits` green.
 
-- [ ] Give `scripts/hooks/pre-commit` (todo kit) a `--commit <sha>` mode that checks that commit's tree instead of the index. Done when: a test runs it on a fixture commit that broke a rule and gets exit 1.
-- [ ] Add a job to `.github/workflows/tests.yml` that runs that mode over `github.event.before..github.sha`. Done when: the SDK's CI runs it on the next push and a deliberately broken fixture branch fails it.
-- [ ] Add "never `--no-verify`; after a refused commit re-stage only the intended files and commit again; check `git log --oneline -1` and `git status --short` after every commit" to `process-todo-section/SKILL.md`. Done when: a `tests/test_forge.py` check finds it in all three agent copies.
-- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both checks pass.
+- [ ] Give `kits/todo/templates/scripts/hooks/pre-commit` a `--commit sha` (and `--commit=sha`) mode that validates `sha` resolves to an exact git `commit` object, checks out that commit into a temporary detached `git worktree` (always removed and pruned via `trap` on `EXIT INT TERM`, leaving the caller's working tree and index untouched), checks whether the commit touched `todo/`, receipts, or plan paths (using `git diff-tree --no-commit-id --name-only -r -m --first-parent --root` against both the commit's and parent's `todo/plan.json` layouts), and runs `todo-graph.py validate` and `todo-graph.py plan --check` inside the worktree, exiting 1 and naming the commit SHA on failure. Done when: `tests/test_forge.py` (`test_pre_commit_commit_mode`) verifies exit 0 on clean and non-TODO commits, exit 1 naming the commit SHA on `--no-verify` stale-plan and invalid-graph commits (including an earlier broken commit in a multi-commit range), exit 1 on unknown/non-commit refs and bad args, unchanged dirty working tree/index, and zero leftover worktrees. Cheaper substitute: checking only `HEAD` or checking out into the live working tree.
+- [ ] Add a `pre-commit-commits` job to `.github/workflows/tests.yml` (`ubuntu-latest`, `fetch-depth: 0`) that enumerates every commit in `github.event.before..github.sha` on `push` (handling all-zero `before` / non-ancestor fallback to `HEAD`), `base..head` on `pull_request`, and `HEAD` on `workflow_dispatch`, running `sh scripts/hooks/pre-commit --commit sha` on each commit and failing with the offending commit SHA if any commit fails. Done when: `tests/test_forge.py` (`test_pre_commit_commit_mode`) verifies the workflow job definition and exercises the exact range-enumeration logic against a local multi-commit fixture with a broken intermediate commit, and the SDK's push CI run shows the new job green.
+- [ ] Add the commit hygiene rule (`never --no-verify; after a refused commit re-stage only the intended files and commit again; check git log --oneline -1 and git status --short after every commit`) to `kits/todo/templates/.claude/skills/process-todo-section/SKILL.md` under `### 7. Commit, then hand to review`. Done when: `tests/test_forge.py` (`test_pre_commit_commit_mode`) finds the rule in all three generated agent copies (`.claude`, `.agents`, `.codex`).
+- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both commands exit 0 and `tests.test_forge -k self_sync` passes.
 - [ ] Commit: `todo: CI reruns the hook checks on every pushed commit`
 
-**Test checkpoint:** `python -m unittest tests.test_forge -k pre_commit_commit_mode` passes, and the push's CI run shows the new job green.
+**Test checkpoint:** `python -m unittest tests.test_forge -k pre_commit_commit_mode -k self_sync -k markdown_table`, `python -m unittest tests.test_pre_commit_hook`, `python forge.py skill-copies --check`, and `python scripts/todo-graph.py validate` pass, and the push's CI run shows the new `pre-commit-commits` job green.
+
+**Corrected 2026-12-03:** before plan review, added `> **Started:**` and `**Threat model:**`, specified isolated temporary detached `git worktree` execution with `trap` cleanup and parent/commit layout resolution for `--commit sha`, specified `push` (including all-zero `before` fallback), `pull_request`, and `workflow_dispatch` handling in `.github/workflows/tests.yml`, and replaced remote fixture-branch testing with local multi-commit range verification plus the SDK's own green CI job.
 
 ## 8. One writer model per campaign
 
