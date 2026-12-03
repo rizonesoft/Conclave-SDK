@@ -312,23 +312,29 @@ Claude's logged slips: a refused commit swept a fix in under the wrong message, 
 
 ## 8. One writer model per campaign
 
+> **Started:** 2026-12-03T05:37Z
+
 Gemini's numbers blend three models in 8 days. An unattended campaign records its writer model in the run file at start, and refuses a resume on another model; a model change starts a new campaign.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Linux/WSL hosts running `kits/unattended/templates/scripts/unattended-run.py` (Python 3.11+ stdlib only) with a JSON run marker (`build/unattended-run.json`), heartbeat state (`build/unattended-heartbeat.json`), and health file (`build/unattended-health.json`); hostile or drifted inputs are a profile or `--agent` switch attempting to resume an active or crashed campaign under a different `writer` or `writer_model` (same agent or cross-agent), legacy pre-§8 markers missing `writer`/`writer_model` (which must still enforce `agent`/`model` mismatch and upgrade on matching resume), and corrupted markers where `writer` disagrees with `agent`, `writer_model` disagrees with `model`, or `writer_model` is blank or contains whitespace.
 
 **Build order:**
 
-1. Record the writer agent and model in the run file at `start`. Done when: the run file holds both.
-2. Refuse a resume with a different model. Done when: a test refuses it and names the new-campaign route.
+1. Record `writer` and `writer_model` in `build/unattended-run.json` in `kits/unattended/templates/scripts/unattended-run.py` `start` (validated by `read_marker`, keeping backwards compatibility with legacy markers via `LEGACY_KEYS`). Done when: `test_writer_model.py` reads both back and rejects corrupted or disagreeing markers.
+2. Refuse `start` that resumes a run whose recorded writer or model differs from the launch writer or model before any process cleanup, preflight, or launch, leaving `build/unattended-run.json` byte-for-byte unchanged and naming `stop` as the new-campaign route. Done when: `test_writer_model.py` proves refusal on both same-agent model mismatch and cross-agent mismatch with unchanged marker bytes.
+3. Carry `writer` and `writer_model` through heartbeat state (`STATE_KEYS`), `health_of`, `end_run`, `_record_end` (`stop` and retired-run paths), and `status` so the campaign's model is named in the final report and health/status output. Done when: `test_writer_model.py` verifies `writer` and `writer_model` in `end_run` output, `build/unattended-heartbeat.json`, `build/unattended-health.json`, `stop` record, and `status` output.
 
-- [ ] Write `writer` and `writer_model` into the run file in `kits/unattended/templates/scripts/unattended-run.py` `start`. Done when: a test reads both back.
-- [ ] Refuse `start` that resumes a run whose recorded model differs from the launch model. Done when: the test refuses it and the run file is unchanged. Cheaper substitute: a warning line.
-- [ ] Note the campaign's model in the run's final report. Done when: a fixture run's report names it.
+- [ ] Write `writer` and `writer_model` into `build/unattended-run.json` in `kits/unattended/templates/scripts/unattended-run.py` `start` (alongside `agent` and `model`), add both to `MARKER_KEYS` and `LEGACY_KEYS`, and validate their type, non-whitespace format, and consistency with `agent`/`model` in `read_marker`. Done when: `kits/unattended/templates/scripts/tests/test_writer_model.py` reads both back from `start`, verifies legacy marker compatibility, and verifies `read_marker` rejects disagreeing or whitespace `writer`/`writer_model` values.
+- [ ] Refuse `start` that resumes a run whose recorded writer or model (`writer`/`writer_model`, falling back to `agent`/`model` on legacy markers) differs from the launch profile before process cleanup, preflight, or launch, naming the recorded writer/model, the launch writer/model, and `python3 scripts/unattended-run.py stop` to start a new campaign. Done when: `kits/unattended/templates/scripts/tests/test_writer_model.py` proves refusal on same-agent model mismatch, cross-agent mismatch, and legacy-marker mismatch with zero cleanup/launch calls and byte-identical `build/unattended-run.json`. Cheaper substitute: a warning line or starting a fresh session without stopping the old campaign.
+- [ ] Note the campaign's `writer` and `writer_model` in heartbeat `STATE_KEYS`, `health_of` (`build/unattended-health.json`), `end_run` final report output and `state["ended"]` (`build/unattended-heartbeat.json`), `_record_end` (`stop` / retired-run paths), and `status` output. Done when: `kits/unattended/templates/scripts/tests/test_writer_model.py` verifies `writer` and `writer_model` appear in a fixture run's `end_run` report, `build/unattended-heartbeat.json`, `build/unattended-health.json`, `_record_end`, and `status` output.
 - [ ] Commit: `unattended: one writer model per campaign`
 
-**Test checkpoint:** `python -m unittest discover -s kits/unattended/templates/scripts/tests -p "test_*model*.py"` passes.
+**Test checkpoint:** `python -m unittest discover -s kits/unattended/templates/scripts/tests -p "test_*model*.py"` and `python -m unittest kits.unattended.templates.scripts.tests.test_run -k mismatch` pass.
+
+**Corrected 2026-12-03:** before plan review, added `> **Started:**` and `**Threat model:**`, specified exact `MARKER_KEYS`/`LEGACY_KEYS` validation and consistency rules in `read_marker`, extended mismatch refusal to cover both same-agent and cross-agent writer/model changes before cleanup/launch, and specified `writer`/`writer_model` propagation across `STATE_KEYS`, `health_of`, `end_run`, `_record_end`, and `status`.
 
 ## 9. Equal audit sampling for both writers
 
