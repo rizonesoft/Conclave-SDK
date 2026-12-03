@@ -8,7 +8,7 @@ Format and rules: `todo/README.md`. Run sections with the `process-plan`, `proce
 
 ### Phase 0: Three-pass review
 
-Sections: 32 | Checklist items: 250
+Sections: 32 | Checklist items: 251
 
 | Status | Reference   | Deliverable                                             | Needs        | Items |
 | ------ | ----------- | ------------------------------------------------------- | ------------ | ----- |
@@ -35,7 +35,7 @@ Sections: 32 | Checklist items: 250
 | [x]    | D00 T06 §4  | Done-when check before the completion review            | none         | 5     |
 | [x]    | D00 T06 §5  | In-scope findings fixed, not filed                      | none         | 5     |
 | [x]    | D00 T06 §6  | Evidence on every fix note                              | none         | 6     |
-| [ ]    | D00 T06 §7  | Hook checks rerun in CI on every pushed commit          | none         | 5     |
+| [ ]    | D00 T06 §7  | Hook checks rerun in CI on every pushed commit          | none         | 6     |
 | [ ]    | D00 T06 §8  | One writer model per campaign                           | none         | 4     |
 | [ ]    | D00 T06 §9  | Equal audit sampling for both writers                   | none         | 6     |
 | [ ]    | D00 T06 §10 | Stall nudge for a live Gemini session                   | none         | 5     |
@@ -285,4 +285,4 @@ Sections: 4 | Checklist items: 33
 
 Progress: 154/193 verified sections, 10 ready to run now.
 
-Checklist: 1191/1406 items completed (includes Commit items).
+Checklist: 1191/1407 items completed (includes Commit items).
