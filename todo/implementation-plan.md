@@ -8,7 +8,7 @@ Format and rules: `todo/README.md`. Run sections with the `process-plan`, `proce
 
 ### Phase 0: Three-pass review
 
-Sections: 32 | Checklist items: 249
+Sections: 32 | Checklist items: 250
 
 | Status | Reference   | Deliverable                                             | Needs        | Items |
 | ------ | ----------- | ------------------------------------------------------- | ------------ | ----- |
@@ -34,7 +34,7 @@ Sections: 32 | Checklist items: 249
 | [x]    | D00 T06 §3  | Plan self-check before the plan review                  | none         | 5     |
 | [x]    | D00 T06 §4  | Done-when check before the completion review            | none         | 5     |
 | [x]    | D00 T06 §5  | In-scope findings fixed, not filed                      | none         | 5     |
-| [ ]    | D00 T06 §6  | Evidence on every fix note                              | none         | 5     |
+| [ ]    | D00 T06 §6  | Evidence on every fix note                              | none         | 6     |
 | [ ]    | D00 T06 §7  | Hook checks rerun in CI on every pushed commit          | none         | 5     |
 | [ ]    | D00 T06 §8  | One writer model per campaign                           | none         | 4     |
 | [ ]    | D00 T06 §9  | Equal audit sampling for both writers                   | none         | 6     |
@@ -285,4 +285,4 @@ Sections: 4 | Checklist items: 33
 
 Progress: 153/193 verified sections, 11 ready to run now.
 
-Checklist: 1185/1405 items completed (includes Commit items).
+Checklist: 1185/1406 items completed (includes Commit items).
