@@ -925,17 +925,22 @@ class RunTest(unittest.TestCase):
         self.assertEqual(marker["session"], first, "the failed recovery lost the run")
         self.assertFalse(run.run_finished(self.root, marker), "a failed recovery reads as a run that ended")
     def test_a_run_whose_profile_changed_agent_starts_that_agent_fresh(self):
-        # Round 1 of D02 T02 §6: a crashed Claude Code run was resumed as `codex resume <Claude's session id>`.
+        # Round 1 of D02 T02 §6 + D00 T06 §8 (one writer model per campaign): changing agent/model on a crashed run
+        # refuses resume and never runs `codex resume <first>`; stopping first lets the new agent start fresh.
         self.assertEqual(self.launcher("start").returncode, 0)
         first = self.marker()["session"]
         self.calls(1)
         self.acquire(first)
         subprocess.run([*TMUX, "kill-session", "-t", "=demo-run"], timeout=30, creationflags=windowless())
         self.use_codex()
+        refused = self.launcher("start")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("used writer 'claude'", refused.stdout + refused.stderr)
+        self.assertIn("stop", refused.stdout + refused.stderr)
+        self.assertEqual(self.marker()["session"], first)
+        self.assertEqual(self.launcher("stop").returncode, 0)
         done = self.launcher("start")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("the profile now names codex", done.stdout)
-        self.assertIn("the crashed run's guard ended", done.stdout)
         call = self.calls(2)[-1]
         self.assertEqual(call["cli"], "codex")
         self.assertNotIn("resume", call["argv"])

@@ -6043,10 +6043,13 @@ class LaunchersPageTests(unittest.TestCase):
                 except ProcessLookupError:
                     return
                 stat_file = pathlib.Path(f"/proc/{child_pid}/stat")
-                if stat_file.is_file():
-                    parts = stat_file.read_text(encoding="utf-8", errors="ignore").rsplit(")", 1)[-1].split()
-                    if parts and parts[0] == "Z":
-                        return
+                try:
+                    stat_text = stat_file.read_text(encoding="utf-8", errors="ignore")
+                except (FileNotFoundError, ProcessLookupError):
+                    return
+                parts = stat_text.rsplit(")", 1)[-1].split()
+                if parts and parts[0] == "Z":
+                    return
             time.sleep(0.05)
         self.fail(f"grandchild process {child_pid} still alive after _run_tree cleanup")
 
