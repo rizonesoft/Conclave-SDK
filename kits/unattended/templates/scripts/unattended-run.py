@@ -1195,7 +1195,7 @@ def _git_non_bookkeeping_dirty(root: Path, run_file_rel: str | None) -> tuple[li
     """Return `(dirty_files, dirty_signature, error)` ignoring bookkeeping-only diffs in `run_file_rel`."""
     try:
         st = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain=v1"],
+            ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=all"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=30, creationflags=lib.windowless(),
         )

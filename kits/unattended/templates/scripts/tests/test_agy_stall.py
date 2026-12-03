@@ -688,8 +688,17 @@ class AgyStallNudgeTests(unittest.TestCase):
         sig_u2 = self.run._git_non_bookkeeping_dirty(self.root, "docs/phase-runs/2026-12-03-phase-1.md")[1]
         self.assertEqual(sig_u1, sig_u2)
         untracked.unlink()
+        # New untracked directory containing ONLY a bookkeeping-only run file reports clean tree (--untracked-files=all).
+        new_dir_run = self.root / "docs/new-runs/2026-12-03-phase-9.md"
+        new_dir_run.parent.mkdir(parents=True, exist_ok=True)
+        new_dir_run.write_text("- bookkeeping: heartbeat resumed 2026-12-03T10:00Z\n", encoding="utf-8")
         self._git("reset", "HEAD", "--", "docs/phase-runs/2026-12-03-phase-0.md")
         self._git("checkout", "--", "docs/phase-runs/2026-12-03-phase-0.md")
+        dirty_new, _, err_new = self.run._git_non_bookkeeping_dirty(self.root, "docs/new-runs/2026-12-03-phase-9.md")
+        self.assertIsNone(err_new)
+        self.assertEqual(dirty_new, [])
+        new_dir_run.unlink()
+        new_dir_run.parent.rmdir()
 
         # 4. Clean-tree _locked_nudge_pane partial send persists `partial` and suppresses resend on next tick.
         (self.root / self.run.HEARTBEAT_STATE).unlink(missing_ok=True)
