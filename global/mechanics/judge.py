@@ -36,6 +36,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -44,6 +45,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,7 +59,11 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOKENS = 16000
 API_TIMEOUT = 300.0
 CLI_TIMEOUT = 600
+DISPATCH_LOCK_WAIT = CLI_TIMEOUT + int(API_TIMEOUT) + 60
 SPEND_SWITCH_USD = 180.0
+DAILY_SPEND_CAP_USD = 8.0
+DAILY_SPEND_CAP_MICROS = 8_000_000
+UTC_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 KEY_FILE, KEY_VAR = "anthropic-mechanics.env", "ANTHROPIC_API_KEY_MECHANICS"
 OAUTH_FILE, OAUTH_VAR = "claude-oauth-token.env", "CLAUDE_CODE_OAUTH_TOKEN"
 STRIPPED_FROM_FALLBACK = ("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_MECHANICS", "ANTHROPIC_AUTH_TOKEN")
@@ -398,7 +404,7 @@ def default_client(api_key):
         import anthropic
     except ImportError:
         raise JudgeFailure("the anthropic Python package is not installed (pip install --user anthropic)")
-    return anthropic.Anthropic(api_key=api_key, timeout=API_TIMEOUT, max_retries=2)
+    return anthropic.Anthropic(api_key=api_key, timeout=API_TIMEOUT, max_retries=0)
 
 
 def _is_credit_exhausted(exc):
@@ -568,55 +574,183 @@ def _write_json(path, data):
     os.replace(tmp, path)
 
 
+def _usd_to_micros(value, label="cost_usd"):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise JudgeFailure("the spend ledger holds an invalid %s" % label)
+    return round(value * 1_000_000)
+
+
+def _micros_to_usd(micros):
+    return round(micros / 1_000_000, 6)
+
+
 class Ledger:
     """The spend ledger: totals and the switch in mechanics-spend.json, one line per call in mechanics-calls.jsonl.
 
-    A call costs one appended line and one small state write, however long the history grows.
+    Daily UTC spend is derived from verified mechanics-calls.jsonl entries at six-decimal micro-dollar precision.
     """
 
     def __init__(self, home):
         self.path = Path(home) / ".conclave" / "mechanics-spend.json"
         self.calls = self.path.with_name("mechanics-calls.jsonl")
         self.lock = self.path.with_name(self.path.name + ".lock")
+        self.dispatch_lock = self.path.with_name("mechanics-dispatch.lock")
+
+    def _write_calls_atomic(self, entries):
+        self.calls.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="." + self.calls.name + ".", suffix=".tmp", dir=str(self.calls.parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                for entry in entries:
+                    handle.write((json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.calls)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     def load(self):
         if not self.path.exists():
-            return {"schema_version": 2, "total_usd": 0.0, "baseline_usd": 0.0, "calls": 0, "switch": None}
+            if self.calls.exists():
+                raise JudgeFailure("the spend ledger %s is missing while %s exists; fix or restore it"
+                                   % (self.path, self.calls))
+            return {"schema_version": 2, "total_usd": 0.0, "baseline_usd": 0.0, "calls": 0, "switch": None,
+                    "pending": None, "pending_commit": None}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data.get("calls"), list):  # schema 1 kept every call inline: move them to the log
+            if not isinstance(data, dict):
+                raise TypeError("root")
+            if isinstance(data.get("calls"), list):  # schema 1 kept every call inline: migrate atomically
                 old = data["calls"]
-                for entry in old:
-                    self._append(entry)
-                data = {"schema_version": 2, "total_usd": round(sum(float(c.get("cost_usd", 0)) for c in old), 6),
-                        "baseline_usd": 0.0, "calls": len(old), "switch": data.get("switch")}
+                if not all(isinstance(c, dict) for c in old):
+                    raise TypeError("calls")
+                total_micros = sum(_usd_to_micros(c.get("cost_usd", 0.0)) for c in old)
+                self._write_calls_atomic(old)
+                data = {"schema_version": 2, "total_usd": _micros_to_usd(total_micros), "baseline_usd": 0.0,
+                        "calls": len(old), "switch": data.get("switch"), "pending": None, "pending_commit": None}
                 self.save(data)
-            data["total_usd"] = float(data["total_usd"])
-            data["baseline_usd"] = float(data.get("baseline_usd", 0.0))
-            data["calls"] = int(data.get("calls", 0))
+            total_micros = _usd_to_micros(data["total_usd"], "total_usd")
+            baseline_micros = _usd_to_micros(data.get("baseline_usd", 0.0), "baseline_usd")
+            calls = data.get("calls", 0)
+            if isinstance(calls, bool) or not isinstance(calls, int) or calls < 0:
+                raise TypeError("calls")
+            data["total_usd"] = _micros_to_usd(total_micros)
+            data["baseline_usd"] = _micros_to_usd(baseline_micros)
+            data["calls"] = calls
             data.setdefault("switch", None)
-            if data["switch"] is not None and not isinstance(data["switch"], dict):
-                raise TypeError("switch")
+            data.setdefault("pending", None)
+            data.setdefault("pending_commit", None)
+            for key in ("switch", "pending", "pending_commit"):
+                if data[key] is not None and not isinstance(data[key], dict):
+                    raise TypeError(key)
             return data
+        except JudgeFailure:
+            raise
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise JudgeFailure("the spend ledger %s is unreadable; fix or move it" % self.path)
 
-    def _append(self, entry):
+    def _append_raw(self, raw):
         self.calls.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.calls, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+        with open(self.calls, "ab") as handle:
+            handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
 
-    def record(self, data, entry):
-        """Count one call in `data` and log it. The caller saves `data` first, so a crash can only overcount."""
-        data["total_usd"] = round(data["total_usd"] + float(entry.get("cost_usd", 0)), 6)
-        data["calls"] += 1
+    def _finish_pending_commit(self, data):
+        pc = data.get("pending_commit")
+        if pc is None:
+            return
+        entry = pc.get("entry")
+        offset = pc.get("offset")
+        if not isinstance(entry, dict) or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise JudgeFailure("the spend ledger %s holds a malformed pending_commit" % self.path)
+        expected_raw = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+        try:
+            existing = self.calls.read_bytes() if self.calls.exists() else b""
+        except OSError:
+            raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
+        if len(existing) < offset:
+            raise JudgeFailure("the call log %s is shorter than expected; fix or restore it" % self.calls)
+        tail = existing[offset:]
+        if tail == b"":
+            self._append_raw(expected_raw)
+        elif len(tail) < len(expected_raw) and expected_raw.startswith(tail):
+            self.calls.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.calls, "r+b") as handle:
+                handle.truncate(offset)
+                handle.seek(offset)
+                handle.write(expected_raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+        elif tail != expected_raw:
+            raise JudgeFailure("the call log %s has unexpected trailing bytes; fix or restore it" % self.calls)
+        data["pending_commit"] = None
         self.save(data)
-        self._append(entry)
+
+    def verify_and_daily_spend(self, data, day_utc):
+        """Finish any interrupted commit, verify summary/log consistency, and return `day_utc` spend in micro-dollars."""
+        self._finish_pending_commit(data)
+        expected_total_micros = _usd_to_micros(data["total_usd"], "total_usd")
+        if not self.calls.exists():
+            if data["calls"] == 0 and expected_total_micros == 0:
+                return 0
+            raise JudgeFailure("the call log %s is missing for a non-empty ledger; fix or restore it" % self.calls)
+        try:
+            raw_text = self.calls.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
+        lines = raw_text.splitlines()
+        total_micros = 0
+        daily_micros = 0
+        count = 0
+        for line in lines:
+            if not line.strip():
+                raise JudgeFailure("the call log %s holds a blank or corrupt line; fix or restore it" % self.calls)
+            try:
+                row = json.loads(line, parse_constant=_no_constant, parse_float=_finite)
+            except ValueError:
+                raise JudgeFailure("the call log %s holds invalid JSON; fix or restore it" % self.calls)
+            if not isinstance(row, dict):
+                raise JudgeFailure("the call log %s holds a non-object row; fix or restore it" % self.calls)
+            cost_micros = _usd_to_micros(row.get("cost_usd", 0.0), "cost_usd")
+            total_micros += cost_micros
+            count += 1
+            at = row.get("at")
+            if at is not None:
+                if not isinstance(at, str) or not UTC_TS_RE.match(at):
+                    raise JudgeFailure("the call log %s holds a malformed timestamp; fix or restore it" % self.calls)
+                if at[:10] == day_utc:
+                    daily_micros += cost_micros
+        if count != data["calls"]:
+            raise JudgeFailure("the spend ledger %s and call log %s disagree on call count; fix or restore them"
+                               % (self.path, self.calls))
+        if total_micros != expected_total_micros:
+            raise JudgeFailure("the spend ledger %s and call log %s disagree on total spend; fix or restore them"
+                               % (self.path, self.calls))
+        return daily_micros
+
+    def record(self, data, entry):
+        """Count one call in `data` and log it crash-safely via `pending_commit`."""
+        cost_micros = _usd_to_micros(entry.get("cost_usd", 0.0), "cost_usd")
+        new_total_micros = _usd_to_micros(data["total_usd"], "total_usd") + cost_micros
+        raw = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+        offset = self.calls.stat().st_size if self.calls.exists() else 0
+        data["total_usd"] = _micros_to_usd(new_total_micros)
+        data["calls"] += 1
+        data["pending"] = None
+        data["pending_commit"] = {"entry": entry, "offset": offset}
+        self.save(data)
+        self._append_raw(raw)
+        data["pending_commit"] = None
+        self.save(data)
 
     def save(self, data):
-        _write_json(self.path, data)
+        try:
+            _write_json(self.path, data)
+        except OSError as exc:
+            raise JudgeFailure("could not write %s: %s" % (self.path, type(exc).__name__))
 
     def entries(self):
         if not self.calls.exists():
@@ -679,6 +813,16 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
         return EXIT_FAILED, "", ["judge: %s" % exc]
 
 
+def _record_cache_hit(ledger, req, entry, cached):
+    with locked(ledger.lock):
+        data = ledger.load()
+        recorded_at = _now()
+        ledger.verify_and_daily_spend(data, recorded_at[:10])
+        ledger.record(data, dict(entry, backend="cache", model=req["model"], tokens={}, cost_usd=0.0,
+                                 at=recorded_at, ok=True))
+    return EXIT_OK, json.dumps(cached, sort_keys=True) + chr(10), []
+
+
 def _answer(req, key, repository, home, environ, client_factory, claude_command):
     folder = secretfile.secrets_dir(home)
     ledger = Ledger(home)
@@ -690,91 +834,179 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
         return EXIT_FAILED, "", ["judge: refused: %s" % exc]
     cached = read_cache(home, key, req["schema"])
     if cached is not None:
+        return _record_cache_hit(ledger, req, entry, cached)
+
+    with locked(ledger.dispatch_lock, wait=DISPATCH_LOCK_WAIT):
+        cached = read_cache(home, key, req["schema"])
+        if cached is not None:
+            return _record_cache_hit(ledger, req, entry, cached)
+
+        notes = []
         with locked(ledger.lock):
             data = ledger.load()
-            ledger.record(data, dict(entry, backend="cache", model=req["model"], tokens={}, cost_usd=0.0,
-                                     at=_now(), ok=True))
-        return EXIT_OK, json.dumps(cached, sort_keys=True) + chr(10), []
-
-    notes = []
-    with locked(ledger.lock):
-        data = ledger.load()
-        before = json.dumps(data["switch"], sort_keys=True)
-        if (data["switch"] or {}).get("kind") == "no-key" and api_key:
-            data["switch"] = None  # the key is back: the API answers again
-        spent = data["total_usd"] - data["baseline_usd"]
-        if data["switch"] is None and spent >= SPEND_SWITCH_USD:
-            data["switch"] = {"at": _now(), "reported": False, "kind": "spend",
-                              "reason": "recorded spend $%.2f reached $%.0f" % (spent, SPEND_SWITCH_USD)}
-        elif data["switch"] is None and api_key is None:
-            data["switch"] = {"at": _now(), "reported": False, "kind": "no-key",
-                              "reason": "%s is missing or holds no %s" % (KEY_FILE, KEY_VAR)}
-        if json.dumps(data["switch"], sort_keys=True) != before:
-            ledger.save(data)  # only a changed switch is written before the call
-        switched = data["switch"] is not None
-
-    answer, record, failure = None, None, None
-    if not switched:
-        try:
-            client = (client_factory or default_client)(api_key)
-            answer, record = call_api(req, client)
-        except CreditExhausted as exc:
-            switched = True
-            notes.append(str(exc))
-        except JudgeFailure as exc:
-            failure = str(exc.args[0])
-            record = exc.args[1] if len(exc.args) > 1 else None
-    if switched and answer is None and failure is None:
-        try:
-            env = fallback_env(environ, folder)
-            answer, record = call_claude_cli(req, claude_command or default_claude(), env)
-        except JudgeFailure as exc:
-            failure = "subscription fallback failed: %s" % exc.args[0]
-            record = exc.args[1] if len(exc.args) > 1 else None
-
-    report_switch = None
-    with locked(ledger.lock):
-        data = ledger.load()
-        if switched and data["switch"] is None:
-            data["switch"] = {"at": _now(), "reported": False, "kind": "credit",
-                              "reason": notes[0] if notes else "switched"}
-        if (answer is not None and (record or {}).get("backend") == "subscription"
-                and data["switch"] is not None and not data["switch"].get("reported")):  # only a fallback answer
-            data["switch"]["reported"] = True
-            report_switch = data["switch"]["reason"]
-        if record is not None:
-            ledger.record(data, dict(record, **entry, at=_now(), ok=answer is not None))
-        else:
+            admit_at = _now()
+            today_micros = ledger.verify_and_daily_spend(data, admit_at[:10])
+            if data.get("pending") is not None:
+                pend = data["pending"]
+                return EXIT_FAILED, "", [
+                    "judge: previous paid call (%s at %s) did not finish recording; inspect spend and run "
+                    "judge.py --reset-pending --cost-usd <amount> or --zero-cost"
+                    % (pend.get("use", "?"), pend.get("at", "?"))]
+            if today_micros >= DAILY_SPEND_CAP_MICROS:
+                return EXIT_FAILED, "", [
+                    "judge: daily spend cap reached ($%.2f / $%.2f UTC); try again tomorrow UTC"
+                    % (_micros_to_usd(today_micros), DAILY_SPEND_CAP_USD)]
+            if (data["switch"] or {}).get("kind") == "no-key" and api_key:
+                data["switch"] = None  # the key is back: the API answers again
+            spent_micros = (_usd_to_micros(data["total_usd"], "total_usd")
+                            - _usd_to_micros(data["baseline_usd"], "baseline_usd"))
+            if data["switch"] is None and spent_micros >= _usd_to_micros(SPEND_SWITCH_USD, "switch_at_usd"):
+                data["switch"] = {"at": admit_at, "reported": False, "kind": "spend",
+                                  "reason": "recorded spend $%.2f reached $%.0f"
+                                  % (_micros_to_usd(spent_micros), SPEND_SWITCH_USD)}
+            elif data["switch"] is None and api_key is None:
+                data["switch"] = {"at": admit_at, "reported": False, "kind": "no-key",
+                                  "reason": "%s is missing or holds no %s" % (KEY_FILE, KEY_VAR)}
+            data["pending"] = {"id": uuid.uuid4().hex[:12], "at": admit_at, "use": req["use"],
+                               "repository": repository, "model": req["model"]}
             ledger.save(data)
+            switched = data["switch"] is not None
 
-    if answer is None:
-        lines = ["judge: %s" % failure]
-        if switched:
-            lines.insert(0, "judge: on the subscription fallback (claude -p)")
-        return EXIT_FAILED, "", lines
-    _write_json(cache_path(home, key), {"answer": answer, "at": _now(), "use": req["use"], "model": req["model"]})
-    if report_switch:
-        return EXIT_SWITCHED, json.dumps(answer, sort_keys=True) + chr(10), [
-            "judge: switched to the subscription fallback (claude -p): %s" % report_switch]
-    return EXIT_OK, json.dumps(answer, sort_keys=True) + chr(10), []
+        answer, record, failure, keep_pending = None, None, None, False
+        if not switched:
+            client = None
+            try:
+                client = (client_factory or default_client)(api_key)
+            except JudgeFailure as exc:
+                failure = str(exc.args[0])
+            if client is not None:
+                try:
+                    answer, record = call_api(req, client)
+                except CreditExhausted as exc:
+                    switched = True
+                    notes.append(str(exc))
+                except JudgeFailure as exc:
+                    failure = str(exc.args[0])
+                    record = exc.args[1] if len(exc.args) > 1 else None
+                    if record is None:
+                        keep_pending = True
+        if switched and answer is None and failure is None:
+            env, cmd = None, None
+            try:
+                env = fallback_env(environ, folder)
+                cmd = claude_command or default_claude()
+            except JudgeFailure as exc:
+                failure = "subscription fallback failed: %s" % exc.args[0]
+            if env is not None and cmd is not None:
+                try:
+                    answer, record = call_claude_cli(req, cmd, env)
+                except JudgeFailure as exc:
+                    msg = str(exc.args[0])
+                    failure = "subscription fallback failed: %s" % msg
+                    record = exc.args[1] if len(exc.args) > 1 else None
+                    if record is None and not msg.startswith("claude -p could not start"):
+                        keep_pending = True
+
+        report_switch = None
+        with locked(ledger.lock):
+            data = ledger.load()
+            recorded_at = _now()
+            if switched and data["switch"] is None:
+                data["switch"] = {"at": recorded_at, "reported": False, "kind": "credit",
+                                  "reason": notes[0] if notes else "switched"}
+            if (answer is not None and (record or {}).get("backend") == "subscription"
+                    and data["switch"] is not None and not data["switch"].get("reported")):  # only a fallback answer
+                data["switch"]["reported"] = True
+                report_switch = data["switch"]["reason"]
+            if record is not None:
+                ledger.record(data, dict(record, **entry, at=recorded_at, ok=answer is not None))
+            else:
+                if keep_pending:
+                    if isinstance(data.get("pending"), dict):
+                        data["pending"]["reason"] = failure
+                else:
+                    data["pending"] = None
+                ledger.save(data)
+
+        if answer is None:
+            lines = ["judge: %s" % failure]
+            if switched:
+                lines.insert(0, "judge: on the subscription fallback (claude -p)")
+            return EXIT_FAILED, "", lines
+        _write_json(cache_path(home, key), {"answer": answer, "at": recorded_at, "use": req["use"],
+                                            "model": req["model"]})
+        if report_switch:
+            return EXIT_SWITCHED, json.dumps(answer, sort_keys=True) + chr(10), [
+                "judge: switched to the subscription fallback (claude -p): %s" % report_switch]
+        return EXIT_OK, json.dumps(answer, sort_keys=True) + chr(10), []
 
 
 def status(home=None):
     ledger = Ledger(Path(home) if home is not None else Path.home())
-    with locked(ledger.lock):  # load() may migrate a schema 1 ledger, which writes
+    with locked(ledger.lock):  # load() may migrate a schema 1 ledger or finish pending_commit
         data = ledger.load()
+        today = _now()[:10]
+        today_micros = ledger.verify_and_daily_spend(data, today)
     return {"total_usd": data["total_usd"], "since_reset_usd": round(data["total_usd"] - data["baseline_usd"], 6),
-            "switch_at_usd": SPEND_SWITCH_USD, "calls": data["calls"], "switch": data["switch"]}
+            "switch_at_usd": SPEND_SWITCH_USD, "daily_utc_date": today,
+            "daily_spend_usd": _micros_to_usd(today_micros), "daily_cap_usd": DAILY_SPEND_CAP_USD,
+            "calls": data["calls"], "switch": data["switch"], "pending": data.get("pending")}
 
 
 def reset_switch(home=None):
-    """Return to the API after a top-up: clear the switch and count spend from now."""
+    """Return to the API after a top-up: clear the switch and count spend toward $180 from now."""
     ledger = Ledger(Path(home) if home is not None else Path.home())
     with locked(ledger.lock):
         data = ledger.load()
+        today = _now()[:10]
+        ledger.verify_and_daily_spend(data, today)  # validate before mutating
         data["switch"] = None
         data["baseline_usd"] = data["total_usd"]
         ledger.save(data)
+    return status(home)
+
+
+def reset_pending(home=None, cost_usd=None, zero_cost=False, at=None):
+    """Resolve a stuck `pending` call marker after an operator checks provider billing."""
+    if zero_cost and cost_usd is not None:
+        raise BadRequest("pass either --cost-usd or --zero-cost, not both")
+    if not zero_cost and cost_usd is None:
+        raise BadRequest("pass --cost-usd <amount> or --zero-cost to resolve a pending call")
+    if at is not None and (not isinstance(at, str) or not UTC_TS_RE.match(at)):
+        raise BadRequest("--at must be a UTC timestamp YYYY-MM-DDTHH:MM:SSZ")
+    cost_micros = None
+    if cost_usd is not None:
+        if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)) or not math.isfinite(cost_usd) or cost_usd < 0:
+            raise BadRequest("--cost-usd must be a non-negative finite number")
+        cost_micros = round(cost_usd * 1_000_000)
+    ledger = Ledger(Path(home) if home is not None else Path.home())
+    with locked(ledger.dispatch_lock, wait=DISPATCH_LOCK_WAIT):
+        with locked(ledger.lock):
+            data = ledger.load()
+            now_ts = _now()
+            ledger.verify_and_daily_spend(data, now_ts[:10])
+            pending = data.get("pending")
+            if pending is not None:
+                if zero_cost:
+                    data["pending"] = None
+                    ledger.save(data)
+                else:
+                    rec_at = at or pending.get("at") or now_ts
+                    if not isinstance(rec_at, str) or not UTC_TS_RE.match(rec_at):
+                        rec_at = now_ts
+                    entry = {
+                        "backend": "recovery",
+                        "model": pending.get("model") or DEFAULT_MODEL,
+                        "served_by": pending.get("model") or DEFAULT_MODEL,
+                        "tokens": {},
+                        "cost_usd": _micros_to_usd(cost_micros),
+                        "use": pending.get("use") or "unknown",
+                        "repository": pending.get("repository") or "unknown",
+                        "cache_key": pending.get("id") or "recovery",
+                        "at": rec_at,
+                        "ok": False,
+                    }
+                    ledger.record(data, entry)
     return status(home)
 
 
@@ -788,12 +1020,29 @@ def main(argv=None):
     parser.add_argument("--status", action="store_true", help="print the recorded spend and the switch state")
     parser.add_argument("--reset-switch", action="store_true",
                         help="after topping up: clear the switch and count spend toward $180 from now")
+    parser.add_argument("--reset-pending", action="store_true",
+                        help="resolve a stuck pending call after verifying provider billing")
+    parser.add_argument("--cost-usd", type=float, default=None,
+                        help="confirmed USD charge to record with --reset-pending")
+    parser.add_argument("--zero-cost", action="store_true",
+                        help="confirm the pending call was not billed with --reset-pending")
+    parser.add_argument("--at", type=str, default=None,
+                        help="UTC timestamp YYYY-MM-DDTHH:MM:SSZ for --reset-pending --cost-usd")
     args = parser.parse_args(argv)
     if not IS_WINDOWS:
         signal.signal(signal.SIGTERM, _terminated)
-    if args.status or args.reset_switch:
+    if args.status or args.reset_switch or args.reset_pending:
         try:
-            print(json.dumps(reset_switch() if args.reset_switch else status(), indent=2))
+            if args.reset_pending:
+                result = reset_pending(cost_usd=args.cost_usd, zero_cost=args.zero_cost, at=args.at)
+            elif args.reset_switch:
+                result = reset_switch()
+            else:
+                result = status()
+            print(json.dumps(result, indent=2))
+        except BadRequest as exc:
+            print("judge: bad request: %s" % exc, file=sys.stderr)
+            return EXIT_BAD_REQUEST
         except JudgeFailure as exc:
             print("judge: %s" % exc, file=sys.stderr)
             return EXIT_FAILED

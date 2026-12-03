@@ -562,6 +562,403 @@ class JudgeTest(unittest.TestCase):
         self.assertIn("no Claude Code token", err[-1])
         self.assertEqual(self.cli_runs(), [])
 
+    # ---- daily $8 spend cap, concurrency, crash recovery and consistency ----
+
+    def _seed_ledger(self, rows, switch=None, baseline_usd=0.0, pending=None, pending_commit=None):
+        folder = self.home / ".conclave"
+        folder.mkdir(parents=True, exist_ok=True)
+        total_micros = sum(round(r.get("cost_usd", 0.0) * 1_000_000) for r in rows)
+        state = {
+            "schema_version": 2,
+            "total_usd": round(total_micros / 1_000_000, 6),
+            "baseline_usd": baseline_usd,
+            "calls": len(rows),
+            "switch": switch,
+            "pending": pending,
+            "pending_commit": pending_commit,
+        }
+        (folder / "mechanics-spend.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        if rows:
+            (folder / "mechanics-calls.jsonl").write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8"
+            )
+        else:
+            (folder / "mechanics-calls.jsonl").unlink(missing_ok=True)
+
+    def test_daily_cap_six_decimal_sum_across_uses_repos_cache_hit_rollover_and_reset_switch(self):
+        import unittest.mock
+        day1 = ["2026-12-03T10:00:00Z"]
+        with unittest.mock.patch.object(judge, "_now", side_effect=lambda: day1[0]):
+            # Prime one cached answer first (cost $0.014).
+            cached_req = request(question="Cached before cap?")
+            c0, out0, err0 = self.call(body=cached_req, outcomes=[response('{"repeats": true, "reason": "cached"}')])
+            self.assertEqual((c0, err0), (0, []))
+            # Seed three 6-decimal rows across uses and repositories whose float sum is 7.999999999999999.
+            self._seed_ledger([
+                {"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 7.97, "use": "use-a", "repository": "repo-a"},
+                {"at": "2026-12-03T02:00:00Z", "backend": "api", "cost_usd": 0.02, "use": "use-b", "repository": "repo-b"},
+                {"at": "2026-12-03T03:00:00Z", "backend": "api", "cost_usd": 0.01, "use": "use-c", "repository": "repo-c"},
+            ])
+            st = judge.status(self.home)
+            self.assertEqual(st["daily_utc_date"], "2026-12-03")
+            self.assertEqual(st["daily_spend_usd"], 8.0)
+            self.assertEqual(st["daily_cap_usd"], 8.0)
+            self.assertEqual(st["total_usd"], 8.0)
+            self.assertIsNone(st["pending"])
+
+            # Uncached paid call on day 1 is refused with exit 1 and zero API or CLI calls.
+            self.keys_seen.clear()
+            code, out, err = self.call(body=request(question="Blocked at $8?"), outcomes=[])
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("daily spend cap", err[0])
+            self.assertEqual(self.keys_seen, [])
+            self.assertEqual(self.cli_runs(), [])
+            self.assertIsNone(self.ledger()["switch"])
+
+            # Cached hit on day 1 still succeeds while capped.
+            code, out, err = self.call(body=cached_req, outcomes=[])
+            self.assertEqual((code, err), (0, []))
+            self.assertEqual(json.loads(out), json.loads(out0))
+            self.assertEqual(self.keys_seen, [])
+
+            # Same-day reset_switch preserves daily spend and refusal.
+            st_reset = judge.reset_switch(self.home)
+            self.assertEqual(st_reset["daily_spend_usd"], 8.0)
+            code, _, err = self.call(body=request(question="Still blocked after reset_switch?"), outcomes=[])
+            self.assertEqual(code, 1)
+            self.assertIn("daily spend cap", err[0])
+            self.assertEqual(self.keys_seen, [])
+
+            # Next UTC day: daily spend resets to 0.0 and a new paid call succeeds.
+            day1[0] = "2026-12-04T00:00:01Z"
+            st_next = judge.status(self.home)
+            self.assertEqual((st_next["daily_utc_date"], st_next["daily_spend_usd"]), ("2026-12-04", 0.0))
+            code, out, err = self.call(body=request(question="Allowed tomorrow?"),
+                                       outcomes=[response('{"repeats": false, "reason": "next day"}')])
+            self.assertEqual((code, err), (0, []))
+            self.assertEqual(len(self.keys_seen), 1)
+
+    def test_default_client_disables_retries_and_lost_response_keeps_pending_until_recovery(self):
+        import types
+        import unittest.mock
+        captured = {}
+
+        class FakeAnthropic:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        fake_mod = types.SimpleNamespace(Anthropic=FakeAnthropic)
+        with unittest.mock.patch.dict(sys.modules, {"anthropic": fake_mod}):
+            judge.default_client("k-test")
+        self.assertEqual(captured.get("max_retries"), 0)
+
+        now = ["2026-12-03T12:00:00Z"]
+        with unittest.mock.patch.object(judge, "_now", side_effect=lambda: now[0]):
+            self._seed_ledger([
+                {"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 7.99, "use": "u1", "repository": "r1"},
+            ])
+            # Lost provider response (no cost record) leaves pending set.
+            code, _, err = self.call(body=request(question="Lost response?"),
+                                     outcomes=[RuntimeError("connection reset")])
+            self.assertEqual(code, 1)
+            self.assertIsNotNone(judge.status(self.home)["pending"])
+
+            # Distinct question refuses with zero provider calls while pending is set.
+            self.keys_seen.clear()
+            code, _, err = self.call(body=request(question="Second question?"), outcomes=[])
+            self.assertEqual(code, 1)
+            self.assertIn("--reset-pending", err[0])
+            self.assertEqual((self.keys_seen, self.cli_runs()), ([], []))
+
+            # Bare reset_pending without accounting flag refuses with BadRequest (CLI exit 2).
+            with self.assertRaises(judge.BadRequest):
+                judge.reset_pending(self.home)
+            self.assertIsNotNone(judge.status(self.home)["pending"])
+
+            # Confirmed $0.02 charge clears pending and keeps day 1 capped at $8.01.
+            st = judge.reset_pending(self.home, cost_usd=0.02)
+            self.assertIsNone(st["pending"])
+            self.assertEqual(st["daily_spend_usd"], 8.01)
+            code, _, err = self.call(body=request(question="Still capped after $0.02 recovery?"), outcomes=[])
+            self.assertEqual(code, 1)
+            self.assertIn("daily spend cap", err[0])
+            self.assertEqual(self.keys_seen, [])
+
+            # On day 2, lost response resolved with --zero-cost allows the next call.
+            now[0] = "2026-12-04T09:00:00Z"
+            code, _, _ = self.call(body=request(question="Day 2 lost?"), outcomes=[RuntimeError("timeout")])
+            self.assertEqual(code, 1)
+            self.assertIsNotNone(judge.status(self.home)["pending"])
+            st2 = judge.reset_pending(self.home, zero_cost=True)
+            self.assertIsNone(st2["pending"])
+            self.assertEqual(st2["daily_spend_usd"], 0.0)
+            code, _, err = self.call(body=request(question="Day 2 after zero-cost?"),
+                                     outcomes=[response('{"repeats": false, "reason": "ok"}')])
+            self.assertEqual((code, err), (0, []))
+
+    def test_dispatch_lock_serializes_concurrent_distinct_questions_and_reset_pending_and_windows_wait(self):
+        import threading
+        import unittest.mock
+        now = ["2026-12-03T12:00:00Z"]
+        with unittest.mock.patch.object(judge, "_now", side_effect=lambda: now[0]):
+            # (a) Room remaining: caller 2 waits on dispatch_lock for caller 1, then succeeds.
+            entered = threading.Event()
+            release = threading.Event()
+            order = []
+
+            def slow_first(**kwargs):
+                order.append("first-start")
+                entered.set()
+                release.wait(10)
+                order.append("first-end")
+                return response('{"repeats": false, "reason": "first"}', input_tokens=50000, output_tokens=40000)
+
+            def fast_second(**kwargs):
+                order.append("second")
+                return response('{"repeats": true, "reason": "second"}', input_tokens=1000, output_tokens=500)
+
+            c1 = FakeClient([])
+            c1.beta.messages.create = slow_first
+            c2 = FakeClient([])
+            c2.beta.messages.create = fast_second
+            res = {}
+
+            def run_q(slot, q, cl):
+                res[slot] = judge.run("spiral-detector", request(question=q), home=self.home, environ=self.environ,
+                                      client_factory=lambda key: cl, claude_command=self.claude, cwd=self.tmp.name)
+
+            t1 = threading.Thread(target=run_q, args=("q1", "Distinct A?", c1))
+            t2 = threading.Thread(target=run_q, args=("q2", "Distinct B?", c2))
+            t1.start()
+            self.assertTrue(entered.wait(10))
+            t2.start()
+            import time
+            time.sleep(0.15)
+            self.assertEqual(order, ["first-start"])
+            release.set()
+            t1.join(15)
+            t2.join(15)
+            self.assertEqual((res["q1"][0], res["q2"][0]), (0, 0))
+            self.assertEqual(order, ["first-start", "first-end", "second"])
+
+            # (b) At $7.99: caller 1 charges $0.05 -> caller 2 waits, sees $8.04, exits 1 with zero API/CLI calls.
+            self._seed_ledger([
+                {"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 7.99, "use": "u1", "repository": "r1"},
+            ])
+            entered2 = threading.Event()
+            release2 = threading.Event()
+            c2_called = []
+
+            def cap_first(**kwargs):
+                entered2.set()
+                release2.wait(10)
+                # 5000 in ($0.02) + 1500 out ($0.03) = $0.05 -> $8.04 total
+                return response('{"repeats": false, "reason": "crosses cap"}', input_tokens=5000, output_tokens=1500)
+
+            def cap_second(**kwargs):
+                c2_called.append(kwargs)
+                return response('{"repeats": false, "reason": "never"}')
+
+            cl_a = FakeClient([])
+            cl_a.beta.messages.create = cap_first
+            cl_b = FakeClient([])
+            cl_b.beta.messages.create = cap_second
+            res2 = {}
+            ta = threading.Thread(target=lambda: res2.setdefault(
+                "a", judge.run("spiral-detector", request(question="Cross cap A?"), home=self.home,
+                               environ=self.environ, client_factory=lambda k: cl_a, claude_command=self.claude,
+                               cwd=self.tmp.name)))
+            tb = threading.Thread(target=lambda: res2.setdefault(
+                "b", judge.run("spiral-detector", request(question="Cross cap B?"), home=self.home,
+                               environ=self.environ, client_factory=lambda k: cl_b, claude_command=self.claude,
+                               cwd=self.tmp.name)))
+            ta.start()
+            self.assertTrue(entered2.wait(10))
+            tb.start()
+            time.sleep(0.15)
+            release2.set()
+            ta.join(15)
+            tb.join(15)
+            self.assertEqual(res2["a"][0], 0)
+            self.assertEqual(res2["b"][0], 1)
+            self.assertIn("daily spend cap", res2["b"][2][0])
+            self.assertEqual(c2_called, [])
+            self.assertEqual(self.cli_runs(), [])
+
+            # (c) reset_pending waits behind a blocked live provider call and does not strip its charge.
+            self._seed_ledger([])
+            entered3 = threading.Event()
+            release3 = threading.Event()
+            reset_done = threading.Event()
+
+            def live_call(**kwargs):
+                entered3.set()
+                release3.wait(10)
+                return response('{"repeats": false, "reason": "live"}', input_tokens=2500, output_tokens=500)
+
+            cl_live = FakeClient([])
+            cl_live.beta.messages.create = live_call
+            live_res = {}
+            t_live = threading.Thread(target=lambda: live_res.setdefault(
+                "r", judge.run("spiral-detector", request(question="Live call?"), home=self.home,
+                               environ=self.environ, client_factory=lambda k: cl_live, claude_command=self.claude,
+                               cwd=self.tmp.name)))
+
+            def run_reset():
+                judge.reset_pending(self.home, zero_cost=True)
+                reset_done.set()
+
+            t_reset = threading.Thread(target=run_reset)
+            t_live.start()
+            self.assertTrue(entered3.wait(10))
+            t_reset.start()
+            self.assertFalse(reset_done.wait(0.2))  # blocked on dispatch_lock while live call runs
+            release3.set()
+            t_live.join(15)
+            t_reset.join(15)
+            self.assertTrue(reset_done.is_set())
+            self.assertEqual(live_res["r"][0], 0)
+            self.assertEqual(judge.status(self.home)["calls"], 1)
+
+        # (d) Windows lock wait honors DISPATCH_LOCK_WAIT (> 75s) before timing out.
+        if judge.IS_WINDOWS:
+            lock_path = self.home / ".conclave" / "wait-test.lock"
+            ticks = iter([0.0, 75.0, 200.0, float(judge.DISPATCH_LOCK_WAIT) + 1.0])
+            with (
+                unittest.mock.patch.object(judge.time, "monotonic", side_effect=lambda: next(ticks)),
+                unittest.mock.patch.object(judge.time, "sleep"),
+                unittest.mock.patch("msvcrt.locking", side_effect=OSError("locked")),
+            ):
+                with self.assertRaises(judge.JudgeFailure) as ctx:
+                    with judge.locked(lock_path, wait=judge.DISPATCH_LOCK_WAIT):
+                        pass
+                self.assertIn(str(judge.DISPATCH_LOCK_WAIT), str(ctx.exception))
+
+    def test_ledger_consistency_empty_states_pending_commit_recovery_and_corrupt_pre_mutation(self):
+        import unittest.mock
+        now = ["2026-12-03T12:00:00Z"]
+        folder = self.home / ".conclave"
+        spend_path = folder / "mechanics-spend.json"
+        calls_path = folder / "mechanics-calls.jsonl"
+        with unittest.mock.patch.object(judge, "_now", side_effect=lambda: now[0]):
+            # (a) Valid empty states: legacy zero-call summary without JSONL; first-call pending without JSONL.
+            self._seed_ledger([])
+            self.assertFalse(calls_path.exists())
+            self.assertEqual(judge.status(self.home)["daily_spend_usd"], 0.0)
+            self._seed_ledger([], pending={"id": "p1", "at": now[0], "use": "u1", "repository": "r1", "model": judge.DEFAULT_MODEL})
+            self.assertIsNotNone(judge.status(self.home)["pending"])
+            code, _, err = self.call(body=request(question="Blocked by first-call pending?"), outcomes=[])
+            self.assertEqual(code, 1)
+            self.assertIn("--reset-pending", err[0])
+
+            # (b) Missing summary with existing log -> refused.
+            spend_path.unlink()
+            calls_path.write_text(json.dumps({"at": now[0], "cost_usd": 1.0}) + "\n", encoding="utf-8")
+            with self.assertRaises(judge.JudgeFailure):
+                judge.status(self.home)
+
+            # (c) Positive-call summary with missing log -> refused.
+            calls_path.unlink()
+            spend_path.write_text(json.dumps({"schema_version": 2, "total_usd": 1.0, "baseline_usd": 0.0,
+                                              "calls": 1, "switch": None}), encoding="utf-8")
+            with self.assertRaises(judge.JudgeFailure):
+                judge.status(self.home)
+
+            # (d) Shortened log (missing 1 complete row) -> refused.
+            self._seed_ledger([
+                {"at": now[0], "backend": "api", "cost_usd": 1.0},
+                {"at": now[0], "backend": "api", "cost_usd": 2.0},
+            ])
+            calls_path.write_text(json.dumps({"at": now[0], "backend": "api", "cost_usd": 1.0}) + "\n", encoding="utf-8")
+            with self.assertRaises(judge.JudgeFailure):
+                judge.status(self.home)
+
+            # (e) Corrupt JSONL: cache hit and reset_switch both refuse and preserve both files byte-for-byte.
+            self._seed_ledger([])
+            cached_req = request(question="Cached before corruption?")
+            self.assertEqual(self.call(body=cached_req, outcomes=[response('{"repeats": true, "reason": "ok"}')])[0], 0)
+            calls_path.write_text("{corrupt-json\n", encoding="utf-8")
+            spend_before = spend_path.read_bytes()
+            calls_before = calls_path.read_bytes()
+            code, _, _ = self.call(body=cached_req, outcomes=[])
+            self.assertEqual(code, 1)
+            self.assertEqual((spend_path.read_bytes(), calls_path.read_bytes()), (spend_before, calls_before))
+            with self.assertRaises(judge.JudgeFailure):
+                judge.reset_switch(self.home)
+            self.assertEqual((spend_path.read_bytes(), calls_path.read_bytes()), (spend_before, calls_before))
+
+            # (f) pending_commit recovery across all 4 cases: before append, partial prefix, after append, unrelated.
+            base_row = {"at": now[0], "backend": "api", "cost_usd": 1.0, "use": "u1"}
+            new_row = {"at": now[0], "backend": "api", "cost_usd": 2.5, "use": "u2"}
+            base_raw = (json.dumps(base_row, sort_keys=True) + "\n").encode("utf-8")
+            new_raw = (json.dumps(new_row, sort_keys=True) + "\n").encode("utf-8")
+            for label, tail_bytes in (
+                ("before-append", b""),
+                ("partial-prefix", new_raw[:15]),
+                ("after-full-append", new_raw),
+            ):
+                with self.subTest(recovery=label):
+                    calls_path.write_bytes(base_raw + tail_bytes)
+                    spend_path.write_text(json.dumps({
+                        "schema_version": 2, "total_usd": 3.5, "baseline_usd": 0.0, "calls": 2,
+                        "switch": None, "pending": None,
+                        "pending_commit": {"entry": new_row, "offset": len(base_raw)},
+                    }), encoding="utf-8")
+                    st_a = judge.status(self.home)
+                    st_b = judge.status(self.home)  # reopen twice -> idempotent
+                    self.assertEqual((st_a["calls"], st_a["total_usd"], st_a["daily_spend_usd"]), (2, 3.5, 3.5))
+                    self.assertEqual((st_b["calls"], st_b["total_usd"], st_b["daily_spend_usd"]), (2, 3.5, 3.5))
+                    self.assertEqual(len(judge.Ledger(self.home).entries()), 2)
+
+            # Unrelated trailing corruption at offset -> refused and preserved byte-for-byte.
+            corrupt_bytes = base_raw + b"NOT_EXPECTED_ROW\n"
+            calls_path.write_bytes(corrupt_bytes)
+            spend_path.write_text(json.dumps({
+                "schema_version": 2, "total_usd": 3.5, "baseline_usd": 0.0, "calls": 2,
+                "switch": None, "pending": None,
+                "pending_commit": {"entry": new_row, "offset": len(base_raw)},
+            }), encoding="utf-8")
+            with self.assertRaises(judge.JudgeFailure):
+                judge.status(self.home)
+            self.assertEqual(calls_path.read_bytes(), corrupt_bytes)
+
+    def test_restart_safe_schema1_migration_and_mid_call_utc_midnight_rollover(self):
+        import unittest.mock
+        folder = self.home / ".conclave"
+        folder.mkdir(parents=True, exist_ok=True)
+        old_rows = [
+            {"at": "2026-12-03T08:00:00Z", "backend": "api", "cost_usd": 1.25, "use": "u1"},
+            {"at": "2026-12-03T09:00:00Z", "backend": "api", "cost_usd": 2.75, "use": "u2"},
+        ]
+        # Simulate crash after atomic JSONL write before schema-1 spend.json was replaced.
+        (folder / "mechanics-spend.json").write_text(json.dumps({
+            "schema_version": 1, "switch": None, "calls": old_rows
+        }), encoding="utf-8")
+        (folder / "mechanics-calls.jsonl").write_text(
+            "".join(json.dumps(r, sort_keys=True) + "\n" for r in old_rows), encoding="utf-8"
+        )
+        now = ["2026-12-03T23:59:59Z"]
+        with unittest.mock.patch.object(judge, "_now", side_effect=lambda: now[0]):
+            st = judge.status(self.home)
+            self.assertEqual((st["calls"], st["total_usd"], st["daily_spend_usd"]), (2, 4.0, 4.0))
+            self.assertEqual(len(judge.Ledger(self.home).entries()), 2)
+
+            # Mid-call UTC midnight rollover: admitted on Dec 3, finishes on Dec 4 -> recorded on Dec 4.
+            def midnight_call(**kwargs):
+                now[0] = "2026-12-04T00:00:02Z"
+                return response('{"repeats": false, "reason": "after midnight"}', input_tokens=5000, output_tokens=1500)
+
+            cl = FakeClient([])
+            cl.beta.messages.create = midnight_call
+            code, _, err = self.call(body=request(question="Crosses midnight?"), factory=lambda k: cl)
+            self.assertEqual((code, err), (0, []))
+            st_dec4 = judge.status(self.home)
+            self.assertEqual(st_dec4["daily_utc_date"], "2026-12-04")
+            self.assertEqual(st_dec4["daily_spend_usd"], 0.05)
+            now[0] = "2026-12-03T23:59:59Z"
+            st_dec3 = judge.status(self.home)
+            self.assertEqual(st_dec3["daily_spend_usd"], 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()
