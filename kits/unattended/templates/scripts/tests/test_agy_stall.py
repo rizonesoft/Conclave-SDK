@@ -625,6 +625,116 @@ class AgyStallNudgeTests(unittest.TestCase):
             self.run.tick(self.root, t0 + 20 * 60, st_clean, io.StringIO())
             self.assertEqual(sends, [])
 
+    def test_round2_fixes_capture_fail_outer_merge_staged_untracked_partial_and_short_write(self):
+        self.write_profile(stall_minutes=5, idle_minutes=10, commit_profile=True)
+        self.write_marker(session="tag-r2")
+        self.write_guard(launch_tag="tag-r2")
+        run_path = self.root / "docs/phase-runs/2026-12-03-phase-0.md"
+        t0 = 1764750000
+
+        # 1. capture-pane failure propagates error and sends ZERO keys.
+        (self.root / "work.txt").write_text("dirty\n", encoding="utf-8")
+        sends = []
+
+        def cap_fail_tmux(*args, **kwargs):
+            if args[0] == "display-message":
+                return self._ok(f"%1 0 {t0}")
+            if args[0] == "capture-pane":
+                return self._fail("capture error")
+            if args[0] == "send-keys":
+                sends.append(args)
+            return self._ok("")
+
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=cap_fail_tmux),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            st = self.run.read_state(self.root, "tag-r2")
+            self.run.tick(self.root, t0 + 600, st, io.StringIO())
+            self.assertEqual(sends, [])
+            self.assertIn("capture-pane failed", st["last_error"])
+
+        # 2. Outer heartbeat save merges newer persisted episode & stall_nudges from an overlapping heartbeat.
+        older_state = self.run.read_state(self.root, "tag-r2")
+        newer_state = self.run.read_state(self.root, "tag-r2")
+        newer_state["last_nudge"] = t0 + 400
+        newer_state["agy_stall_episode"] = {
+            "id": "ep-overlap", "status": "delivered", "at": "2026-12-03T08:10:00Z", "logged": True,
+        }
+        newer_state["stall_nudges"] = [
+            {"id": "ep-overlap", "at": "2026-12-03T08:10:00Z", "silence_minutes": 6.0, "dirty_files": ["work.txt"], "logged": True}
+        ]
+        (self.root / self.run.HEARTBEAT_STATE).write_text(json.dumps(newer_state) + "\n", encoding="utf-8")
+        self.run._merge_persisted_agy_state(self.root, older_state)
+        self.assertEqual(older_state["agy_stall_episode"]["id"], "ep-overlap")
+        self.assertEqual([n["id"] for n in older_state["stall_nudges"]], ["ep-overlap"])
+        self.assertEqual(older_state["last_nudge"], t0 + 400)
+
+        # 3. Staged `M ` -> `MM` and untracked `??` run_file bookkeeping append preserve identical dirty_sig.
+        self._git("checkout", "--", "work.txt")
+        run_path.write_text(run_path.read_text(encoding="utf-8") + "- shipped D00 T06 s9\n", encoding="utf-8")
+        self._git("add", "docs/phase-runs/2026-12-03-phase-0.md")
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(f"%1 0 {t0}")):
+            sig_staged = self.run._git_non_bookkeeping_dirty(self.root, "docs/phase-runs/2026-12-03-phase-0.md")[1]
+        run_path.write_text(run_path.read_text(encoding="utf-8") + "- bookkeeping: agy stall nudge [episode=m1]\n", encoding="utf-8")
+        sig_mm = self.run._git_non_bookkeeping_dirty(self.root, "docs/phase-runs/2026-12-03-phase-0.md")[1]
+        self.assertEqual(sig_staged, sig_mm)
+        # Untracked run_file with substantive line + bookkeeping append keeps identical dirty_sig.
+        untracked = self.root / "docs/phase-runs/2026-12-03-phase-1.md"
+        untracked.write_text("# Phase 1\n\n- real event\n", encoding="utf-8")
+        sig_u1 = self.run._git_non_bookkeeping_dirty(self.root, "docs/phase-runs/2026-12-03-phase-1.md")[1]
+        untracked.write_text(untracked.read_text(encoding="utf-8") + "- bookkeeping: agy stall nudge [episode=u1]\n", encoding="utf-8")
+        sig_u2 = self.run._git_non_bookkeeping_dirty(self.root, "docs/phase-runs/2026-12-03-phase-1.md")[1]
+        self.assertEqual(sig_u1, sig_u2)
+        untracked.unlink()
+        self._git("reset", "HEAD", "--", "docs/phase-runs/2026-12-03-phase-0.md")
+        self._git("checkout", "--", "docs/phase-runs/2026-12-03-phase-0.md")
+
+        # 4. Clean-tree _locked_nudge_pane partial send persists `partial` and suppresses resend on next tick.
+        (self.root / self.run.HEARTBEAT_STATE).unlink(missing_ok=True)
+        sends.clear()
+
+        def partial_clean_tmux(*args, **kwargs):
+            if args[0] == "display-message":
+                return self._ok(f"%1 0 {t0}")
+            if args[0] == "capture-pane":
+                return self._ok("clean screen\n")
+            if args[0] == "list-clients":
+                return self._ok("")
+            if args[0] == "send-keys":
+                sends.append(args)
+                return self._fail("enter fail") if args[-1] == "Enter" else self._ok("")
+            return self._ok("")
+
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=partial_clean_tmux),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            self.run.heartbeat(self.root, once=True, clock=lambda: t0 + 15 * 60, out=io.StringIO())
+            self.assertEqual(len(sends), 2)
+            self.run.heartbeat(self.root, once=True, clock=lambda: t0 + 30 * 60, out=io.StringIO())
+            self.assertEqual(len(sends), 2)
+
+        # 5. Truncated partial line containing `[episode=...]` does NOT suppress retry; _write_all_fd loops on short writes.
+        full_line = "- bookkeeping: agy stall nudge [episode=short1] 2026-12-03T08:10:00Z: silent 8.0m with 1 dirty file(s): work.txt"
+        run_path.write_text(run_path.read_text(encoding="utf-8") + "- bookkeeping: agy stall nudge [episode=short1] trunc\n", encoding="utf-8")
+        ok_rec, err_rec = self.run._append_contained_line(self.root, "docs/phase-runs/2026-12-03-phase-0.md", "[episode=short1]", full_line)
+        self.assertTrue(ok_rec, err_rec)
+        self.assertIn(full_line, run_path.read_text(encoding="utf-8").splitlines())
+        chunks = []
+
+        def short_os_write(_fd, data):
+            b = bytes(data)
+            n = min(4, len(b))
+            chunks.append(b[:n])
+            return n
+
+        with unittest.mock.patch("os.write", side_effect=short_os_write):
+            self.run._write_all_fd(1, b"hello world!")
+        self.assertEqual(b"".join(chunks), b"hello world!")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1151,13 +1151,19 @@ def _probe_agent_pane(run_session: str) -> tuple[str | None, bool | None, int | 
     return parts[0], parts[1] == "1", int(parts[2]), None
 
 
-def _pane_output_hash(pane_id: str) -> str | None:
-    """Hash visible pane text with injected `AGY_STALL_PROMPT` lines stripped, so prompt echo never rearms a stall."""
-    cap = tmux("capture-pane", "-p", "-t", pane_id)
+def _pane_output_hash(pane_id: str) -> tuple[str | None, str | None]:
+    """Hash joined scrollback+visible pane text (`-J -S -200`) with injected `AGY_STALL_PROMPT` stripped.
+    Returns `(digest, error)` so a `capture-pane` failure fails closed rather than authorizing a send."""
+    cap = tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", pane_id)
     if cap.returncode != 0:
-        return None
-    kept = [ln for ln in cap.stdout.splitlines() if AGY_STALL_PROMPT not in ln]
-    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:16]
+        detail = (cap.stderr or cap.stdout).strip()[-200:] or f"exit {cap.returncode}"
+        return None, f"tmux capture-pane failed for {pane_id} ({detail})"
+    kept = []
+    for ln in cap.stdout.splitlines():
+        cleaned = ln.replace(AGY_STALL_PROMPT, "").strip()
+        if cleaned:
+            kept.append(cleaned)
+    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:16], None
 
 
 def _non_bookkeeping_diff_lines(root: Path, rel_path: str) -> tuple[list[str] | None, str | None]:
@@ -1212,16 +1218,31 @@ def _git_non_bookkeeping_dirty(root: Path, run_file_rel: str | None) -> tuple[li
         rel = path_part.replace("\\", "/")
         if not rel:
             continue
-        if run_norm and rel == run_norm and code != "??":
+        if run_norm and rel == run_norm:
+            if code == "??":
+                candidate = _safe_contained_file(root, rel)
+                if candidate is None or not candidate.is_file():
+                    return [], None, f"unreadable untracked run_file {rel}"
+                try:
+                    lines = [ln for ln in candidate.read_bytes().decode("utf-8").splitlines()
+                             if ln.strip() and not ln.startswith("- bookkeeping:")]
+                except (OSError, UnicodeDecodeError) as exc:
+                    return [], None, f"unreadable untracked run_file {rel} ({exc})"
+                if not lines:
+                    continue
+                dirty_files.append(rel)
+                diff_hash = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+                sig_parts.append(f"run:{rel}:diff={diff_hash}")
+                continue
             diff_lines, diff_err = _non_bookkeeping_diff_lines(root, rel)
             if diff_err is not None:
                 return [], None, diff_err
             if not diff_lines:
                 continue
             dirty_files.append(rel)
-            # Hash only non-bookkeeping diff lines for run_file so heartbeat's own appends never alter dirty_sig.
+            # Hash only non-bookkeeping diff lines (ignoring M  vs MM) so heartbeat appends never alter dirty_sig.
             diff_hash = hashlib.sha256("\n".join(diff_lines).encode("utf-8")).hexdigest()[:16]
-            sig_parts.append(f"{code}:{rel}:diff={diff_hash}")
+            sig_parts.append(f"run:{rel}:diff={diff_hash}")
             continue
         dirty_files.append(rel)
         stat_tag = "missing"
@@ -1247,7 +1268,7 @@ def _git_non_bookkeeping_dirty(root: Path, run_file_rel: str | None) -> tuple[li
 
 
 def agy_stall_state(root: Path, run_session: str, now: float, *, run_file_rel: str | None = None) -> dict:
-    """Compute output silence, pane liveness/id, and non-bookkeeping dirty-tree state for a live `agy` session."""
+    """Compute output silence, pane liveness/id, pane output hash, and non-bookkeeping dirty-tree state for `agy`."""
     pane_id, pane_dead, activity, pane_err = _probe_agent_pane(run_session)
     if pane_err:
         return {"dead": None, "pane_id": None, "activity": None, "silence_seconds": None,
@@ -1257,18 +1278,32 @@ def agy_stall_state(root: Path, run_session: str, now: float, *, run_file_rel: s
     if pane_dead:
         return {"dead": True, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
                 "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None, "error": None}
+    pane_hash, cap_err = _pane_output_hash(pane_id)
+    if cap_err:
+        return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None, "error": cap_err}
     dirty_files, dirty_sig, git_err = _git_non_bookkeeping_dirty(root, run_file_rel)
     if git_err:
         return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
-                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None, "error": git_err}
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": pane_hash, "error": git_err}
     return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
             "silence_minutes": silence_minutes, "dirty_files": dirty_files, "dirty_sig": dirty_sig,
-            "pane_hash": _pane_output_hash(pane_id), "error": None}
+            "pane_hash": pane_hash, "error": None}
+
+
+def _write_all_fd(fd: int, payload: bytes) -> None:
+    """Write every byte of `payload` to `fd`, raising OSError on zero-byte or failed writes."""
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write: os.write returned 0 bytes")
+        view = view[written:]
 
 
 def _append_contained_line(root: Path, rel: str, tag: str, entry_line: str) -> tuple[bool, str | None]:
     """Append `entry_line` to `root / rel` via a containment-verified `O_APPEND` handle (no parent symlink swap, no
-    clobbering concurrent edits), skipping if `tag` is already present."""
+    clobbering concurrent edits), skipping only if the complete `entry_line` is already present."""
     target = _safe_contained_file(root, rel)
     if target is None:
         return False, f"refusing unsafe run_file {rel!r} in {GUARD}"
@@ -1285,10 +1320,10 @@ def _append_contained_line(root: Path, rel: str, tag: str, entry_line: str) -> t
             try:
                 raw = os.pread(fd, 16 * 1024 * 1024, 0) if hasattr(os, "pread") else Path(target).read_bytes()
                 text = raw.decode("utf-8")
-                if tag in text:
+                if any(ln == entry_line for ln in text.splitlines()):
                     return True, None
                 prefix = b"" if (not raw or raw.endswith(b"\n")) else b"\n"
-                os.write(fd, prefix + (entry_line + "\n").encode("utf-8"))
+                _write_all_fd(fd, prefix + (entry_line + "\n").encode("utf-8"))
                 return True, None
             finally:
                 os.close(fd)
@@ -1305,7 +1340,7 @@ def _append_contained_line(root: Path, rel: str, tag: str, entry_line: str) -> t
     try:
         raw = target.read_bytes()
         text = raw.decode("utf-8")
-        if tag in text:
+        if any(ln == entry_line for ln in text.splitlines()):
             return True, None
         prefix = b"" if (not raw or raw.endswith(b"\n")) else b"\n"
         with open(target, "ab") as fh:
@@ -1375,12 +1410,50 @@ def _same_agy_episode(prev: object, probe: dict) -> bool:
     return after is None or probe["activity"] <= after + ECHO_WINDOW_SECONDS
 
 
+def _send_claimed_prompt(root: Path, run_session: str, state: dict, now: float,
+                         pane_id: str, prompt: str, episode: dict, prev_ep: object) -> bool:
+    """Persist pre-send `attempted` claim, send `-l` + `Enter` to verified `pane_id`, and record `delivered`,
+    `partial`, or `failed` outcome. Must be called while holding `launch_lock(root)`."""
+    state["agy_stall_episode"] = episode
+    try:
+        lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+    except OSError as exc:
+        state["agy_stall_episode"] = prev_ep
+        state["last_error"] = f"{HEARTBEAT_STATE} could not persist stall claim ({exc}); no nudge sent"
+        return False
+    typed = tmux("send-keys", "-t", pane_id, "-l", prompt)
+    if typed.returncode != 0:
+        episode["status"] = "failed"
+        state["last_error"] = f"tmux did not take the nudge for {run_session}: {(typed.stderr or '').strip()}"
+        try:
+            lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+        except OSError as exc:
+            state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
+        return False
+    entered = tmux("send-keys", "-t", pane_id, "Enter")
+    if entered.returncode != 0:
+        episode["status"] = "partial"
+        state["last_error"] = f"tmux typed nudge but Enter failed for {run_session}: {(entered.stderr or '').strip()}"
+        try:
+            lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+        except OSError as exc:
+            state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
+        return False
+    _, _, post_act, _ = _probe_agent_pane(run_session)
+    episode["activity_after"] = max(int(now), post_act or int(now))
+    episode["status"] = "delivered"
+    state["last_nudge"], state["last_error"] = now, None
+    return True
+
+
 def _locked_nudge_pane(root: Path, marker: dict, profile: dict, state: dict, now: float, out,
-                       pane_id: str, prompt: str) -> None:
-    """Send an `idle_minutes`-gated prompt (`STALL_PROMPT` or `NUDGE_PROMPT`) to a verified live `agy` pane while
-    holding `launch_lock` so an operator replacement cannot receive the previous run's prompt."""
+                       probe: dict, prompt: str) -> None:
+    """Send an `idle_minutes`-gated prompt (`STALL_PROMPT` or `NUDGE_PROMPT`) to a verified live `agy` pane using the
+    same locked ownership check and pre-send persisted claim as `_agy_stall_nudge`."""
     idle = profile["idle_minutes"] * 60
     if state.get("last_nudge") and now - state["last_nudge"] < idle:
+        return
+    if _same_agy_episode(state.get("agy_stall_episode"), probe) and (state.get("agy_stall_episode") or {}).get("status") in ("attempted", "partial"):
         return
     run_session = marker["tmux_session"]
     clients = tmux("list-clients", "-t", f"={run_session}", "-F", "#{client_readonly} #{client_activity}")
@@ -1395,19 +1468,38 @@ def _locked_nudge_pane(root: Path, marker: dict, profile: dict, state: dict, now
             current, unreadable = read_marker(root)
             if unreadable or current != marker:
                 return
+            persisted = read_state(root, marker["session"])
+            if persisted.get("last_nudge") and now - persisted["last_nudge"] < idle:
+                state["last_nudge"] = persisted["last_nudge"]
+                return
+            if _same_agy_episode(persisted.get("agy_stall_episode"), probe) and (persisted.get("agy_stall_episode") or {}).get("status") in ("attempted", "partial"):
+                state["agy_stall_episode"] = persisted.get("agy_stall_episode")
+                return
             cur_pane, pane_dead, activity, pane_err = _probe_agent_pane(run_session)
             if pane_err:
                 state["last_error"] = pane_err
                 return
-            if pane_dead or cur_pane != pane_id or now - activity < idle:
+            if pane_dead or cur_pane != probe["pane_id"] or now - activity < idle:
                 return
-            typed = tmux("send-keys", "-t", pane_id, "-l", prompt)
-            entered = tmux("send-keys", "-t", pane_id, "Enter") if typed.returncode == 0 else typed
-            if entered.returncode != 0:
-                state["last_error"] = f"tmux did not take the nudge for {run_session}: {(entered.stderr or '').strip()}"
+            episode = {
+                "id": uuid.uuid4().hex[:12],
+                "dirty_sig": probe["dirty_sig"],
+                "dirty_files": list(probe["dirty_files"]),
+                "silence_minutes": round(max(0, int(now) - activity) / 60, 2),
+                "activity_before": activity,
+                "activity_after": int(now),
+                "pane_hash": probe.get("pane_hash"),
+                "status": "attempted",
+                "at": _iso(now),
+                "logged": True,
+            }
+            if not _send_claimed_prompt(root, run_session, state, now, cur_pane, prompt, episode, state.get("agy_stall_episode")):
                 return
-            state["last_nudge"], state["last_error"] = now, None
             sent_silence = int(now - activity)
+            try:
+                lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+            except OSError as exc:
+                state["last_error"] = f"{HEARTBEAT_STATE} post-nudge write failed ({exc}); retried on next tick"
     except lib.LaunchError as exc:
         state["last_error"] = f"launch lock busy during nudge ({exc}); tried again next tick"
         return
@@ -1449,7 +1541,6 @@ def _agy_stall_nudge(root: Path, marker: dict, profile: dict, state: dict, now: 
                 return
             if pane_dead or pane_id != probe["pane_id"] or max(0, int(now) - activity) < limit_seconds:
                 return
-            prev_ep = state.get("agy_stall_episode")
             episode = {
                 "id": uuid.uuid4().hex[:12],
                 "dirty_sig": probe["dirty_sig"],
@@ -1457,43 +1548,15 @@ def _agy_stall_nudge(root: Path, marker: dict, profile: dict, state: dict, now: 
                 "silence_minutes": round(max(0, int(now) - activity) / 60, 2),
                 "activity_before": activity,
                 "activity_after": int(now),
+                # Keep pre-send pane_hash baseline so wrapped echo stays identical while immediate genuine output rearms.
                 "pane_hash": probe.get("pane_hash"),
                 "status": "attempted",
                 "at": _iso(now),
                 "logged": False,
             }
-            state["agy_stall_episode"] = episode
-            try:
-                lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
-            except OSError as exc:
-                state["agy_stall_episode"] = prev_ep
-                state["last_error"] = f"{HEARTBEAT_STATE} could not persist stall claim ({exc}); no nudge sent"
+            if not _send_claimed_prompt(root, run_session, state, now, pane_id, AGY_STALL_PROMPT, episode,
+                                        state.get("agy_stall_episode")):
                 return
-            typed = tmux("send-keys", "-t", pane_id, "-l", AGY_STALL_PROMPT)
-            if typed.returncode != 0:
-                episode["status"] = "failed"
-                state["last_error"] = f"tmux did not take the stall nudge for {run_session}: {(typed.stderr or '').strip()}"
-                try:
-                    lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
-                except OSError as exc:
-                    state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
-                return
-            entered = tmux("send-keys", "-t", pane_id, "Enter")
-            if entered.returncode != 0:
-                episode["status"] = "partial"
-                state["last_error"] = f"tmux typed stall nudge but Enter failed for {run_session}: {(entered.stderr or '').strip()}"
-                try:
-                    lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
-                except OSError as exc:
-                    state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
-                return
-            _, _, post_act, _ = _probe_agent_pane(run_session)
-            episode["activity_after"] = max(int(now), post_act or int(now))
-            post_hash = _pane_output_hash(pane_id)
-            if post_hash is not None:
-                episode["pane_hash"] = post_hash
-            episode["status"] = "delivered"
-            state["last_nudge"], state["last_error"] = now, None
             nudges = list(persisted.get("stall_nudges") or state.get("stall_nudges") or [])
             nudges.append({"id": episode["id"], "at": episode["at"],
                            "silence_minutes": episode["silence_minutes"],
@@ -1512,6 +1575,45 @@ def _agy_stall_nudge(root: Path, marker: dict, profile: dict, state: dict, now: 
         print(f"heartbeat: nudged stalled agy session {run_session} after {delivered_ep['silence_minutes']}m "
               f"with {len(delivered_ep['dirty_files'])} dirty file(s)", file=out)
         note_resumption(root, out, observed=marker)
+
+
+def _merge_persisted_agy_state(root: Path, state: dict) -> None:
+    """Merge newer persisted `agy_stall_episode`, `stall_nudges`, and `last_nudge` into `state` under `launch_lock`
+    so an earlier-reading overlapping heartbeat never erases a newer claim or delivery record."""
+    on_disk = read_state(root, state.get("session"))
+    if on_disk.get("last_nudge") is not None:
+        if state.get("last_nudge") is None or on_disk["last_nudge"] > state["last_nudge"]:
+            state["last_nudge"] = on_disk["last_nudge"]
+    disk_nudges = on_disk.get("stall_nudges") or []
+    mem_nudges = state.get("stall_nudges") or []
+    if disk_nudges or mem_nudges:
+        merged: list[dict] = []
+        by_id: dict[str, dict] = {}
+        for item in [*disk_nudges, *mem_nudges]:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            eid = item["id"]
+            if eid in by_id:
+                if item.get("logged"):
+                    by_id[eid]["logged"] = True
+            else:
+                copy_item = dict(item)
+                by_id[eid] = copy_item
+                merged.append(copy_item)
+        state["stall_nudges"] = merged
+    disk_ep = on_disk.get("agy_stall_episode")
+    mem_ep = state.get("agy_stall_episode")
+    if isinstance(disk_ep, dict):
+        if not isinstance(mem_ep, dict):
+            state["agy_stall_episode"] = disk_ep
+        elif disk_ep.get("id") == mem_ep.get("id"):
+            rank = {"attempted": 0, "failed": 1, "partial": 2, "delivered": 3}
+            if rank.get(disk_ep.get("status"), -1) > rank.get(mem_ep.get("status"), -1):
+                state["agy_stall_episode"] = disk_ep
+            elif disk_ep.get("logged") and not mem_ep.get("logged"):
+                mem_ep["logged"] = True
+        elif (disk_ep.get("at") or "") > (mem_ep.get("at") or ""):
+            state["agy_stall_episode"] = disk_ep
 
 
 def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, out, gone: bool = False,
@@ -1648,11 +1750,11 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
         if probe["dead"] is True:
             return _ended(root, marker, "its agent pane ended", state, now, out, dead_pane=True)
         if stalled:
-            _locked_nudge_pane(root, marker, profile, state, now, out, probe["pane_id"], STALL_PROMPT)
+            _locked_nudge_pane(root, marker, profile, state, now, out, probe, STALL_PROMPT)
         elif probe["dirty_files"]:
             _agy_stall_nudge(root, marker, profile, state, now, out, probe)
         else:
-            _locked_nudge_pane(root, marker, profile, state, now, out, probe["pane_id"], NUDGE_PROMPT)
+            _locked_nudge_pane(root, marker, profile, state, now, out, probe, NUDGE_PROMPT)
     else:
         _nudge(root, marker["tmux_session"], profile, state, now, out, STALL_PROMPT if stalled else NUDGE_PROMPT)
     return 0
@@ -1777,6 +1879,7 @@ def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep,
                 if unreadable and not own:
                     raise lib.LaunchError(f"{unreadable}; written next tick")
                 if own:
+                    _merge_persisted_agy_state(root, unsaved)
                     lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(unsaved, indent=2) + "\n")
                     written = HEALTH
                     lib.write_atomic(root / HEALTH, json.dumps(health_of(unsaved, clock()), indent=2) + "\n")
