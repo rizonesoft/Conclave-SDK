@@ -370,6 +370,10 @@ Only after the SDK has proven the rules do the kits ship them as defaults, so a 
 
 The fix is done when every repository runs it. Each repository keeps its own pin choices and gets the caps unless its `AGENTS.md` says otherwise.
 
+**Corrected 2026-12-04:** Keep the named fleet inventory and per-project before and after counts in the private overlay. Record aggregate counts and the private evidence revision here. The private inventory contains customer names. For each repository, take the baseline from the parent of the first reviewer update carrying the caps, or from its current HEAD before applying that update. Preserve the snapshot SHA and count chains from that snapshot. Start the seven-day observation period separately at each successful rollout. A repository with no eligible chains has a count of zero and a null percentage.
+
+**Threat model:** Windows and WSL hosts running Python 3.11 or later. Read paths only from the owner's private registry, verify each Git root, and reject links out of the checkout. Treat project files as untrusted input. Before any update inspect the project's instructions, status and campaign guard. Skip occupied trees. Use the fleet updater's isolated worktree, publish lock and checked fast-forward. Record the original and resulting revisions privately. After an interruption, inspect the refs and local edits before retrying. Undo a published change with a revert that preserves later project commits.
+
 **Phase:** 0
 **Needs:** none
 **Surface:** no
@@ -379,7 +383,7 @@ The fix is done when every repository runs it. Each repository keeps its own pin
 1. Census every repository with the reviewer kit before its update. Done when: the before table is recorded here.
 2. Close the gaps the run-start update leaves. Done when: `review_pin.py --caps` prints `recurrence_cap` and `replan_cap` in each.
 
-- [ ] List the repositories with `.conclave/reviewers.toml` from `.conclave/local.toml` `[[projects]]` (and the WSL projects from their own side). Done when: the list is recorded here by name, with no machine path in this file.
+- [ ] List the repositories with `.conclave/reviewers.toml` from `.conclave/local.toml` `[[projects]]` (and the WSL projects from their own side). Done when: the private evidence lists each project and this section records its aggregate count and evidence revision.
 - [ ] Run `python scripts/review-census.py --json` over the list, counting in each repository only chains started before its `kits: reviewer from Conclave-SDK` update commit, and record the before table. Done when: each repository has a row.
 - [ ] Update the listed repositories the run-start update has not reached (no unattended kit, or no fresh run since §7) with one `python forge.py fleet-update <repo>... --kit reviewer --kit todo` (`python3` from WSL for the WSL ones). Done when: each repository reports `committed` or `current`, or `skipped` naming a file to merge by hand.
 - [ ] Hand-merge each file `fleet-update` names with `python forge.py update --kit-new` and `record --merged` in that repository, keeping its own pin choices and adding `recurrence_cap = 3` and `replan_cap = 2`, as its own commit between sections, skipping a tree another session holds and reporting it. Done when: `python scripts/review_pin.py --check --all` prints `ok` in each and `review-dispatch.py` and `review_pin.py` match the kit.
