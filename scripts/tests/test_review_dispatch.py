@@ -232,14 +232,19 @@ class Harness(unittest.TestCase):
                 (folder / name).symlink_to(sys.executable)
         return folder
 
-    def dispatch(self, *args, cwd=None, writer_model="claude-opus-4-6", env_writer_model=None, **modes):
+    def dispatch(self, *args, cwd=None, writer_model="claude-opus-4-6", env_writer_model=None, include_git=False, **modes):
         system_root = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}
         wm_env = {}
         if env_writer_model is not None:
             wm_env["CONCLAVE_WRITER_MODEL"] = env_writer_model
         elif writer_model is not None and "--writer-model" not in args:
             wm_env["CONCLAVE_WRITER_MODEL"] = writer_model
-        env = {"PATH": f"{self.bin}{os.pathsep}{self.python_dir()}", "FAKE_LOG": str(self.log),
+        path_parts = [str(self.bin), str(self.python_dir())]
+        if include_git:
+            git_exe = shutil.which("git")
+            if git_exe:
+                path_parts.append(str(Path(git_exe).parent))
+        env = {"PATH": os.pathsep.join(path_parts), "FAKE_LOG": str(self.log),
                "FAKE_CHILD_PID": str(Path(self._tmp.name) / "child.pid"), **system_root, **wm_env,
                **{var: str(self.scratch) for var in ("TMP", "TEMP", "TMPDIR")},
                **{f"FAKE_{k.upper()}": v for k, v in modes.items()}}
@@ -336,7 +341,7 @@ class Dispatch(Harness):
     def test_list_rounds_reads_the_configured_folder_unless_one_is_named(self):
         self.layout("reviews")
         record = self.repo / "reviews/00-design/D00-T01-s1.md"
-        self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record))
+        self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record), include_git=True)
         result, listing = self.dispatch("--list-rounds", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([r["path"] for r in listing["records"]], ["reviews/00-design/D00-T01-s1.md"])
@@ -415,7 +420,7 @@ class Dispatch(Harness):
         record = self.repo / "docs/reviews/round.md"
         record.parent.mkdir(parents=True)
         record.write_text("# Findings\n", encoding="utf-8")
-        self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record))
+        self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record), include_git=True)
         _, summary = self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record),
                                    codex="fail")
         text = record.read_text()
@@ -535,7 +540,7 @@ class Dispatch(Harness):
     def test_list_rounds_reads_back_what_record_wrote(self):
         # Two rounds written by record itself: one reviewed, one where the reviewer returned no review.
         record = self.repo / "docs/reviews/00-design/D00-T01-s1.md"
-        self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record))
+        self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record), include_git=True)
         self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record), codex="fail")
         result, listing = self.dispatch("--list-rounds", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1150,14 +1155,22 @@ class Dispatch(Harness):
                 self.assertIsNone(module.read_rounds(edited), "a broken completion review must not hide behind rounds")
 
     def test_the_writers_notes_after_a_completion_review_are_read_back(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=self.repo, check=True)
+        (self.repo / "src.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src.py"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "seed"], cwd=self.repo, check=True)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout.strip()[:8]
         record = self.repo / "docs/reviews/c.md"
         self.complete(record, codex="completion")
+        impl_line = f"- Implemented: gap 1, fixed ctrl-o, in {sha} at src.py:1; unittest -> 1 passed"
+        filed_line = "- Filed: D02 T01 §9 (gap 2) because another section owns it"
         with open(record, "a", encoding="utf-8", newline="") as handle:
-            handle.write("\n- Implemented: gap 1 in abc1234.\n- Filed: D02 T01 §9 (gap 2)\n")
-        self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record))
+            handle.write(f"\n{impl_line}\n{filed_line}\n")
+        self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--record", str(record), include_git=True)
         found = self.module().read_findings(record.read_bytes().decode("utf-8"))
-        self.assertEqual(found["completions"][0]["notes"], ["- Implemented: gap 1 in abc1234.",
-                                                            "- Filed: D02 T01 §9 (gap 2)"])
+        self.assertEqual(found["completions"][0]["notes"], [impl_line, filed_line])
         self.assertEqual([r["number"] for r in found["rounds"]], [1])
 
 
