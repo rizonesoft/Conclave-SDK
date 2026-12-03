@@ -1268,17 +1268,37 @@ def _out_of_model_p3_numbers(review_text, kind=None):
     ]
 
 
-def _check_out_of_model_filings(review_text, writer_lines, where, ref, kind=None):
-    """Require one distinct resolving `- Filed: DNN TNN §N` destination per out-of-model P3 finding in
-    `review_text` (even when numbering restarts under separate lenses)."""
+def _check_out_of_model_filings(review_text, writer_lines, where, ref, kind=None, root=None):
+    """Require one distinct resolving `- Filed: DNN TNN §N` destination or verified `- Implemented: gap <N>` line
+    matching an out-of-model P3 finding number per out-of-model P3 finding in `review_text` (even when numbering
+    restarts under separate lenses)."""
     oom = _out_of_model_p3_numbers(review_text, kind=kind)
     if not oom:
         return []
     targets = list(dict.fromkeys(m[1] for m in (FILED.match(line) for line in writer_lines) if m))
     require(ref not in targets, f"{ref} cannot file an out-of-model finding to itself: {ref}")
-    require(len(targets) >= len(oom),
+    remaining = list(oom)
+    matched_impl = []
+    for line in writer_lines:
+        stripped = line.lstrip()
+        if not stripped.startswith("- Implemented:"):
+            continue
+        m = re.match(r"^- Implemented:\s*(?:gap|finding)\s+([1-9]\d*)\b", stripped, re.IGNORECASE)
+        if m and m[1] in remaining:
+            remaining.remove(m[1])
+            matched_impl.append(line)
+    if matched_impl and root is not None:
+        dispatch = review_dispatch()
+        check_impl = getattr(dispatch, "check_implemented_evidence", None)
+        if check_impl is not None:
+            problems = check_impl(root, matched_impl)
+            require(not problems, f"invalid '- Implemented:' evidence for out-of-model finding under {where}: "
+                                  f"{problems[0] if problems else ''}: {ref}")
+    accounted = len(targets) + len(matched_impl)
+    require(accounted >= len(oom),
             f"{where} reported {len(oom)} out-of-model P3 finding(s) under threat_model = true, but only "
-            f"{len(targets)} distinct '- Filed: DNN TNN §N' destination(s) were recorded under {where}: {ref}")
+            f"{accounted} distinct '- Filed: DNN TNN §N' or verified '- Implemented:' resolution(s) were recorded "
+            f"under {where}: {ref}")
     return targets
 
 
@@ -1536,7 +1556,7 @@ def three_pass_ok(root, data, ref, found):
     if getattr(dispatch.review_pin, "threat_model", lambda _s: False)(schedule):
         r_filed = round_filed_refs(dispatch, found, round_entry, ref)
         _check_out_of_model_filings(round_entry.get("review"), list(round_entry.get("writer_lines", [])),
-                                    "round 1", ref)
+                                    "round 1", ref, root=root)
         if r_filed:
             require(claimed[0].get("filed") == r_filed,
                     f"receipt round 1 filed destinations {claimed[0].get('filed')!r} do not match {r_filed!r}: {ref}")
@@ -1632,7 +1652,8 @@ def three_pass_ok(root, data, ref, found):
         for pass_name, pass_entry, pass_kind in [("completion review", completion, "completion"),
                                                  *[(f"reconciliation {i}", e, "reconciliation") for i, e in enumerate(passed, 1)]]:
             pass_lines = list(pass_entry.get("writer_lines", []))
-            _check_out_of_model_filings(pass_entry.get("review"), pass_lines, pass_name, ref, kind=pass_kind)
+            _check_out_of_model_filings(pass_entry.get("review"), pass_lines, pass_name, ref, kind=pass_kind,
+                                        root=root)
     if verdict == "capped":
         require(ships, f"completion verdict capped needs a pin that ships at the cap (its at_cap is \"hold\"): {ref}")
         rank, run = dispatch.SEVERITY_RANK, 0

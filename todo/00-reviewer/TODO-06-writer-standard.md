@@ -42,7 +42,7 @@ title: "TODO-06 -- One standard for both writers"
 | 5 | §5 | In-scope findings fixed, not filed | -- | [x] |
 | 6 | §6 | Evidence on every fix note | -- | [x] |
 | 7 | §7 | Hook checks rerun in CI on every pushed commit | -- | [x] |
-| 8 | §8 | One writer model per campaign | §2 | [ ] |
+| 8 | §8 | One writer model per campaign | §2 | [x] |
 | 9 | §9 | Equal audit sampling for both writers | §2 | [ ] |
 | 10 | §10 | Stall nudge for a live Gemini session | -- | [ ] |
 | 11 | §11 | Writer standard in the SDK's entrypoints and pin | §3, §4, §5, §6, §7, §8, §9, §10 | [ ] |
@@ -330,11 +330,14 @@ Gemini's numbers blend three models in 8 days. An unattended campaign records it
 - [x] Write `writer` and `writer_model` into `build/unattended-run.json` in `kits/unattended/templates/scripts/unattended-run.py` `start` (alongside `agent` and `model`), add both to `MARKER_KEYS` and `LEGACY_KEYS`, and validate their type, non-whitespace format, and consistency with `agent`/`model` in `read_marker`. Done when: `kits/unattended/templates/scripts/tests/test_writer_model.py` reads both back from `start`, verifies legacy marker compatibility, and verifies `read_marker` rejects disagreeing or whitespace `writer`/`writer_model` values.
 - [x] Refuse `start` that resumes a run whose recorded writer or model (`writer`/`writer_model`, falling back to `agent`/`model` on legacy markers) differs from the launch profile before process cleanup, preflight, or launch, naming the recorded writer/model, the launch writer/model, and `python3 scripts/unattended-run.py stop` to start a new campaign. Done when: `kits/unattended/templates/scripts/tests/test_writer_model.py` proves refusal on same-agent model mismatch, cross-agent mismatch, and legacy-marker mismatch with zero cleanup/launch calls and byte-identical `build/unattended-run.json`. Cheaper substitute: a warning line or starting a fresh session without stopping the old campaign.
 - [x] Note the campaign's `writer` and `writer_model` in heartbeat `STATE_KEYS`, `health_of` (`build/unattended-health.json`), `end_run` final report output and `state["ended"]` (`build/unattended-heartbeat.json`), `_record_end` (`stop` / retired-run paths), and `status` output. Done when: `kits/unattended/templates/scripts/tests/test_writer_model.py` verifies `writer` and `writer_model` appear in a fixture run's `end_run` report, `build/unattended-heartbeat.json`, `build/unattended-health.json`, `_record_end`, and `status` output.
-- [ ] Commit: `unattended: one writer model per campaign`
+- [x] Commit: `unattended: one writer model per campaign`
 
 **Test checkpoint:** `python -m unittest discover -s kits/unattended/templates/scripts/tests -p "test_*model*.py"` and `python -m unittest kits.unattended.templates.scripts.tests.test_run -k mismatch` pass.
 
 **Corrected 2026-12-03:** before plan review, added `> **Started:**` and `**Threat model:**`, specified exact `MARKER_KEYS`/`LEGACY_KEYS` validation and consistency rules in `read_marker`, extended mismatch refusal to cover both same-agent and cross-agent writer/model changes before cleanup/launch, and specified `writer`/`writer_model` propagation across `STATE_KEYS`, `health_of`, `end_run`, `_record_end`, and `status`.
+
+> **Verified:** 2026-12-03 | §8 | 740c6efb40386defb928f7d838910305069073f9
+> **Review:** `docs/reviews/d00-t06-s8.json`
 
 ## 9. Equal audit sampling for both writers
 
