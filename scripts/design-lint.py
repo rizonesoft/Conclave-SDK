@@ -772,6 +772,21 @@ def _read_commit_text(root: Path, commit: str, rel: str) -> str:
     return shown.stdout.decode("utf-8", "replace")
 
 
+def _git_bytes(root: Path, *args: bytes) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [b"git", *args],
+        cwd=str(root),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        creationflags=CREATION_FLAGS,
+        timeout=30,
+    )
+
+
+def _decode_git_path(raw: bytes) -> str:
+    return raw.decode("utf-8", "surrogateescape")
+
+
 def _commit_ui_entries(root: Path, commit: str, cfg: dict) -> tuple[list[str], dict[str, str]]:
     listed = _git(
         root,
@@ -789,14 +804,20 @@ def _commit_ui_entries(root: Path, commit: str, cfg: dict) -> tuple[list[str], d
     )
     if listed.returncode != 0:
         raise ConfigError(f"git diff-tree {commit} failed: {listed.stderr.decode('utf-8', 'replace').strip()}")
-    changed_rels = sorted({p.decode("utf-8", "replace") for p in listed.stdout.split(b"\x00") if p})
+    raw_paths = sorted({p for p in listed.stdout.split(b"\x00") if p})
+    changed_rels = [_decode_git_path(p) for p in raw_paths]
     targets: dict[str, str] = {}
-    for rel in changed_rels:
+    commit_bytes = commit.encode("ascii")
+    for raw_rel, rel in zip(raw_paths, changed_rels):
         if not is_candidate_ui_file(rel, cfg):
             continue
-        shown = _git(root, "show", f"{commit}:{rel}", binary=True)
+        if os.name == "nt":
+            shown = _git(root, "show", f"{commit}:{rel}", binary=True)
+        else:
+            shown = _git_bytes(root, b"show", commit_bytes + b":" + raw_rel)
         if shown.returncode != 0:
-            continue
+            err = shown.stderr.decode("utf-8", "replace").strip()
+            raise ConfigError(f"cannot read {commit}:{rel.encode('utf-8', 'backslashreplace').decode('ascii')}: {err}")
         targets[rel] = shown.stdout.decode("utf-8", "replace")
     return changed_rels, targets
 

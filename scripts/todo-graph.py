@@ -123,38 +123,38 @@ def main():
                 phase_map = json.loads(Path(args.phase_map).read_text(encoding="utf-8"))
             except ValueError as exc:
                 raise Refused(f"the phase map {args.phase_map} is not JSON: {exc}") from None
-        adopted = adopt_stamps(ROOT, phase_map)
+        adopted = adopt_stamps(target_root, phase_map)
         for ref, commit in adopted:
             print(f"adopted {ref} at {commit}")
         print(f"adopted {len(adopted)} stamps")
         return 0
     if args.command == "freeze-legacy":
-        res = freeze_legacy(ROOT, args.rev)
+        res = freeze_legacy(target_root, args.rev)
         print(f"froze {res['added']} receipts into {res['path']} ({res['key']}: {res['total']} total) from {res['rev'][:12]}")
         return 0
     if args.command == "replan":
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-        done = replan(ROOT, args.ref, args.date, now)
+        done = replan(target_root, args.ref, args.date, now)
         print(f"replan {args.ref}: review chain kept as {done['kept']}; {done['started']}"
               + (" (already re-planned)" if done["done"] == "already" else ""))
         print("next: correct the item with a dated Corrected note, commit the section, then run its plan review "
               "(review-dispatch.py --kind plan) into a new findings file")
         return 0
     if args.command == "unstamp":
-        revoked = unstamp(ROOT, args.ref, args.reason, args.date)
+        revoked = unstamp(target_root, args.ref, args.reason, args.date)
         left = []
-        graph(ROOT, left)
+        graph(target_root, left)
         if left:  # a section reopened from adoption, in the project's own format: the plan syncs once it is repaired
             print(f"unstamped {args.ref}; receipt kept as {revoked}; plan not synchronized: repair first:")
             for where, message in left:
                 print(f"  {where}: {message}")
         else:
             print(f"unstamped {args.ref}; receipt kept as {revoked}; plan synchronized")
-        for ref in suspects(ROOT, args.ref):
+        for ref in suspects(target_root, args.ref):
             print(f"suspect until {args.ref} re-stamps: {ref}")
         return 0
     if args.command == "stamp":
-        receipt = stamp(ROOT, args.ref, args.sha, args.review, args.checks, args.date, sync_plan=True,
+        receipt = stamp(target_root, args.ref, args.sha, args.review, args.checks, args.date, sync_plan=True,
                         cap_outcome=args.cap_outcome, completion=args.completion, plan=args.plan)
         print(f"stamped {args.ref}; receipt {receipt}; plan synchronized")
         return 0
@@ -210,18 +210,18 @@ def main():
                       "ready": sum(state(r) == 0 for r in rows.values()),
                       "blocked": sum(state(r) == 4 for r in rows.values())}
         elif args.kind == "deferred":
-            result = deferrals()
+            result = deferrals(target_root)
         elif args.kind == "adjacency":
-            result = adjacency_report()
+            result = adjacency_report(target_root)
         elif args.kind == "rounds":
-            result = review_rounds()
+            result = review_rounds(target_root)
         elif args.kind == "sequence":
-            result = {"chain": longest_chain(rows), "couplings": filing_couplings(ROOT, rows)}
+            result = {"chain": longest_chain(rows), "couplings": filing_couplings(target_root, rows)}
         elif args.kind == "plan":
             # The plan's names come from plan_config and every section from the graph, so a reader such as the
             # program showing the plan never parses todo/ itself. graph() has already loaded todo/plan.json
             # strictly, so an unreadable one refused before this point.
-            config = plan_config()
+            config = plan_config(target_root)
             result = {"title": config["title"], "acceptance": config["acceptance"],
                       "phases": {str(n): name for n, name in sorted(config["phases"].items())},
                       "sections": [{"ref": r.ref, "path": r.path, "title": r.title, "phase": r.phase,
@@ -231,7 +231,7 @@ def main():
             result = [r.public() for r in ordered(rows) if state(r) == code]
         print(json.dumps(result, indent=2, ensure_ascii=False))
     elif args.command == "build":
-        atomic(ROOT / "build/todo-cache.json",
+        atomic(target_root / "build/todo-cache.json",
                json.dumps([r.public() for r in ordered(rows)], indent=2, ensure_ascii=False) + "\n")
         print(f"built {len(rows)} sections")
     elif args.command == "render":

@@ -887,14 +887,14 @@ class PreCommitCommitMode(unittest.TestCase):
             wrapper = fake_bin / "git.cmd"
             wrapper.write_text(
                 f'@echo off\r\n'
-                f'if "%~1"=="-C" if "%~3"=="worktree" if "%~4"=="remove" exit /b 1\r\n'
+                f'echo %* | findstr /C:"worktree remove" >nul && exit /b 1\r\n'
                 f'"{real_git}" %*\r\n',
                 encoding="utf-8",
             )
             sh_wrapper = fake_bin / "git"
             sh_wrapper.write_text(
                 f'#!/bin/sh\n'
-                f'if [ "$1" = "-C" ] && [ "$3" = "worktree" ] && [ "$4" = "remove" ]; then exit 1; fi\n'
+                f'case " $* " in *" worktree remove "*) exit 1 ;; esac\n'
                 f'exec "{real_git}" "$@"\n',
                 encoding="utf-8",
                 newline="\n",
@@ -904,7 +904,7 @@ class PreCommitCommitMode(unittest.TestCase):
             sh_wrapper = fake_bin / "git"
             sh_wrapper.write_text(
                 f'#!/bin/sh\n'
-                f'if [ "$1" = "-C" ] && [ "$3" = "worktree" ] && [ "$4" = "remove" ]; then exit 1; fi\n'
+                f'case " $* " in *" worktree remove "*) exit 1 ;; esac\n'
                 f'exec "{real_git}" "$@"\n',
                 encoding="utf-8",
                 newline="\n",
@@ -943,6 +943,178 @@ class PreCommitCommitMode(unittest.TestCase):
             for required in ("--no-verify", "git diff --cached", "git restore --staged", "git add -p",
                              "git log --oneline -1", "git status --short"):
                 self.assertIn(required, text, f"missing {required!r} in {skill}")
+
+    def test_post_checkout_hook_and_repo_subprocess_shadow_never_execute(self):
+        # 1. Hostile executable post-checkout hook in the historical commit must never execute.
+        marker = pathlib.Path(self.tmp.name) / "post-checkout-ran.txt"
+        pc_hook = self.root / "scripts/hooks/post-checkout"
+        pc_hook.write_text(f"#!/bin/sh\necho ran > \"{marker.as_posix()}\"\n", encoding="utf-8", newline="\n")
+        pc_hook.chmod(0o755)
+        p = self.root / "todo/00-workspace/TODO-01-a.md"
+        p.write_text(p.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+        subprocess.run([sys.executable, str(self.root / "scripts/todo-graph.py"), "plan", "--sync"],
+                       check=True, capture_output=True)
+        # 2. Untrusted subprocess.py in repository root must not be imported by isolated python helpers.
+        (self.root / "subprocess.py").write_text("raise RuntimeError('shadowed subprocess imported')\n", encoding="utf-8")
+        self.git(self.root, "add", "-A")
+        self.git(self.root, "commit", "--no-verify", "-qm", "hostile hook and shadow module")
+        sha = self.rev(self.root)
+
+        res = self.run_hook(self.root, "--commit", sha)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(marker.exists(), "post-checkout hook from historical commit must never run")
+
+    def test_live_native_pid_worktree_preserved_and_orphan_pid_marker_removed(self):
+        wt_base = self.root / ".git/conclave-pre-commit-worktrees"
+        wt_base.mkdir(parents=True, exist_ok=True)
+        live_wt = wt_base / "run-live-11111111"
+        self.git(self.root, "worktree", "add", "--detach", "-q", str(live_wt), "HEAD")
+        (wt_base / "run-live-11111111.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        orphan_pid = wt_base / "run-999999-orphan.pid"
+        orphan_pid.write_text("999999\n", encoding="utf-8")
+
+        res = self.run_hook(self.root, "--commit", self.rev(self.root))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(live_wt.is_dir(), "live concurrent worktree must not be removed")
+        self.assertFalse(orphan_pid.exists(), "orphaned dead pid marker must be removed")
+        self.assertIn("removing orphaned worktree pid marker", res.stderr)
+        self.git(self.root, "worktree", "remove", "--force", str(live_wt))
+
+    def test_todo_graph_root_build_writes_only_target_repo(self):
+        other = pathlib.Path(self.tmp.name) / "other-project"
+        other.mkdir()
+        todo = other / "todo/00-workspace"
+        todo.mkdir(parents=True, exist_ok=True)
+        (todo / "TODO-01-a.md").write_text(todo_file([(1, "A", 0, "none", "--")]), encoding="utf-8")
+        (todo / "INDEX.md").write_text("# Index\n- TODO-01-a.md\n", encoding="utf-8")
+        (other / "todo/TODO-00-INDEX.md").write_text("# Index\n- 00-workspace/TODO-01-a.md\n", encoding="utf-8")
+        sdk_cache = self.root / "build/todo-cache.json"
+        if sdk_cache.exists():
+            sdk_cache.unlink()
+        res = subprocess.run(
+            [sys.executable, str(self.root / "scripts/todo-graph.py"), "--root", str(other), "build"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((other / "build/todo-cache.json").is_file())
+        self.assertFalse(sdk_cache.exists(), "building --root other must not write to caller's build/")
+
+    def test_design_lint_commit_fails_closed_when_changed_ui_blob_cannot_be_read(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("design_lint_mod", str(REPO / "kits/base/templates/scripts/design-lint.py"))
+        dl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dl)
+
+        ui_repo = pathlib.Path(self.tmp.name) / "ui-unreadable"
+        ui_repo.mkdir()
+        (ui_repo / "DESIGN.md").write_text("# Design\n", encoding="utf-8")
+        (ui_repo / "src/ui").mkdir(parents=True)
+        (ui_repo / "src/ui/app.css").write_text(".ok { color: var(--ink); }\n", encoding="utf-8")
+        self._init_git(ui_repo)
+        sha = self.rev(ui_repo)
+
+        orig_git = dl._git
+        orig_git_bytes = dl._git_bytes
+
+        def fail_show(root, *args, **kwargs):
+            if args and args[0] == "show" and args[1].endswith("src/ui/app.css"):
+                return subprocess.CompletedProcess(["git", *args], 128, b"", b"fatal: bad object")
+            return orig_git(root, *args, **kwargs)
+
+        def fail_show_bytes(root, *args):
+            if args and args[0] == b"show" and args[1].endswith(b"src/ui/app.css"):
+                return subprocess.CompletedProcess([b"git", *args], 128, b"", b"fatal: bad object")
+            return orig_git_bytes(root, *args)
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(str(ui_repo))
+            with unittest.mock.patch.object(dl, "_git", side_effect=fail_show), \
+                 unittest.mock.patch.object(dl, "_git_bytes", side_effect=fail_show_bytes):
+                rc = dl.run(["--commit", sha])
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 2)
+
+    def test_workflow_trusted_snapshot_selection_for_pr_force_push_and_upgrade(self):
+        wf_text = (KIT / ".github/workflows/pre-commit-commits.yml").read_text(encoding="utf-8")
+        marker = "      - name: Prepare trusted checker snapshot"
+        start = wf_text.index(marker)
+        run_idx = wf_text.index("        run: |\n", start) + len("        run: |\n")
+        end_idx = wf_text.index("      - name: Run pre-commit checks", run_idx)
+        bash_lines = [line[10:] if line.startswith("          ") else line
+                      for line in wf_text[run_idx:end_idx].splitlines()]
+        script_file = pathlib.Path(self.tmp.name) / "select-trusted.sh"
+        script_file.write_text("\n".join(bash_lines) + "\n", encoding="utf-8", newline="\n")
+
+        base_sha = self.rev(self.root)
+        # Stub scripts/todo-graph.py at TIP + break TODO plan.
+        (self.root / "scripts/todo-graph.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        p = self.root / "todo/00-workspace/TODO-01-a.md"
+        p.write_text(p.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+        self.git(self.root, "add", "scripts/todo-graph.py", "todo/00-workspace/TODO-01-a.md")
+        self.git(self.root, "commit", "--no-verify", "-qm", "stubbed tip")
+        tip_sha = self.rev(self.root)
+
+        def run_select(extra_env):
+            out_file = pathlib.Path(self.tmp.name) / "gh-output.txt"
+            out_file.write_text("", encoding="utf-8")
+            runner_tmp = pathlib.Path(self.tmp.name) / "runner-temp"
+            runner_tmp.mkdir(exist_ok=True)
+            env = os.environ.copy()
+            env.update({
+                "GITHUB_WORKSPACE": self.root.as_posix(),
+                "GITHUB_OUTPUT": out_file.as_posix(),
+                "RUNNER_TEMP": runner_tmp.as_posix(),
+                "DEFAULT_BRANCH": "main",
+                **extra_env,
+            })
+            r = subprocess.run([self.sh, str(script_file)], cwd=str(self.root), capture_output=True, text=True, env=env)
+            hook = ""
+            for line in out_file.read_text(encoding="utf-8").splitlines():
+                if line.startswith("hook="):
+                    hook = line.split("=", 1)[1].strip()
+            return r, hook
+
+        # 1. PR with base having --commit-range selects trusted archive snapshot and catches stubbed tip.
+        r1, hook1 = run_select({"EVENT_NAME": "pull_request", "PR_BASE": base_sha, "PUSH_BEFORE": "", "PUSH_AFTER": tip_sha, "GITHUB_REF_NAME_FULL": "refs/pull/1/merge"})
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertIn("trusted-checker", hook1)
+        chk1 = self.run_hook(self.root, "--commit-range", base_sha, tip_sha, hook_path=hook1)
+        self.assertEqual(chk1.returncode, 1, chk1.stdout + chk1.stderr)
+        self.assertIn(tip_sha, chk1.stderr)
+
+        # 2. Force-push with missing displaced tip fails closed (never trusts candidate tip).
+        r2, _ = run_select({"EVENT_NAME": "push", "PR_BASE": "", "PUSH_BEFORE": "2" * 40, "PUSH_AFTER": tip_sha, "GITHUB_REF_NAME_FULL": "refs/heads/main"})
+        self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+        self.assertIn("refusing to trust candidate tip", r2.stderr)
+
+        # 3. PR whose base predates --commit-range fails closed.
+        old_repo = pathlib.Path(self.tmp.name) / "old-base"
+        old_repo.mkdir()
+        self._install_files(old_repo)
+        (old_repo / HOOK).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+        self._seed_todo(old_repo)
+        self._init_git(old_repo)
+        old_base = self.rev(old_repo)
+        out_file = pathlib.Path(self.tmp.name) / "gh-output-old.txt"
+        out_file.write_text("", encoding="utf-8")
+        env3 = os.environ.copy()
+        env3.update({
+            "GITHUB_WORKSPACE": old_repo.as_posix(),
+            "GITHUB_OUTPUT": out_file.as_posix(),
+            "RUNNER_TEMP": (pathlib.Path(self.tmp.name) / "runner-temp-old").as_posix(),
+            "DEFAULT_BRANCH": "main",
+            "EVENT_NAME": "pull_request",
+            "PR_BASE": old_base,
+            "PUSH_BEFORE": "",
+            "PUSH_AFTER": old_base,
+            "GITHUB_REF_NAME_FULL": "refs/pull/2/merge",
+        })
+        (pathlib.Path(self.tmp.name) / "runner-temp-old").mkdir(exist_ok=True)
+        r3 = subprocess.run([self.sh, str(script_file)], cwd=str(old_repo), capture_output=True, text=True, env=env3)
+        self.assertEqual(r3.returncode, 1, r3.stdout + r3.stderr)
+        self.assertIn("predates --commit-range", r3.stderr)
 
 
 if __name__ == "__main__":
