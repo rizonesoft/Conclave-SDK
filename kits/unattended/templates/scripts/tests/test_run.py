@@ -39,8 +39,10 @@ def installed_agents(kit: str) -> frozenset[str]:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(f"{record}: no agents recorded for the {kit} kit ({exc!r}): "
                            f"run `python forge.py record <project> {kit}` from Conclave-SDK") from exc
-    if not isinstance(agents, list) or not agents or not set(agents) <= set(AGENT_FOLDERS):
-        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a list drawn from {sorted(AGENT_FOLDERS)}: "
+    if (not isinstance(agents, list) or not agents or not all(isinstance(a, str) for a in agents)
+            or len(set(agents)) != len(agents) or not set(agents) <= set(AGENT_FOLDERS)):
+        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a list of distinct names from "
+                           f"{sorted(AGENT_FOLDERS)}: "
                            f"run `python forge.py record <project> {kit}` from Conclave-SDK")
     return frozenset(agents)
 
@@ -291,7 +293,7 @@ class RunTest(unittest.TestCase):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(TEMPLATES / rel, self.root / rel)
         for rel in ("scripts/campaign_guard.py", "scripts/codex-campaign-hook.py", "scripts/codex-hook-trust.py",
-                    "scripts/lib/todo_graph.py", *(HOOK_FILE[agent] for agent in self.runners if agent == "claude")):
+                    "scripts/lib/todo_graph.py", *(HOOK_FILE[agent] for agent in self.runners)):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(TODO / rel, self.root / rel)
         (self.root / ".conclave").mkdir()
@@ -885,9 +887,7 @@ class RunTest(unittest.TestCase):
         self.assertIn("is not running", done.stderr)
 
     def use_codex(self):
-        self.write_profile(agent="codex", model="gpt-6.2-astra", effort="xhigh")
-        (self.root / ".codex").mkdir(exist_ok=True)
-        shutil.copyfile(TODO / ".codex/hooks.json", self.root / ".codex/hooks.json")
+        self.write_profile(agent="codex", model="gpt-6.2-astra", effort="xhigh")  # setUp seeded its hook
         # Codex's approval of the hook goes through its app-server, which test_codex_hook.py drives against a stub
         # server; here the trust script reports the hook trusted, as it does once Codex has approved it.
         (self.root / "scripts" / "codex-hook-trust.py").write_text(
@@ -997,14 +997,11 @@ class RunTest(unittest.TestCase):
             self.assertIsNotNone(shutil.which(tool), tool)
 
     def with_runners(self):
-        """A profile with a runner, and its hook, for each non-default runner the case declares."""
+        """A profile with a runner for each non-default runner the case declares (setUp seeded their hooks)."""
         settings = {"agy": {"model": "gemini-4-neon-medium", "effort": "medium"},
                     "codex": {"model": "gpt-6.2-astra", "effort": "xhigh"}}
         chosen = [agent for agent in self.runners if agent in settings]
         self.write_profile(runners={agent: settings[agent] for agent in chosen})
-        for agent in chosen:
-            (self.root / HOOK_FILE[agent]).parent.mkdir(exist_ok=True)
-            shutil.copyfile(TODO / HOOK_FILE[agent], self.root / HOOK_FILE[agent])
         if "codex" in chosen:
             (self.root / "scripts" / "codex-hook-trust.py").write_text(
                 "print('codex-hook-trust: trusted: .codex/hooks.json:stop:0:0')\n", encoding="utf-8")
@@ -1045,6 +1042,7 @@ class RunTest(unittest.TestCase):
         self.assertIn("FAIL tool agy", done.stdout)
         self.assertFalse(self.log.exists(), "an agent started past a failed preflight")
 
+    @runners()  # refused before any preflight: no runner's hook is needed
     def test_an_agent_the_profile_names_no_runner_for_is_refused(self):
         done = self.launcher("start", "--agent", "codex")
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
@@ -1055,10 +1053,6 @@ class RunTest(unittest.TestCase):
     def test_an_antigravity_run_starts_with_its_prompt(self):
         self.write_profile(agent="agy", model="gemini-4-argon-high", effort="high")
         git(self.root, "commit", "-qam", "an antigravity run")
-        (self.root / ".agents").mkdir(exist_ok=True)
-        shutil.copyfile(TODO / ".agents/hooks.json", self.root / ".agents/hooks.json")
-        git(self.root, "add", "-A")
-        git(self.root, "commit", "-qm", "the antigravity hook")
         done = self.launcher("start")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         call = self.calls(1)[0]
@@ -1068,11 +1062,6 @@ class RunTest(unittest.TestCase):
 
     @runners("agy")
     def test_orchestrator_top_level_and_runner_profiles_start_and_resume_without_effort(self):
-        (self.root / ".agents").mkdir(exist_ok=True)
-        shutil.copyfile(TODO / ".agents/hooks.json", self.root / ".agents/hooks.json")
-        git(self.root, "add", ".agents/hooks.json")
-        git(self.root, "commit", "-qm", "add agy hook")
-
         self.write_profile(agent="agy", model="gemini-pro-orchestrator", effort="medium")
         git(self.root, "commit", "-qam", "invalid top-level orchestrator effort")
         bad = self.launcher("start")

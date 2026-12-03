@@ -37,8 +37,10 @@ def installed_agents(kit: str) -> frozenset[str]:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(f"{record}: no agents recorded for the {kit} kit ({exc!r}): "
                            f"run `python forge.py record <project> {kit}` from Conclave-SDK") from exc
-    if not isinstance(agents, list) or not agents or not set(agents) <= set(AGENT_FOLDERS):
-        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a list drawn from {sorted(AGENT_FOLDERS)}: "
+    if (not isinstance(agents, list) or not agents or not all(isinstance(a, str) for a in agents)
+            or len(set(agents)) != len(agents) or not set(agents) <= set(AGENT_FOLDERS)):
+        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a list of distinct names from "
+                           f"{sorted(AGENT_FOLDERS)}: "
                            f"run `python forge.py record <project> {kit}` from Conclave-SDK")
     return frozenset(agents)
 
