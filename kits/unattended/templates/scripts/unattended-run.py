@@ -51,13 +51,15 @@ MARKER = "build/unattended-run.json"
 # their own, the id the run's guard records (None until then).
 # `start_commit` and `run_started` are the run's baseline (HEAD and the time of its fresh start, both kept by a resume,
 # where `started` is the resume's own time) and `ship_limit` its bound (`start --ships N`, None when unbounded).
-MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "model", "pgid", "started",
-               "resumed", "start_commit", "run_started", "ship_limit", "tmux_socket")
+MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "model",
+               "writer", "writer_model", "pgid", "started", "resumed", "start_commit", "run_started",
+               "ship_limit", "tmux_socket")
 # Keys a marker written before them lacks, read as unknown: the agent session before D02 T02 §6, the baseline and the
-# bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline), and the writer
-# model before D00 T06 §2.
+# bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline), the model before
+# D00 T06 §2, and writer/writer_model before D00 T06 §8.
 # The socket before 2026-11-30 (None: the operator's default tmux server, where the kit then ran its runs).
-LEGACY_KEYS = ("agent_session", "model", "start_commit", "run_started", "ship_limit", "tmux_socket")
+LEGACY_KEYS = ("agent_session", "model", "writer", "writer_model", "start_commit", "run_started", "ship_limit",
+               "tmux_socket")
 GUARD = "build/claude-campaign-guard.json"
 HEALTH = "build/unattended-health.json"  # written by the heartbeat on every tick
 # What unattended-shortcut.ps1 last wrote (D02 T02 §12): its arguments, for -Refresh, and each link's command, which
@@ -168,10 +170,27 @@ def read_marker(root: Path) -> tuple[dict | None, str | None]:
     except (OSError, ValueError) as exc:
         return None, f"{MARKER} cannot be read ({exc})"
     if isinstance(data, dict) and set(MARKER_KEYS) - set(LEGACY_KEYS) <= set(data) <= set(MARKER_KEYS):
+        has_writer = "writer" in data
+        has_writer_model = "writer_model" in data
+        if has_writer != has_writer_model:
+            return None, f"{MARKER} must hold both writer and writer_model or neither"
+        if has_writer:
+            if not (isinstance(data["writer"], str) and data["writer"] and not any(c.isspace() for c in data["writer"])):
+                return None, f"{MARKER} holds a writer that is not a writer name"
+            if not (isinstance(data["writer_model"], str) and data["writer_model"]
+                    and not any(c.isspace() for c in data["writer_model"])):
+                return None, f"{MARKER} holds a writer_model that is not a model id"
+            if data["writer"] != data.get("agent"):
+                return None, f"{MARKER} writer {data['writer']!r} disagrees with agent {data.get('agent')!r}"
+            if data["writer_model"] != data.get("model"):
+                return None, f"{MARKER} writer_model {data['writer_model']!r} disagrees with model {data.get('model')!r}"
         if "agent_session" not in data:
             # Before D02 T02 §6 the tag was Claude Code's session and the only agent was Claude.
             data = {**data, "agent_session": data.get("session") if data.get("agent") == "claude" else None}
         data = {**{key: None for key in LEGACY_KEYS}, **data}
+        if not has_writer:
+            data["writer"] = data["agent"]
+            data["writer_model"] = data["model"]
     if not isinstance(data, dict) or set(data) != set(MARKER_KEYS):
         return None, f"{MARKER} does not hold {', '.join(MARKER_KEYS)}"
     if data["start_commit"] is not None and not (isinstance(data["start_commit"], str)
@@ -643,6 +662,15 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if live is None:
             raise RunError(f"whether tmux session {run_session} is running cannot be told: tmux could not be asked")
         if live:
+            if marker and marker.get("writer_model") and (
+                marker["writer_model"] != profile["model"] or marker["writer"] != profile["agent"]
+            ):
+                raise RunError(
+                    f"tmux session {run_session} is already running (writer {marker['writer']!r}, model "
+                    f"{marker['writer_model']!r}); attach with 'python3 scripts/unattended-run.py attach', or stop it "
+                    f"('python3 scripts/unattended-run.py stop') before starting a new campaign with "
+                    f"{profile['agent']!r} model {profile['model']!r}"
+                )
             raise RunError(f"tmux session {run_session} is already running: attach with "
                            "'python3 scripts/unattended-run.py attach', or stop it first")
         if marker:
@@ -663,7 +691,8 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
                                   and _stopped_in_heartbeat(marker["heartbeat_session"]) == marker["session"]
                                   else "the run ended itself")
                 try:
-                    _record_end(root, marker["session"], retired_reason, time.time(), out)
+                    _record_end(root, marker["session"], retired_reason, time.time(), out,
+                                writer=marker.get("writer"), writer_model=marker.get("writer_model"))
                 except OSError as exc:
                     raise RunError(f"previous run {marker['session']} could not be retired ({exc}); {MARKER} is kept") \
                         from None
@@ -694,10 +723,13 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if limit is not None and not supervise:
             raise UsageError(f"a run bounded to {limit} section(s) needs its heartbeat, which enforces the bound: "
                              "start it without --no-heartbeat")
-        if old and old["agent"] == profile["agent"] and old.get("model") is not None and old["model"] != profile["model"]:
+        if old and old.get("writer_model") is not None and (
+            old["writer_model"] != profile["model"] or old["writer"] != profile["agent"]
+        ):
             raise RunError(
-                f"run {old['session']} used model {old['model']!r}, but the profile now names {profile['model']!r}; "
-                "stop the run to start a new campaign with another model"
+                f"run {old['session']} used writer {old['writer']!r} model {old['writer_model']!r}, but the profile "
+                f"now names writer {profile['agent']!r} model {profile['model']!r}; stop the run "
+                "('python3 scripts/unattended-run.py stop') to start a new campaign with another model"
             )
         if marker:
             # The tmux session is gone, but that does not prove its processes are: a crashed run's leftovers are
@@ -709,12 +741,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         # records, and without one (the agent died before it took the guard) the run starts fresh.
         guard = owned_guard(root, old)
         resume = (old["agent_session"] or (str(guard["session_id"]) if guard else None)) if old else None
-        if old and old["agent"] != profile["agent"]:
-            # The profile now names another agent: a session of one cannot be resumed by the other.
-            print(f"start: the crashed run was {old['agent']}, the profile now names {profile['agent']}; its "
-                  f"session is not resumed, and a fresh {profile['agent']} session starts", file=out)
-            resume = None
-        elif old and old.get("model") is None and resume:
+        if old and old.get("writer_model") is None and resume:
             # Pre-D00-T06-s2 marker recorded no model: do not attribute an unknown-model session to the current profile.
             print(f"start: the crashed run's marker recorded no model; its session is not resumed under "
                   f"{profile['model']}, and a fresh session starts", file=out)
@@ -748,12 +775,14 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         resumed = session == (old["session"] if old else None)
         marker = {"session": session, "agent_session": agent_session, "tmux_session": run_session,
                   "heartbeat_session": heartbeat, "agent": profile["agent"], "model": profile["model"],
+                  "writer": profile["agent"], "writer_model": profile["model"],
                   "pgid": pid, "started": started,
                   "resumed": resumed, "tmux_socket": lib.tmux_socket_path(),
                   # A resume keeps the run's baseline (a run marked before D02 T02 §8 keeps having none); a fresh
                   # session, a fallback included, starts its own.
                   "start_commit": old["start_commit"] if resumed else head,
                   "run_started": old["run_started"] if resumed else started, "ship_limit": limit}
+        prev_marker_bytes = (root / MARKER).read_bytes() if (old and (root / MARKER).is_file()) else None
         try:
             lib.write_atomic(root / MARKER, json.dumps(marker, indent=2) + "\n")
             lib.write_claim(root, session, pid, profile["agent"], run_session, started=started)
@@ -762,7 +791,13 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         except OSError as exc:
             tmux("kill-session", "-t", f"={run_session}")
             end_run_processes(session, pid, grace=2)
-            (root / MARKER).unlink(missing_ok=True)
+            if prev_marker_bytes is not None:
+                try:
+                    lib.write_atomic(root / MARKER, prev_marker_bytes.decode("utf-8"))
+                except OSError as restore_exc:
+                    print(f"start: previous marker could not be restored ({restore_exc}); kept on disk", file=out)
+            else:
+                (root / MARKER).unlink(missing_ok=True)
             lib.clear_claim(root, session, lock_held=True)
             raise RunError(f"the run's state could not be written ({exc}); the run was ended") from None
         if not resumed:
@@ -828,7 +863,7 @@ def read_state(root: Path, tag: str | None) -> dict:
 # the limit and the stall clock all read (`base`, the commit it counts from; `ships`; `counted`, the last commit
 # counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle and whether it was alive.
 STATE_KEYS = ("last_nudge", "last_error", "ended", "base", "ships", "counted", "last_ship", "run_started",
-              "ship_limit", "stall_notice_at", "alive")
+              "ship_limit", "stall_notice_at", "alive", "writer", "writer_model")
 STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find out why from git log, the gate log and "
                 "the test artifacts. Fix the cause in the layer that owns it, or record it and move to another "
                 "section. Never ask the operator a question.")
@@ -870,7 +905,8 @@ def count_ships(root: Path, marker: dict, state: dict, now: float) -> None:
 def health_of(state: dict, now: float) -> dict:
     """The health file's contents, from the run's state alone, so the ended run's last write needs no marker."""
     since = _epoch((state.get("last_ship") or {}).get("at")) or _epoch(state.get("run_started"))
-    return {"alive": bool(state.get("alive")), "run": state.get("session"), "ships": state.get("ships") or 0,
+    return {"alive": bool(state.get("alive")), "run": state.get("session"), "writer": state.get("writer"),
+            "writer_model": state.get("writer_model"), "ships": state.get("ships") or 0,
             "ship_limit": state.get("ship_limit"), "last_ship": state.get("last_ship"),
             "hours_since_ship": round((now - since) / 3600, 2) if since is not None else None,
             "last_nudge": _iso(state["last_nudge"]) if state.get("last_nudge") else None, "updated": _iso(now)}
@@ -1083,10 +1119,15 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
         state["last_error"] = f"run {observed['session']} could not be ended: {why}; tried again next tick"
         print(f"heartbeat: {state['last_error']}", file=out)
         return RETRY
-    state["ended"] = {"reason": reason, "at": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    writer = observed.get("writer") or observed.get("agent")
+    writer_model = observed.get("writer_model") or observed.get("model")
+    state["writer"] = writer
+    state["writer_model"] = writer_model
+    state["ended"] = {"reason": reason, "at": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      "writer": writer, "writer_model": writer_model}
     state["last_error"] = None
-    print(f"heartbeat: run {observed['session']} ended ({reason}); nothing restarts it, and the heartbeat stops",
-          file=out)
+    print(f"heartbeat: run {observed['session']} (writer {writer}, model {writer_model}) ended ({reason}); "
+          "nothing restarts it, and the heartbeat stops", file=out)
     return OVER
 
 
@@ -1105,6 +1146,8 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
     if marker is None:
         print("heartbeat: no run marker; the heartbeat stops", file=out)
         return FINISHED
+    state["writer"] = marker.get("writer") or marker.get("agent")
+    state["writer_model"] = marker.get("writer_model") or marker.get("model")
     try:
         count_ships(root, marker, state, now)
     except lib.ShipCountError as exc:  # the count waits for the next tick; supervision does not
@@ -1171,22 +1214,31 @@ def remove_own_notice(root: Path, tag: str | None, out, strict: bool = False) ->
             raise
 
 
-def _record_end(root: Path, tag: str, reason: str, now: float, out) -> None:
+def _record_end(root: Path, tag: str, reason: str, now: float, out, writer: str | None = None,
+                writer_model: str | None = None) -> None:
     """Record a run's end where the heartbeat would have: health says not alive, the run's stall notice is removed
     strictly, and heartbeat state holds the end record. Raises OSError when any step fails so callers keep the marker."""
     state = read_state(root, tag)
-    state.update(ended={"reason": reason, "at": _iso(now)}, alive=False)
+    rec_writer = writer if writer is not None else state.get("writer")
+    rec_model = writer_model if writer_model is not None else state.get("writer_model")
+    state.update(
+        writer=rec_writer,
+        writer_model=rec_model,
+        ended={"reason": reason, "at": _iso(now), "writer": rec_writer, "writer_model": rec_model},
+        alive=False,
+    )
     # The state last: its end record says the whole record landed, which is what a heartbeat left to finish it reads.
     lib.write_atomic(root / HEALTH, json.dumps(health_of(state, now), indent=2) + "\n")
     remove_own_notice(root, tag, out, strict=True)
     lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
 
 
-def record_stop(root: Path, tag: str, now: float, out) -> None:
+def record_stop(root: Path, tag: str, now: float, out, writer: str | None = None,
+                writer_model: str | None = None) -> None:
     """The operator's stop, recorded where the heartbeat would have: the run's state says it ended, its health says it
     is not alive and its stall notice goes (the heartbeat was stopped first, so it cannot). Raises OSError when any of
     it fails, so `stop` keeps the run's marker and a second stop records it."""
-    _record_end(root, tag, STOP_REASON, now, out)
+    _record_end(root, tag, STOP_REASON, now, out, writer=writer, writer_model=writer_model)
 
 
 def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep, out=None) -> int:
@@ -1334,13 +1386,17 @@ def status(root: Path, out=None) -> int:
     print(f"marker: {problem}" if problem else f"marker: {'present' if marker else 'none'}", file=out)
     print(f"session: {marker['session'] if marker else 'none'}", file=out)
     print(f"started: {marker['started'] if marker else 'never'}", file=out)
+    beat = read_json(root / HEARTBEAT_STATE)
+    health = read_json(root / HEALTH)
+    rec_writer = (marker.get("writer") if marker else None) or (beat.get("writer") if beat else None) or (health.get("writer") if health else None)
+    rec_model = (marker.get("writer_model") if marker else None) or (beat.get("writer_model") if beat else None) or (health.get("writer_model") if health else None)
+    print(f"writer: {rec_writer or 'none'}", file=out)
+    print(f"writer_model: {rec_model or 'none'}", file=out)
     print(f"heartbeat: {state(heartbeat)} (tmux session {heartbeat})", file=out)
     guard = read_json(root / GUARD)
     print(f"guard: phase {guard.get('phase')}, run {guard.get('run_id')}, session {guard.get('session_id')}"
           if guard else "guard: none", file=out)
-    beat = read_json(root / HEARTBEAT_STATE)
     print(f"heartbeat state: {json.dumps(beat, sort_keys=True)}" if beat else "heartbeat state: none", file=out)
-    health = read_json(root / HEALTH)
     print(f"health: {json.dumps(health, sort_keys=True)}" if health else "health: none", file=out)
     try:
         notice = (root / NEEDS_OPERATOR).read_text(encoding="utf-8")
@@ -1549,7 +1605,9 @@ def stop(root: Path, out=None) -> int:
             deadline = time.monotonic() + STOP_RECORD_SECONDS
             while True:
                 try:
-                    record_stop(root, session, time.time(), out)
+                    record_stop(root, session, time.time(), out,
+                                writer=marker.get("writer") if marker else None,
+                                writer_model=marker.get("writer_model") if marker else None)
                     break
                 except OSError as exc:
                     if time.monotonic() >= deadline:
@@ -1567,7 +1625,11 @@ def stop(root: Path, out=None) -> int:
             _launch_heartbeat(root, heartbeat, out, stopped=session)
             print(f"stop: the run's end could not be recorded in {STOP_RECORD_SECONDS}s ({failure}); the heartbeat "
                   f"(tmux session {heartbeat}) records it once the disk takes it", file=out)
-    print(f"stop: run {session or 'with no marker'} stopped", file=out)
+    if marker:
+        print(f"stop: run {session} (writer {marker.get('writer')}, model {marker.get('writer_model')}) stopped",
+              file=out)
+    else:
+        print(f"stop: run {session or 'with no marker'} stopped", file=out)
     return 0
 
 

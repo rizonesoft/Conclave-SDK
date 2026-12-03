@@ -3201,15 +3201,15 @@ class WriterModelLaunchAndResumeTest(unittest.TestCase):
                 cleaned.clear()
                 launched.clear()
                 self._make_root(tmp, model="claude-sonnet-4-6")
-                with self.assertRaisesRegex(run.RunError, "used model 'claude-opus-4-6'.*'claude-sonnet-4-6'"):
+                with self.assertRaisesRegex(run.RunError, "used writer 'claude' model 'claude-opus-4-6'.*'claude-sonnet-4-6'"):
                     run.start(root, supervise=False, out=io.StringIO())
                 self.assertEqual(cleaned, [])
                 self.assertEqual(launched, [])
                 self.assertEqual((root / run.MARKER).read_bytes(), before_bytes)
 
-                # 4. Legacy marker without `model` transitions cleanly to a fresh session (never resuming old).
+                # 4. Legacy marker without `model` (pre-D00-T06-s2) transitions cleanly to a fresh session (never resuming old).
                 self._make_root(tmp, model="claude-opus-4-6")
-                legacy = {k: v for k, v in m1.items() if k != "model"}
+                legacy = {k: v for k, v in m1.items() if k not in ("model", "writer", "writer_model")}
                 (root / run.MARKER).write_text(json.dumps(legacy), encoding="utf-8")
                 out_leg = io.StringIO()
                 self.assertEqual(run.start(root, supervise=False, out=out_leg), 0)
