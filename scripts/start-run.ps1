@@ -4,7 +4,8 @@
 #
 #   pwsh scripts/start-run.ps1                    start the run in Claude Code (the latest Opus)
 #   pwsh scripts/start-run.ps1 -Runner agy        start it in Antigravity on Gemini 4 Neon (the Gemini runner)
-#   pwsh scripts/start-run.ps1 -InstallShortcut   put "Conclave-SDK Claude campaign" and "Conclave-SDK Gemini campaign"
+#   pwsh scripts/start-run.ps1 -Runner codex      start it in Codex on GPT-6.2 Astra
+#   pwsh scripts/start-run.ps1 -InstallShortcut   put all three campaign shortcuts
 #                                                 on the desktop, each running the line above for its runner
 #   pwsh scripts/start-run.ps1 -DryRun            print what would run or be written, and change nothing
 #   pwsh scripts/start-run.ps1 -Model sonnet      start on another model
@@ -37,7 +38,7 @@
 #
 # This file belongs to the SDK alone: it is not part of a kit and is never installed in a project.
 param(
-  [ValidateSet('claude', 'agy')]
+  [ValidateSet('claude', 'agy', 'codex')]
   [string]$Runner = 'claude',
   [switch]$InstallShortcut,
   [switch]$DryRun,
@@ -49,10 +50,11 @@ param(
   [string]$IconDir = (Join-Path $env:LOCALAPPDATA 'Conclave-SDK'),
   [string]$UserEnvKey = 'HKCU:\Environment',
   [string]$Goal = '',
-  # The four below exist for the tests: stand-ins for claude, agy and wt.exe ('none' forces the pwsh fallback),
+  # The five below exist for the tests: stand-ins for claude, agy, codex and wt.exe ('none' forces the pwsh fallback),
   # and a guard file outside the real build folder.
   [string]$ClaudePath = '',
   [string]$AgyPath = '',
+  [string]$CodexPath = '',
   [string]$WtPath = '',
   [string]$GuardFile = ''
 )
@@ -64,7 +66,7 @@ if ($env:CONCLAVE_AUTOMATION -and -not $InstallShortcut) {
 }
 $repo = Split-Path $PSScriptRoot
 $tokenName = 'CLAUDE_CODE_OAUTH_TOKEN'
-if (-not $Model) { $Model = if ($Runner -eq 'agy') { 'gemini-4-neon-medium' } else { 'claude-opus-4-6' } }
+if (-not $Model) { $Model = if ($Runner -eq 'agy') { 'gemini-4-neon-medium' } elseif ($Runner -eq 'codex') { 'gpt-6.2-astra' } else { 'claude-opus-4-6' } }
 if (-not $GuardFile) { $GuardFile = Join-Path $repo 'build\claude-campaign-guard.json' }
 
 # Each runner's shortcut: its name is also the window title, so the operator can tell the campaigns apart.
@@ -72,7 +74,9 @@ $shortcuts = @(
   @{ Runner = 'claude'; Name = 'Conclave-SDK Claude campaign'; Icon = 'conclave-sdk-campaign-claude.ico'
      Description = 'Start the Conclave-SDK campaign in Claude Code (the latest Opus)' },
   @{ Runner = 'agy'; Name = 'Conclave-SDK Gemini campaign'; Icon = 'conclave-sdk-campaign-gemini.ico'
-     Description = 'Start the Conclave-SDK campaign in Google Antigravity on Gemini 4 Neon (medium effort)' }
+     Description = 'Start the Conclave-SDK campaign in Google Antigravity on Gemini 4 Neon (medium effort)' },
+  @{ Runner = 'codex'; Name = 'Conclave-SDK Codex campaign'; Icon = 'conclave-sdk-campaign-codex.ico'
+     Description = 'Start the Conclave-SDK campaign in Codex on GPT-6.2 Astra' }
 )
 $title = ($shortcuts | Where-Object { $_.Runner -eq $Runner }).Name
 
@@ -86,8 +90,7 @@ if ($InstallShortcut) {
   $brand = Join-Path $repo 'assets\brand\conclave-sdk.ico'
   $renderer = Join-Path $repo 'kits\launchers\templates\scripts\campaign-icon.py'
   # The one shortcut this file wrote before the runners split (2026-11-12), named for neither runner.
-  $retired = @((Join-Path $ShortcutDir 'Conclave-SDK unattended run.lnk'),
-              (Join-Path $ShortcutDir 'Conclave-SDK Codex campaign.lnk'))
+  $retired = @((Join-Path $ShortcutDir 'Conclave-SDK unattended run.lnk'))
   if ($DryRun) {
     foreach ($s in $shortcuts) {
       $pwshArgs = "-NoLogo -NoExit -NoProfile -File `"$PSCommandPath`" -Runner $($s.Runner)"
@@ -159,6 +162,9 @@ if ($Runner -eq 'agy') {
   # An Orchestrator model manages its own effort and rejects --effort; every other model gets the campaign's effort.
   $agyEffort = if ($Model -match '^gemini-pro-orchestrator') { @() } else { @("--effort=$Effort") }
   $arguments = @("--model=$Model") + $agyEffort + @('--dangerously-skip-permissions', "--prompt-interactive=$Goal")
+} elseif ($Runner -eq 'codex') {
+  $agent = 'codex'
+  $arguments = @('--model', $Model, '-c', ('model_reasoning_effort="' + $Effort + '"'), '--dangerously-bypass-approvals-and-sandbox', '--', $Goal)
 } else {
   $agent = 'claude'
   $session = [guid]::NewGuid().ToString()
@@ -173,11 +179,11 @@ if ($DryRun) {
 
 # Looked up, not assumed: a missing tool is named with its fix instead of failing as a bare "not recognized".
 $python = (Get-Command python -CommandType Application -ErrorAction Ignore | Select-Object -First 1).Source
-$stand_in = if ($agent -eq 'agy') { $AgyPath } else { $ClaudePath }
+$stand_in = if ($agent -eq 'agy') { $AgyPath } elseif ($agent -eq 'codex') { $CodexPath } else { $ClaudePath }
 $program = if ($stand_in) { $stand_in } else { (Get-Command $agent -ErrorAction Ignore | Select-Object -First 1).Source }
 if (-not $python) { 'python is not on PATH: install Python 3, then start again'; exit 1 }
 if (-not $program) {
-  if ($agent -eq 'agy') { 'agy is not on PATH: install Google Antigravity, then start again' } else { 'claude is not on PATH: install Claude Code, then start again' }
+  if ($agent -eq 'agy') { 'agy is not on PATH: install Google Antigravity, then start again' } elseif ($agent -eq 'codex') { 'codex is not on PATH: install Codex CLI, then start again' } else { 'claude is not on PATH: install Claude Code, then start again' }
   exit 1
 }
 
@@ -190,6 +196,8 @@ if ($null -ne $held) {
 # The sign-in (Claude Code's; Antigravity signs in itself). Each line says where it came from, never the token itself.
 if ($agent -eq 'agy') {
   'sign-in: Antigravity uses its own Google sign-in'
+} elseif ($agent -eq 'codex') {
+  'sign-in: Codex uses its own sign-in'
 } elseif ([Environment]::GetEnvironmentVariable($tokenName)) {
   'sign-in: the long-lived token this window already has'
 } else {
