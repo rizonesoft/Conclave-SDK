@@ -68,6 +68,13 @@ threat_model = true
 # to switch it off; the kit's template pin follows in D00 T05 §7.
 recurrence_cap = 3
 replan_cap = 2
+# Writer standard activated on the SDK's own pin in D00 T06 §11 (kit template pin stays unchanged until D00 T06 §13):
+#   - audit_rate: fraction of unaudited stamped sections per writer sampled at phase boundaries (set 0.0 or remove to disable);
+#   - plan_self_check: require a verified `## Plan self-check:` block before `--kind plan` (set false or remove to disable);
+#   - done_when_check: require a verified `## Done-when check:` block before `--kind completion` (set false or remove to disable).
+audit_rate = 0.1
+plan_self_check = true
+done_when_check = true
 
 # Plan-review lens kept after the D00 T01 §10 trial: an oversized design is what feeds long repair chains.
 # Repair-diff lenses were retired after 5/5 trial sections failed shadow audits with missed P1/P2 defects.
