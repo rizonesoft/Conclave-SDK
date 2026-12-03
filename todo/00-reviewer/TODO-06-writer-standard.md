@@ -44,7 +44,7 @@ title: "TODO-06 -- One standard for both writers"
 | 7 | §7 | Hook checks rerun in CI on every pushed commit | -- | [x] |
 | 8 | §8 | One writer model per campaign | §2 | [x] |
 | 9 | §9 | Equal audit sampling for both writers | §2 | [x] |
-| 10 | §10 | Stall nudge for a live Gemini session | -- | [ ] |
+| 10 | §10 | Stall nudge for a live Gemini session | -- | [x] |
 | 11 | §11 | Writer standard in the SDK's entrypoints and pin | §3, §4, §5, §6, §7, §8, §9, §10 | [ ] |
 | 12 | §12 | Proof on the SDK: both writers against the standard | §11 | [ ] |
 | 13 | §13 | Kit defaults: entrypoints, template pin and README | §12 | [ ] |
@@ -390,11 +390,14 @@ Gemini went idle twice with work uncommitted and stalled 11 minutes once, with n
 - [x] Route `tick` through one per-tick send decision (`STALL_PROMPT` precedence, zero sends on failed probe, non-`agy` unchanged) that sends a resume prompt to the verified live `agy` pane (`_agy_stall_nudge`) when silence passes `stall_minutes` with uncommitted work, respecting `attended` writable clients (while ignoring read-only watchers), persisting the episode claim before send, and rearming only after real post-echo output or tree change. Done when: `kits/unattended/templates/scripts/tests/test_agy_stall.py` proves one nudge per stall across persisted state reloads, echoed prompts, failed persistence writes, attended/read-only clients, clean trees, probe errors, and non-`agy` controls.
 - [x] Never start, resume or reopen a session whose window is gone or whose process/pane ended, rechecking `marker == observed` and confirmed pane death under `launch_lock` in `end_run`. Done when: `kits/unattended/templates/scripts/tests/test_agy_stall.py` proves a dead session or dead pane in a live session starts zero agent launches, sends zero nudges, and records the run as ended, while operator replacement or an indeterminate probe never tears down a live run. Cheaper substitute: relaunching `agy` on a stall.
 - [x] Record each stall and nudge in the owned guard's run file (`- bookkeeping: agy stall nudge ...`, with ownership, containment, non-symlink checks, and retry-without-resend on write failure) and in `state["stall_nudges"]` / `status` report, document `stall_minutes` in `kits/unattended/templates/docs/unattended-run.md`, and register `tests/test_agy_stall.py` in `WindowlessTest.KIT_FILES`. Done when: `kits/unattended/templates/scripts/tests/test_agy_stall.py`, `test_run.py`, and `test_unattended.py` verify run-file logging (including stale guard and symlinked parent refusal), `status` output, and windowless checks.
-- [ ] Commit: `unattended: the heartbeat nudges a stalled Gemini session`
+- [x] Commit: `unattended: the heartbeat nudges a stalled Gemini session`
 
 **Test checkpoint:** `python -m unittest discover -s kits/unattended/templates/scripts/tests -p "test_*stall*.py"`, `python -m unittest kits.unattended.templates.scripts.tests.test_run -k nudge -k stall -k health`, and `python -m unittest kits.unattended.templates.scripts.tests.test_unattended -k WindowlessTest` pass.
 
 **Corrected 2026-12-03:** refined before returned plan review to incorporate dead-pane lock recheck in `end_run`, single per-tick nudge decision with `STALL_PROMPT` precedence and verified pane-id send, pre-send persisted episode claim immune to prompt echo, owned-guard containment-checked run-file logging with bookkeeping-only dirty filtering and retry-without-resend, `docs/unattended-run.md` documentation, and end-to-end persisted-state + `status` test coverage.
+
+> **Verified:** 2026-12-03 | §10 | f3a0a4ba0ebefb95d6971d4d11b54c271bf5aebe
+> **Review:** `docs/reviews/d00-t06-s10.json`
 
 ## 11. Writer standard in the SDK's entrypoints and pin
 

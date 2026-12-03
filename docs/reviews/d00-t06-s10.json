@@ -1,0 +1,128 @@
+{
+  "ref": "D00 T06 \u00a710",
+  "title": "Stall nudge for a live Gemini session",
+  "implementation_sha": "f3a0a4ba0ebefb95d6971d4d11b54c271bf5aebe",
+  "date": "2026-12-03",
+  "reviews": [
+    {
+      "round": 2,
+      "report": "docs/reviews/00-reviewer/D00-T06-s10.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "CI tests.yml run 47098757135 (7/7 green) and pre-commit-commits.yml run 47098757246 (green) on f3a0a4ba; local test_agy_stall.py 7/7 OK, test_run.py 17/17 OK (6 skipped), WindowlessTest 4/4 OK"
+  ],
+  "completion": {
+    "report": "docs/reviews/00-reviewer/D00-T06-s10.md",
+    "verdict": "capped",
+    "candidate": "49d920d6abe83355c1cdc6422e14194bfedc72b1",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 2,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/00-reviewer/D00-T06-s10.md",
+    "candidate": "040ebb43bfbecdb865be71a5df11cdf3d75ec495",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "040ebb43bfbecdb865be71a5df11cdf3d75ec495",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 9,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-03T10:17:14Z",
+      "candidate": "297626422c8e51d48d5dc96b4f2567a3ab663395",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-03T10:23:29Z",
+      "candidate": "4fef441be8e5dc736de167643f7e59cbe88cd3d2",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-03T10:30:42Z",
+      "candidate": "e24d2804f050d516d506fe0e762d2e8bceb87d57",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-03T11:25:21Z",
+      "candidate": "3c658d87bd73542dfac9a5880a3ffc7ad641a5b2",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-03T11:31:52Z",
+      "candidate": "f686b521b3fd4039c75c20580d808939fa6df7a9",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-03T11:38:07Z",
+      "candidate": "49d920d6abe83355c1cdc6422e14194bfedc72b1",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}
