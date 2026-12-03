@@ -23,6 +23,39 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 TEMPLATES = SCRIPTS.parent
 IN_KIT = TEMPLATES.name == "templates" and TEMPLATES.parent.name == "unattended"
 TODO = TEMPLATES.parent.parent / "todo" / "templates" if IN_KIT else TEMPLATES
+PROJECT = TEMPLATES  # an installed project; in the SDK every agent is installed
+AGENT_FOLDERS = {"agy": ".agents", "claude": ".claude", "codex": ".codex"}
+
+
+def installed_agents(kit: str) -> frozenset[str]:
+    """The agents whose copies of `kit` this tree holds: all three in the SDK's templates; in an installed project
+    the `kits.<kit>.agents` that forge wrote to its `.conclave/kits.json`. A missing or invalid record is an error,
+    never an empty set, which would pass every copy check while checking nothing."""
+    if IN_KIT:
+        return frozenset(AGENT_FOLDERS)
+    record = PROJECT / ".conclave" / "kits.json"
+    try:
+        agents = json.loads(record.read_text(encoding="utf-8"))["kits"][kit]["agents"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"{record}: no agents recorded for the {kit} kit ({exc!r}): "
+                           f"run `python forge.py record <project> {kit}` from Conclave-SDK") from exc
+    if not isinstance(agents, list) or not agents or not set(agents) <= set(AGENT_FOLDERS):
+        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a list drawn from {sorted(AGENT_FOLDERS)}: "
+                           f"run `python forge.py record <project> {kit}` from Conclave-SDK")
+    return frozenset(agents)
+
+
+HOOK_AGENTS = installed_agents("todo")  # the runners' hook copies are the todo kit's
+HOOK_FILE = {"claude": ".claude/settings.json", "agy": ".agents/hooks.json", "codex": ".codex/hooks.json"}
+
+
+def runners(*agents):
+    """The runners a RunTest case starts (default claude): its setUp seeds their hooks, and skips the case when the
+    todo kit is not installed here for one of them."""
+    def mark(test):
+        test.runners = agents
+        return test
+    return mark
 HAS_TMUX = os.name == "posix" and shutil.which("tmux") is not None
 needs_tmux = unittest.skipUnless(HAS_TMUX, "the run lives in tmux: Linux or WSL with tmux installed")
 
@@ -227,6 +260,10 @@ def host_path_without_runners(path=None):
 @needs_tmux
 class RunTest(unittest.TestCase):
     def setUp(self):
+        self.runners = getattr(getattr(self, self._testMethodName), "runners", ("claude",))
+        missing = sorted(set(self.runners) - HOOK_AGENTS)
+        if missing:
+            self.skipTest(f"the todo kit is not installed for {', '.join(missing)} here")
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         base = Path(self._tmp.name)
@@ -254,7 +291,7 @@ class RunTest(unittest.TestCase):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(TEMPLATES / rel, self.root / rel)
         for rel in ("scripts/campaign_guard.py", "scripts/codex-campaign-hook.py", "scripts/codex-hook-trust.py",
-                    "scripts/lib/todo_graph.py", ".claude/settings.json"):
+                    "scripts/lib/todo_graph.py", *(HOOK_FILE[agent] for agent in self.runners if agent == "claude")):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(TODO / rel, self.root / rel)
         (self.root / ".conclave").mkdir()
@@ -377,6 +414,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(again.returncode, 1)
         self.assertIn("already running", again.stderr)
 
+    @runners("codex")
     def test_an_agent_cli_older_than_the_recorded_flags_starts_nothing(self):
         # Completion review of D02 T02 §6: the version refusal was tested in the preflight alone.
         self.use_codex()
@@ -857,6 +895,7 @@ class RunTest(unittest.TestCase):
         git(self.root, "add", "-A")
         git(self.root, "commit", "-qm", "a codex run")
 
+    @runners("codex")
     def test_a_codex_run_is_tagged_resumed_by_its_guards_session_and_stopped(self):
         # D02 T02 §6: Codex chooses its own session id; the guard it acquires carries the run's tag.
         self.use_codex()
@@ -879,6 +918,7 @@ class RunTest(unittest.TestCase):
         self.assertIn("guard ended", done.stdout)
         self.assertIsNone(self.guard())
 
+    @runners("codex")
     def test_a_codex_run_without_a_guard_starts_fresh_and_leaves_another_runs_guard(self):
         self.use_codex()
         self.assertEqual(self.launcher("start").returncode, 0)
@@ -924,6 +964,7 @@ class RunTest(unittest.TestCase):
         marker, _ = run.read_marker(self.root)
         self.assertEqual(marker["session"], first, "the failed recovery lost the run")
         self.assertFalse(run.run_finished(self.root, marker), "a failed recovery reads as a run that ended")
+    @runners("claude", "codex")
     def test_a_run_whose_profile_changed_agent_starts_that_agent_fresh(self):
         # Round 1 of D02 T02 §6 + D00 T06 §8 (one writer model per campaign): changing agent/model on a crashed run
         # refuses resume and never runs `codex resume <first>`; stopping first lets the new agent start fresh.
@@ -956,18 +997,22 @@ class RunTest(unittest.TestCase):
             self.assertIsNotNone(shutil.which(tool), tool)
 
     def with_runners(self):
-        self.write_profile(runners={"agy": {"model": "gemini-4-neon-medium", "effort": "medium"},
-                                    "codex": {"model": "gpt-6.2-astra", "effort": "xhigh"}})
-        for folder in (".agents", ".codex"):
-            (self.root / folder).mkdir(exist_ok=True)
-        shutil.copyfile(TODO / ".agents/hooks.json", self.root / ".agents/hooks.json")
-        shutil.copyfile(TODO / ".codex/hooks.json", self.root / ".codex/hooks.json")
-        (self.root / "scripts" / "codex-hook-trust.py").write_text(
-            "print('codex-hook-trust: trusted: .codex/hooks.json:stop:0:0')\n", encoding="utf-8")
+        """A profile with a runner, and its hook, for each non-default runner the case declares."""
+        settings = {"agy": {"model": "gemini-4-neon-medium", "effort": "medium"},
+                    "codex": {"model": "gpt-6.2-astra", "effort": "xhigh"}}
+        chosen = [agent for agent in self.runners if agent in settings]
+        self.write_profile(runners={agent: settings[agent] for agent in chosen})
+        for agent in chosen:
+            (self.root / HOOK_FILE[agent]).parent.mkdir(exist_ok=True)
+            shutil.copyfile(TODO / HOOK_FILE[agent], self.root / HOOK_FILE[agent])
+        if "codex" in chosen:
+            (self.root / "scripts" / "codex-hook-trust.py").write_text(
+                "print('codex-hook-trust: trusted: .codex/hooks.json:stop:0:0')\n", encoding="utf-8")
         git(self.root, "add", "-A")
-        git(self.root, "commit", "-qm", "two runners")
+        git(self.root, "commit", "-qm", "the runners")
 
-    def test_start_on_a_runner_uses_its_model_and_effort(self):
+    @runners("agy")
+    def test_start_on_the_agy_runner_uses_its_model_and_no_effort(self):
         # D02 T02 §10: the shortcut of each runner starts the run with --agent.
         self.with_runners()
         done = self.launcher("start", "--agent", "agy")
@@ -978,15 +1023,23 @@ class RunTest(unittest.TestCase):
         self.assertFalse([a for a in call["argv"] if a.startswith("--effort")], call["argv"])
         self.assertEqual(self.marker()["agent"], "agy")
         self.assert_stopped()
+
+    @runners("codex")
+    def test_start_on_the_codex_runner_uses_its_model_and_effort(self):
+        self.with_runners()
         done = self.launcher("start", "--agent", "codex")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        call = self.calls(2)[-1]
+        call = self.calls(1)[0]
         self.assertEqual(call["cli"], "codex")
+        self.assertIn("gpt-6.2-astra", call["argv"])
         self.assertIn('model_reasoning_effort="xhigh"', call["argv"])
+        self.assertEqual(self.marker()["agent"], "codex")
+        self.assert_stopped()
 
+    @runners("agy")
     def test_the_preflight_checks_the_chosen_runner(self):
         self.with_runners()
-        (self.bin / "agy").unlink()  # the default runner, claude, is ready; the chosen one is not
+        (self.bin / "agy").unlink()  # every other runner's stub is ready; the chosen one is not
         done = self.launcher("start", "--agent", "agy")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("FAIL tool agy", done.stdout)
@@ -998,6 +1051,7 @@ class RunTest(unittest.TestCase):
         self.assertIn("runners.codex: the profile names no runner for codex", done.stderr)
         self.assertFalse(self.log.exists())
 
+    @runners("agy")
     def test_an_antigravity_run_starts_with_its_prompt(self):
         self.write_profile(agent="agy", model="gemini-4-argon-high", effort="high")
         git(self.root, "commit", "-qam", "an antigravity run")
@@ -1012,6 +1066,7 @@ class RunTest(unittest.TestCase):
         self.assertFalse([a for a in call["argv"] if a.startswith("--effort")], call["argv"])
         self.assertEqual(call["argv"][-1], f"--prompt-interactive={PROMPT}")
 
+    @runners("agy")
     def test_orchestrator_top_level_and_runner_profiles_start_and_resume_without_effort(self):
         (self.root / ".agents").mkdir(exist_ok=True)
         shutil.copyfile(TODO / ".agents/hooks.json", self.root / ".agents/hooks.json")
@@ -1698,6 +1753,7 @@ class RunTest(unittest.TestCase):
         self.assertTrue(self.tmux_has("demo-run"))
         self.assertTrue((self.root / "build" / "unattended-run.json").exists())
 
+    @runners("agy")
     def test_start_after_agent_ended_run_before_heartbeat_tick_starts_fresh_and_survives_heartbeat(self):
         # Found 2026-12-02: an agent ended its guard cleanly (writing claude-campaign-ended.json), then tmux died
         # (reboot) before the heartbeat's next tick removed unattended-run.json. The next `start` resumed the ended
