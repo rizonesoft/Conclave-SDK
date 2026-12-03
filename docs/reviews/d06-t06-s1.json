@@ -1,0 +1,102 @@
+{
+  "ref": "D06 T06 \u00a71",
+  "title": "Daily $8 spend cap across uses and repositories",
+  "implementation_sha": "f6c6b21bdf219c77098c98e2576e746d62c8c43a",
+  "date": "2026-12-03",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T06-s1.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "CI tests.yml run 47121376947 (7/7 green) and pre-commit-commits.yml run 47121377079 (green) on f6c6b21b; local global/tests/test_judge.py 39/39 OK"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T06-s1.md",
+    "verdict": "filed",
+    "candidate": "f6c6b21bdf219c77098c98e2576e746d62c8c43a",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [
+      "D06 T06 \u00a72"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T06-s1.md",
+    "candidate": "47ee5a870077718205c75e8565de86ba3749668d",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "47ee5a870077718205c75e8565de86ba3749668d",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": []
+}
