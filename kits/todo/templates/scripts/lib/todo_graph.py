@@ -977,8 +977,21 @@ def plan_record(root, report, ref, commits=None, start=None):
         commit_ok(root, candidate)
     if start is not None:  # stamping: the plan was reviewed before the build began
         ancestor = _git(root, "merge-base", "--is-ancestor", candidate, start, timeout=30)
-        require(ancestor.returncode == 0, f"the plan review's candidate {candidate} is not the commit the build began "
-                                          f"at ({start}) or an ancestor of it: review the plan before the build: {ref}")
+        plan_only = False
+        if ancestor.returncode != 0 and not kept_chain_files(root, ref):
+            # Allow plan-only refinement commits between `start` and `candidate` (such as revising the section after
+            # an incomplete plan-review attempt) when every changed file in `start..candidate` is inside `todo/` or
+            # the section's own findings file, with zero code or test files touched.
+            fwd = _git(root, "merge-base", "--is-ancestor", start, candidate, timeout=30)
+            if fwd.returncode == 0:
+                diff = _git(root, "diff", "--name-only", f"{start}..{candidate}", timeout=30)
+                changed = [ln.strip() for ln in diff.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+                plan_only = diff.returncode == 0 and bool(changed) and all(
+                    f == expected or f.startswith("todo/") for f in changed
+                )
+        require(ancestor.returncode == 0 or plan_only,
+                f"the plan review's candidate {candidate} is not the commit the build began "
+                f"at ({start}) or an ancestor of it: review the plan before the build: {ref}")
         if kept_chain_files(root, ref):
             require(candidate == start,
                     f"the re-planned section's plan review must review the correction commit ({start}), not an "

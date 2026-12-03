@@ -2586,6 +2586,16 @@ class Stamp(Tree):
         self.refuses(f"--plan must be the section's own findings file {self.PLAN}, not {other}")
 
     def test_a_plan_review_after_the_build_began_refuses(self):
+        # A plan-only refinement commit touching only todo/ before any code file is accepted.
+        todo_path = self.root / "todo/00-workspace/TODO-01-a.md"
+        todo_path.write_text(todo_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "todo/00-workspace/TODO-01-a.md"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-m", "refine plan only"], check=True, capture_output=True)
+        refined = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        self.write_plan(candidate=refined)
+        tg.plan_record(self.root, self.PLAN, "D00 T01 §1", start=self.start)
+        # Once a code file changes, a plan review on that commit refuses.
+        (self.root / "work.txt").write_text("code\n", encoding="utf-8")
         later = self.commit("the build")
         self.write_plan(candidate=later)
         self.stamp_refuses("is not the commit the build began at")
