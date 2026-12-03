@@ -1421,8 +1421,14 @@ def status(root: Path, out=None) -> int:
     print(f"started: {marker['started'] if marker else 'never'}", file=out)
     beat = read_json(root / HEARTBEAT_STATE)
     health = read_json(root / HEALTH)
-    rec_writer = (marker.get("writer") if marker else None) or (beat.get("writer") if beat else None) or (health.get("writer") if health else None)
-    rec_model = (marker.get("writer_model") if marker else None) or (beat.get("writer_model") if beat else None) or (health.get("writer_model") if health else None)
+    if marker:
+        rec_writer, rec_model = marker.get("writer"), marker.get("writer_model")
+    elif beat:
+        rec_writer, rec_model = beat.get("writer"), beat.get("writer_model")
+    elif health:
+        rec_writer, rec_model = health.get("writer"), health.get("writer_model")
+    else:
+        rec_writer, rec_model = None, None
     print(f"writer: {rec_writer or 'none'}", file=out)
     print(f"writer_model: {rec_model or 'none'}", file=out)
     print(f"heartbeat: {state(heartbeat)} (tmux session {heartbeat})", file=out)

@@ -354,6 +354,19 @@ class OneWriterModelPerCampaignTests(unittest.TestCase):
             self.assertIn("writer: agy", status_ended.getvalue())
             self.assertIn("writer_model: gemini-4-neon-medium", status_ended.getvalue())
 
+            # Mixed-record case: a current pre-§2 marker (known writer, unknown model) beside stale heartbeat/health
+            # from another campaign must NOT attribute the older campaign's model to the current writer.
+            self.write_profile(agent="claude", model="claude-opus-4-6", effort="medium")
+            self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
+            live_m = self.run.read_marker(self.root)[0]
+            pre_s2 = {k: v for k, v in live_m.items() if k not in ("model", "writer", "writer_model")}
+            (self.root / self.run.MARKER).write_text(json.dumps(pre_s2), encoding="utf-8")
+            status_mixed = io.StringIO()
+            self.assertEqual(self.run.status(self.root, out=status_mixed), 0)
+            self.assertIn("writer: claude", status_mixed.getvalue())
+            self.assertIn("writer_model: none", status_mixed.getvalue())
+            self.assertNotIn("writer_model: gemini-4-neon-medium", status_mixed.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
