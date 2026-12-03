@@ -7155,10 +7155,14 @@ class ImplementedEvidenceStampTests(unittest.TestCase):
         (env.root / env.FILE).write_bytes(base_findings + f"\n- Implemented: gap 1, fixed bug, in {fixed[:8]}\n".encode("utf-8"))
         env.stamp3_refuses(fixed, "invalid '- Implemented:' entry", verdict="capped")
         # Failed-check note refused at stamp.
-        (env.root / env.FILE).write_bytes(
-            base_findings + f"\n- Implemented: gap 1, fixed bug, in {fixed[:8]} at app.py:2; unittest -> 2 failed\n".encode("utf-8")
-        )
-        env.stamp3_refuses(fixed, "failure", verdict="capped")
+        for bad_res, needle in (
+            ("2 failed", "failure"),
+            ("passed, exited with code 1", "nonzero exit"),
+        ):
+            (env.root / env.FILE).write_bytes(
+                base_findings + f"\n- Implemented: gap 1, fixed bug, in {fixed[:8]} at app.py:2; unittest -> {bad_res}\n".encode("utf-8")
+            )
+            env.stamp3_refuses(fixed, needle, verdict="capped")
         # Ineligible repair commit SHA (from BEFORE the last reviewed pass `recon_sha`) placed on a continuation line refused.
         (env.root / env.FILE).write_bytes(
             base_findings + f"\n- Implemented: gap 1, fixed bug,\n  in {r1[:8]} at app.py:2; unittest -> 1 passed\n".encode("utf-8")

@@ -3159,7 +3159,10 @@ def _iter_implemented_items(lines):
 
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_EXIT_STATUS_RE = re.compile(r"\b(?:exit(?:\s+(?:code|status))?|rc|returncode)\s*[:=]?\s*(-?\d+)\b", re.IGNORECASE)
+_EXIT_STATUS_RE = re.compile(
+    r"\b(?:exit(?:ed)?(?:\s+with)?(?:\s+(?:code|status))?|return(?:ed)?(?:\s+with)?\s+(?:code|status)|rc|returncode)\s*[:=]?\s*([+-]?\d+)\b",
+    re.IGNORECASE,
+)
 _ZERO_FAIL_COUNT_RE = re.compile(r"(?<!\d)0\s+(?:failed|failures?|errors?)\b", re.IGNORECASE)
 _NEGATED_PASS_RE = re.compile(
     r"\b(?:not|no|never|without|didn'?t|did\s+not|failed\s+to)\s+(?:pass|passed|passing|passes|ok|okay|green|succeeded|success|clean)\b"
@@ -3174,7 +3177,7 @@ _FAIL_WORD_RE = re.compile(
 _PASS_WORD_RE = re.compile(
     r"\b(?:pass|passed|passing|passes|ok|okay|green|succeeded|success|clean)\b"
     r"|(?<!\d)0\s+(?:failed|failures?|errors?)\b"
-    r"|\b(?:exit(?:\s+(?:code|status))?|rc|returncode)\s*[:=]?\s*0+(?!\d)",
+    r"|\b(?:exit(?:ed)?(?:\s+with)?(?:\s+(?:code|status))?|return(?:ed)?(?:\s+with)?\s+(?:code|status)|rc|returncode)\s*[:=]?\s*[+-]?0+(?!\d)",
     re.IGNORECASE,
 )
 _GAP_PREFIX_RE = re.compile(r"\b(?:gaps?|findings?)\s+#?\d+\b|#\d+\b", re.IGNORECASE)
@@ -3239,7 +3242,7 @@ def _validate_check_result(check_raw, result_raw, ref_defs=None):
         return (False, "missing or placeholder check result after '->'")
     for em in _EXIT_STATUS_RE.finditer(result_clean):
         raw_code = em.group(1)
-        digits = raw_code.lstrip("-")
+        digits = raw_code.lstrip("+-")
         if len(digits) > 10 or int(raw_code) != 0:
             return (False, f"check result reports nonzero exit status ({em.group(0)!r})")
     if _NEGATED_PASS_RE.search(result_clean):
