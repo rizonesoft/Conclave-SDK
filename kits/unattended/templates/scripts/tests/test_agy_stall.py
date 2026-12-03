@@ -744,6 +744,43 @@ class AgyStallNudgeTests(unittest.TestCase):
             self.run._write_all_fd(1, b"hello world!")
         self.assertEqual(b"".join(chunks), b"hello world!")
 
+        # 6. Full 200-line scrollback window scrolled past the top by prompt echo alone sends ZERO second nudges.
+        (self.root / self.run.HEARTBEAT_STATE).unlink(missing_ok=True)
+        (self.root / "work.txt").write_text("dirty-scroll\n", encoding="utf-8")
+        history = [f"hist line {i}" for i in range(1, 205)]
+        scroll_sends = []
+        scroll_activity = [t0]
+        scroll_now = [t0 + 6 * 60]
+
+        def scroll_tmux(*args, **kwargs):
+            if args[0] == "display-message":
+                return self._ok(f"%1 0 {scroll_activity[0]}")
+            if args[0] == "list-clients":
+                return self._ok("")
+            if args[0] == "capture-pane":
+                # Simulate tmux `-S -200` returning only the newest 200 lines (evicting old lines at the top!).
+                return self._ok("\n".join(history[-200:]) + "\n")
+            if args[0] == "send-keys":
+                scroll_sends.append(args)
+                if args[-1] != "Enter":
+                    history.append(args[-1])
+                scroll_activity[0] = scroll_now[0] + 10
+                return self._ok("")
+            return self._ok("")
+
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=scroll_tmux),
+            unittest.mock.patch.object(self.run, "note_resumption"),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            self.run.heartbeat(self.root, once=True, clock=lambda: scroll_now[0], out=io.StringIO())
+            self.assertEqual(len(scroll_sends), 2)
+            # Echo scrolled `hist line 1..5` past the 200-line capture window; second eligible tick must send NOTHING!
+            scroll_now[0] += 10 * 60
+            self.run.heartbeat(self.root, once=True, clock=lambda: scroll_now[0], out=io.StringIO())
+            self.assertEqual(len(scroll_sends), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

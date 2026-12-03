@@ -1152,18 +1152,23 @@ def _probe_agent_pane(run_session: str) -> tuple[str | None, bool | None, int | 
 
 
 def _pane_output_hash(pane_id: str) -> tuple[str | None, str | None]:
-    """Hash joined scrollback+visible pane text (`-J -S -200`) with injected `AGY_STALL_PROMPT` stripped.
-    Returns `(digest, error)` so a `capture-pane` failure fails closed rather than authorizing a send."""
+    """Hash the tail of joined scrollback+visible pane text (`-J -S -200`, last 50 non-blank lines after stripping
+    injected prompts) so prompt echo scrolling old lines past `-S -200` never changes the hash, while any new agent
+    output immediately changes it. Returns `(digest, error)` so a `capture-pane` failure fails closed."""
     cap = tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", pane_id)
     if cap.returncode != 0:
         detail = (cap.stderr or cap.stdout).strip()[-200:] or f"exit {cap.returncode}"
         return None, f"tmux capture-pane failed for {pane_id} ({detail})"
     kept = []
     for ln in cap.stdout.splitlines():
-        cleaned = ln.replace(AGY_STALL_PROMPT, "").strip()
+        cleaned = ln
+        for injected in (AGY_STALL_PROMPT, STALL_PROMPT, NUDGE_PROMPT):
+            cleaned = cleaned.replace(injected, "")
+        cleaned = cleaned.strip()
         if cleaned:
             kept.append(cleaned)
-    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:16], None
+    tail = kept[-50:]
+    return hashlib.sha256("\n".join(tail).encode("utf-8")).hexdigest()[:16], None
 
 
 def _non_bookkeeping_diff_lines(root: Path, rel_path: str) -> tuple[list[str] | None, str | None]:
