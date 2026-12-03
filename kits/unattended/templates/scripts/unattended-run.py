@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import json
 import locale
@@ -889,10 +890,13 @@ def read_state(root: Path, tag: str | None) -> dict:
 # the limit and the stall clock all read (`base`, the commit it counts from; `ships`; `counted`, the last commit
 # counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle and whether it was alive.
 STATE_KEYS = ("last_nudge", "last_error", "ended", "base", "ships", "counted", "last_ship", "run_started",
-              "ship_limit", "stall_notice_at", "alive", "writer", "writer_model")
+              "ship_limit", "stall_notice_at", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
 STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find out why from git log, the gate log and "
                 "the test artifacts. Fix the cause in the layer that owns it, or record it and move to another "
                 "section. Never ask the operator a question.")
+AGY_STALL_PROMPT = ("The Gemini session looks stalled with uncommitted work. Continue with process-plan: inspect git "
+                    "status, finish or commit the open section work, and keep going. Never ask the operator a question.")
+ECHO_WINDOW_SECONDS = 5
 
 
 def _iso(epoch: float) -> str:
@@ -1094,8 +1098,302 @@ def note_resumption(root: Path, out) -> None:
     print(f"heartbeat: {said[-1][-200:] if said else f'heartbeat-still exited {done.returncode}'}", file=out)
 
 
+def _is_link(path: Path) -> bool:
+    """True when `path` is a symlink or Windows junction."""
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        try:
+            return bool(is_junc())
+        except OSError:
+            return False
+    return False
+
+
+def _safe_contained_file(root: Path, rel: str) -> Path | None:
+    """Return `root / rel` when `rel` is a relative path inside `root` crossing no symlink or junction, else None."""
+    if not isinstance(rel, str) or not rel.strip() or "\0" in rel:
+        return None
+    norm = rel.replace("\\", "/")
+    if os.path.isabs(rel) or norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    cur = root
+    if _is_link(cur):
+        return None
+    for part in parts:
+        cur = cur / part
+        if _is_link(cur):
+            return None
+    try:
+        resolved = cur.resolve()
+        root_resolved = root.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root_resolved):
+        return None
+    return cur
+
+
+def _probe_agent_pane(run_session: str) -> tuple[str | None, bool | None, int | None, str | None]:
+    """Return `(pane_id, pane_dead, window_activity, error)` for `={run_session}:agent`."""
+    shown = tmux("display-message", "-p", "-t", f"={run_session}:agent", "#{pane_id} #{pane_dead} #{window_activity}")
+    if shown.returncode != 0:
+        return None, None, None, f"tmux could not inspect agent pane of {run_session}"
+    parts = shown.stdout.strip().split()
+    if len(parts) != 3 or not parts[0] or parts[1] not in ("0", "1") or not parts[2].isdigit():
+        return None, None, None, f"tmux returned unreadable pane state for {run_session}: {shown.stdout.strip()!r}"
+    return parts[0], parts[1] == "1", int(parts[2]), None
+
+
+def _is_bookkeeping_only_diff(root: Path, rel_path: str) -> bool:
+    """True when tracked diff for `rel_path` (staged + unstaged) consists solely of `- bookkeeping:` lines."""
+    for extra in ([], ["--cached"]):
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(root), "diff", "--unified=0", *extra, "--", rel_path],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=30, creationflags=lib.windowless(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if done.returncode != 0:
+            return False
+        for line in done.stdout.splitlines():
+            if not line or line.startswith(("diff ", "index ", "--- ", "+++ ", "@@ ", "\\ ")):
+                continue
+            if line[0] in ("+", "-"):
+                body = line[1:]
+                if body.strip() and not body.startswith("- bookkeeping:"):
+                    return False
+    return True
+
+
+def _git_non_bookkeeping_dirty(root: Path, run_file_rel: str | None) -> tuple[list[str], str | None, str | None]:
+    """Return `(dirty_files, dirty_signature, error)` ignoring bookkeeping-only diffs in `run_file_rel`."""
+    try:
+        st = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain=v1"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, creationflags=lib.windowless(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], None, f"git status failed ({exc})"
+    if st.returncode != 0:
+        return [], None, f"git status failed ({(st.stderr or st.stdout).strip()[-200:] or f'exit {st.returncode}'})"
+    run_norm = run_file_rel.replace("\\", "/") if isinstance(run_file_rel, str) else None
+    dirty_files: list[str] = []
+    sig_parts: list[str] = []
+    for raw in st.stdout.splitlines():
+        if len(raw) < 4:
+            continue
+        code = raw[:2]
+        path_part = raw[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part.startswith('"') and path_part.endswith('"'):
+            path_part = path_part[1:-1]
+        rel = path_part.replace("\\", "/")
+        if not rel:
+            continue
+        if run_norm and rel == run_norm and code != "??" and _is_bookkeeping_only_diff(root, rel):
+            continue
+        dirty_files.append(rel)
+        stat_tag = "missing"
+        candidate = _safe_contained_file(root, rel)
+        if candidate is not None:
+            try:
+                info = candidate.stat()
+                stat_tag = f"{info.st_size}:{info.st_mtime_ns}"
+            except OSError:
+                stat_tag = "unreadable"
+        sig_parts.append(f"{code}:{rel}:{stat_tag}")
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, creationflags=lib.windowless(),
+        )
+        head = head_proc.stdout.strip() if head_proc.returncode == 0 else "unborn"
+    except (OSError, subprocess.SubprocessError):
+        head = "unborn"
+    digest = hashlib.sha256("\n".join(sorted(sig_parts)).encode("utf-8")).hexdigest()[:16]
+    return sorted(set(dirty_files)), f"{head}:{digest}", None
+
+
+def agy_stall_state(root: Path, run_session: str, now: float, *, run_file_rel: str | None = None) -> dict:
+    """Compute output silence, pane liveness/id, and non-bookkeeping dirty-tree state for a live `agy` session."""
+    pane_id, pane_dead, activity, pane_err = _probe_agent_pane(run_session)
+    if pane_err:
+        return {"dead": None, "pane_id": None, "activity": None, "silence_seconds": None,
+                "silence_minutes": None, "dirty_files": [], "dirty_sig": None, "error": pane_err}
+    silence_seconds = max(0, int(now) - activity)
+    silence_minutes = round(silence_seconds / 60, 2)
+    if pane_dead:
+        return {"dead": True, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "error": None}
+    dirty_files, dirty_sig, git_err = _git_non_bookkeeping_dirty(root, run_file_rel)
+    if git_err:
+        return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "error": git_err}
+    return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
+            "silence_minutes": silence_minutes, "dirty_files": dirty_files, "dirty_sig": dirty_sig, "error": None}
+
+
+def _append_run_file_nudge(root: Path, marker: dict, episode: dict) -> tuple[bool, str | None]:
+    """Append one idempotent `- bookkeeping: agy stall nudge [episode=<id>] ...` line to the owned guard's run file."""
+    guard = owned_guard(root, marker)
+    if not guard:
+        return False, None
+    run_file = guard.get("run_file")
+    if not isinstance(run_file, str) or not run_file.strip():
+        return False, None
+    target = _safe_contained_file(root, run_file)
+    if target is None:
+        return False, f"refusing unsafe run_file {run_file!r} in {GUARD}"
+    if not target.is_file():
+        return False, f"run_file {run_file!r} does not exist"
+    try:
+        text = target.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, f"run_file {run_file!r} could not be read ({exc})"
+    tag = f"[episode={episode['id']}]"
+    if tag in text:
+        return True, None
+    files_preview = ", ".join(episode["dirty_files"][:5])
+    if len(episode["dirty_files"]) > 5:
+        files_preview += f" (+{len(episode['dirty_files']) - 5} more)"
+    entry_line = (f"- bookkeeping: agy stall nudge {tag} {episode['at']}: silent {episode['silence_minutes']}m "
+                  f"with {len(episode['dirty_files'])} dirty file(s): {files_preview}")
+    lines = text.splitlines()
+    heading_idx = next((i for i, ln in enumerate(lines) if ln.strip() == "## Critical events"), None)
+    if heading_idx is not None:
+        insert_at = heading_idx + 1
+        while insert_at < len(lines) and not lines[insert_at].startswith("## "):
+            insert_at += 1
+        while insert_at > heading_idx + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines.insert(insert_at, entry_line)
+        updated = "\n".join(lines) + "\n"
+    else:
+        sep = "" if (not text or text.endswith("\n")) else "\n"
+        updated = text + sep + entry_line + "\n"
+    try:
+        lib.write_atomic(target, updated)
+    except OSError as exc:
+        return False, f"run_file {run_file!r} could not be written ({exc})"
+    return True, None
+
+
+def _flush_pending_agy_log(root: Path, marker: dict, state: dict, out) -> None:
+    """Retry logging a delivered `agy` stall nudge to the owned run file without resending any prompt."""
+    ep = state.get("agy_stall_episode")
+    if not isinstance(ep, dict) or ep.get("status") != "delivered" or ep.get("logged"):
+        return
+    ok, err = _append_run_file_nudge(root, marker, ep)
+    if ok:
+        ep["logged"] = True
+        if state.get("last_error") and "run_file" in str(state["last_error"]):
+            state["last_error"] = None
+    elif err:
+        state["last_error"] = err
+        print(f"heartbeat: {err}", file=out)
+
+
+def _agy_stall_nudge(root: Path, marker: dict, profile: dict, state: dict, now: float, out, probe: dict) -> None:
+    """Send at most one resume prompt per dirty-tree stall episode to a verified live `agy` pane under `launch_lock`."""
+    limit_seconds = profile.get("stall_minutes", lib.DEFAULT_STALL_MINUTES) * 60
+    if probe["silence_seconds"] < limit_seconds or not probe["dirty_files"]:
+        return
+    prev = state.get("agy_stall_episode")
+    if isinstance(prev, dict) and prev.get("status") in ("attempted", "partial", "delivered"):
+        after = prev.get("activity_after")
+        if prev.get("dirty_sig") == probe["dirty_sig"] and (after is None or probe["activity"] <= after + ECHO_WINDOW_SECONDS):
+            return
+    run_session = marker["tmux_session"]
+    clients = tmux("list-clients", "-t", f"={run_session}", "-F", "#{client_readonly} #{client_activity}")
+    if clients.returncode != 0:
+        state["last_error"] = f"tmux could not list the clients of {run_session}; no nudge sent"
+        return
+    if any(attended(line, now) for line in clients.stdout.splitlines()):
+        return
+    delivered_ep = None
+    try:
+        with lib.launch_lock(root):
+            current, unreadable = read_marker(root)
+            if unreadable or current != marker:
+                return
+            pane_id, pane_dead, activity, pane_err = _probe_agent_pane(run_session)
+            if pane_err:
+                state["last_error"] = pane_err
+                return
+            if pane_dead or pane_id != probe["pane_id"]:
+                return
+            episode = {
+                "id": uuid.uuid4().hex[:12],
+                "dirty_sig": probe["dirty_sig"],
+                "dirty_files": list(probe["dirty_files"]),
+                "silence_minutes": probe["silence_minutes"],
+                "activity_before": activity,
+                "activity_after": int(now),
+                "status": "attempted",
+                "at": _iso(now),
+                "logged": False,
+            }
+            state["agy_stall_episode"] = episode
+            try:
+                lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+            except OSError as exc:
+                state["agy_stall_episode"] = prev
+                state["last_error"] = f"{HEARTBEAT_STATE} could not persist stall claim ({exc}); no nudge sent"
+                return
+            typed = tmux("send-keys", "-t", pane_id, "-l", AGY_STALL_PROMPT)
+            if typed.returncode != 0:
+                episode["status"] = "failed"
+                state["last_error"] = f"tmux did not take the stall nudge for {run_session}: {(typed.stderr or '').strip()}"
+                try:
+                    lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+                except OSError as exc:
+                    state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
+                return
+            entered = tmux("send-keys", "-t", pane_id, "Enter")
+            if entered.returncode != 0:
+                episode["status"] = "partial"
+                state["last_error"] = f"tmux typed stall nudge but Enter failed for {run_session}: {(entered.stderr or '').strip()}"
+                try:
+                    lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+                except OSError as exc:
+                    state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
+                return
+            _, _, post_act, _ = _probe_agent_pane(run_session)
+            episode["activity_after"] = max(int(now), post_act or int(now))
+            episode["status"] = "delivered"
+            state["last_nudge"], state["last_error"] = now, None
+            nudges = list(state.get("stall_nudges") or [])
+            nudges.append({"id": episode["id"], "at": episode["at"],
+                           "silence_minutes": episode["silence_minutes"],
+                           "dirty_files": episode["dirty_files"]})
+            state["stall_nudges"] = nudges
+            delivered_ep = episode
+            try:
+                lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+            except OSError as exc:
+                state["last_error"] = f"{HEARTBEAT_STATE} post-nudge write failed ({exc}); retried on next tick"
+    except lib.LaunchError as exc:
+        state["last_error"] = f"launch lock busy during stall nudge ({exc}); tried again next tick"
+        return
+    if delivered_ep is not None:
+        _flush_pending_agy_log(root, marker, state, out)
+        print(f"heartbeat: nudged stalled agy session {run_session} after {delivered_ep['silence_minutes']}m "
+              f"with {len(delivered_ep['dirty_files'])} dirty file(s)", file=out)
+        note_resumption(root, out)
+
+
 def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, out, gone: bool = False,
-            finished: bool = False) -> str:
+            finished: bool = False, dead_pane: bool = False) -> str:
     """Record the run `observed` as ended, under the launch lock and only while the marker still is `observed` (its
     whole record: a resume keeps the tag but starts a new process group, so the tag alone cannot tell the runs apart),
     and, for a run seen dead (`gone`), only while tmux still says its session is gone, and, for a run seen ended by
@@ -1115,6 +1413,13 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
                                        "lock; nothing ended, looked at again next tick")
                 print(f"heartbeat: {state['last_error']}", file=out)
                 return RETRY
+            if dead_pane:
+                _, pane_dead, _, pane_err = _probe_agent_pane(marker["tmux_session"])
+                if pane_err or pane_dead is not True:
+                    state["last_error"] = (f"agent pane of {marker['tmux_session']} is not confirmed dead under the "
+                                           "launch lock; nothing ended, looked at again next tick")
+                    print(f"heartbeat: {state['last_error']}", file=out)
+                    return RETRY
             finished_guard = None
             if finished:
                 finished_ok, _, finished_guard, _ = _read_finished(root, marker)
@@ -1209,16 +1514,34 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
         reason = STOP_REASON if stopped_run() == marker["session"] else "its session is gone"
         return _ended(root, marker, reason, state, now, out, gone=True)
     state["alive"] = True
+    _flush_pending_agy_log(root, marker, state, out)
     stalled = _stall(root, state, profile, now, out)
-    _nudge(root, marker["tmux_session"], profile, state, now, out, STALL_PROMPT if stalled else NUDGE_PROMPT)
+    if state.get("writer") == "agy":
+        guard = owned_guard(root, marker)
+        run_file_rel = guard.get("run_file") if isinstance(guard, dict) else None
+        probe = agy_stall_state(root, marker["tmux_session"], now, run_file_rel=run_file_rel)
+        if probe["error"]:
+            state["last_error"] = probe["error"]
+            return 0
+        if probe["dead"] is True:
+            return _ended(root, marker, "its agent pane ended", state, now, out, dead_pane=True)
+        if stalled:
+            _nudge(root, marker["tmux_session"], profile, state, now, out, STALL_PROMPT)
+        elif probe["dirty_files"]:
+            _agy_stall_nudge(root, marker, profile, state, now, out, probe)
+        else:
+            _nudge(root, marker["tmux_session"], profile, state, now, out, NUDGE_PROMPT)
+    else:
+        _nudge(root, marker["tmux_session"], profile, state, now, out, STALL_PROMPT if stalled else NUDGE_PROMPT)
     return 0
 
 
 def _ended(root: Path, marker: dict, reason: str, state: dict, now: float, out, gone: bool = False,
-           finished: bool = False) -> int:
+           finished: bool = False, dead_pane: bool = False) -> int:
     """FINISHED once the run is ended (its last health then says it is not alive, and its stall notice, which says it
     is alive, goes), 0 while the cleanup waits."""
-    if end_run(root, marker, reason, state, now, out, gone=gone, finished=finished) != OVER:
+    extra = {"dead_pane": True} if dead_pane else {}
+    if end_run(root, marker, reason, state, now, out, gone=gone, finished=finished, **extra) != OVER:
         return 0
     state["alive"] = False
     remove_own_notice(root, marker["session"], out)
@@ -1436,6 +1759,13 @@ def status(root: Path, out=None) -> int:
     print(f"guard: phase {guard.get('phase')}, run {guard.get('run_id')}, session {guard.get('session_id')}"
           if guard else "guard: none", file=out)
     print(f"heartbeat state: {json.dumps(beat, sort_keys=True)}" if beat else "heartbeat state: none", file=out)
+    nudges = (beat or {}).get("stall_nudges") or []
+    ep = (beat or {}).get("agy_stall_episode")
+    if nudges or (isinstance(ep, dict) and ep.get("status") in ("attempted", "partial", "failed")):
+        extra = ""
+        if isinstance(ep, dict) and ep.get("status") in ("attempted", "partial", "failed"):
+            extra = f" (latest episode {ep.get('id')}: {ep.get('status')})"
+        print(f"stall nudges: {len(nudges)}{extra}", file=out)
     print(f"health: {json.dumps(health, sort_keys=True)}" if health else "health: none", file=out)
     try:
         notice = (root / NEEDS_OPERATOR).read_text(encoding="utf-8")

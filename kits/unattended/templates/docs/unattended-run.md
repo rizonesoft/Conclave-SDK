@@ -76,6 +76,7 @@ Every run and its heartbeat live on a tmux server of their own, `tmux -L conclav
 The heartbeat runs in its own tmux session beside the run. Every `tick_seconds` it:
 
 - nudges the run when its window has shown nothing for `idle_minutes` (not while you are attached with a client that can type and have typed or scrolled in it within the last 15 minutes);
+- for a live `agy` (Gemini) run with uncommitted work in the repository (ignoring heartbeat `- bookkeeping:` edits in the run file), watches output silence against optional `stall_minutes` (default `8`; remove the key to restore the default), nudges the live pane at most once per stall episode, rearms only after real post-echo output or tree changes, and logs each stall nudge to the owned run file (never restarting or reopening a dead session or pane);
 - counts the sections the run has shipped (rows turned `[x]` in each TODO file's Implementation Order table, commit by commit) and writes the health file;
 - ends a bounded run once it has shipped its `--ships` sections;
 - writes the stall notice `build/unattended-needs-operator.md` when nothing has shipped for `stall_hours`, at most once per `stall_hours`, and nudges the run to find out why;
