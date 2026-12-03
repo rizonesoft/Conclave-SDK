@@ -181,11 +181,16 @@ class AgyStallNudgeTests(unittest.TestCase):
                 return self._ok(clients_out[0])
             if args[0] == "send-keys":
                 sends.append(args)
-                # Simulate prompt echo advancing window_activity by 1 second!
-                pane_activity[0] = current_now[0] + 1
+                # Simulate prompt echo advancing window_activity by 1 second (or even 10s delayed echo)!
+                pane_activity[0] = current_now[0] + 10
+                if args[-1] != "Enter":
+                    pane_lines.append(args[-1])
                 return self._ok("")
+            if args[0] == "capture-pane":
+                return self._ok("\n".join(pane_lines) + "\n")
             return self._ok("")
 
+        pane_lines = ["Gemini working on section..."]
         current_now = [t0 + 9 * 60]  # 9m > default 8m
         out = io.StringIO()
         with (
@@ -201,14 +206,15 @@ class AgyStallNudgeTests(unittest.TestCase):
             self.assertEqual(sends[0][2], "%1")
             self.assertIn(self.run.AGY_STALL_PROMPT, sends[0])
 
-            # Tick 2 after reload (even after prompt echo bumped activity by +1s and another 10m pass): ZERO new sends!
+            # Tick 2 after reload (even after delayed +10s prompt echo and another 10m pass): ZERO new sends!
             current_now[0] += 10 * 60
             rc2 = self.run.heartbeat(self.root, once=True, clock=lambda: current_now[0], out=out)
             self.assertEqual(rc2, 0)
             self.assertEqual(len(sends), 2)
 
-            # Real post-echo output arrives (> ECHO_WINDOW_SECONDS after activity_after), then goes silent 9m -> 2nd nudge!
-            pane_activity[0] = current_now[0] + 60
+            # Genuine Gemini output arrives (even within 1s!) -> pane content changes, then stalls 9m -> 2nd nudge!
+            pane_lines.append("Running unit tests...")
+            pane_activity[0] = current_now[0] + 1
             current_now[0] = pane_activity[0] + 9 * 60
             rc3 = self.run.heartbeat(self.root, once=True, clock=lambda: current_now[0], out=out)
             self.assertEqual(rc3, 0)
@@ -469,6 +475,155 @@ class AgyStallNudgeTests(unittest.TestCase):
             self.run.tick(self.root, t0 + 6 * 60, state, io.StringIO())
             self.assertEqual(len(sends), 2)
             self.assertIn(self.run.NUDGE_PROMPT, sends[0])
+
+    def test_round1_boundaries_attempted_reload_symlink_parent_pending_logs_and_overlap(self):
+        self.write_profile(stall_minutes=5, idle_minutes=10, commit_profile=True)
+        self.write_marker(session="tag-r1")
+        self.write_guard(launch_tag="tag-r1")
+        run_path = self.root / "docs/phase-runs/2026-12-03-phase-0.md"
+        # Substantive edit in run_file + subsequent bookkeeping append must keep dirty_sig identical!
+        run_path.write_text(
+            run_path.read_text(encoding="utf-8").replace("- started\n", "- started\n- shipped D00 T06 s1\n"),
+            encoding="utf-8",
+        )
+        t0 = 1764750000
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(f"%1 0 {t0}")):
+            p1 = self.run.agy_stall_state(self.root, "demo-run", t0 + 400, run_file_rel="docs/phase-runs/2026-12-03-phase-0.md")
+        run_path.write_text(
+            run_path.read_text(encoding="utf-8") + "- bookkeeping: agy stall nudge [episode=x1] 2026-12-03T08:10:00Z\n",
+            encoding="utf-8",
+        )
+        with unittest.mock.patch.object(self.run, "tmux", return_value=self._ok(f"%1 0 {t0}")):
+            p2 = self.run.agy_stall_state(self.root, "demo-run", t0 + 400, run_file_rel="docs/phase-runs/2026-12-03-phase-0.md")
+        self.assertEqual(p1["dirty_sig"], p2["dirty_sig"])
+
+        # 1. Restart after persisted `attempted` claim and before typing: ZERO sends, status reports `: attempted`.
+        sends = []
+
+        def fake_tmux(*args, **kwargs):
+            if args[0] == "display-message":
+                return self._ok(f"%1 0 {t0}")
+            if args[0] == "list-clients":
+                return self._ok("")
+            if args[0] == "capture-pane":
+                return self._ok("idle pane\n")
+            if args[0] == "send-keys":
+                sends.append(args)
+                return self._ok("")
+            return self._ok("")
+
+        with unittest.mock.patch.object(self.run, "tmux", side_effect=fake_tmux):
+            probe = self.run.agy_stall_state(self.root, "demo-run", t0 + 400, run_file_rel="docs/phase-runs/2026-12-03-phase-0.md")
+        attempted_state = self.run.read_state(self.root, "tag-r1")
+        attempted_state["agy_stall_episode"] = {
+            "id": "ep-att-1", "dirty_sig": probe["dirty_sig"], "dirty_files": probe["dirty_files"],
+            "silence_minutes": 6.67, "activity_before": t0, "activity_after": t0 + 400,
+            "pane_hash": probe["pane_hash"], "status": "attempted", "at": "2026-12-03T08:10:00Z", "logged": False,
+        }
+        (self.root / self.run.HEARTBEAT_STATE).write_text(json.dumps(attempted_state) + "\n", encoding="utf-8")
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=fake_tmux),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            self.run.heartbeat(self.root, once=True, clock=lambda: t0 + 500, out=io.StringIO())
+            self.assertEqual(sends, [])
+            st_out = io.StringIO()
+            self.run.status(self.root, out=st_out)
+            self.assertIn("stall nudges: 0 (latest episode ep-att-1: attempted)", st_out.getvalue())
+
+        # 2. Overlapping heartbeat with stale in-memory state sees persisted claim inside launch_lock -> ZERO sends.
+        stale_mem_state = self.run.read_state(self.root, "tag-r1")
+        stale_mem_state["agy_stall_episode"] = None
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=fake_tmux),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            self.run.tick(self.root, t0 + 500, stale_mem_state, io.StringIO())
+            self.assertEqual(sends, [])
+            self.assertEqual(stale_mem_state["agy_stall_episode"]["id"], "ep-att-1")
+
+        # 3. Earlier pending log entry in `stall_nudges` survives a later episode and flushes without duplicates.
+        multi_state = self.run.read_state(self.root, "tag-r1")
+        multi_state["stall_nudges"] = [
+            {"id": "ep-old", "at": "2026-12-03T08:05:00Z", "silence_minutes": 8.0, "dirty_files": ["work.txt"], "logged": False},
+            {"id": "ep-new", "at": "2026-12-03T08:20:00Z", "silence_minutes": 9.0, "dirty_files": ["work.txt"], "logged": False},
+        ]
+        marker = self.run.read_marker(self.root)[0]
+        with unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext):
+            self.run._flush_pending_agy_log(self.root, marker, multi_state, io.StringIO())
+            # Simulate crash before state saved logged=True and retry flush: still exactly 1 entry per episode!
+            multi_state["stall_nudges"][0]["logged"] = False
+            self.run._flush_pending_agy_log(self.root, marker, multi_state, io.StringIO())
+        text_after = run_path.read_text(encoding="utf-8")
+        self.assertEqual(text_after.count("[episode=ep-old]"), 1)
+        self.assertEqual(text_after.count("[episode=ep-new]"), 1)
+
+        # 4. Symlinked parent directory for run_file refuses without modifying outside file.
+        outside_dir = Path(self.tmp.name) / "outside_dir"
+        outside_dir.mkdir(exist_ok=True)
+        outside_file = outside_dir / "target.md"
+        outside_file.write_text("do not touch\n", encoding="utf-8")
+        link_parent = self.root / "docs/linked-runs"
+        try:
+            link_parent.symlink_to(outside_dir, target_is_directory=True)
+            linked_real = True
+        except OSError:
+            linked_real = False
+        self.write_guard(launch_tag="tag-r1", run_file="docs/linked-runs/target.md")
+        ep_sym = {"id": "ep-sym", "at": "2026-12-03T08:30:00Z", "silence_minutes": 8.0, "dirty_files": ["work.txt"]}
+        if linked_real:
+            with unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext):
+                ok_s, err_s = self.run._append_run_file_nudge(self.root, marker, ep_sym)
+            self.assertFalse(ok_s)
+            self.assertIn("refusing unsafe run_file", err_s)
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "do not touch\n")
+        else:
+            with (
+                unittest.mock.patch.object(self.run, "_is_link", side_effect=lambda p: Path(p) == link_parent),
+                unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+            ):
+                ok_s, err_s = self.run._append_run_file_nudge(self.root, marker, ep_sym)
+            self.assertFalse(ok_s)
+            self.assertIn("refusing unsafe run_file", err_s)
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "do not touch\n")
+
+        # 5. Failed git diff on run_file propagates error and sends ZERO keys.
+        self.write_guard(launch_tag="tag-r1", run_file="docs/phase-runs/2026-12-03-phase-0.md")
+        sends.clear()
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=fake_tmux),
+            unittest.mock.patch.object(self.run, "_non_bookkeeping_diff_lines", return_value=(None, "git diff timed out")),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            st_diff = self.run.read_state(self.root, "tag-r1")
+            self.run.tick(self.root, t0 + 600, st_diff, io.StringIO())
+            self.assertEqual(sends, [])
+            self.assertEqual(st_diff["last_error"], "git diff timed out")
+
+        # 6. Clean-tree Gemini replacement: run A replaced by run B before locked send -> ZERO keys sent to B.
+        self._git("checkout", "--", "docs/phase-runs/2026-12-03-phase-0.md")
+        self.write_marker(session="tag-clean-A")
+        sends.clear()
+        swapped = [False]
+
+        @contextlib.contextmanager
+        def swap_clean(_root):
+            if not swapped[0]:
+                swapped[0] = True
+                self.write_marker(session="tag-clean-B")
+            yield
+
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=fake_tmux),
+            unittest.mock.patch.object(self.lib, "launch_lock", side_effect=swap_clean),
+        ):
+            st_clean = self.run.read_state(self.root, "tag-clean-A")
+            self.run.tick(self.root, t0 + 20 * 60, st_clean, io.StringIO())
+            self.assertEqual(sends, [])
 
 
 if __name__ == "__main__":
