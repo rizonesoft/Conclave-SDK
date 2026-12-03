@@ -795,8 +795,11 @@ def _capped_implemented_shas(dispatch, item_body, ref_defs, root):
         tok = dispatch._strip_paired_md(raw)
         if dispatch.COMMIT_TOKEN.fullmatch(tok):
             full = dispatch._resolve_exact_commit_sha(tok, seen, repo_root=root)
-            if full and full not in shas:
-                shas.append(full)
+            if full:
+                if full not in shas:
+                    shas.append(full)
+            elif dispatch._is_likely_commit_sha_token(tok):
+                return []
     if not shas:
         m = IMPLEMENTED.match("- Implemented: " + item_body)
         if m:

@@ -3342,6 +3342,16 @@ class ImplementedEvidenceTests(ThreePass):
             ("mixed_invalid_then_valid_same_tail",
              f"- Implemented: gap 2, commit only in {repair[:8]}\n"
              f"- Implemented: gap 1, fixed bug, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed", "'; <check> -> <result>'"),
+            ("hidden_desc_in_parens", f"- Implemented: (fixed) in {repair[:8]} at src/app/a.py:1; unittest -> passed", "plain-text description"),
+            ("hidden_sha_in_parens", f"- Implemented: fixed in ({repair[:8]}) at src/app/a.py:1; unittest -> passed", "non-commit SHA"),
+            ("hidden_check_only_in_parens", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; (unittest) -> passed", "check command"),
+            ("hidden_result_only_in_parens", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> (passed)", "check result"),
+            ("negated_pass_result", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> not passed", "negated non-passing"),
+            ("negative_exit_code", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit -1", "nonzero exit"),
+            ("oversized_line_number", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:" + ("9" * 4301) + "; unittest -> passed", "past EOF"),
+            ("genuine_commit_hiding_unknown_sha", f"- Implemented: fixed parsing in deadbeef and {repair[:8]} at src/app/a.py:1; unittest -> passed", "unknown or non-commit SHA"),
+            ("extensionless_missing_second_file", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1 and MISSING:99; unittest -> passed", "does not exist"),
+            ("malformed_line_suffix", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1abc; unittest -> passed", "malformed file:line"),
         )
         for label, tail, needle in bad_cases:
             with self.subTest(case=label):
@@ -3358,6 +3368,9 @@ class ImplementedEvidenceTests(ThreePass):
             ("bare_marker_continuation", f"- Implemented:\n  gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> ok"),
             ("fenced_invalid_plus_valid",
              "```md\n- Implemented: commit only in deadbeef\n```\n"
+             f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> passed"),
+            ("inline_multiline_html_comment_marker_ignored",
+             "ordinary prose <!--\n- Implemented:\n-->\n"
              f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> passed"),
         )
         for label, tail in good_cases:
