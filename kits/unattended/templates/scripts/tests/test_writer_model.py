@@ -265,6 +265,26 @@ class OneWriterModelPerCampaignTests(unittest.TestCase):
             # Shape A: pre-§8 marker (has agent + model, lacks writer + writer_model).
             pre_s8 = {k: v for k, v in m1.items() if k not in ("writer", "writer_model")}
             (self.root / self.run.MARKER).write_text(json.dumps(pre_s8), encoding="utf-8")
+            pre_s8_bytes = (self.root / self.run.MARKER).read_bytes()
+
+            # Pre-§8 mismatch refusal (same-agent model mismatch and cross-agent mismatch) leaves marker unchanged.
+            launched.clear()
+            cleaned.clear()
+            preflights.clear()
+            self.write_profile(agent="claude", model="claude-sonnet-4-6", effort="medium")
+            with self.assertRaisesRegex(self.run.RunError, "used writer 'claude' model 'claude-opus-4-6'.*'claude-sonnet-4-6'"):
+                self.run.start(self.root, supervise=False, out=io.StringIO())
+            self.assertEqual((cleaned, preflights, launched), ([], [], []))
+            self.assertEqual((self.root / self.run.MARKER).read_bytes(), pre_s8_bytes)
+
+            self.write_profile(agent="claude", model="claude-opus-4-6", effort="medium",
+                               runners={"agy": {"model": "gemini-4-neon-medium", "effort": "medium"}})
+            with self.assertRaisesRegex(self.run.RunError, "used writer 'claude' model 'claude-opus-4-6'.*writer 'agy'"):
+                self.run.start(self.root, supervise=False, agent="agy", out=io.StringIO())
+            self.assertEqual((cleaned, preflights, launched), ([], [], []))
+            self.assertEqual((self.root / self.run.MARKER).read_bytes(), pre_s8_bytes)
+
+            # Matching resume upgrades pre-§8 marker in place.
             self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
             upgraded = json.loads((self.root / self.run.MARKER).read_text(encoding="utf-8"))
             self.assertTrue(upgraded["resumed"])
@@ -272,9 +292,21 @@ class OneWriterModelPerCampaignTests(unittest.TestCase):
             self.assertEqual(upgraded["writer"], "claude")
             self.assertEqual(upgraded["writer_model"], "claude-opus-4-6")
 
-            # Shape B: pre-§2 marker (lacks model, writer, writer_model): never resumes old session under new model.
+            # Shape B: pre-§2 marker (lacks model, writer, writer_model).
             pre_s2 = {k: v for k, v in m1.items() if k not in ("model", "writer", "writer_model")}
             (self.root / self.run.MARKER).write_text(json.dumps(pre_s2), encoding="utf-8")
+            pre_s2_bytes = (self.root / self.run.MARKER).read_bytes()
+
+            # Pre-§2 cross-agent mismatch STILL refuses before cleanup/launch (writer is known even without model).
+            launched.clear()
+            cleaned.clear()
+            preflights.clear()
+            with self.assertRaisesRegex(self.run.RunError, "used writer 'claude'.*writer 'agy'"):
+                self.run.start(self.root, supervise=False, agent="agy", out=io.StringIO())
+            self.assertEqual((cleaned, preflights, launched), ([], [], []))
+            self.assertEqual((self.root / self.run.MARKER).read_bytes(), pre_s2_bytes)
+
+            # Pre-§2 same-agent start never resumes unknown-model session under new model; starts fresh.
             self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
             fresh = json.loads((self.root / self.run.MARKER).read_text(encoding="utf-8"))
             self.assertFalse(fresh["resumed"])
@@ -282,14 +314,13 @@ class OneWriterModelPerCampaignTests(unittest.TestCase):
             self.assertEqual(fresh["writer"], "claude")
             self.assertEqual(fresh["writer_model"], "claude-opus-4-6")
 
-    def test_final_report_end_run_and_status_report_exact_campaign_model(self):
+    def test_final_report_heartbeat_and_status_report_exact_campaign_model(self):
         self.write_profile(agent="agy", model="gemini-4-neon-medium", effort="medium")
         launched, cleaned, preflights = [], [], []
         with contextlib.ExitStack() as stack:
             for p in self._base_patches(launched, cleaned, preflights, live=False):
                 stack.enter_context(p)
             self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
-            marker = self.run.read_marker(self.root)[0]
 
             # Change profile before querying status: live status must still report the marker's recorded model.
             self.write_profile(agent="claude", model="claude-opus-4-6", effort="medium")
@@ -298,24 +329,26 @@ class OneWriterModelPerCampaignTests(unittest.TestCase):
             self.assertIn("writer: agy", status_live.getvalue())
             self.assertIn("writer_model: gemini-4-neon-medium", status_live.getvalue())
 
-            # End run via end_run without pre-seeded heartbeat state: report line, state, health, and status match.
-            state = self.run.read_state(self.root, marker["session"])
-            end_out = io.StringIO()
-            now = time.time()
-            res = self.run.end_run(self.root, marker, "the ship limit was reached", state, now, end_out)
-            self.assertEqual(res, self.run.OVER)
-            self.assertIn("writer agy, model gemini-4-neon-medium", end_out.getvalue())
-            self.assertEqual(state["writer"], "agy")
-            self.assertEqual(state["writer_model"], "gemini-4-neon-medium")
-            self.assertEqual(state["ended"]["writer"], "agy")
-            self.assertEqual(state["ended"]["writer_model"], "gemini-4-neon-medium")
-            health = self.run.health_of(state, now)
-            self.assertEqual(health["writer"], "agy")
-            self.assertEqual(health["writer_model"], "gemini-4-neon-medium")
+            # Drive the real heartbeat(once=True) entry point on a dead run with no pre-seeded state.
+            hb_out = io.StringIO()
+            stack.enter_context(unittest.mock.patch.object(self.run.lib, "is_ancestor", return_value=True))
+            stack.enter_context(unittest.mock.patch.object(self.run.lib, "ships_along", return_value=[]))
+            rc = self.run.heartbeat(self.root, once=True, clock=lambda: 1800000000.0, sleep=lambda _s: None, out=hb_out)
+            self.assertEqual(rc, self.run.FINISHED)
+            self.assertIn("writer agy, model gemini-4-neon-medium", hb_out.getvalue())
 
-            # Persist state/health as heartbeat does and verify status after marker removal still shows ended campaign model.
-            self.run.lib.write_atomic(self.root / self.run.HEALTH, json.dumps(health, indent=2) + "\n")
-            self.run.lib.write_atomic(self.root / self.run.HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+            # Assert the exact files written by heartbeat() itself (not hand-serialized by the test).
+            state_disk = json.loads((self.root / self.run.HEARTBEAT_STATE).read_text(encoding="utf-8"))
+            health_disk = json.loads((self.root / self.run.HEALTH).read_text(encoding="utf-8"))
+            self.assertEqual(state_disk["writer"], "agy")
+            self.assertEqual(state_disk["writer_model"], "gemini-4-neon-medium")
+            self.assertEqual(state_disk["ended"]["writer"], "agy")
+            self.assertEqual(state_disk["ended"]["writer_model"], "gemini-4-neon-medium")
+            self.assertEqual(health_disk["writer"], "agy")
+            self.assertEqual(health_disk["writer_model"], "gemini-4-neon-medium")
+
+            # After marker removal, status still reports the ended campaign's writer and model (not the new profile).
+            self.assertFalse((self.root / self.run.MARKER).exists())
             status_ended = io.StringIO()
             self.assertEqual(self.run.status(self.root, out=status_ended), 0)
             self.assertIn("writer: agy", status_ended.getvalue())

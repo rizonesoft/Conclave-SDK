@@ -105,6 +105,8 @@ STOP_LOCK_WAIT_SECONDS = 5
 # The run `stop` ended, kept in the heartbeat's tmux session environment (memory, no disk): the heartbeat records
 # that end when `stop` could not, and keeps trying until the disk takes it.
 STOPPED = "CONCLAVE_UNATTENDED_STOPPED"
+STOPPED_WRITER = "CONCLAVE_UNATTENDED_STOPPED_WRITER"
+STOPPED_MODEL = "CONCLAVE_UNATTENDED_STOPPED_MODEL"
 STOP_REASON = "stopped by the operator"
 # How long a started or resumed agent must stay up to count as started.
 STARTUP_SECONDS = float(os.environ.get("CONCLAVE_STARTUP_GRACE") or 10)
@@ -662,8 +664,9 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if live is None:
             raise RunError(f"whether tmux session {run_session} is running cannot be told: tmux could not be asked")
         if live:
-            if marker and marker.get("writer_model") and (
-                marker["writer_model"] != profile["model"] or marker["writer"] != profile["agent"]
+            if marker and (
+                marker["writer"] != profile["agent"]
+                or (marker.get("writer_model") is not None and marker["writer_model"] != profile["model"])
             ):
                 raise RunError(
                     f"tmux session {run_session} is already running (writer {marker['writer']!r}, model "
@@ -723,14 +726,21 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if limit is not None and not supervise:
             raise UsageError(f"a run bounded to {limit} section(s) needs its heartbeat, which enforces the bound: "
                              "start it without --no-heartbeat")
-        if old and old.get("writer_model") is not None and (
-            old["writer_model"] != profile["model"] or old["writer"] != profile["agent"]
+        if old and (
+            old["writer"] != profile["agent"]
+            or (old.get("writer_model") is not None and old["writer_model"] != profile["model"])
         ):
             raise RunError(
                 f"run {old['session']} used writer {old['writer']!r} model {old['writer_model']!r}, but the profile "
                 f"now names writer {profile['agent']!r} model {profile['model']!r}; stop the run "
                 "('python3 scripts/unattended-run.py stop') to start a new campaign with another model"
             )
+        prev_marker_bytes = None
+        if old and (root / MARKER).is_file():
+            try:
+                prev_marker_bytes = (root / MARKER).read_bytes()
+            except OSError as exc:
+                raise RunError(f"{MARKER} could not be snapshotted before resume ({exc}); nothing was started") from None
         if marker:
             # The tmux session is gone, but that does not prove its processes are: a crashed run's leftovers are
             # ended before anything starts in its place.
@@ -782,7 +792,6 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
                   # session, a fallback included, starts its own.
                   "start_commit": old["start_commit"] if resumed else head,
                   "run_started": old["run_started"] if resumed else started, "ship_limit": limit}
-        prev_marker_bytes = (root / MARKER).read_bytes() if (old and (root / MARKER).is_file()) else None
         try:
             lib.write_atomic(root / MARKER, json.dumps(marker, indent=2) + "\n")
             lib.write_claim(root, session, pid, profile["agent"], run_session, started=started)
@@ -809,15 +818,32 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
     return 0
 
 
-def _launch_heartbeat(root: Path, heartbeat: str, out, stopped: str | None = None) -> None:
+def _launch_heartbeat(root: Path, heartbeat: str, out, stopped: str | None = None,
+                      stopped_writer: str | None = None, stopped_model: str | None = None) -> None:
     """The heartbeat runs in its own detached tmux session, one per run: a second start leaves a live one alone.
     `stopped` names a run `stop` ended without recording it, for the heartbeat to record."""
     if _alive(heartbeat) is not False:
+        if stopped and stopped_writer:
+            tmux("set-environment", "-t", f"={heartbeat}", STOPPED_WRITER, stopped_writer)
+        if stopped and stopped_model:
+            tmux("set-environment", "-t", f"={heartbeat}", STOPPED_MODEL, stopped_model)
         return
     command = shlex.join([sys.executable, str(HERE / "unattended-run.py"), "--root", str(root), "heartbeat"])
     extra = ["-e", f"{STOPPED}={stopped}"] if stopped else []
+    if stopped and stopped_writer:
+        extra += ["-e", f"{STOPPED_WRITER}={stopped_writer}"]
+    if stopped and stopped_model:
+        extra += ["-e", f"{STOPPED_MODEL}={stopped_model}"]
     tmux("new-session", "-d", "-s", heartbeat, *extra, "-c", str(root), "exec " + command, check=True)
     print(f"{'stop' if stopped else 'start'}: heartbeat running in tmux session {heartbeat}", file=out)
+
+
+def _tmux_session_env(var: str) -> str | None:
+    if not os.environ.get("TMUX"):
+        return None
+    shown = tmux("show-environment", var)
+    value = shown.stdout.strip().partition("=")[2] if shown.returncode == 0 else ""
+    return value or None
 
 
 def handoff_pending(root: Path) -> str | None:
@@ -1265,7 +1291,14 @@ def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep,
                 return FINISHED
             # `stop` ended this run but could not record it: the heartbeat does, until it lands.
             unsaved, pending, tag = read_state(root, stopped), True, stopped
-            unsaved.update(ended={"reason": STOP_REASON, "at": _iso(clock())}, alive=False)
+            rec_writer = _tmux_session_env(STOPPED_WRITER) or unsaved.get("writer")
+            rec_model = _tmux_session_env(STOPPED_MODEL) or unsaved.get("writer_model")
+            unsaved.update(
+                writer=rec_writer,
+                writer_model=rec_model,
+                ended={"reason": STOP_REASON, "at": _iso(clock()), "writer": rec_writer, "writer_model": rec_model},
+                alive=False,
+            )
             print(f"heartbeat: run {stopped} was stopped by the operator; recording its end", file=out)
         written = None
         if pending:
@@ -1622,7 +1655,9 @@ def stop(root: Path, out=None) -> int:
                 tmux("kill-session", "-t", f"={heartbeat}")
         else:
             # The heartbeat owns the end it could not record: it keeps trying until the disk takes it, then stops.
-            _launch_heartbeat(root, heartbeat, out, stopped=session)
+            _launch_heartbeat(root, heartbeat, out, stopped=session,
+                              stopped_writer=marker.get("writer") if marker else None,
+                              stopped_model=marker.get("writer_model") if marker else None)
             print(f"stop: the run's end could not be recorded in {STOP_RECORD_SECONDS}s ({failure}); the heartbeat "
                   f"(tmux session {heartbeat}) records it once the disk takes it", file=out)
     if marker:
