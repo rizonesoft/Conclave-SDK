@@ -45,7 +45,7 @@ title: "TODO-06 -- One standard for both writers"
 | 8 | §8 | One writer model per campaign | §2 | [x] |
 | 9 | §9 | Equal audit sampling for both writers | §2 | [x] |
 | 10 | §10 | Stall nudge for a live Gemini session | -- | [x] |
-| 11 | §11 | Writer standard in the SDK's entrypoints and pin | §3, §4, §5, §6, §7, §8, §9, §10 | [ ] |
+| 11 | §11 | Writer standard in the SDK's entrypoints and pin | §3, §4, §5, §6, §7, §8, §9, §10 | [x] |
 | 12 | §12 | Proof on the SDK: both writers against the standard | §11 | [ ] |
 | 13 | §13 | Kit defaults: entrypoints, template pin and README | §12 | [ ] |
 | 14 | §14 | Writer standard hand merges in every repository | §13 | [ ] |
@@ -417,11 +417,14 @@ The SDK turns the standard on for itself first: its own `AGENTS.md` states it fo
 
 - [x] Write the `## Writer standard` section into `AGENTS.md` (read by Claude through `CLAUDE.md` and by Gemini through `GEMINI.md`), naming every rule (§2 writer model via `review-dispatch.py` and `writer-scorecard.py`, §3 plan self-check via `review-dispatch.py`, §4 Done-when check via `review-dispatch.py`, §5 in-scope fixing and plain-text `because` on filings via both `review-dispatch.py` and `todo-graph.py stamp`, §6 evidence on `- Implemented:` fix notes via both `review-dispatch.py` and `todo-graph.py stamp`, §7 commit hygiene via `scripts/hooks/pre-commit` locally and `.github/workflows/pre-commit-commits.yml` in CI, §8 one writer model per campaign via `kits/unattended/templates/scripts/unattended-run.py`, §9 equal audit sampling via `review_pin.py`, `todo-graph.py audit-sample`, and `writer-scorecard.py`, §10 live Gemini stall nudge on Linux/WSL tmux without dead-pane relaunch via `kits/unattended/templates/scripts/unattended-run.py`), and correct `AGENTS.md` line 58 so `.conclave/reviewers.toml` is noted as the SDK's own pin skipped by `self-sync`. Done when: each bullet is verified against its shipped section (§2..§10), changed paragraphs are single-line unwrapped, and `python -m unittest tests.test_forge -k markdown_table -k no_em_or_en_dashes` passes. Cheaper substitute: a line in `CLAUDE.md` only.
 - [x] Set `audit_rate = 0.1`, `plan_self_check = true`, and `done_when_check = true` under `[schedule]` in `.conclave/reviewers.toml` with concise comments explaining how to switch each off, leaving `kits/` untouched until §13. Done when: `python scripts/review_pin.py --check --all` prints `ok`, a Python read-back via `review_pin.plan_self_check`, `review_pin.done_when_check`, and `review_pin.audit_rate` asserts `(True, True, 0.1)`, `git diff --exit-code <plan-sha> <impl-sha> -- kits/` exits 0, and `tests.test_forge -k self_sync` passes.
-- [ ] Commit: `sdk: the writer standard is on for the SDK's own work`
+- [x] Commit: `sdk: the writer standard is on for the SDK's own work`
 
 **Test checkpoint:** `python scripts/review_pin.py --check --all` prints `ok`, Python read-back via `review_pin` helpers asserts `(True, True, 0.1)`, `git diff --exit-code <plan-sha> <impl-sha> -- kits/` exits 0, and `python -m unittest tests.test_forge -k markdown_table -k no_em_or_en_dashes -k self_sync` passes.
 
 **Corrected 2026-12-03:** refined plan before returned plan review to add `> **Started:**`, expand `**Threat model:**` with valid-but-disabled settings and the frozen-pin boundary, verify effective pin activation via `review_pin` helpers `(True, True, 0.1)`, verify zero `kits/` drift via `git diff --exit-code <plan-sha> <impl-sha> -- kits/`, correct `AGENTS.md` line 58 for the SDK pin's `self-sync` exclusion, and require direct verification of all nine §2..§10 rule-to-check mappings plus `no_em_or_en_dashes` and single-line paragraph wrapping.
+
+> **Verified:** 2026-12-03 | §11 | 8ca91500f41115c8b4769f6c2f63186f1f4b990a
+> **Review:** `docs/reviews/d00-t06-s11.json`
 
 ## 12. Proof on the SDK: both writers against the standard
 

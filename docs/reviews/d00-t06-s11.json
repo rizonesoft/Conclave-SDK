@@ -1,0 +1,97 @@
+{
+  "ref": "D00 T06 \u00a711",
+  "title": "Writer standard in the SDK's entrypoints and pin",
+  "implementation_sha": "8ca91500f41115c8b4769f6c2f63186f1f4b990a",
+  "date": "2026-12-03",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/00-reviewer/D00-T06-s11.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "CI tests.yml run 47109419341 (7/7 green) and pre-commit-commits.yml run 47109419355 (green) on 8ca91500; local review_pin --check --all ok, effective (True, True, 0.1), git diff --exit-code 2915ca27 8ca91500 -- kits/ exit 0, markdown_table + no_em_or_en_dashes + self_sync 3/3 OK"
+  ],
+  "completion": {
+    "report": "docs/reviews/00-reviewer/D00-T06-s11.md",
+    "verdict": "complete",
+    "candidate": "8ca91500f41115c8b4769f6c2f63186f1f4b990a",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/00-reviewer/D00-T06-s11.md",
+    "candidate": "2915ca27ea61015050001ba3ca9aa8212d7da8c5",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "2915ca27ea61015050001ba3ca9aa8212d7da8c5",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": []
+}

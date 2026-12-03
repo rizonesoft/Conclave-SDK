@@ -39,7 +39,7 @@ Sections: 32 | Checklist items: 251
 | [x]    | D00 T06 §8  | One writer model per campaign                           | none         | 4     |
 | [x]    | D00 T06 §9  | Equal audit sampling for both writers                   | none         | 6     |
 | [x]    | D00 T06 §10 | Stall nudge for a live Gemini session                   | none         | 5     |
-| [ ]    | D00 T06 §11 | Writer standard in the SDK's entrypoints and pin        | none         | 3     |
+| [x]    | D00 T06 §11 | Writer standard in the SDK's entrypoints and pin        | none         | 3     |
 | [ ]    | D00 T06 §12 | Proof on the SDK: both writers against the standard     | none         | 5     |
 | [ ]    | D00 T06 §13 | Kit defaults: entrypoints, template pin and README      | none         | 5     |
 | [ ]    | D00 T06 §14 | Writer standard hand merges in every repository         | windows-host | 6     |
@@ -283,6 +283,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 158/193 verified sections, 7 ready to run now.
+Progress: 159/193 verified sections, 7 ready to run now.
 
-Checklist: 1214/1407 items completed (includes Commit items).
+Checklist: 1215/1407 items completed (includes Commit items).
