@@ -372,24 +372,29 @@ Gemini's numbers blend three models in 8 days. An unattended campaign records it
 
 ## 10. Stall nudge for a live Gemini session
 
+> **Started:** 2026-12-03T09:22Z
+
 Gemini went idle twice with work uncommitted and stalled 11 minutes once, with no heartbeat of its own. The unattended heartbeat watches an `agy` session for a stall and nudges it in its own window. It never resumes a session that ended or whose window closed (global rule 11).
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Linux and WSL hosts running Python 3.11+ stdlib only with `tmux` and `git` against `.conclave/unattended.json`, `build/unattended-run.json`, `build/unattended-heartbeat.json`, `build/claude-campaign-guard.json`, and the active phase run file; hostile or malformed inputs are invalid `stall_minutes` values in the user-edited run profile (booleans, strings, floats, zero or negative integers), symlinked or repo-escaping `run_file` paths in the guard file, dead tmux sessions or dead panes (`pane_dead == 1`) that must never be nudged or relaunched (global rule 11), `git status` or `tmux` errors that must fail safe without nudging, and repeated heartbeat ticks during one stall episode that must not spam nudges.
 
 **Build order:**
 
-1. Detect a stall in `heartbeat`: a live `agy` session with no output for `stall_minutes` and uncommitted changes. Done when: a fixture with fixed times reports the stall.
-2. Nudge the live session with a resume prompt. Done when: a test proves a nudge goes only to a live session and a closed one is recorded as ended.
+1. Add optional `stall_minutes` (default 8, positive integer) to `kits/unattended/templates/scripts/lib/unattended.py` and detect a live `agy` dirty-tree stall in `kits/unattended/templates/scripts/unattended-run.py` (`agy_stall_state`). Done when: `test_agy_stall.py` with fixed times reports silence minutes, dirty files, and profile `stall_minutes` validation.
+2. Nudge the live `agy` session once per stall episode in its own tmux pane (`_agy_stall_nudge`), never relaunching a dead session or dead pane, and record each stall and nudge in the guard's run file and `status` report. Done when: `test_agy_stall.py` proves one nudge per stall, zero process starts on a dead session (recorded as ended), and run-file + report recording.
 
-- [ ] Compute output silence and dirty-tree state for an `agy` session in `kits/unattended/templates/scripts/unattended-run.py` `heartbeat`. Done when: a test with a fake session reports silence minutes and dirty files.
-- [ ] Send a resume prompt to the live session when silence passes `stall_minutes` (default 8) with uncommitted work. Done when: the fake session receives one nudge per stall, not one per tick.
-- [ ] Never start, resume or reopen a session whose window is gone or whose process ended. Done when: a test with a dead session finds no process started and the run recorded as ended. Cheaper substitute: relaunching `agy` on a stall.
-- [ ] Record each nudge in the run file. Done when: the run's report lists the stalls and nudges.
+- [ ] Compute output silence and dirty-tree state (`agy_stall_state`) for an `agy` session in `kits/unattended/templates/scripts/unattended-run.py` `heartbeat`, and accept optional positive integer `stall_minutes` (default 8) in `kits/unattended/templates/scripts/lib/unattended.py`. Done when: `kits/unattended/templates/scripts/tests/test_agy_stall.py` with a fake session reports silence minutes, dirty files, and `stall_minutes` validation.
+- [ ] Send a resume prompt to the live `agy` session in its own tmux pane (`_agy_stall_nudge`) when silence passes `stall_minutes` (default 8) with uncommitted work, respecting `attended` clients and deduplicating by `activity` timestamp so each stall episode receives at most one nudge. Done when: `kits/unattended/templates/scripts/tests/test_agy_stall.py` proves the fake session receives one nudge per stall (not one per tick), zero nudges on a clean tree, and a new nudge only after output activity advances and stalls again.
+- [ ] Never start, resume or reopen a session whose window is gone or whose process/pane ended. Done when: `kits/unattended/templates/scripts/tests/test_agy_stall.py` proves a dead session or dead pane starts zero processes, sends zero nudges, and records the run as ended. Cheaper substitute: relaunching `agy` on a stall.
+- [ ] Record each stall and nudge in the guard's run file (`- bookkeeping: agy stall nudge ...`, with containment and non-symlink checks) and in `state["stall_nudges"]` / `status` report, and register `tests/test_agy_stall.py` in `WindowlessTest.KIT_FILES`. Done when: `kits/unattended/templates/scripts/tests/test_agy_stall.py` and `test_unattended.py` verify the run file, report, and windowless checks pass.
 - [ ] Commit: `unattended: the heartbeat nudges a stalled Gemini session`
 
-**Test checkpoint:** `python -m unittest discover -s kits/unattended/templates/scripts/tests -p "test_*stall*.py"` passes.
+**Test checkpoint:** `python -m unittest discover -s kits/unattended/templates/scripts/tests -p "test_*stall*.py"` and `python -m unittest kits.unattended.templates.scripts.tests.test_unattended -k WindowlessTest` pass.
+
+**Corrected 2026-12-03:** before plan review, added `> **Started:**` and `**Threat model:**`, named `agy_stall_state`, `_agy_stall_nudge`, optional `stall_minutes` in `lib/unattended.py`, per-stall deduplication by tmux `activity` timestamp, containment-checked `- bookkeeping:` run-file logging, `state["stall_nudges"]` reporting, and `WindowlessTest.KIT_FILES` registration.
 
 ## 11. Writer standard in the SDK's entrypoints and pin
 
