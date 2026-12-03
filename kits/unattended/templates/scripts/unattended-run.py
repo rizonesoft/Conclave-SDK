@@ -1414,11 +1414,13 @@ def _flush_pending_agy_log(root: Path, marker: dict, state: dict, out) -> None:
 def _same_agy_episode(prev: object, probe: dict) -> bool:
     """Whether `probe` belongs to the same already-claimed/delivered `agy` stall episode as `prev`.
 
-    When the injected prompt is present in the capture, strip its last occurrence and check whether the remaining
-    non-blank lines are an exact suffix of the pre-send lines (closing scrollback eviction of older prompt copies and
-    static status lines below the input while still rearming on any genuinely appended line). When the prompt did not
-    echo, rearm if full-history `(line_count, pane_hash)` changed OR if `window_activity` advanced past the echo window
-    (closing saturated identical-line scrollback)."""
+    Compares the current capture against the post-send baseline (`post_pane_hash`, `post_line_count`) recorded
+    immediately after `send-keys` completes, plus `window_activity` against `activity_after`. Because the post-send
+    baseline already reflects any prompt echo, line wrap, static status row below the input, or scrollback eviction
+    caused by our own prompt, no prompt-stripping heuristic is needed on delivered nudges: any subsequent change in
+    `(pane_hash, line_count)` or any activity past `activity_after + ECHO_WINDOW_SECONDS` rearms the stall. When
+    `post_pane_hash` is absent or still equals `pane_hash` (e.g. `attempted`/`partial` crash recovery or no-echo
+    terminals), falls back to exact pre-send comparison plus bounded prompt stripping within `ECHO_WINDOW_SECONDS`."""
     if not isinstance(prev, dict) or prev.get("status") not in ("attempted", "partial", "delivered"):
         return False
     if prev.get("dirty_sig") != probe["dirty_sig"]:
@@ -1428,12 +1430,21 @@ def _same_agy_episode(prev: object, probe: dict) -> bool:
     if isinstance(snap, dict):
         prev_hash = prev.get("pane_hash")
         prev_lines = prev.get("line_count")
-        # 1. Byte-identical capture (no visible prompt echo): rearm on any post-send activity advancement.
+        post_hash = prev.get("post_pane_hash")
+        post_lines = prev.get("post_line_count")
+        # 1. Post-send baseline captured with visible echo/change: exact match against post-send snapshot.
+        if post_hash is not None and post_lines is not None and (post_hash != prev_hash or post_lines != prev_lines):
+            if after is not None and probe["activity"] > after + ECHO_WINDOW_SECONDS:
+                return False
+            return snap["pane_hash"] == post_hash and snap["line_count"] == post_lines
+        # 2. Byte-identical to pre-send capture (no visible prompt echo): rearm on any post-send activity advancement.
         if prev_hash is not None and prev_lines is not None and snap["pane_hash"] == prev_hash and snap["line_count"] == prev_lines:
             if after is not None and probe["activity"] > after:
                 return False
             return True
-        # 2. Changed capture containing the injected prompt: strip its last occurrence and check both growth and suffix.
+        # 3. Fallback when post-send baseline was not yet captured (e.g. `attempted`/`partial` or async echo).
+        if after is not None and probe["activity"] > after + ECHO_WINDOW_SECONDS:
+            return False
         prompt = prev.get("prompt")
         prev_hashes = prev.get("line_hashes")
         if isinstance(prompt, str) and prompt and prompt in snap["text"] and isinstance(prev_hashes, list):
@@ -1441,8 +1452,6 @@ def _same_agy_episode(prev: object, probe: dict) -> bool:
             after_lines = [ln.strip() for ln in after_p.splitlines() if ln.strip()]
             stripped_lines = [ln.strip() for ln in (before_p + after_p).splitlines() if ln.strip()]
             if after_lines:
-                # Non-blank text below the echoed prompt is echo-only solely when stripping the prompt restores the
-                # exact pre-send capture (e.g. a static status row below an inline input with zero eviction/growth).
                 stripped_hash = hashlib.sha256("\n".join(stripped_lines).encode("utf-8")).hexdigest()[:16]
                 return prev_hash is not None and prev_lines is not None and len(stripped_lines) == prev_lines and stripped_hash == prev_hash
             if prev_lines is not None and len(stripped_lines) > prev_lines:
@@ -1461,7 +1470,7 @@ def _same_agy_episode(prev: object, probe: dict) -> bool:
 def _send_claimed_prompt(root: Path, run_session: str, state: dict, now: float,
                          pane_id: str, prompt: str, episode: dict, prev_ep: object) -> bool:
     """Persist pre-send `attempted` claim, send `-l` + `Enter` to verified `pane_id`, and record `delivered`,
-    `partial`, or `failed` outcome. Must be called while holding `launch_lock(root)`."""
+    `partial`, or `failed` outcome with post-send pane baseline. Must be called while holding `launch_lock(root)`."""
     state["agy_stall_episode"] = episode
     try:
         lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
@@ -1487,6 +1496,10 @@ def _send_claimed_prompt(root: Path, run_session: str, state: dict, now: float,
         except OSError as exc:
             state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
         return False
+    post_snap, _ = _capture_pane_snapshot(pane_id)
+    if post_snap is not None:
+        episode["post_pane_hash"] = post_snap["pane_hash"]
+        episode["post_line_count"] = post_snap["line_count"]
     _, _, post_act, _ = _probe_agent_pane(run_session)
     episode["activity_after"] = max(int(now), post_act or int(now))
     episode["status"] = "delivered"

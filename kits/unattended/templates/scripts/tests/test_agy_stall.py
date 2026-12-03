@@ -897,6 +897,94 @@ class AgyStallNudgeTests(unittest.TestCase):
             snap_ev_retry, _ = self.run._capture_pane_snapshot("%1")
         self.assertFalse(self.run._same_agy_episode(prev_250, {"dirty_sig": "sig1", "pane_snapshot": snap_ev_retry, "activity": t0 + 410}))
 
+        # 9. Post-send baseline redesign (reconciliation 6):
+        # (a) Echo above a static status row evicts `old` from full 250-row scrollback (`old + 248 retrying + status`
+        #     -> `248 retrying + prompt + status`): no second nudge until genuine output appears.
+        (self.root / self.run.HEARTBEAT_STATE).unlink(missing_ok=True)
+        stat_history = ["old"] + ["retrying"] * 248 + ["status"]
+        stat_sends = []
+        stat_activity = [t0]
+        stat_now = [t0 + 6 * 60]
+
+        def stat_tmux(*args, **kwargs):
+            if args[0] == "display-message":
+                return self._ok(f"%1 0 {stat_activity[0]}")
+            if args[0] == "list-clients":
+                return self._ok("")
+            if args[0] == "capture-pane":
+                return self._ok("\n".join(stat_history[-250:]) + "\n")
+            if args[0] == "send-keys":
+                stat_sends.append(args)
+                if args[-1] != "Enter":
+                    # Insert prompt above static status bar, evicting `old` at row 0.
+                    stat_history.insert(-1, args[-1])
+                    del stat_history[:-250]
+                stat_activity[0] = stat_now[0]
+                return self._ok("")
+            return self._ok("")
+
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=stat_tmux),
+            unittest.mock.patch.object(self.run, "note_resumption"),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            self.run.heartbeat(self.root, once=True, clock=lambda: stat_now[0], out=io.StringIO())
+            self.assertEqual(len(stat_sends), 2)
+            # Echo evicted `old` above unchanged `status` row -> still same episode, ZERO 2nd nudge!
+            stat_now[0] += 10 * 60
+            self.run.heartbeat(self.root, once=True, clock=lambda: stat_now[0], out=io.StringIO())
+            self.assertEqual(len(stat_sends), 2)
+            # Genuine retry line above `status` (`247 retrying + prompt + retrying + status`) -> rearms even at same activity!
+            stat_history.insert(-1, "retrying")
+            del stat_history[:-250]
+            stat_now[0] += 10 * 60
+            self.run.heartbeat(self.root, once=True, clock=lambda: stat_now[0], out=io.StringIO())
+            self.assertEqual(len(stat_sends), 4)
+
+        # (b) Full 250 `retrying` -> echo -> `249 retrying + prompt` -> genuine `retrying` below prompt (`248 retrying +
+        #     prompt + retrying`) rearms end-to-end even when `window_activity` did not advance!
+        (self.root / self.run.HEARTBEAT_STATE).unlink(missing_ok=True)
+        full_history = ["retrying"] * 250
+        full_sends = []
+        full_activity = [t0]
+        full_now = [t0 + 6 * 60]
+
+        def full_tmux(*args, **kwargs):
+            if args[0] == "display-message":
+                return self._ok(f"%1 0 {full_activity[0]}")
+            if args[0] == "list-clients":
+                return self._ok("")
+            if args[0] == "capture-pane":
+                return self._ok("\n".join(full_history[-250:]) + "\n")
+            if args[0] == "send-keys":
+                full_sends.append(args)
+                if args[-1] != "Enter":
+                    full_history.append(args[-1])
+                    del full_history[:-250]
+                full_activity[0] = full_now[0]
+                return self._ok("")
+            return self._ok("")
+
+        with (
+            unittest.mock.patch.object(self.run, "run_alive", return_value=True),
+            unittest.mock.patch.object(self.run, "tmux", side_effect=full_tmux),
+            unittest.mock.patch.object(self.run, "note_resumption"),
+            unittest.mock.patch.object(self.lib, "launch_lock", contextlib.nullcontext),
+        ):
+            self.run.heartbeat(self.root, once=True, clock=lambda: full_now[0], out=io.StringIO())
+            self.assertEqual(len(full_sends), 2)
+            # Echo-only stays quiet:
+            full_now[0] += 10 * 60
+            self.run.heartbeat(self.root, once=True, clock=lambda: full_now[0], out=io.StringIO())
+            self.assertEqual(len(full_sends), 2)
+            # Genuine `retrying` below prompt evicts 2nd row -> differs from post_pane_hash -> rearms!
+            full_history.append("retrying")
+            del full_history[:-250]
+            full_now[0] += 10 * 60
+            self.run.heartbeat(self.root, once=True, clock=lambda: full_now[0], out=io.StringIO())
+            self.assertEqual(len(full_sends), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
