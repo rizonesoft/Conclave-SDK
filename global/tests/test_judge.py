@@ -959,6 +959,179 @@ class JudgeTest(unittest.TestCase):
             st_dec3 = judge.status(self.home)
             self.assertEqual(st_dec3["daily_spend_usd"], 4.0)
 
+    def test_round1_fixes_pending_preservation_commit_finish_newline_predispatch_dates_processes_and_io(self):
+        import subprocess
+        import unittest.mock
+        folder = self.home / ".conclave"
+        spend_path = folder / "mechanics-spend.json"
+        calls_path = folder / "mechanics-calls.jsonl"
+        now = ["2026-12-03T12:00:00Z"]
+        with unittest.mock.patch.object(judge, "_now", side_effect=lambda: now[0]):
+            # 1. Cache hit while pending is set succeeds AND keeps pending intact for the next distinct question.
+            cached_req = request(question="Cached while pending?")
+            self.assertEqual(self.call(body=cached_req, outcomes=[response('{"repeats": true, "reason": "ok"}')])[0], 0)
+            self.assertEqual(self.call(body=request(question="Lost paid?"), outcomes=[RuntimeError("lost")])[0], 1)
+            self.assertIsNotNone(judge.status(self.home)["pending"])
+            self.keys_seen.clear()
+            c_hit, _, err_hit = self.call(body=cached_req, outcomes=[])
+            self.assertEqual((c_hit, err_hit), (0, []))
+            self.assertIsNotNone(judge.status(self.home)["pending"])
+            c_next, _, err_next = self.call(body=request(question="Still blocked after cache hit?"), outcomes=[])
+            self.assertEqual(c_next, 1)
+            self.assertIn("--reset-pending", err_next[0])
+            self.assertEqual(self.keys_seen, [])
+
+            # 2. Interrupted cache pending_commit during an in-flight paid call is finished before paid settlement.
+            self._seed_ledger([])
+            cache_row = {"at": now[0], "backend": "cache", "cost_usd": 0.0, "model": judge.DEFAULT_MODEL,
+                         "ok": True, "repository": "r", "tokens": {}, "use": "u", "cache_key": "k"}
+
+            def inject_interrupted_cache(**kwargs):
+                st = json.loads(spend_path.read_text(encoding="utf-8"))
+                st["calls"] += 1
+                st["pending_commit"] = {"entry": cache_row, "offset": 0}
+                spend_path.write_text(json.dumps(st), encoding="utf-8")
+                return response('{"repeats": false, "reason": "settled"}', input_tokens=2500, output_tokens=500)
+
+            cl_settle = FakeClient([])
+            cl_settle.beta.messages.create = inject_interrupted_cache
+            code, _, err = self.call(body=request(question="Finish cache commit?"), factory=lambda k: cl_settle)
+            self.assertEqual((code, err), (0, []))
+            st_after = judge.status(self.home)
+            self.assertEqual(st_after["calls"], 2)
+            self.assertEqual(len(judge.Ledger(self.home).entries()), 2)
+
+            # 3. Missing final newline (1-byte truncation) is refused.
+            raw_bytes = calls_path.read_bytes()
+            self.assertTrue(raw_bytes.endswith(b"\n"))
+            calls_path.write_bytes(raw_bytes[:-1])
+            with self.assertRaises(judge.JudgeFailure) as ctx_nl:
+                judge.status(self.home)
+            self.assertIn("trailing newline", str(ctx_nl.exception))
+
+            # 4. Pre-dispatch OSError in call_claude_cli (scratch dir full) returns exit 1 AND clears pending.
+            self._seed_ledger([])
+            with unittest.mock.patch.object(judge.tempfile, "TemporaryDirectory", side_effect=OSError("disk full")):
+                code, _, err = self.call(body=request(question="Disk full fallback?"), outcomes=[CreditError()])
+            self.assertEqual(code, 1)
+            self.assertIn("scratch dir failed", err[-1])
+            self.assertIsNone(judge.status(self.home)["pending"])
+
+            # 5. Impossible calendar date 2026-02-31T12:00:00Z refused in reset_pending and log verification.
+            with self.assertRaises(judge.BadRequest):
+                judge.reset_pending(self.home, cost_usd=0.01, at="2026-02-31T12:00:00Z")
+            self._seed_ledger([{"at": "2026-02-31T12:00:00Z", "backend": "api", "cost_usd": 1.0}])
+            with self.assertRaises(judge.JudgeFailure):
+                judge.status(self.home)
+
+            # 7. Failed log append returns exit 1 (no traceback) and preserves pending_commit for automatic recovery.
+            self._seed_ledger([])
+            orig_append = judge.Ledger._append_raw
+
+            def fail_append(self_l, raw):
+                raise judge.JudgeFailure("could not append: disk full")
+
+            with unittest.mock.patch.object(judge.Ledger, "_append_raw", fail_append):
+                code, _, err = self.call(body=request(question="Disk full append?"),
+                                         outcomes=[response('{"repeats": false, "reason": "ok"}',
+                                                            input_tokens=5000, output_tokens=1500)])
+            self.assertEqual(code, 1)
+            self.assertIn("could not append", err[0])
+            raw_state = json.loads(spend_path.read_text(encoding="utf-8"))
+            self.assertIsNotNone(raw_state["pending_commit"])
+            # Next status() auto-recovers the pending_commit cleanly!
+            st_rec = judge.status(self.home)
+            self.assertEqual((st_rec["calls"], st_rec["daily_spend_usd"]), (1, 0.05))
+            self.assertIsNone(json.loads(spend_path.read_text(encoding="utf-8"))["pending_commit"])
+
+        # 6. Real two-process concurrency test (under-cap waiting success AND $7.99 cap-crossing refusal).
+        worker = Path(self.tmp.name) / "judge_proc_worker.py"
+        worker.write_text(textwrap.dedent("""
+            import importlib.util, json, os, sys, time
+            from pathlib import Path
+            from types import SimpleNamespace
+            spec = importlib.util.spec_from_file_location("judge", sys.argv[1])
+            judge = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(judge)
+            cfg = json.loads(sys.argv[2])
+            judge._now = lambda: cfg["now"]
+            class ProcClient:
+                def __init__(self):
+                    self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+                def _create(self, **kwargs):
+                    with open(cfg["calls_log"], "a", encoding="utf-8") as fh:
+                        fh.write(cfg["tag"] + "\\n")
+                    if cfg.get("signal_file"):
+                        Path(cfg["signal_file"]).write_text("entered", encoding="utf-8")
+                    if cfg.get("release_file"):
+                        deadline = time.monotonic() + 15
+                        while not Path(cfg["release_file"]).exists() and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                    usage = SimpleNamespace(input_tokens=cfg["in_tok"], output_tokens=cfg["out_tok"],
+                                            cache_creation_input_tokens=0, cache_read_input_tokens=0, iterations=None)
+                    return SimpleNamespace(stop_reason="end_turn", stop_details=None, model="claude-opus-5-5",
+                                           usage=usage, _request_id="req_p",
+                                           content=[SimpleNamespace(type="text", text='{"repeats": false, "reason": "proc"}')])
+            body = json.dumps({"use": "spiral-detector", "question": cfg["question"],
+                               "evidence": [{"source": "a.py:1", "text": "x"}],
+                               "schema": {"type": "object", "additionalProperties": False,
+                                          "required": ["repeats", "reason"],
+                                          "properties": {"repeats": {"type": "boolean"}, "reason": {"type": "string"}}}})
+            code, out, err = judge.run("spiral-detector", body, home=cfg["home"], environ=os.environ,
+                                       client_factory=lambda k: ProcClient(), cwd=cfg["cwd"])
+            print(json.dumps({"code": code, "err": err}))
+        """), encoding="utf-8")
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        judge_path = str(GLOBAL / "mechanics" / "judge.py")
+
+        def run_pair(seed_rows, in_tok, out_tok, prefix):
+            self._seed_ledger(seed_rows)
+            sig = Path(self.tmp.name) / (prefix + "_sig")
+            rel = Path(self.tmp.name) / (prefix + "_rel")
+            clog = Path(self.tmp.name) / (prefix + "_calls.log")
+            c1 = {"now": "2026-12-03T12:00:00Z", "home": str(self.home), "cwd": self.tmp.name, "tag": "p1",
+                  "question": prefix + " Q1?", "in_tok": in_tok, "out_tok": out_tok,
+                  "signal_file": str(sig), "release_file": str(rel), "calls_log": str(clog)}
+            c2 = {"now": "2026-12-03T12:00:00Z", "home": str(self.home), "cwd": self.tmp.name, "tag": "p2",
+                  "question": prefix + " Q2?", "in_tok": 1000, "out_tok": 500, "calls_log": str(clog)}
+            p1 = subprocess.Popen([sys.executable, str(worker), judge_path, json.dumps(c1)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=no_win)
+            p2 = None
+            try:
+                import time
+                deadline = time.monotonic() + 15
+                while not sig.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(sig.exists(), "process 1 did not enter provider call")
+                p2 = subprocess.Popen([sys.executable, str(worker), judge_path, json.dumps(c2)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=no_win)
+                time.sleep(0.25)
+                rel.write_text("go", encoding="utf-8")
+                out1, err1 = p1.communicate(timeout=20)
+                out2, err2 = p2.communicate(timeout=20)
+                self.assertEqual(p1.returncode, 0, err1)
+                self.assertEqual(p2.returncode, 0, err2)
+                calls = clog.read_text(encoding="utf-8").splitlines() if clog.exists() else []
+                return json.loads(out1), json.loads(out2), calls
+            finally:
+                for proc in (p1, p2):
+                    if proc is not None and proc.poll() is None:
+                        judge._kill_tree(proc)
+
+        # (6a) Under cap: both processes succeed sequentially (2 provider calls).
+        r1, r2, calls_room = run_pair([], 5000, 1500, "room")
+        self.assertEqual((r1["code"], r2["code"]), (0, 0))
+        self.assertEqual(calls_room, ["p1", "p2"])
+
+        # (6b) At $7.99: p1 charges $0.05 -> p2 waits and exits 1 with zero provider calls (1 provider call total).
+        r1c, r2c, calls_cap = run_pair(
+            [{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 7.99, "use": "u1", "repository": "r1"}],
+            5000, 1500, "cap",
+        )
+        self.assertEqual((r1c["code"], r2c["code"]), (0, 1))
+        self.assertIn("daily spend cap", r2c["err"][0])
+        self.assertEqual(calls_cap, ["p1"])
+
 
 if __name__ == "__main__":
     unittest.main()

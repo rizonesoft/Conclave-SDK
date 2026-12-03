@@ -113,6 +113,10 @@ class CreditExhausted(JudgeFailure):
     """The API account has no credit left."""
 
 
+class PreDispatchFailure(JudgeFailure):
+    """Failed before any request reached a provider (safe to clear `pending`)."""
+
+
 # ---- schema ------------------------------------------------------------------------------------------------
 
 ANNOTATIONS = {"description", "title"}
@@ -484,10 +488,17 @@ def _kill_tree(proc):
 
 def call_claude_cli(req, command, env):
     model = "opus" if req["model"] == DEFAULT_MODEL else req["model"]
-    with tempfile.TemporaryDirectory(prefix="judge-") as scratch:
+    try:
+        scratch_dir = tempfile.TemporaryDirectory(prefix="judge-")
+    except OSError as exc:
+        raise PreDispatchFailure("claude -p scratch dir failed: %s" % type(exc).__name__)
+    with scratch_dir as scratch:
         config, cwd = Path(scratch) / "config", Path(scratch) / "cwd"
-        config.mkdir()
-        cwd.mkdir()
+        try:
+            config.mkdir()
+            cwd.mkdir()
+        except OSError as exc:
+            raise PreDispatchFailure("claude -p scratch dir failed: %s" % type(exc).__name__)
         child_env = dict(env, CLAUDE_CONFIG_DIR=str(config))  # no user CLAUDE.md, settings, hooks or memory
         argv = list(command) + [
             "-p", "--model", model, "--effort", EFFORT, "--tools", "", "--setting-sources", "",
@@ -499,7 +510,7 @@ def call_claude_cli(req, command, env):
                                     cwd=str(cwd), env=child_env, start_new_session=not IS_WINDOWS,
                                     creationflags=_NO_WINDOW)
         except OSError as exc:
-            raise JudgeFailure("claude -p could not start: %s" % type(exc).__name__)
+            raise PreDispatchFailure("claude -p could not start: %s" % type(exc).__name__)
         try:
             out, _err = proc.communicate(user_prompt(req).encode("utf-8"), timeout=CLI_TIMEOUT)
         except subprocess.TimeoutExpired:
@@ -572,6 +583,16 @@ def _write_json(path, data):
         json.dump(data, handle, indent=2, sort_keys=True)
         handle.write("\n")
     os.replace(tmp, path)
+
+
+def _valid_utc_ts(value):
+    if not isinstance(value, str) or not UTC_TS_RE.match(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        return True
+    except ValueError:
+        return False
 
 
 def _usd_to_micros(value, label="cost_usd"):
@@ -652,11 +673,14 @@ class Ledger:
             raise JudgeFailure("the spend ledger %s is unreadable; fix or move it" % self.path)
 
     def _append_raw(self, raw):
-        self.calls.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.calls, "ab") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
+        try:
+            self.calls.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.calls, "ab") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise JudgeFailure("could not append to %s: %s" % (self.calls, type(exc).__name__))
 
     def _finish_pending_commit(self, data):
         pc = data.get("pending_commit")
@@ -677,13 +701,16 @@ class Ledger:
         if tail == b"":
             self._append_raw(expected_raw)
         elif len(tail) < len(expected_raw) and expected_raw.startswith(tail):
-            self.calls.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.calls, "r+b") as handle:
-                handle.truncate(offset)
-                handle.seek(offset)
-                handle.write(expected_raw)
-                handle.flush()
-                os.fsync(handle.fileno())
+            try:
+                self.calls.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.calls, "r+b") as handle:
+                    handle.truncate(offset)
+                    handle.seek(offset)
+                    handle.write(expected_raw)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError as exc:
+                raise JudgeFailure("could not repair %s: %s" % (self.calls, type(exc).__name__))
         elif tail != expected_raw:
             raise JudgeFailure("the call log %s has unexpected trailing bytes; fix or restore it" % self.calls)
         data["pending_commit"] = None
@@ -701,6 +728,8 @@ class Ledger:
             raw_text = self.calls.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
+        if raw_text and not raw_text.endswith("\n"):
+            raise JudgeFailure("the call log %s is missing its trailing newline; fix or restore it" % self.calls)
         lines = raw_text.splitlines()
         total_micros = 0
         daily_micros = 0
@@ -719,7 +748,7 @@ class Ledger:
             count += 1
             at = row.get("at")
             if at is not None:
-                if not isinstance(at, str) or not UTC_TS_RE.match(at):
+                if not _valid_utc_ts(at):
                     raise JudgeFailure("the call log %s holds a malformed timestamp; fix or restore it" % self.calls)
                 if at[:10] == day_utc:
                     daily_micros += cost_micros
@@ -731,15 +760,20 @@ class Ledger:
                                % (self.path, self.calls))
         return daily_micros
 
-    def record(self, data, entry):
+    def record(self, data, entry, clear_pending=False):
         """Count one call in `data` and log it crash-safely via `pending_commit`."""
+        self._finish_pending_commit(data)
         cost_micros = _usd_to_micros(entry.get("cost_usd", 0.0), "cost_usd")
         new_total_micros = _usd_to_micros(data["total_usd"], "total_usd") + cost_micros
         raw = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
-        offset = self.calls.stat().st_size if self.calls.exists() else 0
+        try:
+            offset = self.calls.stat().st_size if self.calls.exists() else 0
+        except OSError as exc:
+            raise JudgeFailure("could not stat %s: %s" % (self.calls, type(exc).__name__))
         data["total_usd"] = _micros_to_usd(new_total_micros)
         data["calls"] += 1
-        data["pending"] = None
+        if clear_pending:
+            data["pending"] = None
         data["pending_commit"] = {"entry": entry, "offset": offset}
         self.save(data)
         self._append_raw(raw)
@@ -900,16 +934,18 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
             if env is not None and cmd is not None:
                 try:
                     answer, record = call_claude_cli(req, cmd, env)
+                except PreDispatchFailure as exc:
+                    failure = "subscription fallback failed: %s" % exc.args[0]
                 except JudgeFailure as exc:
-                    msg = str(exc.args[0])
-                    failure = "subscription fallback failed: %s" % msg
+                    failure = "subscription fallback failed: %s" % exc.args[0]
                     record = exc.args[1] if len(exc.args) > 1 else None
-                    if record is None and not msg.startswith("claude -p could not start"):
+                    if record is None:
                         keep_pending = True
 
         report_switch = None
         with locked(ledger.lock):
             data = ledger.load()
+            ledger._finish_pending_commit(data)
             recorded_at = _now()
             if switched and data["switch"] is None:
                 data["switch"] = {"at": recorded_at, "reported": False, "kind": "credit",
@@ -919,7 +955,7 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
                 data["switch"]["reported"] = True
                 report_switch = data["switch"]["reason"]
             if record is not None:
-                ledger.record(data, dict(record, **entry, at=recorded_at, ok=answer is not None))
+                ledger.record(data, dict(record, **entry, at=recorded_at, ok=answer is not None), clear_pending=True)
             else:
                 if keep_pending:
                     if isinstance(data.get("pending"), dict):
@@ -972,8 +1008,8 @@ def reset_pending(home=None, cost_usd=None, zero_cost=False, at=None):
         raise BadRequest("pass either --cost-usd or --zero-cost, not both")
     if not zero_cost and cost_usd is None:
         raise BadRequest("pass --cost-usd <amount> or --zero-cost to resolve a pending call")
-    if at is not None and (not isinstance(at, str) or not UTC_TS_RE.match(at)):
-        raise BadRequest("--at must be a UTC timestamp YYYY-MM-DDTHH:MM:SSZ")
+    if at is not None and not _valid_utc_ts(at):
+        raise BadRequest("--at must be a valid UTC timestamp YYYY-MM-DDTHH:MM:SSZ")
     cost_micros = None
     if cost_usd is not None:
         if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)) or not math.isfinite(cost_usd) or cost_usd < 0:
@@ -992,7 +1028,7 @@ def reset_pending(home=None, cost_usd=None, zero_cost=False, at=None):
                     ledger.save(data)
                 else:
                     rec_at = at or pending.get("at") or now_ts
-                    if not isinstance(rec_at, str) or not UTC_TS_RE.match(rec_at):
+                    if not _valid_utc_ts(rec_at):
                         rec_at = now_ts
                     entry = {
                         "backend": "recovery",
@@ -1006,7 +1042,7 @@ def reset_pending(home=None, cost_usd=None, zero_cost=False, at=None):
                         "at": rec_at,
                         "ok": False,
                     }
-                    ledger.record(data, entry)
+                    ledger.record(data, entry, clear_pending=True)
     return status(home)
 
 
