@@ -538,14 +538,20 @@ class HookFile(unittest.TestCase):
 
 
 def _find_sh():
-    for candidate in ("sh",):
-        found = shutil.which(candidate)
-        if found:
-            return found
     git = shutil.which("git")
+    if os.name == "nt" and git:
+        # Prefer Git for Windows' real usr/bin/sh.exe over bin/sh.exe: the bin/sh.exe launcher shim prepends
+        # /mingw64/bin (or /ucrt64/bin) ahead of caller PATH, which shadows test PATH wrappers.
+        git_dir = pathlib.Path(git).resolve().parent
+        cand = (git_dir / "../usr/bin/sh.exe").resolve()
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("sh")
+    if found:
+        return found
     if git:
         git_dir = pathlib.Path(git).resolve().parent
-        for rel in ("../bin/sh.exe", "../usr/bin/sh.exe"):
+        for rel in ("../usr/bin/sh.exe", "../bin/sh.exe"):
             cand = (git_dir / rel).resolve()
             if cand.is_file():
                 return str(cand)
