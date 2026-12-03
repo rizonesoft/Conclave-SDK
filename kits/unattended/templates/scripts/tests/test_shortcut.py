@@ -332,7 +332,9 @@ class RendererPathTest(unittest.TestCase):
         self.assertEqual(renderer_for(top).name, "campaign-icon.py")
 
     def test_the_kit_tree_takes_the_launchers_kits_renderer(self):
-        if SCRIPTS.parent.name == "templates":
+        templates = SCRIPTS.parent  # the SDK's own tree only: kits/unattended/templates beside forge.py
+        if (templates.name == "templates" and templates.parent.name == "unattended"
+                and (templates.parents[2] / "forge.py").is_file()):
             self.assertEqual(RENDERER, SCRIPTS.parents[2] / "launchers/templates/scripts/campaign-icon.py")
             self.assertTrue(RENDERER.is_file())
 

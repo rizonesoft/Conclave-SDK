@@ -25,7 +25,10 @@ _spec.loader.exec_module(unattended)
 TEMPLATE = TEMPLATES / ".conclave" / "unattended.json"
 PROMPT = TEMPLATES / "docs" / "unattended-prompt.md"
 # In the SDK these files are the kit's templates; installed in a project they are the project's own, which it edits.
-IN_KIT = TEMPLATES.name == "templates" and TEMPLATES.parent.name == "unattended"
+# The SDK's own tree: the kit's templates in Conclave-SDK (kits/unattended/templates beside forge.py), never a project
+# that happens to sit in folders of those names.
+IN_KIT = (TEMPLATES.name == "templates" and TEMPLATES.parent.name == "unattended"
+          and TEMPLATES.parent.parent.name == "kits" and (TEMPLATES.parent.parent.parent / "forge.py").is_file())
 in_kit_only = unittest.skipUnless(IN_KIT, "checks the shipped template; a project's profile is its own")
 # The loader tests use their own profile and prompt, so they hold whatever a project does with its copies.
 FIXTURE = {"schema_version": 1, "name": "impossible-os", "agent": "claude", "model": "claude-opus-5-5", "effort": "high",
@@ -863,7 +866,7 @@ class WindowlessTest(unittest.TestCase):
                  "unattended-preflight.py", "unattended-run.py")
 
     def test_the_kit_file_list_is_complete_in_the_kit_itself(self):
-        if SCRIPTS.parent.name != "templates":
+        if not IN_KIT:
             self.skipTest("an installed copy: scripts/ holds other kits' files too")
         found = sorted(p.relative_to(SCRIPTS).as_posix() for p in SCRIPTS.rglob("*.py") if "__pycache__" not in p.parts)
         self.assertEqual(found, sorted(self.KIT_FILES), "a kit file is missing from WindowlessTest.KIT_FILES")

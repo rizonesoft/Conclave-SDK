@@ -18,7 +18,10 @@ import unittest.mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 TEMPLATES = SCRIPTS.parent
-IN_KIT = TEMPLATES.name == "templates" and TEMPLATES.parent.name == "unattended"
+# The SDK's own tree: the kit's templates in Conclave-SDK (kits/unattended/templates beside forge.py), never a project
+# that happens to sit in folders of those names.
+IN_KIT = (TEMPLATES.name == "templates" and TEMPLATES.parent.name == "unattended"
+          and TEMPLATES.parent.parent.name == "kits" and (TEMPLATES.parent.parent.parent / "forge.py").is_file())
 # The todo kit's guard and hook files: the todo kit's templates in the SDK, the project's own once installed.
 TODO = TEMPLATES.parent.parent / "todo" / "templates" if IN_KIT else TEMPLATES
 PROJECT = TEMPLATES  # an installed project; in the SDK every agent is installed
@@ -38,8 +41,8 @@ def installed_agents(kit: str) -> frozenset[str]:
         raise RuntimeError(f"{record}: no agents recorded for the {kit} kit ({exc!r}): "
                            f"run `python forge.py record <project> {kit}` from Conclave-SDK") from exc
     if (not isinstance(agents, list) or not agents or not all(isinstance(a, str) for a in agents)
-            or len(set(agents)) != len(agents) or not set(agents) <= set(AGENT_FOLDERS)):
-        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a list of distinct names from "
+            or agents != sorted(set(agents)) or not set(agents) <= set(AGENT_FOLDERS)):
+        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a sorted list of distinct names from "
                            f"{sorted(AGENT_FOLDERS)}: "
                            f"run `python forge.py record <project> {kit}` from Conclave-SDK")
     return frozenset(agents)

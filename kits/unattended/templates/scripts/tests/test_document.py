@@ -13,14 +13,17 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[1]
 ROOT = SCRIPTS.parent  # the kit's templates, or an installed project
 DOC = ROOT / "docs" / "unattended-run.md"
-README = ROOT.parent / "README.md" if ROOT.name == "templates" and ROOT.parent.name == "unattended" else None
+# The SDK's own tree: the kit's templates in Conclave-SDK (kits/unattended/templates beside forge.py), never a project
+# that happens to sit in folders of those names.
+IN_KIT = (ROOT.name == "templates" and ROOT.parent.name == "unattended" and ROOT.parent.parent.name == "kits"
+          and (ROOT.parent.parent.parent / "forge.py").is_file())
+README = ROOT.parent / "README.md" if IN_KIT else None
 INVOKE = re.compile(r"python3 scripts/unattended-run\.py((?: [^`\n]+)?)")
 # Every operation the page must show an example of, as the command and the options it names.
 REQUIRED = {("start",), ("start", "--agent"), ("start", "--ships"), ("status",), ("attach",), ("attach", "--watch"),
             ("stop",), ("shortcut",), ("shortcut", "--remove")}
 SOURCES = ("unattended-run.py", "unattended-preflight.py", "unattended-shortcut.ps1")
 HOOKS = {".claude": ".claude/settings.json", ".agents": ".agents/hooks.json", ".codex": ".codex/hooks.json"}
-IN_KIT = ROOT.name == "templates" and ROOT.parent.name == "unattended"  # the kit's templates, not a project
 PROJECT = ROOT
 AGENT_FOLDERS = {"agy": ".agents", "claude": ".claude", "codex": ".codex"}
 
@@ -38,8 +41,8 @@ def installed_agents(kit: str) -> frozenset[str]:
         raise RuntimeError(f"{record}: no agents recorded for the {kit} kit ({exc!r}): "
                            f"run `python forge.py record <project> {kit}` from Conclave-SDK") from exc
     if (not isinstance(agents, list) or not agents or not all(isinstance(a, str) for a in agents)
-            or len(set(agents)) != len(agents) or not set(agents) <= set(AGENT_FOLDERS)):
-        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a list of distinct names from "
+            or agents != sorted(set(agents)) or not set(agents) <= set(AGENT_FOLDERS)):
+        raise RuntimeError(f"{record}: kits.{kit}.agents is {agents!r}, not a sorted list of distinct names from "
                            f"{sorted(AGENT_FOLDERS)}: "
                            f"run `python forge.py record <project> {kit}` from Conclave-SDK")
     return frozenset(agents)
