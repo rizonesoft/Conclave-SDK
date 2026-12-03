@@ -212,7 +212,7 @@ Gemini asks for completion too early: a `P1` gap in 37% of completion reviews ag
 
 ## 5. In-scope findings fixed, not filed
 
-> **Started:** 2026-12-03
+> **Started:** 2026-12-03T00:25Z
 
 Claude filed 8% of findings for a later section under the same reviewer (26% all-time) against Gemini's 3%. Only out-of-scope work becomes a new section. A `- Filed:` line must say why the finding is out of scope, and `stamp` refuses a filed `P1` or `P2` whose cited lines are in the section's own change.
 
