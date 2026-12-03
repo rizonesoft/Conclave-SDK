@@ -401,22 +401,27 @@ Gemini went idle twice with work uncommitted and stalled 11 minutes once, with n
 
 ## 11. Writer standard in the SDK's entrypoints and pin
 
+> **Started:** 2026-12-03T12:21Z
+
 The SDK turns the standard on for itself first: its own `AGENTS.md` states it for both writers, and its pin sets `audit_rate`. The kit templates stay unchanged until §13.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ stdlib only against `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.conclave/reviewers.toml`, and `kits/reviewer/templates/.conclave/reviewers.toml`; risks are an incomplete or mismatched rule list in `AGENTS.md` that omits a script check or names a wrong path, invalid TOML or out-of-range `audit_rate` / non-boolean `plan_self_check` / `done_when_check` keys in `.conclave/reviewers.toml` breaking `review_pin.py --check --all`, accidental edits to `kits/reviewer/templates/.conclave/reviewers.toml` before §13, or Markdown formatting violations (em/en dashes, wrapped paragraphs, table rows over 120 chars) failing `tests.test_forge -k markdown_table`.
 
 **Build order:**
 
-1. Add a "Writer standard" section to the SDK's `AGENTS.md`. Done when: it names each rule of the standard and the script that checks it.
-2. Set `audit_rate = 0.1` in the SDK's `.conclave/reviewers.toml` in a commit between sections. Done when: `review_pin.py --check --all` prints `ok`.
+1. Add a `## Writer standard` section to the SDK's `AGENTS.md` listing every rule of the standard (§2 through §10) and the exact script or workflow that enforces it. Done when: `AGENTS.md` names all nine rules and their checking scripts, `CLAUDE.md` and `GEMINI.md` both reference `AGENTS.md`, and `tests.test_forge -k markdown_table` passes.
+2. Set `audit_rate = 0.1`, `plan_self_check = true`, and `done_when_check = true` under `[schedule]` in `.conclave/reviewers.toml` (leaving `kits/reviewer/templates/.conclave/reviewers.toml` unchanged until §13). Done when: `python scripts/review_pin.py --check --all` prints `ok`, `git diff kits/reviewer/templates/.conclave/reviewers.toml` is empty, and `tests.test_forge -k self_sync` passes.
 
-- [ ] Write the standard into `AGENTS.md` (read by Claude through `CLAUDE.md` and by Gemini through `GEMINI.md`). Done when: `markdown_table` passes and each rule names its check. Cheaper substitute: a line in `CLAUDE.md` only.
-- [ ] Set `audit_rate = 0.1`, `plan_self_check = true` and `done_when_check = true` in the SDK's pin. Done when: the check prints `ok` and the template pin is unchanged.
+- [ ] Write the `## Writer standard` section into `AGENTS.md` (read by Claude through `CLAUDE.md` and by Gemini through `GEMINI.md`), naming every rule (§2 writer model, §3 plan self-check, §4 Done-when check, §5 in-scope fixing and `because` on filings, §6 evidence on fix notes, §7 commit hygiene and CI hook rerun, §8 one writer model per campaign, §9 equal audit sampling, §10 live Gemini stall nudge) and the exact script or workflow that enforces each. Done when: `python -m unittest tests.test_forge -k markdown_table` passes and every rule names its check. Cheaper substitute: a line in `CLAUDE.md` only.
+- [ ] Set `audit_rate = 0.1`, `plan_self_check = true`, and `done_when_check = true` under `[schedule]` in `.conclave/reviewers.toml` with concise comments explaining how to switch each off, leaving `kits/reviewer/templates/.conclave/reviewers.toml` untouched until §13. Done when: `python scripts/review_pin.py --check --all` prints `ok`, `tests.test_forge -k self_sync` passes, and the template pin is unchanged.
 - [ ] Commit: `sdk: the writer standard is on for the SDK's own work`
 
-**Test checkpoint:** `python scripts/review_pin.py --check --all` prints `ok` and `python -m unittest tests.test_forge -k markdown_table` passes.
+**Test checkpoint:** `python scripts/review_pin.py --check --all` prints `ok` and `python -m unittest tests.test_forge -k markdown_table -k self_sync` passes.
+
+**Corrected 2026-12-03:** before plan review, added `> **Started:**` and `**Threat model:**`, enumerated all nine writer-standard rules (§2..§10) and their enforcing scripts/workflows in `AGENTS.md`, and added `self_sync` to the checkpoint to confirm `.conclave/reviewers.toml` and `kits/reviewer/templates/.conclave/reviewers.toml` stay cleanly separated until §13.
 
 ## 12. Proof on the SDK: both writers against the standard
 
