@@ -330,13 +330,17 @@ def _auto_detect_mode(root: Path, index_paths: set[str] | None = None) -> str:
     return "off"
 
 
-def resolve_config(root: Path, staged: bool = False) -> dict:
+def resolve_config(root: Path, staged: bool = False, commit: str | None = None) -> dict:
     cfg_text: str | None = None
-    index_paths: set[str] | None = None
+    tree_paths: set[str] | None = None
     if staged:
-        index_paths = _index_paths(root)
-        if CONFIG_PATH in index_paths:
+        tree_paths = _index_paths(root)
+        if CONFIG_PATH in tree_paths:
             cfg_text = _read_index_text(root, CONFIG_PATH)
+    elif commit is not None:
+        tree_paths = _commit_paths(root, commit)
+        if CONFIG_PATH in tree_paths:
+            cfg_text = _read_commit_text(root, commit, CONFIG_PATH)
     elif (root / CONFIG_PATH).is_file():
         try:
             cfg_text = (root / CONFIG_PATH).read_text(encoding="utf-8")
@@ -348,7 +352,7 @@ def resolve_config(root: Path, staged: bool = False) -> dict:
 
     return {
         "schema_version": 1,
-        "mode": _auto_detect_mode(root, index_paths),
+        "mode": _auto_detect_mode(root, tree_paths),
         "contract": "",
         "ui_roots": [],
         "exclude": [],
@@ -743,6 +747,60 @@ def _read_index_text(root: Path, rel: str) -> str:
     return shown.stdout.decode("utf-8", "replace")
 
 
+def _verify_commit_oid(root: Path, rev: str) -> str:
+    resolved = _git(root, "rev-parse", "--verify", "--quiet", rev)
+    if resolved.returncode != 0 or not resolved.stdout.strip():
+        raise ConfigError(f"--commit {rev!r} does not resolve to a commit")
+    oid = resolved.stdout.strip()
+    kind = _git(root, "cat-file", "-t", oid)
+    if kind.returncode != 0 or kind.stdout.strip() != "commit":
+        raise ConfigError(f"--commit {rev!r} is not a commit object")
+    return oid
+
+
+def _commit_paths(root: Path, commit: str) -> set[str]:
+    listed = _git(root, "ls-tree", "-r", "-z", "--name-only", commit, binary=True)
+    if listed.returncode != 0:
+        raise ConfigError(f"git ls-tree {commit} failed: {listed.stderr.decode('utf-8', 'replace').strip()}")
+    return {p.decode("utf-8", "replace") for p in listed.stdout.split(b"\x00") if p}
+
+
+def _read_commit_text(root: Path, commit: str, rel: str) -> str:
+    shown = _git(root, "show", f"{commit}:{rel}", binary=True)
+    if shown.returncode != 0:
+        raise ConfigError(f"cannot read {commit}:{rel}: {shown.stderr.decode('utf-8', 'replace').strip()}")
+    return shown.stdout.decode("utf-8", "replace")
+
+
+def _commit_ui_entries(root: Path, commit: str, cfg: dict) -> tuple[list[str], dict[str, str]]:
+    listed = _git(
+        root,
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-m",
+        "--first-parent",
+        "--root",
+        "-z",
+        "--diff-filter=ACMR",
+        commit,
+        binary=True,
+    )
+    if listed.returncode != 0:
+        raise ConfigError(f"git diff-tree {commit} failed: {listed.stderr.decode('utf-8', 'replace').strip()}")
+    changed_rels = sorted({p.decode("utf-8", "replace") for p in listed.stdout.split(b"\x00") if p})
+    targets: dict[str, str] = {}
+    for rel in changed_rels:
+        if not is_candidate_ui_file(rel, cfg):
+            continue
+        shown = _git(root, "show", f"{commit}:{rel}", binary=True)
+        if shown.returncode != 0:
+            continue
+        targets[rel] = shown.stdout.decode("utf-8", "replace")
+    return changed_rels, targets
+
+
 def _staged_ui_entries(root: Path, cfg: dict) -> tuple[list[str], dict[str, str]]:
     listed = _git(root, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR", binary=True)
     if listed.returncode != 0:
@@ -886,6 +944,7 @@ def run(argv: list[str] | None = None) -> int:
     parser.add_argument("--reason", default="", help="Required reason when --allow-add grows the baseline")
     parser.add_argument("--base", default=None, help="Git revision to verify baseline did not grow unapproved")
     parser.add_argument("--staged", action="store_true", help="Lint only staged git index files")
+    parser.add_argument("--commit", default=None, help="Lint only UI files changed in a git commit")
     parser.add_argument("--summary", action="store_true", help="Print violation counts by rule")
     parser.add_argument("--self-test", action="store_true", help="Run built-in smoke checks")
     args = parser.parse_args(argv)
@@ -893,13 +952,23 @@ def run(argv: list[str] | None = None) -> int:
     if args.self_test:
         return _self_test()
 
+    if args.commit is not None and args.staged:
+        print("design-lint: --commit cannot be combined with --staged", file=sys.stderr)
+        return 2
+    if args.commit is not None and args.update_baseline:
+        print("design-lint: --update-baseline cannot be combined with --commit", file=sys.stderr)
+        return 2
+
     if args.allow_add and not args.reason.strip():
         print("design-lint: --allow-add requires a non-empty --reason", file=sys.stderr)
         return 2
 
     root = Path.cwd().resolve()
+    commit_oid: str | None = None
     try:
-        cfg = resolve_config(root, staged=args.staged)
+        if args.commit is not None:
+            commit_oid = _verify_commit_oid(root, args.commit)
+        cfg = resolve_config(root, staged=args.staged, commit=commit_oid)
     except ConfigError as exc:
         print(f"design-lint: {exc}", file=sys.stderr)
         return 2
@@ -914,6 +983,13 @@ def run(argv: list[str] | None = None) -> int:
         if args.staged:
             index_set = _index_paths(root)
             baseline_data = _parse_baseline(_read_index_text(root, baseline_rel), f":{baseline_rel}") if baseline_rel in index_set else None
+        elif commit_oid is not None:
+            commit_set = _commit_paths(root, commit_oid)
+            baseline_data = (
+                _parse_baseline(_read_commit_text(root, commit_oid, baseline_rel), f"{commit_oid}:{baseline_rel}")
+                if baseline_rel in commit_set
+                else None
+            )
         else:
             baseline_data = _load_baseline_disk(baseline_path)
     except ConfigError as exc:
@@ -924,6 +1000,12 @@ def run(argv: list[str] | None = None) -> int:
     if args.staged:
         try:
             changed_rels, targets = _staged_ui_entries(root, cfg)
+        except ConfigError as exc:
+            print(f"design-lint: {exc}", file=sys.stderr)
+            return 2
+    elif commit_oid is not None:
+        try:
+            changed_rels, targets = _commit_ui_entries(root, commit_oid, cfg)
         except ConfigError as exc:
             print(f"design-lint: {exc}", file=sys.stderr)
             return 2
@@ -948,12 +1030,29 @@ def run(argv: list[str] | None = None) -> int:
                 print(f"design-lint: {exc}", file=sys.stderr)
                 return 2
             growth_faults = _verify_baseline_vs_base(baseline_data, prev_data, "HEAD")
-            if growth_faults:
-                for msg in growth_faults:
-                    print(msg)
-                return 1
+        else:
+            growth_faults = _verify_baseline_vs_base(baseline_data, None, "<root>")
+        if growth_faults:
+            for msg in growth_faults:
+                print(msg)
+            return 1
+    elif commit_oid is not None and baseline_rel in changed_rels:
+        parent_check = _git(root, "rev-parse", "--verify", "--quiet", f"{commit_oid}^")
+        if parent_check.returncode == 0 and parent_check.stdout.strip():
+            try:
+                prev_data = _load_baseline_git(root, parent_check.stdout.strip(), baseline_rel)
+            except ConfigError as exc:
+                print(f"design-lint: {exc}", file=sys.stderr)
+                return 2
+            growth_faults = _verify_baseline_vs_base(baseline_data, prev_data, f"{commit_oid}^")
+        else:
+            growth_faults = _verify_baseline_vs_base(baseline_data, None, "<root>")
+        if growth_faults:
+            for msg in growth_faults:
+                print(msg)
+            return 1
 
-    if not args.staged:
+    if not args.staged and commit_oid is None:
         targets = _gather_worktree_files(root, cfg)
 
     all_findings: list[dict] = []

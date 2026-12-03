@@ -1,0 +1,75 @@
+# Rerun the pre-commit hook checks (design-lint and TODO graph/plan) on every pushed commit so a commit created with
+# --no-verify cannot slip through mid-range. Runs without a concurrency group so rapid pushes never coalesce away an
+# earlier push range, and snapshots scripts/ from an independently trusted base ref when available.
+name: pre-commit commits
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pre-commit-commits:
+    name: pre-commit checks on every commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Prepare trusted checker snapshot
+        id: trusted
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          ZERO="0000000000000000000000000000000000000000"
+          TRUSTED_REF=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ]; then
+            TRUSTED_REF="$PR_BASE"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              TRUSTED_REF="$PUSH_BEFORE"
+            elif [ -n "$DEFAULT_BRANCH" ] && git rev-parse --verify --quiet "origin/${DEFAULT_BRANCH}^{commit}" >/dev/null 2>&1; then
+              TRUSTED_REF="origin/${DEFAULT_BRANCH}"
+            fi
+          fi
+          HOOK="$GITHUB_WORKSPACE/scripts/hooks/pre-commit"
+          if [ -n "$TRUSTED_REF" ] && git cat-file -e "${TRUSTED_REF}:scripts/hooks/pre-commit" 2>/dev/null; then
+            TRUSTED_DIR="$RUNNER_TEMP/trusted-checker"
+            rm -rf "$TRUSTED_DIR"
+            mkdir -p "$TRUSTED_DIR"
+            git archive "$TRUSTED_REF" scripts | tar -x -C "$TRUSTED_DIR"
+            if grep -q -- '--commit-range' "$TRUSTED_DIR/scripts/hooks/pre-commit"; then
+              HOOK="$TRUSTED_DIR/scripts/hooks/pre-commit"
+            fi
+          fi
+          echo "hook=$HOOK" >> "$GITHUB_OUTPUT"
+      - name: Run pre-commit checks on every commit in range
+        shell: bash
+        env:
+          HOOK: ${{ steps.trusted.outputs.hook }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            sh "$HOOK" --commit-range "$PR_BASE" "$PR_HEAD"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            sh "$HOOK" --commit-range "$PUSH_BEFORE" "$PUSH_AFTER"
+          else
+            sh "$HOOK" --commit HEAD
+          fi

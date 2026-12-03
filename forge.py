@@ -243,7 +243,7 @@ CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache"})
 # rules, subagents, scripts, the automations runner and the local settings template. The SDK's own docs, plan and pins are its project files.
 SELF_KITS = ("base", "todo", "reviewer", "automations")
 SELF_PREFIXES = tuple(f"{d}/{kind}/" for d in AGENT_DIRS for kind in ("skills", "rules")) + (
-    ".claude/agents/", "scripts/", "bin/", "docs/", ".agents/hooks.json",
+    ".claude/agents/", ".github/workflows/", "scripts/", "bin/", "docs/", ".agents/hooks.json",
     ".codex/hooks.json", ".conclave/local.example.toml", ".conclave/local_settings.py", ".conclave/.gitignore") + AUTOMATIONS_SCRIPTS
 
 

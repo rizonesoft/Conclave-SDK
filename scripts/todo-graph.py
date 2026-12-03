@@ -51,6 +51,8 @@ def completion_review(value):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", default=None,
+                   help="Repository root to inspect (defaults to this script's repository)")
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("build", "render"):
         sub.add_parser(name)
@@ -107,11 +109,12 @@ def main():
     u.add_argument("--reason", required=True)
     u.add_argument("--date", default=date.today().isoformat())
     args = p.parse_args()
+    target_root = Path(args.root).resolve() if args.root else ROOT
     if args.command == "receipts":  # read by scripts/hooks/pre-commit; the configuration alone, not the graph
-        print(receipts_folder(text=sys.stdin.read() if args.config == "-" else None))
+        print(receipts_folder(target_root, text=sys.stdin.read() if args.config == "-" else None))
         return 0
     if args.command == "plan-path":  # read by scripts/hooks/pre-commit, like receipts
-        print(plan_file(text=sys.stdin.read() if args.config == "-" else None))
+        print(plan_file(target_root, text=sys.stdin.read() if args.config == "-" else None))
         return 0
     if args.command == "adopt-stamps":
         phase_map = None
@@ -157,7 +160,7 @@ def main():
         return 0
     if args.command == "validate" and args.all:
         faults = []
-        rows = graph(ROOT, faults=faults)
+        rows = graph(target_root, faults=faults)
         for where, message in faults:
             print(f"{where}: {message}")
         if faults:
@@ -168,9 +171,9 @@ def main():
         print(",".join(sorted(session_needs())))
         return 0
     if args.command == "query" and args.kind == "frozen":  # the tree alone, so a tree with faults is reported too
-        print(json.dumps(frozen_files(), indent=2, ensure_ascii=False))
+        print(json.dumps(frozen_files(target_root), indent=2, ensure_ascii=False))
         return 0
-    rows = graph()
+    rows = graph(target_root)
     have = None if getattr(args, "have", None) is None else (
         session_needs() if args.have == "auto" else {v.strip() for v in args.have.split(",") if v.strip()})
 
@@ -178,7 +181,7 @@ def main():
         code = disposition(row, rows)
         return 4 if code == 0 and missing_needs(row, have) else code
     if args.command == "plan":
-        projections(sync=args.sync)
+        projections(target_root, sync=args.sync)
         print("plan synchronized" if args.sync else "plan current")
     elif args.command == "resolve":
         ref, code = extract_ref(args.ref, rows)

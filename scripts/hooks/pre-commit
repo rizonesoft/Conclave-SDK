@@ -1,12 +1,23 @@
 #!/bin/sh
-# Refuse a commit that would turn the plan gates red: one that stages TODO changes while the generated plan
-# (todo/plan.json's layout.plan, todo/implementation-plan.md by default) is stale or the TODO graph is invalid.
+# Refuse a commit that would turn the plan or design-lint gates red: one that stages (or in --commit / --commit-range
+# mode, commits) design-lint violations or TODO/receipts/plan changes while the generated plan (todo/plan.json's
+# layout.plan, todo/implementation-plan.md by default) is stale or the TODO graph is invalid.
 # Git runs it once core.hooksPath is scripts/hooks: forge.py sets that when it installs the todo kit into a repository
 # whose hooks nothing else owns, `forge.py doctor <project> todo` reports it, and a fresh clone sets it by hand.
 # Ticking a checklist item changes the generated plan, so every TODO edit needs `plan --sync`.
 # Receipts and findings files are graph evidence too: a commit touching only the receipts folder (todo/plan.json's
 # layout.receipts, docs/reviews/ by default) is checked as well.
+#
+# Modes:
+#   pre-commit                              Check the staged index in the current repository.
+#   pre-commit --commit <sha>               Check one git commit object using this hook's own trusted scripts.
+#   pre-commit --commit=<sha>               Same as --commit <sha>.
+#   pre-commit --commit-range <old> <new>   Check every commit introduced from <old> to <new> (CI push/PR mode).
+
+hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+scripts_dir=$(CDPATH= cd -- "$hook_dir/.." && pwd) || exit 1
 root=$(git rev-parse --show-toplevel) || exit 1
+
 # The first interpreter that actually runs: on Windows `python3` can be the Microsoft Store stub.
 python=
 for candidate in python3 python; do
@@ -19,46 +30,373 @@ if [ -z "$python" ]; then
     echo "pre-commit: Python is needed to check the TODO graph" >&2
     exit 1
 fi
-if [ -f "$root/scripts/design-lint.py" ]; then
-    "$python" "$root/scripts/design-lint.py" --staged || exit 1
-fi
-# The graph names the folder, so the hook and the graph never disagree; a layout it cannot read is its refusal. The
-# commit holds the staged todo/plan.json, and the check reads the working tree's, so both folders are watched: when
-# they differ, todo/plan.json itself is unstaged and the check below refuses until it is staged.
-receipts=$("$python" "$root/scripts/todo-graph.py" receipts) || exit 1
-staged=$( (git show :todo/plan.json 2>/dev/null || echo '{}') | "$python" "$root/scripts/todo-graph.py" receipts --config -) || exit 1
-# The generated plan's path, read the same two ways: it may live outside todo/.
-plan=$("$python" "$root/scripts/todo-graph.py" plan-path) || exit 1
-staged_plan=$( (git show :todo/plan.json 2>/dev/null || echo '{}') | "$python" "$root/scripts/todo-graph.py" plan-path --config -) || exit 1
-git diff --cached --name-only -- todo/ "$receipts/" "$staged/" "$plan" "$staged_plan" | grep -q . || exit 0
 
-# The check reads the working tree, so the TODO files and the review receipts and findings they cite must be exactly
-# what is being committed: nothing unstaged and nothing untracked, ignored files included, since the check reads
-# those too.
-for dir in todo/ "$receipts/" "$staged/" "$plan" "$staged_plan"; do
-    # A folder that does not exist yet (a fresh install's receipts) holds nothing to stage; git would warn on it.
-    [ -e "$root/$dir" ] || continue
-    if ! git diff --quiet -- "$dir" || [ -n "$(git ls-files --others -- "$dir")" ]; then
-        echo "pre-commit: $dir has unstaged or untracked changes; stage them (or stash them) so the plan check sees what is committed" >&2
-        exit 1
-    fi
-done
-# A tree with no TODO file and no generated plan is a fresh install with no graph yet: its README, findings and notes
-# commit unchecked. The loop above made the working tree match the commit, so the tree answers for both, read with the
-# same glob the graph discovers its files with (scripts/lib/todo_graph.py), never a git pathspec that could differ.
-# The answer is the exit status (0 fresh, 3 not), since Python on Windows ends printed lines with a carriage return;
-# the plan paths come from command substitutions that may keep one, so they are stripped before use.
-"$python" -c 'import pathlib, sys
+mode=staged
+commit_arg=
+range_before=
+range_after=
+case "$#" in
+    0)
+        mode=staged
+        ;;
+    1)
+        case "$1" in
+            --commit=*)
+                commit_arg=${1#--commit=}
+                if [ -z "$commit_arg" ]; then
+                    echo "pre-commit: --commit requires a commit SHA" >&2
+                    exit 2
+                fi
+                mode=commit
+                ;;
+            *)
+                echo "pre-commit: unexpected argument: $1" >&2
+                exit 2
+                ;;
+        esac
+        ;;
+    2)
+        if [ "$1" = "--commit" ] && [ -n "$2" ]; then
+            mode=commit
+            commit_arg=$2
+        else
+            echo "pre-commit: unexpected arguments: $*" >&2
+            exit 2
+        fi
+        ;;
+    3)
+        if [ "$1" = "--commit-range" ] && [ -n "$2" ] && [ -n "$3" ]; then
+            mode=range
+            range_before=$2
+            range_after=$3
+        else
+            echo "pre-commit: unexpected arguments: $*" >&2
+            exit 2
+        fi
+        ;;
+    *)
+        echo "pre-commit: unexpected arguments: $*" >&2
+        exit 2
+        ;;
+esac
+
+# Shared fresh-tree decision: a tree with no TODO file and no generated plan is a fresh install with no graph yet.
+# Exit 0 = fresh tree, 3 = established graph, other = error.
+check_fresh_tree() {
+    "$python" -c 'import pathlib, sys
 root = pathlib.Path(sys.argv[1].strip())
 files = any((root / "todo").glob("[0-9][0-9]-*/TODO-*.md"))
-plans = any((root / rel.strip()).exists() for rel in sys.argv[2:])
-sys.exit(3 if files or plans else 0)' "$root" "$plan" "$staged_plan"
-case $? in
-    0) exit 0 ;;
-    3) ;;
-    *) echo "pre-commit: could not read the TODO tree" >&2; exit 1 ;;
-esac
-if ! "$python" "$root/scripts/todo-graph.py" validate >/dev/null || ! "$python" "$root/scripts/todo-graph.py" plan --check; then
-    echo "pre-commit: run 'python scripts/todo-graph.py plan --sync', stage $plan, and commit again" >&2
-    exit 1
+plans = any(rel.strip() and (root / rel.strip()).exists() for rel in sys.argv[2:])
+sys.exit(3 if files or plans else 0)' "$1" "$2" "$3"
+}
+
+if [ "$mode" = "staged" ]; then
+    if [ -f "$scripts_dir/design-lint.py" ]; then
+        "$python" "$scripts_dir/design-lint.py" --staged || exit 1
+    fi
+    # The graph names the folder, so the hook and the graph never disagree; a layout it cannot read is its refusal. The
+    # commit holds the staged todo/plan.json, and the check reads the working tree's, so both folders are watched: when
+    # they differ, todo/plan.json itself is unstaged and the check below refuses until it is staged.
+    receipts=$("$python" "$scripts_dir/todo-graph.py" --root "$root" receipts) || exit 1
+    staged=$( (git show :todo/plan.json 2>/dev/null || echo '{}') | "$python" "$scripts_dir/todo-graph.py" --root "$root" receipts --config -) || exit 1
+    # The generated plan's path, read the same two ways: it may live outside todo/.
+    plan=$("$python" "$scripts_dir/todo-graph.py" --root "$root" plan-path) || exit 1
+    staged_plan=$( (git show :todo/plan.json 2>/dev/null || echo '{}') | "$python" "$scripts_dir/todo-graph.py" --root "$root" plan-path --config -) || exit 1
+    git diff --cached --name-only -- todo/ "$receipts/" "$staged/" "$plan" "$staged_plan" | grep -q . || exit 0
+
+    # The check reads the working tree, so the TODO files and the review receipts and findings they cite must be exactly
+    # what is being committed: nothing unstaged and nothing untracked, ignored files included, since the check reads
+    # those too.
+    for dir in todo/ "$receipts/" "$staged/" "$plan" "$staged_plan"; do
+        # A folder that does not exist yet (a fresh install's receipts) holds nothing to stage; git would warn on it.
+        [ -e "$root/$dir" ] || continue
+        if ! git diff --quiet -- "$dir" || [ -n "$(git ls-files --others -- "$dir")" ]; then
+            echo "pre-commit: $dir has unstaged or untracked changes; stage them (or stash them) so the plan check sees what is committed" >&2
+            exit 1
+        fi
+    done
+    check_fresh_tree "$root" "$plan" "$staged_plan"
+    case $? in
+        0) exit 0 ;;
+        3) ;;
+        *) echo "pre-commit: could not read the TODO tree" >&2; exit 1 ;;
+    esac
+    if ! "$python" "$scripts_dir/todo-graph.py" --root "$root" validate >/dev/null || ! "$python" "$scripts_dir/todo-graph.py" --root "$root" plan --check; then
+        echo "pre-commit: run 'python scripts/todo-graph.py plan --sync', stage $plan, and commit again" >&2
+        exit 1
+    fi
+    exit 0
 fi
+
+# Commit and commit-range modes: resolve git common dir for scoped worktree storage.
+git_common_dir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || git -C "$root" rev-parse --git-common-dir) || exit 1
+case "$git_common_dir" in
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+    *) git_common_dir="$root/$git_common_dir" ;;
+esac
+wt_base="$git_common_dir/conclave-pre-commit-worktrees"
+
+# Discover and recover abandoned worktrees created by a terminated earlier invocation without disturbing live ones or
+# any unrelated worktree in the repository.
+recover_abandoned_worktrees() {
+    "$python" -c 'import ctypes, os, pathlib, shutil, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+git_common = pathlib.Path(sys.argv[2])
+wt_base = pathlib.Path(sys.argv[3])
+if not wt_base.is_dir():
+    sys.exit(0)
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+for entry in sorted(wt_base.iterdir()):
+    if not entry.name.startswith("run-") or entry.suffix == ".pid":
+        continue
+    pid_file = wt_base / f"{entry.name}.pid"
+    alive = False
+    if pid_file.is_file():
+        try:
+            alive = pid_alive(int(pid_file.read_text(encoding="utf-8").strip()))
+        except ValueError:
+            alive = False
+    if alive:
+        continue
+    sys.stderr.write(f"pre-commit: recovering abandoned worktree {entry}\n")
+    res = subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(entry)],
+                         capture_output=True, text=True)
+    if res.returncode != 0 and entry.exists():
+        shutil.rmtree(entry, ignore_errors=True)
+    admin_dir = git_common / "worktrees" / entry.name
+    if not entry.exists() and admin_dir.is_dir():
+        shutil.rmtree(admin_dir, ignore_errors=True)
+    if entry.exists():
+        sys.stderr.write(f"pre-commit: abandoned worktree could not be removed: {entry}\n")
+    elif pid_file.exists():
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
+' "$root" "$git_common_dir" "$wt_base"
+}
+
+active_wt=
+active_pid_file=
+
+cleanup_active_worktree() {
+    orig_rc=$1
+    if [ -z "$active_wt" ]; then
+        return "$orig_rc"
+    fi
+    wt_to_clean=$active_wt
+    pid_to_clean=$active_pid_file
+    active_wt=
+    active_pid_file=
+    cleanup_rc=0
+    if ! git -C "$root" worktree remove --force "$wt_to_clean" >/dev/null 2>&1; then
+        cleanup_rc=1
+        echo "pre-commit: failed to remove temporary worktree $wt_to_clean" >&2
+    else
+        rm -f "$pid_to_clean" 2>/dev/null || true
+    fi
+    if [ "$orig_rc" -ne 0 ]; then
+        return "$orig_rc"
+    fi
+    return "$cleanup_rc"
+}
+
+on_signal() {
+    cleanup_active_worktree 130
+    exit $?
+}
+trap 'on_signal' INT TERM
+
+resolve_commit_oid() {
+    raw_ref=$1
+    oid=$(git -C "$root" rev-parse --verify --quiet "$raw_ref" 2>/dev/null) || {
+        echo "pre-commit: --commit '$raw_ref' does not resolve to a commit" >&2
+        return 2
+    }
+    obj_type=$(git -C "$root" cat-file -t "$oid" 2>/dev/null) || {
+        echo "pre-commit: --commit '$raw_ref' is not a valid git object" >&2
+        return 2
+    }
+    if [ "$obj_type" != "commit" ]; then
+        echo "pre-commit: --commit '$raw_ref' is a $obj_type, not a commit" >&2
+        return 2
+    fi
+    printf '%s\n' "$oid"
+}
+
+commit_touches_watched_paths() {
+    "$python" -c 'import subprocess, sys
+
+root, commit_sha = sys.argv[1], sys.argv[2]
+dirs = [d.strip().strip("/") for d in sys.argv[3:6] if d.strip()]
+files = [f.strip().lstrip("/") for f in sys.argv[6:8] if f.strip()]
+
+res = subprocess.run(
+    ["git", "-C", root, "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "--root", "-z", commit_sha],
+    capture_output=True,
+)
+if res.returncode != 0:
+    sys.stderr.write(res.stderr.decode("utf-8", "replace"))
+    sys.exit(2)
+
+changed = [p.decode("utf-8", "replace") for p in res.stdout.split(b"\x00") if p]
+for rel in changed:
+    if rel in files:
+        sys.exit(0)
+    for d in dirs:
+        if rel == d or rel.startswith(d + "/"):
+            sys.exit(0)
+sys.exit(1)
+' "$1" "$2" "todo" "$3" "$4" "$5" "$6"
+}
+
+check_commit() {
+    raw_ref=$1
+    commit_sha=$(resolve_commit_oid "$raw_ref") || return $?
+
+    # 1. Trusted design-lint check directly on git objects (no worktree needed).
+    if [ -f "$scripts_dir/design-lint.py" ]; then
+        if ! (cd "$root" && "$python" "$scripts_dir/design-lint.py" --commit "$commit_sha"); then
+            echo "pre-commit: design-lint failed at commit $commit_sha" >&2
+            return 1
+        fi
+    fi
+
+    # 2. Read commit and parent todo/plan.json layouts from git objects first (lazy worktree).
+    c_receipts=$( (git -C "$root" show "$commit_sha:todo/plan.json" 2>/dev/null || echo '{}') | "$python" "$scripts_dir/todo-graph.py" --root "$root" receipts --config -) || {
+        echo "pre-commit: invalid todo/plan.json at commit $commit_sha" >&2
+        return 1
+    }
+    c_plan=$( (git -C "$root" show "$commit_sha:todo/plan.json" 2>/dev/null || echo '{}') | "$python" "$scripts_dir/todo-graph.py" --root "$root" plan-path --config -) || {
+        echo "pre-commit: invalid todo/plan.json at commit $commit_sha" >&2
+        return 1
+    }
+    p_receipts=$c_receipts
+    p_plan=$c_plan
+    if git -C "$root" rev-parse --verify --quiet "$commit_sha^" >/dev/null 2>&1; then
+        p_receipts=$( (git -C "$root" show "$commit_sha^:todo/plan.json" 2>/dev/null || echo '{}') | "$python" "$scripts_dir/todo-graph.py" --root "$root" receipts --config -) || p_receipts=$c_receipts
+        p_plan=$( (git -C "$root" show "$commit_sha^:todo/plan.json" 2>/dev/null || echo '{}') | "$python" "$scripts_dir/todo-graph.py" --root "$root" plan-path --config -) || p_plan=$c_plan
+    fi
+
+    commit_touches_watched_paths "$root" "$commit_sha" "$c_receipts" "$p_receipts" "$c_plan" "$p_plan"
+    touch_rc=$?
+    if [ "$touch_rc" -eq 1 ]; then
+        return 0
+    elif [ "$touch_rc" -ne 0 ]; then
+        echo "pre-commit: failed to inspect changed paths for commit $commit_sha" >&2
+        return 1
+    fi
+
+    # 3. Watched paths changed: create scoped temporary detached worktree and validate using trusted scripts_dir.
+    mkdir -p "$wt_base" || {
+        echo "pre-commit: cannot create worktree base $wt_base" >&2
+        return 1
+    }
+    wt_name=$("$python" -c 'import os, uuid; print(f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}")') || return 1
+    active_wt="$wt_base/$wt_name"
+    active_pid_file="$wt_base/$wt_name.pid"
+    printf '%s\n' "$$" > "$active_pid_file" || {
+        echo "pre-commit: cannot write worktree pid file $active_pid_file" >&2
+        active_wt=
+        active_pid_file=
+        return 1
+    }
+
+    if ! git -C "$root" worktree add --detach --quiet "$active_wt" "$commit_sha" >/dev/null 2>&1; then
+        echo "pre-commit: failed to create temporary worktree for commit $commit_sha" >&2
+        rm -f "$active_pid_file" 2>/dev/null || true
+        active_wt=
+        active_pid_file=
+        return 1
+    fi
+
+    check_rc=0
+    check_fresh_tree "$active_wt" "$c_plan" "$p_plan"
+    fresh_rc=$?
+    case "$fresh_rc" in
+        0)
+            check_rc=0
+            ;;
+        3)
+            if ! "$python" "$scripts_dir/todo-graph.py" --root "$active_wt" validate >/dev/null \
+                || ! "$python" "$scripts_dir/todo-graph.py" --root "$active_wt" plan --check; then
+                echo "pre-commit: commit $commit_sha failed TODO graph/plan check; run 'python scripts/todo-graph.py plan --sync'" >&2
+                check_rc=1
+            fi
+            ;;
+        *)
+            echo "pre-commit: could not read the TODO tree at commit $commit_sha" >&2
+            check_rc=1
+            ;;
+    esac
+
+    cleanup_active_worktree "$check_rc"
+    return $?
+}
+
+recover_abandoned_worktrees
+
+if [ "$mode" = "commit" ]; then
+    check_commit "$commit_arg"
+    exit $?
+fi
+
+# Commit-range mode: enumerate every commit introduced from range_before to range_after.
+zero_sha=0000000000000000000000000000000000000000
+if [ "$range_after" = "$zero_sha" ]; then
+    echo "pre-commit: branch deletion ($range_before -> $range_after); no commits to check" >&2
+    exit 0
+fi
+
+after_oid=$(resolve_commit_oid "$range_after") || exit $?
+
+if [ "$range_before" = "$zero_sha" ]; then
+    commits=$(git -C "$root" rev-list --reverse "$after_oid") || {
+        echo "pre-commit: failed to enumerate commits reachable from $after_oid" >&2
+        exit 1
+    }
+else
+    if ! git -C "$root" cat-file -e "$range_before^{commit}" 2>/dev/null; then
+        if git -C "$root" remote get-url origin >/dev/null 2>&1; then
+            git -C "$root" fetch --no-tags origin "$range_before" >/dev/null 2>&1 || true
+        fi
+    fi
+    if ! git -C "$root" cat-file -e "$range_before^{commit}" 2>/dev/null; then
+        echo "pre-commit: cannot resolve range start $range_before (displaced tip missing and fetch failed)" >&2
+        exit 1
+    fi
+    commits=$(git -C "$root" rev-list --reverse "$range_before..$after_oid") || {
+        echo "pre-commit: failed to enumerate commit range $range_before..$after_oid" >&2
+        exit 1
+    }
+fi
+
+for sha in $commits; do
+    check_commit "$sha" || exit $?
+done
+exit 0

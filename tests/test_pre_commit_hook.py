@@ -537,5 +537,413 @@ class HookFile(unittest.TestCase):
         self.assertNotIn(b"\r\n", (KIT / HOOK).read_bytes(), "sh cannot run a hook with CRLF line endings")
 
 
+def _find_sh():
+    for candidate in ("sh",):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    git = shutil.which("git")
+    if git:
+        git_dir = pathlib.Path(git).resolve().parent
+        for rel in ("../bin/sh.exe", "../usr/bin/sh.exe"):
+            cand = (git_dir / rel).resolve()
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
+@unittest.skipUnless(shutil.which("git") and _find_sh(), "needs git and POSIX sh")
+class PreCommitCommitMode(unittest.TestCase):
+    def setUp(self):
+        self.sh = _find_sh()
+        self.tmp = Scratch()
+        self.root = pathlib.Path(self.tmp.name) / "repo"
+        self.root.mkdir()
+        self._install_files(self.root)
+        self._seed_todo(self.root)
+        self._init_git(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _install_files(self, dest):
+        all_files = {
+            **FILES,
+            "scripts/design-lint.py": REPO / "kits/base/templates/scripts/design-lint.py",
+        }
+        for rel, source in all_files.items():
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest / rel)
+        (dest / HOOK).chmod(0o755)
+
+    def _seed_todo(self, dest):
+        todo = dest / "todo/00-workspace"
+        todo.mkdir(parents=True, exist_ok=True)
+        (todo / "TODO-01-a.md").write_text(todo_file([(1, "A", 0, "none", "--")]), encoding="utf-8")
+        (todo / "INDEX.md").write_text("# Index\n- TODO-01-a.md\n", encoding="utf-8")
+        (dest / "todo/TODO-00-INDEX.md").write_text("# Index\n- 00-workspace/TODO-01-a.md\n", encoding="utf-8")
+        subprocess.run([sys.executable, str(dest / "scripts/todo-graph.py"), "plan", "--sync"],
+                       check=True, capture_output=True)
+
+    def _init_git(self, dest):
+        for args in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"],
+                     ["config", "core.autocrlf", "false"], ["add", "-A"], ["commit", "-qm", "seed"],
+                     ["config", "core.hooksPath", "scripts/hooks"]):
+            self.git(dest, *args)
+
+    def git(self, repo, *args, check=True):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=check)
+
+    def rev(self, repo, ref="HEAD"):
+        return self.git(repo, "rev-parse", ref).stdout.strip()
+
+    def run_hook(self, repo, *args, hook_path=None, env=None):
+        hook = str(hook_path or (repo / HOOK))
+        return subprocess.run([self.sh, hook, *args], cwd=str(repo), capture_output=True, text=True, env=env)
+
+    def test_clean_and_non_todo_commits_and_lazy_worktree(self):
+        # Non-TODO commit should pass without creating any temporary worktree directory.
+        (self.root / "notes.txt").write_text("hello\n", encoding="utf-8")
+        self.git(self.root, "add", "notes.txt")
+        self.git(self.root, "commit", "-qm", "non-todo")
+        non_todo_sha = self.rev(self.root)
+        wt_base = self.root / ".git/conclave-pre-commit-worktrees"
+        res = self.run_hook(self.root, "--commit", non_todo_sha)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(wt_base.exists(), "non-TODO commit should not create a worktree")
+
+        # Clean TODO commit passes with both --commit <sha> and --commit=<sha>.
+        p = self.root / "todo/00-workspace/TODO-01-a.md"
+        p.write_text(p.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+        subprocess.run([sys.executable, str(self.root / "scripts/todo-graph.py"), "plan", "--sync"],
+                       check=True, capture_output=True)
+        self.git(self.root, "add", "-A")
+        self.git(self.root, "commit", "-qm", "clean todo")
+        clean_sha = self.rev(self.root)
+        for argv in (("--commit", clean_sha), (f"--commit={clean_sha}",)):
+            r = self.run_hook(self.root, *argv)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(list(wt_base.glob("run-*")), [])
+
+    def test_refuses_no_verify_stale_plan_and_invalid_graph_and_preserves_dirty_tree(self):
+        p = self.root / "todo/00-workspace/TODO-01-a.md"
+        p.write_text(p.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+        self.git(self.root, "add", "todo/00-workspace/TODO-01-a.md")
+        self.git(self.root, "commit", "--no-verify", "-qm", "stale plan")
+        stale_sha = self.rev(self.root)
+
+        # Create both an unstaged edit and a staged edit to prove --commit never mutates them.
+        (self.root / "staged.txt").write_text("staged-content\n", encoding="utf-8")
+        self.git(self.root, "add", "staged.txt")
+        (self.root / "unstaged.txt").write_text("unstaged-content\n", encoding="utf-8")
+
+        res = self.run_hook(self.root, "--commit", stale_sha)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn(stale_sha, res.stderr)
+        self.assertEqual((self.root / "unstaged.txt").read_text(encoding="utf-8"), "unstaged-content\n")
+        self.assertEqual(self.git(self.root, "show", ":staged.txt").stdout, "staged-content\n")
+
+        # Invalid TODO graph commit made with --no-verify.
+        self.git(self.root, "reset", "-q", "staged.txt")
+        (self.root / "staged.txt").unlink()
+        (self.root / "unstaged.txt").unlink()
+        p.write_text("not a valid todo file\n", encoding="utf-8")
+        self.git(self.root, "add", "todo/00-workspace/TODO-01-a.md")
+        self.git(self.root, "commit", "--no-verify", "-qm", "broken graph")
+        bad_graph_sha = self.rev(self.root)
+        res2 = self.run_hook(self.root, "--commit", bad_graph_sha)
+        self.assertEqual(res2.returncode, 1, res2.stdout + res2.stderr)
+        self.assertIn(bad_graph_sha, res2.stderr)
+
+    def test_rejects_bad_args_annotated_tag_and_blob(self):
+        self.git(self.root, "tag", "-a", "v1", "-m", "annotated tag")
+        tag_oid = self.rev(self.root, "v1")
+        blob_oid = self.rev(self.root, "HEAD:todo/TODO-00-INDEX.md")
+        for argv in (
+            ("--commit", tag_oid),
+            ("--commit", blob_oid),
+            ("--commit", "does-not-exist"),
+            ("--commit=",),
+            ("--commit", "HEAD", "extra"),
+            ("--unknown-flag",),
+        ):
+            res = self.run_hook(self.root, *argv)
+            self.assertEqual(res.returncode, 2, f"expected exit 2 for {argv}: {res.stdout} {res.stderr}")
+
+    def test_ui_design_lint_and_root_baseline_commit_mode(self):
+        # UI-only repo with DESIGN.md.
+        ui_repo = pathlib.Path(self.tmp.name) / "ui-repo"
+        ui_repo.mkdir()
+        self._install_files(ui_repo)
+        (ui_repo / "DESIGN.md").write_text("# Design\n", encoding="utf-8")
+        (ui_repo / "src/ui").mkdir(parents=True)
+        (ui_repo / "src/ui/app.css").write_text(".ok { color: var(--ink); }\n", encoding="utf-8")
+        # Root commit with clean baseline (0 counts) passes.
+        (ui_repo / ".conclave").mkdir(exist_ok=True)
+        (ui_repo / ".conclave/design-lint-baseline.json").write_text(
+            json.dumps({"schema_version": 1, "counts": {}, "history": []}, indent=2) + "\n", encoding="utf-8"
+        )
+        self._init_git(ui_repo)
+        root_sha = self.rev(ui_repo)
+        self.assertEqual(self.run_hook(ui_repo, "--commit", root_sha).returncode, 0)
+
+        # UI-only violation refused by both local staged hook and --commit mode.
+        (ui_repo / "src/ui/app.css").write_text(".bad { color: #123456; }\n", encoding="utf-8")
+        self.git(ui_repo, "add", "src/ui/app.css")
+        local = self.git(ui_repo, "commit", "-qm", "bad ui", check=False)
+        self.assertNotEqual(local.returncode, 0)
+        self.git(ui_repo, "commit", "--no-verify", "-qm", "bad ui bypassed")
+        bad_ui_sha = self.rev(ui_repo)
+        ci = self.run_hook(ui_repo, "--commit", bad_ui_sha)
+        self.assertEqual(ci.returncode, 1, ci.stdout + ci.stderr)
+        self.assertIn("color-literal", ci.stdout + ci.stderr)
+        self.assertIn(bad_ui_sha, ci.stderr)
+
+        # Unapproved baseline growth in a root commit is refused.
+        bad_root = pathlib.Path(self.tmp.name) / "ui-bad-root"
+        bad_root.mkdir()
+        self._install_files(bad_root)
+        (bad_root / "DESIGN.md").write_text("# Design\n", encoding="utf-8")
+        (bad_root / ".conclave").mkdir(exist_ok=True)
+        (bad_root / ".conclave/design-lint-baseline.json").write_text(
+            json.dumps({"schema_version": 1, "counts": {"src/ui/app.css": {"color-literal": 1}}, "history": []}) + "\n",
+            encoding="utf-8",
+        )
+        for args in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"],
+                     ["config", "core.autocrlf", "false"], ["add", "-A"], ["commit", "--no-verify", "-qm", "bad root"]):
+            self.git(bad_root, *args)
+        bad_root_sha = self.rev(bad_root)
+        r = self.run_hook(bad_root, "--commit", bad_root_sha)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("baseline count grew", r.stdout + r.stderr)
+
+    def test_fresh_tree_exemption_vs_missing_plan(self):
+        fresh = pathlib.Path(self.tmp.name) / "fresh"
+        fresh.mkdir()
+        self._install_files(fresh)
+        (fresh / "todo").mkdir(parents=True)
+        (fresh / "todo/README.md").write_text("# Fresh TODO\n", encoding="utf-8")
+        self._init_git(fresh)
+        self.assertEqual(self.run_hook(fresh, "--commit", self.rev(fresh)).returncode, 0)
+
+        # Established graph that deletes its generated plan fails.
+        (self.root / "todo/implementation-plan.md").unlink()
+        self.git(self.root, "add", "-A")
+        self.git(self.root, "commit", "--no-verify", "-qm", "drop plan")
+        res = self.run_hook(self.root, "--commit", self.rev(self.root))
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+    def test_root_merge_and_relocated_layout_fixtures(self):
+        # 1. Offending root commit fails.
+        bad_root = pathlib.Path(self.tmp.name) / "bad-root"
+        bad_root.mkdir()
+        self._install_files(bad_root)
+        self._seed_todo(bad_root)
+        (bad_root / "todo/implementation-plan.md").write_text("stale\n", encoding="utf-8")
+        for args in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"],
+                     ["config", "core.autocrlf", "false"], ["add", "-A"], ["commit", "--no-verify", "-qm", "bad root"]):
+            self.git(bad_root, *args)
+        r_root = self.run_hook(bad_root, "--commit", self.rev(bad_root))
+        self.assertEqual(r_root.returncode, 1, r_root.stdout + r_root.stderr)
+
+        # 2. Merge commit introducing a stale plan fails.
+        base_branch = self.git(self.root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        self.git(self.root, "checkout", "-qb", "side")
+        (self.root / "side.txt").write_text("side\n", encoding="utf-8")
+        self.git(self.root, "add", "side.txt")
+        self.git(self.root, "commit", "-qm", "side")
+        self.git(self.root, "checkout", "-q", base_branch)
+        (self.root / "main.txt").write_text("main\n", encoding="utf-8")
+        self.git(self.root, "add", "main.txt")
+        self.git(self.root, "commit", "-qm", "main")
+        self.git(self.root, "merge", "--no-ff", "--no-commit", "side")
+        p = self.root / "todo/00-workspace/TODO-01-a.md"
+        p.write_text(p.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+        self.git(self.root, "add", "todo/00-workspace/TODO-01-a.md")
+        self.git(self.root, "commit", "--no-verify", "-qm", "bad merge")
+        merge_sha = self.rev(self.root)
+        r_merge = self.run_hook(self.root, "--commit", merge_sha)
+        self.assertEqual(r_merge.returncode, 1, r_merge.stdout + r_merge.stderr)
+        self.assertIn(merge_sha, r_merge.stderr)
+
+        # 3. Relocated layout.plan and layout.receipts outside todo/.
+        reloc = pathlib.Path(self.tmp.name) / "reloc"
+        reloc.mkdir()
+        self._install_files(reloc)
+        (reloc / "todo").mkdir(parents=True)
+        (reloc / "todo/plan.json").write_text(
+            json.dumps({"layout": {"plan": "plans/master-plan.md", "receipts": "audits/reviews"}}) + "\n",
+            encoding="utf-8",
+        )
+        self._seed_todo(reloc)
+        self._init_git(reloc)
+        # Touch only the relocated plan path outside todo/ with stale content.
+        (reloc / "plans/master-plan.md").write_text("corrupted plan\n", encoding="utf-8")
+        self.git(reloc, "add", "plans/master-plan.md")
+        self.git(reloc, "commit", "--no-verify", "-qm", "stale relocated plan")
+        r_reloc = self.run_hook(reloc, "--commit", self.rev(reloc))
+        self.assertEqual(r_reloc.returncode, 1, r_reloc.stdout + r_reloc.stderr)
+
+    def test_commit_range_normal_new_branch_force_push_missing_tip_and_delete(self):
+        base_sha = self.rev(self.root)
+        p = self.root / "todo/00-workspace/TODO-01-a.md"
+        p.write_text(p.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+        self.git(self.root, "add", "todo/00-workspace/TODO-01-a.md")
+        self.git(self.root, "commit", "--no-verify", "-qm", "bad middle")
+        bad_mid = self.rev(self.root)
+        subprocess.run([sys.executable, str(self.root / "scripts/todo-graph.py"), "plan", "--sync"],
+                       check=True, capture_output=True)
+        self.git(self.root, "add", "-A")
+        self.git(self.root, "commit", "-qm", "fix at tip")
+        tip_sha = self.rev(self.root)
+
+        # Normal range catches intermediate commit even though tip is clean.
+        r_norm = self.run_hook(self.root, "--commit-range", base_sha, tip_sha)
+        self.assertEqual(r_norm.returncode, 1, r_norm.stdout + r_norm.stderr)
+        self.assertIn(bad_mid, r_norm.stderr)
+
+        # All-zero before (new branch) walks all reachable commits and catches intermediate commit.
+        zero = "0" * 40
+        r_new = self.run_hook(self.root, "--commit-range", zero, tip_sha)
+        self.assertEqual(r_new.returncode, 1, r_new.stdout + r_new.stderr)
+        self.assertIn(bad_mid, r_new.stderr)
+
+        # Force-push with known non-ancestor before catches intermediate commit.
+        self.git(self.root, "checkout", "-qb", "displaced", base_sha)
+        (self.root / "old.txt").write_text("old\n", encoding="utf-8")
+        self.git(self.root, "add", "old.txt")
+        self.git(self.root, "commit", "-qm", "displaced tip")
+        displaced_sha = self.rev(self.root)
+        r_force = self.run_hook(self.root, "--commit-range", displaced_sha, tip_sha)
+        self.assertEqual(r_force.returncode, 1, r_force.stdout + r_force.stderr)
+        self.assertIn(bad_mid, r_force.stderr)
+
+        # Missing displaced tip (no remote object) fails closed.
+        missing_sha = "1" * 40
+        r_miss = self.run_hook(self.root, "--commit-range", missing_sha, tip_sha)
+        self.assertEqual(r_miss.returncode, 1, r_miss.stdout + r_miss.stderr)
+        self.assertIn(missing_sha, r_miss.stderr)
+
+        # Branch deletion (all-zero after) exits 0.
+        r_del = self.run_hook(self.root, "--commit-range", tip_sha, zero)
+        self.assertEqual(r_del.returncode, 0, r_del.stdout + r_del.stderr)
+
+    def test_trusted_validator_catches_stubbed_intermediate_and_tip_commits(self):
+        base_sha = self.rev(self.root)
+        # Snapshot trusted scripts from base_sha, exactly as .github/workflows/pre-commit-commits.yml does.
+        trusted_dir = pathlib.Path(self.tmp.name) / "trusted"
+        trusted_dir.mkdir()
+        shutil.copytree(self.root / "scripts", trusted_dir / "scripts")
+        trusted_hook = trusted_dir / "scripts/hooks/pre-commit"
+        trusted_hook.chmod(0o755)
+
+        # Stub scripts/todo-graph.py to always exit 0 AND break the TODO plan at the TIP commit.
+        (self.root / "scripts/todo-graph.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        p = self.root / "todo/00-workspace/TODO-01-a.md"
+        p.write_text(p.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+        self.git(self.root, "add", "scripts/todo-graph.py", "todo/00-workspace/TODO-01-a.md")
+        self.git(self.root, "commit", "--no-verify", "-qm", "stubbed tip")
+        stub_tip = self.rev(self.root)
+
+        # Trusted hook catches the stubbed tip even though HEAD's own scripts/todo-graph.py is a passing stub.
+        r_tip = self.run_hook(self.root, "--commit-range", base_sha, stub_tip, hook_path=trusted_hook)
+        self.assertEqual(r_tip.returncode, 1, r_tip.stdout + r_tip.stderr)
+        self.assertIn(stub_tip, r_tip.stderr)
+
+        # Restore scripts and fix plan at a later commit; workspace hook still catches the intermediate stubbed commit.
+        shutil.copyfile(KIT / "scripts/todo-graph.py", self.root / "scripts/todo-graph.py")
+        subprocess.run([sys.executable, str(self.root / "scripts/todo-graph.py"), "plan", "--sync"],
+                       check=True, capture_output=True)
+        self.git(self.root, "add", "-A")
+        self.git(self.root, "commit", "-qm", "restore and sync")
+        fixed_tip = self.rev(self.root)
+        r_mid = self.run_hook(self.root, "--commit-range", base_sha, fixed_tip)
+        self.assertEqual(r_mid.returncode, 1, r_mid.stdout + r_mid.stderr)
+        self.assertIn(stub_tip, r_mid.stderr)
+
+    def test_abandoned_worktree_recovery_and_cleanup_failure_preserve_unrelated_worktree(self):
+        # Create an unrelated user worktree outside conclave-pre-commit-worktrees.
+        unrelated = pathlib.Path(self.tmp.name) / "user-worktree"
+        self.git(self.root, "worktree", "add", "--detach", "-q", str(unrelated), "HEAD")
+
+        # Simulate an abandoned worktree left behind by a killed checker.
+        wt_base = self.root / ".git/conclave-pre-commit-worktrees"
+        wt_base.mkdir(parents=True, exist_ok=True)
+        abandoned = wt_base / "run-999999-deadbeef"
+        self.git(self.root, "worktree", "add", "--detach", "-q", str(abandoned), "HEAD")
+        (wt_base / "run-999999-deadbeef.pid").write_text("999999\n", encoding="utf-8")
+
+        res = self.run_hook(self.root, "--commit", self.rev(self.root))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("recovering abandoned worktree", res.stderr)
+        self.assertFalse(abandoned.exists())
+        self.assertTrue(unrelated.is_dir(), "unrelated worktree must remain untouched")
+
+        # Simulate cleanup failure on an otherwise-passing TODO commit using a git wrapper that fails worktree remove.
+        fake_bin = pathlib.Path(self.tmp.name) / "fake-bin"
+        fake_bin.mkdir()
+        real_git = shutil.which("git").replace("\\", "/")
+        if os.name == "nt":
+            wrapper = fake_bin / "git.cmd"
+            wrapper.write_text(
+                f'@echo off\r\n'
+                f'if "%~1"=="-C" if "%~3"=="worktree" if "%~4"=="remove" exit /b 1\r\n'
+                f'"{real_git}" %*\r\n',
+                encoding="utf-8",
+            )
+            sh_wrapper = fake_bin / "git"
+            sh_wrapper.write_text(
+                f'#!/bin/sh\n'
+                f'if [ "$1" = "-C" ] && [ "$3" = "worktree" ] && [ "$4" = "remove" ]; then exit 1; fi\n'
+                f'exec "{real_git}" "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            sh_wrapper.chmod(0o755)
+        else:
+            sh_wrapper = fake_bin / "git"
+            sh_wrapper.write_text(
+                f'#!/bin/sh\n'
+                f'if [ "$1" = "-C" ] && [ "$3" = "worktree" ] && [ "$4" = "remove" ]; then exit 1; fi\n'
+                f'exec "{real_git}" "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            sh_wrapper.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+        r_fail = self.run_hook(self.root, "--commit", self.rev(self.root), env=env)
+        self.assertEqual(r_fail.returncode, 1, r_fail.stdout + r_fail.stderr)
+        self.assertIn("failed to remove temporary worktree", r_fail.stderr)
+        self.assertTrue(unrelated.is_dir(), "unrelated worktree must remain untouched after cleanup failure")
+
+    def test_workflow_template_kit_install_and_skill_copies(self):
+        kit_wf = KIT / ".github/workflows/pre-commit-commits.yml"
+        sdk_wf = REPO / ".github/workflows/pre-commit-commits.yml"
+        self.assertTrue(kit_wf.is_file())
+        self.assertEqual(kit_wf.read_text(encoding="utf-8"), sdk_wf.read_text(encoding="utf-8"))
+        wf_text = kit_wf.read_text(encoding="utf-8")
+        self.assertNotIn("concurrency:", wf_text)
+        self.assertIn("fetch-depth: 0", wf_text)
+        self.assertIn("git archive", wf_text)
+        self.assertIn("--commit-range", wf_text)
+        self.assertIn("--commit HEAD", wf_text)
+
+        # Provisioning a downstream project with the todo kit installs the workflow.
+        proj = pathlib.Path(self.tmp.name) / "downstream"
+        proj.mkdir()
+        forge.apply_kit(proj, "todo")
+        self.assertTrue((proj / ".github/workflows/pre-commit-commits.yml").is_file())
+
+        # All three generated skill copies carry the commit hygiene rule.
+        for agent_dir in (".claude", ".agents", ".codex"):
+            skill = REPO / agent_dir / "skills/process-todo-section/SKILL.md"
+            text = skill.read_text(encoding="utf-8")
+            for required in ("--no-verify", "git diff --cached", "git restore --staged", "git add -p",
+                             "git log --oneline -1", "git status --short"):
+                self.assertIn(required, text, f"missing {required!r} in {skill}")
+
+
 if __name__ == "__main__":
     unittest.main()
