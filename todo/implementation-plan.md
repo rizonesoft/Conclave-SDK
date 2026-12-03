@@ -33,7 +33,7 @@ Sections: 32 | Checklist items: 249
 | [x]    | D00 T06 §2  | Exact writer model on every receipt                     | none         | 7     |
 | [x]    | D00 T06 §3  | Plan self-check before the plan review                  | none         | 5     |
 | [x]    | D00 T06 §4  | Done-when check before the completion review            | none         | 5     |
-| [ ]    | D00 T06 §5  | In-scope findings fixed, not filed                      | none         | 5     |
+| [x]    | D00 T06 §5  | In-scope findings fixed, not filed                      | none         | 5     |
 | [ ]    | D00 T06 §6  | Evidence on every fix note                              | none         | 5     |
 | [ ]    | D00 T06 §7  | Hook checks rerun in CI on every pushed commit          | none         | 5     |
 | [ ]    | D00 T06 §8  | One writer model per campaign                           | none         | 4     |
@@ -283,6 +283,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 152/193 verified sections, 12 ready to run now.
+Progress: 153/193 verified sections, 11 ready to run now.
 
-Checklist: 1184/1405 items completed (includes Commit items).
+Checklist: 1185/1405 items completed (includes Commit items).
