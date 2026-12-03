@@ -3351,6 +3351,9 @@ class ImplementedEvidenceTests(ThreePass):
             ("exited_with_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exited with code 1", "nonzero exit"),
             ("return_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, return code 1", "nonzero exit"),
             ("exit_plus_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit +1", "nonzero exit"),
+            ("hex_exit_code_windows", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> exit code 0xC0000005", "nonzero exit"),
+            ("exit_code_was_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit code was 1", "nonzero exit"),
+            ("hex_exit_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit 0x1", "nonzero exit"),
             ("oversized_line_number", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:" + ("9" * 4301) + "; unittest -> passed", "past EOF"),
             ("genuine_commit_hiding_unknown_sha", f"- Implemented: fixed parsing in deadbeef and {repair[:8]} at src/app/a.py:1; unittest -> passed", "unknown or non-commit SHA"),
             ("extensionless_missing_second_file", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1 and MISSING:99; unittest -> passed", "does not exist"),
@@ -3368,6 +3371,7 @@ class ImplementedEvidenceTests(ThreePass):
         good_cases = (
             ("full_format", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:2; unittest -> 12 passed, 0 failed"),
             ("exit_zero", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit 0"),
+            ("hex_exit_zero", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit code 0x0"),
             ("bare_marker_continuation", f"- Implemented:\n  gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> ok"),
             ("fenced_invalid_plus_valid",
              "```md\n- Implemented: commit only in deadbeef\n```\n"

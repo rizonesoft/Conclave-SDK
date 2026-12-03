@@ -3159,8 +3159,10 @@ def _iter_implemented_items(lines):
 
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_EXIT_STATUS_RE = re.compile(
-    r"\b(?:exit(?:ed)?(?:\s+with)?(?:\s+(?:code|status))?|return(?:ed)?(?:\s+with)?\s+(?:code|status)|rc|returncode)\s*[:=]?\s*([+-]?\d+)\b",
+_EXIT_STATUS_CUE_RE = re.compile(
+    r"\b(?:exit(?:ed|ing)?|return(?:ed|ing)?(?:\s+with)?\s+(?:code|status)|rc|returncode)\b"
+    r"(?:[\s:=]+(?:with|code|status|was|is|of|to|as)){0,4}"
+    r"[\s:=]+([+-]?(?:0[xX][0-9a-fA-F]+|\d+))(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _ZERO_FAIL_COUNT_RE = re.compile(r"(?<!\d)0\s+(?:failed|failures?|errors?)\b", re.IGNORECASE)
@@ -3176,10 +3178,25 @@ _FAIL_WORD_RE = re.compile(
 )
 _PASS_WORD_RE = re.compile(
     r"\b(?:pass|passed|passing|passes|ok|okay|green|succeeded|success|clean)\b"
-    r"|(?<!\d)0\s+(?:failed|failures?|errors?)\b"
-    r"|\b(?:exit(?:ed)?(?:\s+with)?(?:\s+(?:code|status))?|return(?:ed)?(?:\s+with)?\s+(?:code|status)|rc|returncode)\s*[:=]?\s*[+-]?0+(?!\d)",
+    r"|(?<!\d)0\s+(?:failed|failures?|errors?)\b",
     re.IGNORECASE,
 )
+
+
+def _extract_exit_statuses(result_clean):
+    """Parse every exit/return status code mentioned in `result_clean` (decimal or `0x...` hex, signed or unsigned)
+    as `(matched_phrase, is_zero)` tuples so refusal and acceptance share one parser."""
+    out = []
+    for m in _EXIT_STATUS_CUE_RE.finditer(result_clean):
+        raw_code = m.group(1)
+        body = raw_code.lstrip("+-")
+        if body.lower().startswith("0x"):
+            hex_digits = body[2:]
+            is_zero = len(hex_digits) <= 16 and int(raw_code, 16) == 0
+        else:
+            is_zero = len(body) <= 10 and int(raw_code, 10) == 0
+        out.append((m.group(0), is_zero))
+    return out
 _GAP_PREFIX_RE = re.compile(r"\b(?:gaps?|findings?)\s+#?\d+\b|#\d+\b", re.IGNORECASE)
 _STRUCTURAL_WORD_RE = re.compile(r"^(?:in|at|on|and|to|of|for)$", re.IGNORECASE)
 _NON_PATH_LABELS = frozenset({"gap", "finding", "note", "line", "step", "pass", "round", "exit", "rc", "status", "code", "http", "https", "mailto", "urn"})
@@ -3240,17 +3257,17 @@ def _validate_check_result(check_raw, result_raw, ref_defs=None):
     result_clean = clean_part(result_raw)
     if not result_clean or not any(c.isalnum() for c in result_clean) or DONE_WHEN_PLACEHOLDER_RE.fullmatch(result_clean):
         return (False, "missing or placeholder check result after '->'")
-    for em in _EXIT_STATUS_RE.finditer(result_clean):
-        raw_code = em.group(1)
-        digits = raw_code.lstrip("+-")
-        if len(digits) > 10 or int(raw_code) != 0:
-            return (False, f"check result reports nonzero exit status ({em.group(0)!r})")
+    statuses = _extract_exit_statuses(result_clean)
+    for phrase, is_zero in statuses:
+        if not is_zero:
+            return (False, f"check result reports nonzero exit status ({phrase!r})")
     if _NEGATED_PASS_RE.search(result_clean):
         return (False, f"check result reports a negated non-passing status ({result_clean!r})")
     neg_scan = _ZERO_FAIL_COUNT_RE.sub("", result_clean)
     if _FAIL_WORD_RE.search(neg_scan):
         return (False, f"check result reports failure ({result_clean!r})")
-    if not _PASS_WORD_RE.search(result_clean):
+    has_zero_exit = any(is_zero for _, is_zero in statuses)
+    if not (has_zero_exit or _PASS_WORD_RE.search(result_clean)):
         return (False, f"check result does not state that the check passed ({result_clean!r})")
     return (True, "")
 
