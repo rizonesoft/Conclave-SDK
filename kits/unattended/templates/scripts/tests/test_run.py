@@ -2498,8 +2498,9 @@ class HeartbeatShipsTest(unittest.TestCase):
     def test_the_health_file_holds_exact_values_before_and_after_a_ship(self):
         self.assertEqual(self.run.heartbeat(self.root, once=True, clock=lambda: T0 + 3600, out=self.out), 0)
         self.assertEqual(self.file("build/unattended-health.json"),
-                         {"alive": True, "run": "tag-1", "ships": 0, "ship_limit": None, "last_ship": None,
-                          "hours_since_ship": 1.0, "last_nudge": None, "updated": self.run._iso(T0 + 3600)})
+                         {"alive": True, "run": "tag-1", "writer": "claude", "writer_model": None, "ships": 0,
+                          "ship_limit": None, "last_ship": None, "hours_since_ship": 1.0, "last_nudge": None,
+                          "updated": self.run._iso(T0 + 3600)})
         shipped = self.commit("[x]", "[ ]", "stamp §1", T0 + 7200)
         self.run.heartbeat(self.root, once=True, clock=lambda: T0 + 9000, out=self.out)
         health = self.file("build/unattended-health.json")
