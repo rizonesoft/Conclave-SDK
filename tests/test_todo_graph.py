@@ -7369,6 +7369,42 @@ class AuditSampleTests(Tree):
         self.assertEqual(done["drawn"], [])
         self.assertEqual([i["ref"] for i in done["completed"]], [item0["ref"], item1["ref"]])
 
+        # 5. Fresh phase draw excludes already-audited receipts BEFORE sizing/sampling (never wastes slots on them).
+        fresh_root = self.root / "fresh_unaudited"
+        (fresh_root / ".conclave").mkdir(parents=True)
+        (fresh_root / ".conclave/reviewers.toml").write_text(
+            THREE_PASS_PIN.replace('policy = "three-pass"', 'policy = "three-pass"\nblocking = ["P1", "P2"]\naudit_rate = 0.1'),
+            encoding="utf-8",
+        )
+        dispatch = tg.review_dispatch()
+        clean_res = {"writer": "claude", "reviewer": "astra", "model": "gpt-6.2-astra", "cli": "codex",
+                     "effort": "medium", "lenses": ["adversarial"], "failover": [],
+                     "review": "Clean.\nLENS adversarial: clean\nHIGHEST: none\nOVERALL: approve"}
+        for s in range(1, 21):
+            p = fresh_root / "docs/reviews" / f"d00-t01-s{s}.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"ref": f"D00 T01 §{s}", "writer": "claude"}) + "\n", encoding="utf-8")
+        # Pre-audit sections 11 and 19 (the exact slots random.Random("phase-1:claude").sample(1..20, 2) would pick).
+        for s in (11, 19):
+            dispatch.record(fresh_root / f"docs/reviews/audit-d00-t01-s{s}.md", clean_res, "2026-12-03T07:00:00Z")
+        fresh1 = tg.audit_sample(fresh_root, seed="phase-1")
+        self.assertEqual(fresh1["by_writer"]["claude"]["unaudited"], 18)
+        self.assertGreaterEqual(len(fresh1["drawn"]), 1)
+        self.assertEqual(fresh1["completed"], [])
+        drawn_refs = {i["ref"] for i in fresh1["drawn"]}
+        self.assertNotIn("D00 T01 §11", drawn_refs)
+        self.assertNotIn("D00 T01 §19", drawn_refs)
+        # With 2 more unaudited receipts (22 total, 20 unaudited), fresh draw picks exact 2 unaudited sections.
+        for s in (21, 22):
+            p = fresh_root / "docs/reviews" / f"d00-t01-s{s}.json"
+            p.write_text(json.dumps({"ref": f"D00 T01 §{s}", "writer": "claude"}) + "\n", encoding="utf-8")
+        fresh2 = tg.audit_sample(fresh_root, seed="phase-2")
+        self.assertEqual(fresh2["by_writer"]["claude"]["unaudited"], 20)
+        self.assertEqual(len(fresh2["drawn"]), 2)
+        self.assertEqual(fresh2["completed"], [])
+        self.assertNotIn("D00 T01 §11", {i["ref"] for i in fresh2["drawn"]})
+        self.assertNotIn("D00 T01 §19", {i["ref"] for i in fresh2["drawn"]})
+
     def test_audit_sample_cli_pin_rate_override_fractional_and_custom_layout(self):
         (self.root / "todo/plan.json").write_text(json.dumps({"layout": {"receipts": "custom/reviews"}}), encoding="utf-8")
         self._write_pin("audit_rate = 0.2")

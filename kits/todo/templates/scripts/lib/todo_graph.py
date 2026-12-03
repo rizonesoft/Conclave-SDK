@@ -4502,15 +4502,15 @@ def audit_sample(root=ROOT, seed="0", rate=None, persist=True):
         selected_by_writer = {}
         all_writers = sorted(pools)
         for writer in all_writers:
-            pool = sorted(pools[writer], key=lambda item: item["_key"])
-            n = len(pool)
+            eligible = sorted((item for item in pools[writer] if not item["_audited"]), key=lambda item: item["_key"])
+            n = len(eligible)
             rng = random.Random(f"{seed_str}:{writer}")
             exact = n * effective_rate
             base = math.floor(exact)
             rem = exact - base
             k = base + (1 if rem > 0.0 and rng.random() < rem else 0)
             k = max(0, min(n, k))
-            picked = sorted(rng.sample(pool, k), key=lambda item: item["_key"]) if k > 0 else []
+            picked = sorted(rng.sample(eligible, k), key=lambda item: item["_key"]) if k > 0 else []
             selected_by_writer[writer] = [{k2: v2 for k2, v2 in item.items() if not k2.startswith("_")}
                                           for item in picked]
         if persist:
