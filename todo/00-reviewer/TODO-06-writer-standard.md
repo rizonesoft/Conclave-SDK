@@ -341,25 +341,31 @@ Gemini's numbers blend three models in 8 days. An unattended campaign records it
 
 ## 9. Equal audit sampling for both writers
 
+> **Started:** 2026-12-03T07:42Z
+
 273 audits of Claude's approved work found a missed `P1` 38% of the time; Gemini's work had 5. Stamped sections of each writer are drawn for an independent audit at one rate, set in the pin.
 
 **Phase:** 0
 **Needs:** none
 **Surface:** no
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ stdlib only against `.conclave/reviewers.toml`, stamped receipt JSON files, and `audit-dNN-tNN-sN.md` files under `todo/plan.json` `layout.receipts`; hostile or malformed inputs are invalid `audit_rate` values in the pin (booleans, strings, negative numbers, values above 1, NaN/Inf), unnormalized writer names (`agy` vs `gemini`) that could split Gemini's sample pool, already-audited sections being re-drawn, non-receipt JSON files (such as `legacy-receipts.json`) or symlinks inside the receipts folder, and cross-writer RNG coupling where adding receipts for one writer perturbs another writer's deterministic sample.
 
 **Build order:**
 
-1. Add `audit_rate` to the pin. Done when: `review_pin.py --check` accepts a fraction from 0 to 1 and refuses anything else.
-2. Add `todo-graph.py audit-sample`. Done when: it draws stamped sections per writer at the rate, deterministically from a seed, and lists those not yet audited.
+1. Add optional `audit_rate` (absent reads as `0.0`) to `THREE_PASS_OPTIONAL` and `check_audit_rate` / `audit_rate` in `kits/reviewer/templates/scripts/review_pin.py`. Done when: `test_review_pin.py` accepts `0`, `0.1`, `1.0`, and absent, and refuses `1.5`, `-0.1`, strings, booleans, and NaN/Inf.
+2. Add `audit-sample [--seed N] [--rate R]` to `kits/todo/templates/scripts/lib/todo_graph.py` and `kits/todo/templates/scripts/todo-graph.py`, drawing deterministically per normalized writer (`agy` -> `gemini`) from unaudited stamped receipts at the pin's `audit_rate` and reporting `audit-dNN-tNN-sN.md` paths beside each receipt. Done when: `tests/test_todo_graph.py` (`-k audit_sample`) proves 20 Claude and 20 Gemini receipts at `0.1` draw 2 of each deterministically, skip already-audited receipts, and keep per-writer samples independent.
+3. Print audit counts (`Aud`) alongside missed-P1 rate (`AudP1`) per writer in `kits/reviewer/templates/scripts/writer-scorecard.py`, add the phase-boundary audit sampling step to `kits/todo/templates/.claude/skills/process-phase/SKILL.md`, and run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: scorecard tests verify `Aud` and `AudP1` per writer and `tests/test_forge.py` verifies `audit-sample` in all three generated agent copies (`.claude`, `.agents`, `.codex`).
 
-- [ ] Add `audit_rate` (absent reads as 0) to `THREE_PASS_OPTIONAL` and a check in `kits/reviewer/templates/scripts/review_pin.py`. Done when: pin tests refuse 1.5 and a string.
-- [ ] Add `audit-sample [--seed N]` to `kits/todo/templates/scripts/lib/todo_graph.py`, drawing per writer from receipts stamped since the last sample. Done when: a fixture with 20 Claude and 20 Gemini receipts at 0.1 draws 2 of each.
-- [ ] Record each audit's result beside the receipt as `audit-<ref>.md` and count it in `writer-scorecard.py`. Done when: the scorecard prints audits and missed `P1` per writer.
-- [ ] Add the sampling step to `process-phase/SKILL.md` at each phase boundary. Done when: a `tests/test_forge.py` check finds it in all three agent copies.
-- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both checks pass.
+- [ ] Add `audit_rate` (absent reads as `0.0`) to `THREE_PASS_OPTIONAL` and add `check_audit_rate` and `audit_rate` in `kits/reviewer/templates/scripts/review_pin.py`, wired into `check_schedule` and `review_pin.py --check`. Done when: `kits/reviewer/templates/scripts/tests/test_review_pin.py` passes for absent (`0.0`), `0`, `0.1`, `1.0`, and refuses `1.5`, `-0.1`, `"0.1"`, `true`, `false`, and NaN/Inf.
+- [ ] Add `audit_sample(root, seed=0, rate=None)` in `kits/todo/templates/scripts/lib/todo_graph.py` and subcommand `audit-sample [--seed N] [--rate R]` in `kits/todo/templates/scripts/todo-graph.py`, reading `audit_rate` from the pin when `--rate` is omitted, normalizing `agy` to `gemini`, skipping non-receipt JSON and already-audited receipts (having `audit-dNN-tNN-sN.md` or `audit-dNN-tNN-sN-*.md` beside them), and drawing deterministically per writer via an independent per-writer seed. Done when: `tests/test_todo_graph.py` (`-k audit_sample`) verifies 20 Claude and 20 Gemini receipts at `0.1` draw 2 of each deterministically, skips already-audited receipts, handles `0` and `1.0`, and keeps per-writer samples independent.
+- [ ] Record each audit's target path beside the receipt as `audit-dNN-tNN-sN.md` in `audit-sample` output and print both audit count (`Aud`) and missed `P1` rate (`AudP1`) per writer in `kits/reviewer/templates/scripts/writer-scorecard.py`. Done when: `tests/test_todo_graph.py` (`-k audit_sample`) and `kits/reviewer/templates/scripts/tests/test_writer_scorecard.py` verify the scorecard prints audits and missed `P1` per writer from `audit-dNN-tNN-sN.md` files beside receipts.
+- [ ] Add the phase-boundary audit sampling step (`python scripts/todo-graph.py audit-sample --seed N`, auditing each drawn section with `review-todo-section` in audit stance into `audit-dNN-tNN-sN.md` beside its receipt) to `kits/todo/templates/.claude/skills/process-phase/SKILL.md`. Done when: `tests/test_forge.py` finds `audit-sample` and `audit-` in all three generated agent copies (`.claude`, `.agents`, `.codex`).
+- [ ] Run `python forge.py skill-copies` and `python forge.py self-sync`. Done when: both checks pass (`skill-copies --check` returns `check: true` and `tests.test_forge -k self_sync` passes).
 - [ ] Commit: `todo: stamped sections of both writers are audited at one rate`
 
-**Test checkpoint:** `python -m unittest tests.test_todo_graph -k audit_sample` passes.
+**Test checkpoint:** `python -m unittest tests.test_todo_graph -k audit_sample`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_review_pin.py" -k audit_rate`, `python -m unittest discover -s kits/reviewer/templates/scripts/tests -p "test_writer_scorecard.py"`, `python -m unittest tests.test_forge -k self_sync -k markdown_table -k audit_sample`, and `python forge.py skill-copies --check` pass.
+
+**Corrected 2026-12-03:** before plan review, added `> **Started:**` and `**Threat model:**`, specified strict `audit_rate` validation (rejecting booleans/strings/out-of-range/NaN/Inf), specified `agy` -> `gemini` normalization and independent per-writer deterministic seeding in `audit-sample`, aligned audit filenames with `writer-scorecard.py`'s `audit-dNN-tNN-sN.md` convention, and added `Aud` count column alongside `AudP1` in `writer-scorecard.py`.
 
 ## 10. Stall nudge for a live Gemini session
 
