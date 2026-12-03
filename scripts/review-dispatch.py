@@ -3167,8 +3167,12 @@ _EXIT_NUM_INT_RE = re.compile(r"^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$")
 _EXIT_CUE_WORDS = frozenset({
     "exit", "exited", "exiting", "return", "returned", "returning",
     "rc", "returncode", "exitcode", "exitstatus", "returnstatus",
+    "errorlevel", "lastexitcode",
 })
 _EXIT_STATUS_WORDS = frozenset({"status", "code"})
+_EXIT_CONNECTOR_WORDS = frozenset({
+    "with", "code", "status", "was", "is", "of", "to", "as", "signal", "value", "number",
+})
 _ZERO_FAIL_COUNT_RE = re.compile(r"(?<!\d)0\s+(?:failed|failures?|errors?)\b", re.IGNORECASE)
 _NEGATED_PASS_RE = re.compile(
     r"\b(?:not|no|never|without|didn'?t|did\s+not|failed\s+to)\s+(?:pass|passed|passing|passes|ok|okay|green|succeeded|success|clean)\b"
@@ -3190,8 +3194,10 @@ _PASS_WORD_RE = re.compile(
 def _extract_exit_statuses(result_clean):
     """Clause-and-token parser for every exit/return status code mentioned in `result_clean`.
     Splits on clause boundaries (`,`, `;`) and tokenizes identifier words (splitting hyphens/underscores so
-    `exit-code: 1`, `return_status=2`, `process returned 1`, `exited with signal 9`, and `exit code 0xC0000005`
-    all parse uniformly) plus signed decimal and `0x...` hex integer literals. Returns `(phrase, is_zero)` tuples."""
+    `exit-code: 1`, `return_status=2`, `process returned 1`, `ERRORLEVEL=1`, `exited with signal 9`, and
+    `exit code 0xC0000005` all parse uniformly) plus signed decimal and `0x...` hex integer literals. Only binds
+    across explicit status connector words, strictly advances `i` on every iteration, and treats any width of all-zero
+    digits as numeric zero. Returns `(phrase, is_zero)` tuples."""
     out = []
     for clause in _EXIT_CLAUSE_SPLIT_RE.split(result_clean):
         tokens = _EXIT_TOKEN_RE.findall(clause)
@@ -3204,25 +3210,30 @@ def _extract_exit_statuses(result_clean):
             if not is_cue:
                 i += 1
                 continue
-            # Scan forward in this clause for the first standalone integer (decimal or 0x... hex), skipping
-            # connector words (was, is, with, code, status, signal, etc.) and stopping before another cue.
             j = i + 1
+            matched = False
             while j < n:
-                if low_tokens[j] in _EXIT_CUE_WORDS:
+                lw = low_tokens[j]
+                if lw in _EXIT_CUE_WORDS:
+                    i = j
+                    matched = True
                     break
                 tok = tokens[j]
                 if _EXIT_NUM_INT_RE.fullmatch(tok):
                     body = tok.lstrip("+-")
                     if body.lower().startswith("0x"):
                         hex_digits = body[2:]
-                        is_zero = len(hex_digits) <= 16 and int(tok, 16) == 0
+                        is_zero = bool(hex_digits) and set(hex_digits) <= {"0"}
                     else:
-                        is_zero = len(body) <= 10 and int(tok, 10) == 0
+                        is_zero = bool(body) and set(body) <= {"0"}
                     out.append((" ".join(tokens[i:j + 1]), is_zero))
                     i = j + 1
+                    matched = True
+                    break
+                if lw not in _EXIT_CONNECTOR_WORDS:
                     break
                 j += 1
-            else:
+            if not matched:
                 i += 1
     return out
 _GAP_PREFIX_RE = re.compile(r"\b(?:gaps?|findings?)\s+#?\d+\b|#\d+\b", re.IGNORECASE)
