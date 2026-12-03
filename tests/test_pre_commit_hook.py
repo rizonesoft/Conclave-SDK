@@ -1037,21 +1037,39 @@ class PreCommitCommitMode(unittest.TestCase):
         self.assertEqual(rc, 2)
 
     def test_workflow_trusted_snapshot_selection_for_pr_force_push_and_upgrade(self):
+        import re
         wf_text = (KIT / ".github/workflows/pre-commit-commits.yml").read_text(encoding="utf-8")
-        marker = "      - name: Prepare trusted checker snapshot"
-        start = wf_text.index(marker)
-        run_idx = wf_text.index("        run: |\n", start) + len("        run: |\n")
-        end_idx = wf_text.index("      - name: Run pre-commit checks", run_idx)
-        bash_lines = [line[10:] if line.startswith("          ") else line
-                      for line in wf_text[run_idx:end_idx].splitlines()]
-        script_file = pathlib.Path(self.tmp.name) / "select-trusted.sh"
-        script_file.write_text("\n".join(bash_lines) + "\n", encoding="utf-8", newline="\n")
 
-        run2_idx = wf_text.index("        run: |\n", end_idx) + len("        run: |\n")
-        bash2_lines = [line[10:] if line.startswith("          ") else line
-                       for line in wf_text[run2_idx:].splitlines()]
+        def extract_step(step_name, next_marker=None):
+            start = wf_text.index(f"      - name: {step_name}")
+            end = wf_text.index(f"      - name: {next_marker}", start) if next_marker else len(wf_text)
+            block = wf_text[start:end]
+            env_start = block.index("        env:\n") + len("        env:\n")
+            run_start = block.index("        run: |\n", env_start)
+            env_map = {}
+            for line in block[env_start:run_start].splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                k, v = stripped.split(":", 1)
+                env_map[k.strip()] = v.strip()
+            script_lines = [line[10:] if line.startswith("          ") else line
+                            for line in block[run_start + len("        run: |\n"):].splitlines()]
+            return env_map, "\n".join(script_lines) + "\n"
+
+        def eval_workflow_env(env_map, ctx):
+            def repl(match):
+                expr = match.group(1).strip()
+                self.assertIn(expr, ctx, f"unexpected GitHub expression in workflow env: {expr}")
+                return ctx[expr]
+            return {k: re.sub(r"\$\{\{\s*([^}]+?)\s*\}\}", repl, v) for k, v in env_map.items()}
+
+        step1_env_map, step1_script = extract_step("Prepare trusted checker snapshot", "Run pre-commit checks")
+        step2_env_map, step2_script = extract_step("Run pre-commit checks on every commit in range")
+        script_file = pathlib.Path(self.tmp.name) / "select-trusted.sh"
+        script_file.write_text(step1_script, encoding="utf-8", newline="\n")
         run_step_file = pathlib.Path(self.tmp.name) / "run-checks.sh"
-        run_step_file.write_text("\n".join(bash2_lines) + "\n", encoding="utf-8", newline="\n")
+        run_step_file.write_text(step2_script, encoding="utf-8", newline="\n")
 
         base_sha = self.rev(self.root)
         # Create a bad intermediate commit followed by a clean tip (to verify exact push range wiring).
@@ -1077,74 +1095,84 @@ class PreCommitCommitMode(unittest.TestCase):
         # Create origin/main ref at base_sha to test new-branch push pointing at the default branch tip.
         self.git(self.root, "update-ref", "refs/remotes/origin/main", base_sha)
 
-        def run_select(extra_env, repo_dir=None):
+        def run_workflow_event(gh_ctx, repo_dir=None):
             repo_dir = repo_dir or self.root
             out_file = pathlib.Path(self.tmp.name) / "gh-output.txt"
             out_file.write_text("", encoding="utf-8")
             runner_tmp = pathlib.Path(self.tmp.name) / "runner-temp"
             runner_tmp.mkdir(exist_ok=True)
-            env = os.environ.copy()
-            env.update({
+            full_ctx = {
+                "github.event.repository.default_branch": "main",
+                "github.event.pull_request.base.sha": "",
+                "github.event.pull_request.head.sha": "",
+                "github.event.before": "",
+                "github.sha": "",
+                "github.ref": "refs/heads/main",
+                **gh_ctx,
+            }
+            base_env = os.environ.copy()
+            base_env.update({
                 "GITHUB_WORKSPACE": repo_dir.as_posix(),
                 "GITHUB_OUTPUT": out_file.as_posix(),
                 "RUNNER_TEMP": runner_tmp.as_posix(),
-                "DEFAULT_BRANCH": "main",
-                **extra_env,
             })
-            r = subprocess.run([self.sh, str(script_file)], cwd=str(repo_dir), capture_output=True, text=True, env=env)
+            env1 = {**base_env, **eval_workflow_env(step1_env_map, full_ctx)}
+            r1 = subprocess.run([self.sh, str(script_file)], cwd=str(repo_dir), capture_output=True, text=True, env=env1)
             hook = ""
             for line in out_file.read_text(encoding="utf-8").splitlines():
                 if line.startswith("hook="):
                     hook = line.split("=", 1)[1].strip()
-            return r, hook, env
+            if r1.returncode != 0:
+                return r1, hook, None
+            step2_ctx = {**full_ctx, "steps.trusted.outputs.hook": hook}
+            env2 = {**base_env, **eval_workflow_env(step2_env_map, step2_ctx)}
+            r2 = subprocess.run([self.sh, str(run_step_file)], cwd=str(repo_dir), capture_output=True, text=True, env=env2)
+            return r1, hook, r2
 
-        # 1. Delivered push workflow invocation catches bad intermediate commit followed by clean tip.
-        r_push, hook_push, env_push = run_select({
-            "EVENT_NAME": "push", "PR_BASE": "", "PR_HEAD": "",
-            "PUSH_BEFORE": base_sha, "PUSH_AFTER": clean_tip, "GITHUB_REF_NAME_FULL": "refs/heads/main",
+        # 1. Delivered push workflow (evaluating YAML env bindings) catches bad intermediate commit before clean tip.
+        r_push, hook_push, r_run = run_workflow_event({
+            "github.event_name": "push", "github.event.before": base_sha, "github.sha": clean_tip,
+            "github.ref": "refs/heads/main",
         })
         self.assertEqual(r_push.returncode, 0, r_push.stdout + r_push.stderr)
         self.assertIn("trusted-checker", hook_push)
-        env_push["HOOK"] = hook_push
-        r_run = subprocess.run([self.sh, str(run_step_file)], cwd=str(self.root), capture_output=True, text=True, env=env_push)
         self.assertEqual(r_run.returncode, 1, r_run.stdout + r_run.stderr)
         self.assertIn(bad_mid, r_run.stderr)
 
-        # 2. PR with base having --commit-range selects trusted archive snapshot and catches stubbed tip via delivered step.
-        r1, hook1, env1 = run_select({
-            "EVENT_NAME": "pull_request", "PR_BASE": base_sha, "PR_HEAD": tip_sha,
-            "PUSH_BEFORE": "", "PUSH_AFTER": tip_sha, "GITHUB_REF_NAME_FULL": "refs/pull/1/merge",
+        # 2. PR with base having --commit-range selects trusted archive snapshot and catches stubbed tip via YAML env.
+        r1, hook1, chk1 = run_workflow_event({
+            "github.event_name": "pull_request",
+            "github.event.pull_request.base.sha": base_sha,
+            "github.event.pull_request.head.sha": tip_sha,
+            "github.sha": tip_sha,
+            "github.ref": "refs/pull/1/merge",
         })
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         self.assertIn("trusted-checker", hook1)
-        env1["HOOK"] = hook1
-        chk1 = subprocess.run([self.sh, str(run_step_file)], cwd=str(self.root), capture_output=True, text=True, env=env1)
         self.assertEqual(chk1.returncode, 1, chk1.stdout + chk1.stderr)
         self.assertIn(tip_sha, chk1.stderr)
 
         # 3. Creating a new branch at the current default-branch tip succeeds and runs the trusted checker.
-        r_new, hook_new, env_new = run_select({
-            "EVENT_NAME": "push", "PR_BASE": "", "PR_HEAD": "",
-            "PUSH_BEFORE": "0" * 40, "PUSH_AFTER": base_sha, "GITHUB_REF_NAME_FULL": "refs/heads/feature-at-main",
+        r_new, hook_new, chk_new = run_workflow_event({
+            "github.event_name": "push", "github.event.before": "0" * 40, "github.sha": base_sha,
+            "github.ref": "refs/heads/feature-at-main",
         })
         self.assertEqual(r_new.returncode, 0, r_new.stdout + r_new.stderr)
         self.assertIn("trusted-checker", hook_new)
-        env_new["HOOK"] = hook_new
-        chk_new = subprocess.run([self.sh, str(run_step_file)], cwd=str(self.root), capture_output=True, text=True, env=env_new)
         self.assertEqual(chk_new.returncode, 0, chk_new.stdout + chk_new.stderr)
 
         # 4. Force-push with missing displaced tip fails closed (never trusts candidate tip).
-        r2, _, _ = run_select({
-            "EVENT_NAME": "push", "PR_BASE": "", "PR_HEAD": "",
-            "PUSH_BEFORE": "2" * 40, "PUSH_AFTER": tip_sha, "GITHUB_REF_NAME_FULL": "refs/heads/main",
+        r2, _, _ = run_workflow_event({
+            "github.event_name": "push", "github.event.before": "2" * 40, "github.sha": tip_sha,
+            "github.ref": "refs/heads/main",
         })
         self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
         self.assertIn("refusing to trust candidate tip", r2.stderr)
 
         # 5. Initial default-branch push (all-zero before on refs/heads/main) fails closed (never trusts candidate tip).
-        r_init, _, _ = run_select({
-            "EVENT_NAME": "push", "PR_BASE": "", "PR_HEAD": "",
-            "PUSH_BEFORE": "0" * 40, "PUSH_AFTER": tip_sha, "GITHUB_REF_NAME_FULL": "refs/heads/main",
+        r_init, _, _ = run_workflow_event({
+            "github.event_name": "push", "github.event.before": "0" * 40, "github.sha": tip_sha,
+            "github.ref": "refs/heads/main",
         })
         self.assertEqual(r_init.returncode, 1, r_init.stdout + r_init.stderr)
         self.assertIn("refusing to trust candidate tip", r_init.stderr)
@@ -1158,10 +1186,10 @@ class PreCommitCommitMode(unittest.TestCase):
         self._init_git(old_repo)
         old_base = self.rev(old_repo)
         for ev, extra in (
-            ("pull_request", {"PR_BASE": old_base, "PR_HEAD": old_base, "PUSH_BEFORE": "", "PUSH_AFTER": old_base, "GITHUB_REF_NAME_FULL": "refs/pull/2/merge"}),
-            ("push", {"PR_BASE": "", "PR_HEAD": "", "PUSH_BEFORE": old_base, "PUSH_AFTER": old_base, "GITHUB_REF_NAME_FULL": "refs/heads/main"}),
+            ("pull_request", {"github.event.pull_request.base.sha": old_base, "github.event.pull_request.head.sha": old_base, "github.sha": old_base, "github.ref": "refs/pull/2/merge"}),
+            ("push", {"github.event.before": old_base, "github.sha": old_base, "github.ref": "refs/heads/main"}),
         ):
-            r_old, _, _ = run_select({"EVENT_NAME": ev, **extra}, repo_dir=old_repo)
+            r_old, _, _ = run_workflow_event({"github.event_name": ev, **extra}, repo_dir=old_repo)
             self.assertEqual(r_old.returncode, 1, f"{ev} should fail closed on pre-upgrade base: {r_old.stdout} {r_old.stderr}")
             self.assertIn("predates --commit-range", r_old.stderr)
 
