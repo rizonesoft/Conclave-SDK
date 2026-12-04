@@ -534,6 +534,84 @@ class OverlaySetupTest(unittest.TestCase):
         done = _git(ROOT, "ls-files", "-s", "scripts/hooks/post-merge")
         self.assertTrue(done.stdout.startswith("100755 "), f"expected 100755 mode, got: {done.stdout!r}")
 
+    def test_post_merge_resists_directory_and_metadata_swap_during_validation(self):
+        """Mid-run swap of .private or .private/.git must never redirect git pull into another checkout."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            pub_bare, pub = _make_public_repo(tmp)
+            overlay_bare, overlay_v1 = _make_bare_remote(tmp, "overlay")
+            overlay_v2 = _push_commit(overlay_bare, tmp, "ov-2", "ov.txt", "ov2\n")
+            _git(tmp, "clone", str(overlay_bare), str(pub / ".private"))
+            _git(pub / ".private", "reset", "--hard", overlay_v1)
+            other_bare, other_v1 = _make_bare_remote(tmp, "other")
+            _push_commit(other_bare, tmp, "other-2", "other.txt", "other2\n")
+            other_checkout = tmp / "other-checkout"
+            _git(tmp, "clone", str(other_bare), str(other_checkout))
+            _git(other_checkout, "reset", "--hard", other_v1)
+
+            real_git = shutil.which("git")
+            assert real_git is not None
+            swap_bin = tmp / "swap-bin"
+            swap_bin.mkdir()
+            swap_log = tmp / "swap.log"
+            swap_py = swap_bin / "swap_git.py"
+            swap_py.write_text(
+                "import os, pathlib, shutil, subprocess, sys\n"
+                f"real_git = {real_git!r}\n"
+                f"priv = pathlib.Path({str(pub / '.private')!r})\n"
+                f"other = pathlib.Path({str(other_checkout)!r})\n"
+                f"moved = pathlib.Path({str(tmp / 'moved-private')!r})\n"
+                f"log = pathlib.Path({str(swap_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] == ['status'] and not log.exists():\n"
+                "    try:\n"
+                "        os.rename(priv, moved)\n"
+                "        os.symlink(other, priv, target_is_directory=True)\n"
+                "        log.write_text('swapped\\n', encoding='utf-8')\n"
+                "    except OSError:\n"
+                "        log.write_text('blocked\\n', encoding='utf-8')\n"
+                "if os.name == 'nt':\n"
+                "    sys.exit(subprocess.run([real_git, *args]).returncode)\n"
+                "os.execv(real_git, [real_git, *args])\n",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                (swap_bin / "git.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{swap_py}" %*\r\n', encoding="utf-8")
+                git_sh = swap_bin / "git"
+                git_sh.write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "{swap_py.as_posix()}" "$@"\n', encoding="utf-8")
+                os.chmod(git_sh, 0o755)
+            else:
+                git_sh = swap_bin / "git"
+                git_sh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{swap_py}" "$@"\n', encoding="utf-8")
+                os.chmod(git_sh, 0o755)
+
+            sh = shutil.which("sh") or shutil.which("bash")
+            if not sh:
+                self.skipTest("sh is required to run post-merge hook")
+            run_env = {**os.environ, **GIT_ENV, "PATH": str(swap_bin) + os.pathsep + os.environ.get("PATH", "")}
+            done = subprocess.run(
+                [sh, str(pub / "scripts" / "hooks" / "post-merge")],
+                cwd=pub,
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                creationflags=NO_WINDOW,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(swap_log.is_file(), "swap hook did not fire during status")
+            outcome = swap_log.read_text(encoding="utf-8").strip()
+            if os.name == "nt":
+                # On Windows, holding .private open without FILE_SHARE_DELETE blocks concurrent rename.
+                self.assertEqual(outcome, "blocked")
+            else:
+                # On POSIX, even when .private is swapped to a symlink mid-run, fchdir + GIT_DIR=/proc/self/fd keeps
+                # git bound to the original directory and other_checkout is never pulled.
+                self.assertEqual(outcome, "swapped")
+                self.assertEqual(_git(tmp / "moved-private", "rev-parse", "HEAD").stdout.strip(), overlay_v2)
+            self.assertEqual(_git(other_checkout, "rev-parse", "HEAD").stdout.strip(), other_v1)
+
 
 if __name__ == "__main__":
     unittest.main()

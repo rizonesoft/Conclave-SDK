@@ -1,9 +1,10 @@
 #!/bin/sh
 # Pull the private overlay (.private/) after a merge-based git pull of the public repository.
 # Always exits 0 so it never fails a public merge, never follows symlinks or Windows junctions,
-# binds validation and git execution atomically to the opened directory (O_DIRECTORY|O_NOFOLLOW +
-# fchdir on POSIX; CreateFileW without FILE_SHARE_DELETE + reparse check on Windows), never pulls
-# over local or untracked edits in .private/, and never prints remote credentials.
+# binds both .private and .private/.git atomically to opened descriptors/handles (O_DIRECTORY|
+# O_NOFOLLOW + fchdir + /proc/self/fd/<gfd> on Linux/POSIX; CreateFileW without FILE_SHARE_DELETE
+# + GetFileInformationByHandle on Windows), never pulls over local/untracked edits, and never
+# prints remote credentials.
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 private="$root/.private"
@@ -37,7 +38,7 @@ fi
 
 # shellcheck disable=SC2086
 $py_cmd -I -c '
-import ctypes, errno, os, stat, subprocess, sys
+import ctypes, errno, os, shutil, stat, subprocess, sys
 
 root = os.path.realpath(sys.argv[1])
 priv = os.path.join(root, ".private")
@@ -48,71 +49,66 @@ for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"
             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX"):
     env.pop(key, None)
 
-def run_git(*args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=".",
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=60,
-        creationflags=no_window,
+def open_win_dir_locked(path):
+    """Open `path` without FILE_SHARE_DELETE and verify it is a real directory (not a reparse point/junction)."""
+    k32 = ctypes.windll.kernel32
+    FILE_READ_ATTRIBUTES = 0x80
+    FILE_SHARE_READ = 0x1
+    FILE_SHARE_WRITE = 0x2
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_ATTRIBUTE_DIRECTORY = 0x10
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    k32.CreateFileW.restype = ctypes.c_void_p
+    h = k32.CreateFileW(
+        path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
     )
+    if h is None or h == INVALID_HANDLE_VALUE:
+        return None, "cannot be opened safely"
 
-def is_reparse_or_link(path):
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attrs = getattr(st, "st_file_attributes", 0)
-    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", ctypes.c_uint32),
+            ("ftCreationTime", ctypes.c_uint64),
+            ("ftLastAccessTime", ctypes.c_uint64),
+            ("ftLastWriteTime", ctypes.c_uint64),
+            ("dwVolumeSerialNumber", ctypes.c_uint32),
+            ("nFileSizeHigh", ctypes.c_uint32),
+            ("nFileSizeLow", ctypes.c_uint32),
+            ("nNumberOfLinks", ctypes.c_uint32),
+            ("nFileIndexHigh", ctypes.c_uint32),
+            ("nFileIndexLow", ctypes.c_uint32),
+        ]
 
-win_handle = None
+    info = BY_HANDLE_FILE_INFORMATION()
+    if not k32.GetFileInformationByHandle(ctypes.c_void_p(h), ctypes.byref(info)):
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return None, "attributes could not be verified"
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) or not (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY):
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return None, "is a link or not a directory"
+    return h, None
+
+win_handles = []
 posix_fd = None
+posix_git_fd = None
+pass_fds = ()
 try:
     if os.name == "nt":
-        k32 = ctypes.windll.kernel32
-        FILE_READ_ATTRIBUTES = 0x80
-        FILE_SHARE_READ = 0x1
-        FILE_SHARE_WRITE = 0x2
-        OPEN_EXISTING = 3
-        FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
-        FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
-        FILE_ATTRIBUTE_DIRECTORY = 0x10
-        FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-        # Hold .private open without FILE_SHARE_DELETE so no concurrent process can rename or replace it.
-        k32.CreateFileW.restype = ctypes.c_void_p
-        h = k32.CreateFileW(
-            priv, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
-        )
-        if h is None or h == INVALID_HANDLE_VALUE:
-            print("post-merge: overlay skipped (.private cannot be opened safely)")
+        h_priv, err = open_win_dir_locked(priv)
+        if h_priv is None:
+            print(f"post-merge: overlay skipped (.private {err})")
             sys.exit(0)
-        win_handle = h
-
-        class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("dwFileAttributes", ctypes.c_uint32),
-                ("ftCreationTime", ctypes.c_uint64),
-                ("ftLastAccessTime", ctypes.c_uint64),
-                ("ftLastWriteTime", ctypes.c_uint64),
-                ("dwVolumeSerialNumber", ctypes.c_uint32),
-                ("nFileSizeHigh", ctypes.c_uint32),
-                ("nFileSizeLow", ctypes.c_uint32),
-                ("nNumberOfLinks", ctypes.c_uint32),
-                ("nFileIndexHigh", ctypes.c_uint32),
-                ("nFileIndexLow", ctypes.c_uint32),
-            ]
-
-        info = BY_HANDLE_FILE_INFORMATION()
-        if not k32.GetFileInformationByHandle(ctypes.c_void_p(win_handle), ctypes.byref(info)):
-            print("post-merge: overlay skipped (.private attributes could not be verified)")
-            sys.exit(0)
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) or not (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY):
-            print("post-merge: overlay skipped (.private is a link or junction)")
-            sys.exit(0)
+        win_handles.append(h_priv)
         os.chdir(priv)
+        h_git, err = open_win_dir_locked(os.path.join(priv, ".git"))
+        if h_git is None:
+            print("post-merge: overlay skipped (.private/.git is not a real git directory)")
+            sys.exit(0)
+        win_handles.append(h_git)
     else:
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -124,23 +120,29 @@ try:
                 print("post-merge: overlay skipped (.private cannot be opened safely)")
             sys.exit(0)
         os.fchdir(posix_fd)
-
-    # Validate .git inside the pinned working directory without following symlinks/junctions.
-    try:
-        if is_reparse_or_link(".git") or not stat.S_ISDIR(os.lstat(".git").st_mode):
-            print("post-merge: overlay skipped (.private/.git is not a real git directory)")
-            sys.exit(0)
-    except OSError:
-        print("post-merge: overlay skipped (.private/.git is not a real git directory)")
-        sys.exit(0)
-
-    if os.name != "nt":
         try:
-            gfd = os.open(".git", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-            os.close(gfd)
+            posix_git_fd = os.open(".git", flags)
         except OSError:
             print("post-merge: overlay skipped (.private/.git is not a real git directory)")
             sys.exit(0)
+        if os.path.isdir(f"/proc/self/fd/{posix_git_fd}"):
+            env["GIT_DIR"] = f"/proc/self/fd/{posix_git_fd}"
+            env["GIT_WORK_TREE"] = "."
+            pass_fds = (posix_git_fd,)
+
+    git_exe = shutil.which("git", path=env.get("PATH")) or "git"
+
+    def run_git(*args):
+        return subprocess.run(
+            [git_exe, *args],
+            cwd=".",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            pass_fds=pass_fds,
+            creationflags=no_window,
+        )
 
     # Verify Git top-level matches the pinned working directory.
     top = run_git("rev-parse", "--show-toplevel")
@@ -175,15 +177,16 @@ try:
     else:
         print("post-merge: overlay pull failed (diverged or remote unavailable; run git -C .private pull --ff-only)", file=sys.stderr)
 finally:
-    if posix_fd is not None:
+    for fd in (posix_git_fd, posix_fd):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:  # WORKAROUND: best-effort descriptor close during hook exit
+                pass
+    for h in reversed(win_handles):
         try:
-            os.close(posix_fd)
-        except OSError:
-            pass
-    if win_handle is not None:
-        try:
-            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(win_handle))
-        except OSError:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(h))
+        except OSError:  # WORKAROUND: best-effort Win32 handle close during hook exit
             pass
 ' "$root"
 exit 0
