@@ -1673,11 +1673,13 @@ class JudgeTest(unittest.TestCase):
         return SimpleNamespace(id="resp_oai_1", model=model, status=status, output_text=answer_text, usage=usage)
 
     def _fake_google_response(self, answer_text, model_version="gemini-3.1-pro",
-                              prompt_tokens=1000, cand_tokens=400, thought_tokens=100, cached_tokens=0):
+                              prompt_tokens=1000, cand_tokens=400, thought_tokens=100, cached_tokens=0,
+                              finish_reason="STOP"):
         usage = SimpleNamespace(prompt_token_count=prompt_tokens, candidates_token_count=cand_tokens,
                                 thoughts_token_count=thought_tokens, cached_content_token_count=cached_tokens)
+        cands = [SimpleNamespace(finish_reason=finish_reason)] if finish_reason is not False else []
         return SimpleNamespace(response_id="resp_goo_1", model_version=model_version, text=answer_text,
-                               usage_metadata=usage)
+                               usage_metadata=usage, candidates=cands)
 
     def _openai_factory(self, outcomes, calls_out, keys_out):
         outcomes = list(outcomes)
@@ -1737,14 +1739,22 @@ class JudgeTest(unittest.TestCase):
                                 {"provider": "openai", "model": "gpt-5.4"}],
         }
 
+        import builtins
+
         def fail_io(*_a, **_kw):
             self.fail("unexpected filesystem access before providers validation")
 
-        with mock.patch.object(judge, "read_provider_key", side_effect=fail_io), \
+        with mock.patch.object(builtins, "open", side_effect=fail_io), \
+                mock.patch.object(os, "open", side_effect=fail_io), \
+                mock.patch.object(os, "stat", side_effect=fail_io), \
+                mock.patch.object(os, "lstat", side_effect=fail_io), \
+                mock.patch.object(judge, "read_provider_key", side_effect=fail_io), \
                 mock.patch.object(judge, "_lstat_or_none", side_effect=fail_io), \
                 mock.patch.object(Path, "lstat", side_effect=fail_io), \
+                mock.patch.object(Path, "stat", side_effect=fail_io), \
                 mock.patch.object(Path, "exists", side_effect=fail_io), \
                 mock.patch.object(Path, "read_text", side_effect=fail_io), \
+                mock.patch.object(Path, "read_bytes", side_effect=fail_io), \
                 mock.patch.object(Path, "open", side_effect=fail_io):
             for label, bad in bad_cases.items():
                 with self.subTest(label=label):
@@ -1899,12 +1909,21 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual(len(goo_calls2), 0)
                 self.assertEqual(judge.status(self.home)["pending"]["provider"], "openai")
 
-        # Missing usage metadata on OpenAI or Google keeps pending set and halts without trying next provider.
+        # Missing usage metadata OR empty usage object (missing counts) on OpenAI or Google halts with pending set.
         for label, first_prov, bad_resp in (
             ("openai-no-usage", "openai", SimpleNamespace(id="r1", model="gpt-5.4", status="completed",
                                                           output_text='{"repeats": true, "reason": "x"}', usage=None)),
+            ("openai-empty-usage", "openai", SimpleNamespace(id="r2", model="gpt-5.4", status="completed",
+                                                             output_text='{"repeats": true, "reason": "x"}',
+                                                             usage=SimpleNamespace())),
             ("google-no-usage", "google", SimpleNamespace(response_id="g1", model_version="gemini-3.1-pro",
-                                                          text='{"repeats": true, "reason": "x"}', usage_metadata=None)),
+                                                          text='{"repeats": true, "reason": "x"}',
+                                                          usage_metadata=None,
+                                                          candidates=[SimpleNamespace(finish_reason="STOP")])),
+            ("google-empty-usage", "google", SimpleNamespace(response_id="g2", model_version="gemini-3.1-pro",
+                                                             text='{"repeats": true, "reason": "x"}',
+                                                             usage_metadata=SimpleNamespace(),
+                                                             candidates=[SimpleNamespace(finish_reason="STOP")])),
         ):
             with self.subTest(absent_usage=label):
                 self.setUp()
@@ -1932,23 +1951,26 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual(len(next_calls), 0)
                 self.assertEqual(judge.status(self.home)["pending"]["provider"], first_prov)
 
-        # Google MAX_TOKENS finish_reason is refused and not cached even when JSON matches schema.
-        self.setUp()
-        self._write_provider_key("google")
-        goo_calls3, goo_keys3 = [], []
-        trunc_resp = self._fake_google_response('{"repeats": true, "reason": "looks valid"}')
-        trunc_resp.candidates = [SimpleNamespace(finish_reason="MAX_TOKENS")]
-        code, out, err = judge.run(
-            "spiral-detector",
-            request(question="Google max tokens?", providers=[{"provider": "google", "model": "gemini-3.1-pro"}]),
-            home=self.home, environ=self.environ,
-            provider_factories={"google": self._google_factory([trunc_resp], goo_calls3, goo_keys3)},
-            cwd=self.tmp.name,
-        )
-        self.assertEqual((code, out), (1, ""))
-        self.assertIn("MAX_TOKENS", err[0])
-        self.assertFalse((self.home / ".conclave" / "mechanics-cache").exists())
-        self.assertEqual(self.ledger()["calls"][-1]["ok"], False)
+        # Google non-STOP, None, or missing finish_reason is refused and not cached even when JSON matches schema.
+        for bad_reason, expected_msg in (("MAX_TOKENS", "MAX_TOKENS"), (None, "missing finish_reason"),
+                                         (False, "missing finish_reason")):
+            with self.subTest(bad_google_finish_reason=bad_reason):
+                self.setUp()
+                self._write_provider_key("google")
+                goo_calls3, goo_keys3 = [], []
+                trunc_resp = self._fake_google_response('{"repeats": true, "reason": "looks valid"}',
+                                                        finish_reason=bad_reason)
+                code, out, err = judge.run(
+                    "spiral-detector",
+                    request(question="Google finish?", providers=[{"provider": "google", "model": "gemini-3.1-pro"}]),
+                    home=self.home, environ=self.environ,
+                    provider_factories={"google": self._google_factory([trunc_resp], goo_calls3, goo_keys3)},
+                    cwd=self.tmp.name,
+                )
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(expected_msg, err[0])
+                self.assertFalse((self.home / ".conclave" / "mechanics-cache").exists())
+                self.assertEqual(self.ledger()["calls"][-1]["ok"], False)
 
     def test_daily_cap_and_lifetime_spend_switch_halt_between_providers_and_anthropic_isolation(self):
         from unittest import mock
