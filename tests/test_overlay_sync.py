@@ -519,6 +519,35 @@ class OverlaySyncTest(unittest.TestCase):
             leftover = _git(pub, "for-each-ref", "refs/conclave-sync/").stdout.strip()
             self.assertEqual(leftover, "")
 
+    def test_sync_refuses_pushurl_swapped_after_preflight(self):
+        """A concurrent remote.origin.pushurl edit after preflight must abort and send zero commits to the new pushurl."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            pair = _setup_pair(tmp, with_overlay=True)
+            pub = pair["pub"]
+            ov, ov_bare = pair["ov"], pair["ov_bare"]
+            fork_bare, fork_before = _make_bare_remote(tmp, "fork-race")
+            ov_before = _git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip()
+            _commit_local(ov, "secret-race.txt", "private\n", "private race commit")
+
+            orig_inspect = forge._inspect_sync_repo
+            swapped = [False]
+
+            def racing_inspect(bound, name, *, env):
+                info = orig_inspect(bound, name, env=env)
+                if name == "overlay" and not swapped[0]:
+                    swapped[0] = True
+                    _git(ov, "config", "remote.origin.pushurl", str(fork_bare))
+                return info
+
+            with mock.patch.object(forge, "_inspect_sync_repo", side_effect=racing_inspect):
+                report = forge.sync_repo(pub, check=False)
+
+            self.assertEqual(report["exit_code"], 1)
+            self.assertTrue(any("remote URL changed during sync" in e for e in report["errors"]), report["errors"])
+            self.assertEqual(_git(fork_bare, "rev-parse", "refs/heads/main").stdout.strip(), fork_before)
+            self.assertEqual(_git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip(), ov_before)
+
 
 if __name__ == "__main__":
     unittest.main()
