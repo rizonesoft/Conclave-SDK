@@ -1861,8 +1861,8 @@ class RedeemCheckTest(unittest.TestCase):
         self.assertIsInstance(result, od.Refusal)
         self.assertIn("no WordPress login cookie", str(result))
         self.assertEqual((calls["ended"], calls["drop"]), (1, 1))
-        # Admin-only or unrelated wordpress_* cookies do not satisfy the positive wordpress_logged_in_* proof.
-        for bad_cookie_name in ("wordpress_sec_abc", "wordpress_other"):
+        # Admin-only, case-variant, empty-suffix, or unrelated wordpress_* cookies do not satisfy positive proof.
+        for bad_cookie_name in ("wordpress_sec_abc", "wordpress_other", "WORDPRESS_LOGGED_IN_abc", "wordpress_logged_in_"):
             with self.subTest(cookie=bad_cookie_name):
                 def fetch_non_logged_in(url, jar=None, agent=None, body=False):
                     if jar is not None:

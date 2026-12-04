@@ -302,7 +302,9 @@ def _is_auth_cookie_name(name):
 
 
 def _has_logged_in_cookie(jar):
-    return any((cookie.name or "").lower().startswith("wordpress_logged_in_") for cookie in jar)
+    prefix = "wordpress_logged_in_"
+    return any(isinstance(cookie.name, str) and cookie.name.startswith(prefix) and len(cookie.name) > len(prefix)
+               for cookie in jar)
 
 
 def _has_auth_cookie(jar):
