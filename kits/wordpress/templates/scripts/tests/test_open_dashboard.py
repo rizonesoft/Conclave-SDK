@@ -1861,6 +1861,21 @@ class RedeemCheckTest(unittest.TestCase):
         self.assertIsInstance(result, od.Refusal)
         self.assertIn("no WordPress login cookie", str(result))
         self.assertEqual((calls["ended"], calls["drop"]), (1, 1))
+        # Admin-only or unrelated wordpress_* cookies do not satisfy the positive wordpress_logged_in_* proof.
+        for bad_cookie_name in ("wordpress_sec_abc", "wordpress_other"):
+            with self.subTest(cookie=bad_cookie_name):
+                def fetch_non_logged_in(url, jar=None, agent=None, body=False):
+                    if jar is not None:
+                        _seed_auth_cookie(jar, name=bad_cookie_name)
+                    return self.REDEEMED
+
+                with mock.patch.object(od, "fetch", side_effect=fetch_non_logged_in), \
+                        mock.patch.object(od, "store"), \
+                        mock.patch.object(od, "drop") as drop_mock, \
+                        mock.patch.object(od, "check_sessions", side_effect=[0, 0]):
+                    with self.assertRaisesRegex(od.Refusal, "no WordPress login cookie"):
+                        od.redeem_check(pin(), self.SITE, 7)
+                drop_mock.assert_called_once()
 
     def test_non_redirect_wrong_session_count_and_bad_dashboard_fail(self):
         for resp in ((200, _msg_headers()), (302, _msg_headers(self.SITE + "/")), (403, _msg_headers())):

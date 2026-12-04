@@ -301,6 +301,10 @@ def _is_auth_cookie_name(name):
     return lower.startswith(("wordpress_logged_in_", "wordpress_sec_", "wordpress_"))
 
 
+def _has_logged_in_cookie(jar):
+    return any((cookie.name or "").lower().startswith("wordpress_logged_in_") for cookie in jar)
+
+
 def _has_auth_cookie(jar):
     return any(_is_auth_cookie_name(cookie.name) for cookie in jar)
 
@@ -362,7 +366,7 @@ def redeem_check(pin, site_url, user_id):
         location = (headers.get("Location") or "") if headers is not None else ""
         if status != 302 or not is_dashboard(location, site_url):
             raise Refusal(f"the ticket was not redeemed: HTTP {status}, no 302 redirect to wp-admin")
-        if not _has_auth_cookie(jar):
+        if not _has_logged_in_cookie(jar):
             raise Refusal("the ticket redirect set no WordPress login cookie")
         if check_sessions(pin, user_id, agent) != 1:
             raise Refusal("the ticket did not give the pinned user exactly one new session")
