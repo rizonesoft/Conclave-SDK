@@ -595,9 +595,14 @@ class OverlaySetupTest(unittest.TestCase):
             sh = shutil.which("sh") or shutil.which("bash")
             if not sh:
                 self.skipTest("sh is required to run post-merge hook")
+            # Git for Windows' bin/sh.exe launcher prepends /mingw64/bin or /ucrt64/bin to PATH on startup;
+            # prepend swap_bin inside the shell before sourcing post-merge so the test shim stays first.
+            swap_bin_sh = swap_bin.as_posix()
+            if os.name == "nt" and len(swap_bin_sh) >= 2 and swap_bin_sh[1] == ":":
+                swap_bin_sh = f"/{swap_bin_sh[0].lower()}{swap_bin_sh[2:]}"
             run_env = {**os.environ, **GIT_ENV, "PATH": str(swap_bin) + os.pathsep + os.environ.get("PATH", "")}
             done = subprocess.run(
-                [sh, str(pub / "scripts" / "hooks" / "post-merge")],
+                [sh, "-c", 'export PATH="$1:$PATH"; . "$2"', "_", swap_bin_sh, str(pub / "scripts" / "hooks" / "post-merge")],
                 cwd=pub,
                 env=run_env,
                 stdin=subprocess.DEVNULL,
@@ -607,7 +612,10 @@ class OverlaySetupTest(unittest.TestCase):
                 creationflags=NO_WINDOW,
             )
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertTrue(swap_log.is_file(), "swap hook did not fire during status")
+            self.assertTrue(
+                swap_log.is_file(),
+                f"swap hook did not fire during status; stdout={done.stdout!r} stderr={done.stderr!r}",
+            )
             outcome = swap_log.read_text(encoding="utf-8").strip()
             if os.name == "nt":
                 # On Windows, holding both .private and .private/.git open without FILE_SHARE_DELETE blocks renames.
