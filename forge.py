@@ -1692,6 +1692,14 @@ def _inspect_sync_repo(bound: _BoundRepo, name: str, *, env: dict[str, str]) -> 
     push_specs_res = bound.run_git(["config", "--get-all", f"remote.{remote_name}.push"], env=env)
     if push_specs_res.returncode == 0 and _sync_git_text(push_specs_res):
         return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (custom remote push refspec)", "ok": False}
+    fetch_urls_res = bound.run_git(["remote", "get-url", "--all", remote_name], env=env)
+    push_urls_res = bound.run_git(["remote", "get-url", "--push", "--all", remote_name], env=env)
+    if fetch_urls_res.returncode != 0 or push_urls_res.returncode != 0:
+        return {"name": name, "present": True, "state": "error", "reason": "could not resolve remote URLs", "ok": False}
+    fetch_urls = [u.strip() for u in _sync_git_text(fetch_urls_res).splitlines() if u.strip()]
+    push_urls = [u.strip() for u in _sync_git_text(push_urls_res).splitlines() if u.strip()]
+    if len(fetch_urls) != 1 or len(push_urls) != 1 or fetch_urls != push_urls:
+        return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (push URL differs from fetch URL)", "ok": False}
 
     # Check dirty state (including all untracked files, overriding status.showUntrackedFiles=no).
     st_res = bound.run_git(["status", "--porcelain", "--untracked-files=all"], env=env)
@@ -1699,16 +1707,24 @@ def _inspect_sync_repo(bound: _BoundRepo, name: str, *, env: dict[str, str]) -> 
         return {"name": name, "present": True, "state": "error", "reason": "could not inspect working tree status", "ok": False}
     dirty = bool((st_res.stdout or b"").strip())
 
-    # Live fetch of the exact tracking branch into FETCH_HEAD (never trust a stale cached tracking ref).
-    fetch_res = bound.run_git(["fetch", "--no-tags", "--quiet", remote_name, f"refs/heads/{remote_branch}"], env=env)
-    if fetch_res.returncode != 0:
-        reason = "fetch timed out" if fetch_res.returncode == 124 else "fetch failed"
-        return {"name": name, "present": True, "state": "error", "reason": reason, "ok": False}
+    # Live fetch of the exact tracking branch into an isolated per-invocation ref (never shared FETCH_HEAD).
+    import secrets
+    temp_ref = f"refs/conclave-sync/{os.getpid()}-{secrets.token_hex(8)}"
+    try:
+        fetch_res = bound.run_git(
+            ["fetch", "--no-tags", "--quiet", remote_name, f"+refs/heads/{remote_branch}:{temp_ref}"],
+            env=env,
+        )
+        if fetch_res.returncode != 0:
+            reason = "fetch timed out" if fetch_res.returncode == 124 else "fetch failed"
+            return {"name": name, "present": True, "state": "error", "reason": reason, "ok": False}
 
-    fh_res = bound.run_git(["rev-parse", "--verify", "FETCH_HEAD"], env=env)
-    if fh_res.returncode != 0:
-        return {"name": name, "present": True, "state": "error", "reason": "upstream ref missing", "ok": False}
-    remote_sha = _sync_git_text(fh_res)
+        ref_res = bound.run_git(["rev-parse", "--verify", temp_ref], env=env)
+        if ref_res.returncode != 0:
+            return {"name": name, "present": True, "state": "error", "reason": "upstream ref missing", "ok": False}
+        remote_sha = _sync_git_text(ref_res)
+    finally:
+        bound.run_git(["update-ref", "-d", temp_ref], env=env)
 
     counts_res = bound.run_git(["rev-list", "--left-right", "--count", f"{head_sha}...{remote_sha}"], env=env)
     if counts_res.returncode != 0:

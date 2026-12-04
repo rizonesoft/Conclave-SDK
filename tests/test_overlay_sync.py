@@ -451,6 +451,74 @@ class OverlaySyncTest(unittest.TestCase):
             self.assertTrue(any("changed during sync" in e for e in report["errors"]), report["errors"])
             self.assertEqual(_git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip(), ov_remote_before)
 
+    def test_sync_refuses_distinct_remote_pushurl(self):
+        """A remote.origin.pushurl pointing at a different repo refuses before synchronizing either repository."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            pair = _setup_pair(tmp, with_overlay=True)
+            pub, pub_bare = pair["pub"], pair["pub_bare"]
+            ov, ov_bare = pair["ov"], pair["ov_bare"]
+            fork_bare, fork_before = _make_bare_remote(tmp, "fork")
+
+            pub_before = _git(pub_bare, "rev-parse", "refs/heads/main").stdout.strip()
+            ov_before = _git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip()
+            _git(ov, "config", "remote.origin.pushurl", str(fork_bare))
+            _commit_local(ov, "secret.txt", "private\n", "private commit")
+            _commit_local(pub, "pub.txt", "pub\n", "public commit")
+
+            chk = _run_sync_cli(pub, "--check")
+            self.assertEqual(chk.returncode, 1)
+            self.assertIn("push URL differs from fetch URL", chk.stdout)
+
+            run = _run_sync_cli(pub)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("push URL differs from fetch URL", run.stderr)
+            self.assertEqual(_git(fork_bare, "rev-parse", "refs/heads/main").stdout.strip(), fork_before)
+            self.assertEqual(_git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip(), ov_before)
+            self.assertEqual(_git(pub_bare, "rev-parse", "refs/heads/main").stdout.strip(), pub_before)
+
+    def test_sync_isolated_fetch_ignores_concurrent_fetch_head_overwrite(self):
+        """A concurrent fetch overwriting FETCH_HEAD with another descendant branch cannot redirect sync's fast-forward."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            pair = _setup_pair(tmp, with_overlay=False)
+            pub, pub_bare = pair["pub"], pair["pub_bare"]
+
+            # Create a second descendant branch on pub_bare and also advance main.
+            other_work = tmp / "other-branch-work"
+            _git(tmp, "clone", str(pub_bare), str(other_work))
+            _git(other_work, "checkout", "-b", "side")
+            (other_work / "side.txt").write_text("side-branch\n", encoding="utf-8")
+            _git(other_work, "add", "side.txt")
+            _git(other_work, "commit", "-m", "side commit")
+            _git(other_work, "push", "origin", "side")
+            side_sha = _git(other_work, "rev-parse", "HEAD").stdout.strip()
+
+            main_tip = _push_remote_commit(pub_bare, tmp, "main-2", "public.txt", "main-2\n")
+
+            orig_run_git = forge._BoundRepo.run_git
+            overwritten = [False]
+
+            def racing_run_git(self_bound, args, *, env, timeout=forge.OVERLAY_TIMEOUT):
+                res = orig_run_git(self_bound, args, env=env, timeout=timeout)
+                if args and args[0] == "fetch" and not overwritten[0]:
+                    overwritten[0] = True
+                    # Simulate a concurrent IDE/shell fetching another branch and overwriting FETCH_HEAD.
+                    _git(pub, "fetch", "--no-tags", "--quiet", "origin", "refs/heads/side")
+                    self.assertEqual(_git(pub, "rev-parse", "FETCH_HEAD").stdout.strip(), side_sha)
+                return res
+
+            with mock.patch.object(forge._BoundRepo, "run_git", racing_run_git):
+                report = forge.sync_repo(pub, check=False)
+
+            self.assertEqual(report["exit_code"], 0, report["errors"])
+            self.assertTrue(overwritten[0])
+            self.assertEqual(_git(pub, "rev-parse", "HEAD").stdout.strip(), main_tip)
+            self.assertNotEqual(_git(pub, "rev-parse", "HEAD").stdout.strip(), side_sha)
+            # Isolated temp ref must be cleaned up.
+            leftover = _git(pub, "for-each-ref", "refs/conclave-sync/").stdout.strip()
+            self.assertEqual(leftover, "")
+
 
 if __name__ == "__main__":
     unittest.main()
