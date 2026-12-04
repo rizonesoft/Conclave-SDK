@@ -1132,6 +1132,428 @@ class JudgeTest(unittest.TestCase):
         self.assertIn("daily spend cap", r2c["err"][0])
         self.assertEqual(calls_cap, ["p1"])
 
+    # ---- named API keys, per-key switches and ledger attribution (D06 T06 s2) ----
+
+    def _write_integrator_key(self, value="sk-ant-test-integrator-9876543210"):
+        key_file, key_var = judge.KEY_MAP["integrator"]
+        secretfile.write_private_file(self.folder / key_file, "%s=%s\n" % (key_var, value))
+        return value
+
+    def _ledger_bytes(self):
+        folder = self.home / ".conclave"
+        return (
+            (folder / "mechanics-spend.json").read_bytes() if (folder / "mechanics-spend.json").exists() else None,
+            (folder / "mechanics-calls.jsonl").read_bytes() if (folder / "mechanics-calls.jsonl").exists() else None,
+        )
+
+    def test_named_key_routing_loads_distinct_credentials_and_attributes_receipts(self):
+        int_key = self._write_integrator_key()
+        # Integrator request uses integrator secret and attributes spend to integrator.
+        code, out, err = self.call(
+            body=request(question="Integrator Q1?", key="integrator"),
+            outcomes=[response('{"repeats": true, "reason": "int"}', input_tokens=2000, output_tokens=1000)],
+        )
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(self.keys_seen, [int_key])
+        # Explicit mechanics and omitted key both use mechanics secret.
+        code, _, err = self.call(
+            body=request(question="Mechanics Q1?", key="mechanics"),
+            outcomes=[response('{"repeats": false, "reason": "mech1"}', input_tokens=1000, output_tokens=500)],
+        )
+        self.assertEqual((code, err), (0, []))
+        code, _, err = self.call(
+            body=request(question="Mechanics Q2?"),
+            outcomes=[response('{"repeats": false, "reason": "mech2"}', input_tokens=1000, output_tokens=500)],
+        )
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(self.keys_seen, [int_key, KEY, KEY])
+        # Failed paid API call with usage on integrator charges integrator.
+        code, _, err = self.call(
+            body=request(question="Integrator refusal?", key="integrator"),
+            outcomes=[response("", stop_reason="refusal", input_tokens=1000, output_tokens=250)],
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("declined", err[0])
+        led = self.ledger()
+        self.assertEqual([c["key"] for c in led["calls"]], ["integrator", "mechanics", "mechanics", "integrator"])
+        expected_int = round((2000 * 4 + 1000 * 20 + 1000 * 4 + 250 * 20) / 1e6, 6)
+        expected_mech = round(2 * (1000 * 4 + 500 * 20) / 1e6, 6)
+        self.assertEqual(led["spend_by_key"], {"integrator": expected_int, "mechanics": expected_mech})
+        self.assertEqual(judge.status(self.home)["spend_by_key"], led["spend_by_key"])
+        for secret in (KEY, int_key):
+            self.assertNotIn(secret, out)
+            self.assertNotIn(secret, "\n".join(err))
+            self.assertNotIn(secret, self.ledger_text())
+            cache_dir = self.home / ".conclave" / "mechanics-cache"
+            for cf in cache_dir.glob("*.json"):
+                self.assertNotIn(secret, cf.name)
+                self.assertNotIn(secret, cf.read_text(encoding="utf-8"))
+
+    def test_invalid_key_values_exit_2_before_disk_read_and_never_echo(self):
+        self._loosen(self.folder)  # would exit 1 if disk were read before validating "key"
+        bad_values = [
+            "../anthropic-mechanics",
+            "sk-ant-raw-secret-never-echo-999",
+            "",
+            "MECHANICS",
+            "unknown",
+            123,
+            None,
+            True,
+            ["integrator"],
+        ]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                code, out, err = self.call(body=request(key=bad), outcomes=[])
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("bad request", err[0])
+                if isinstance(bad, str) and bad:
+                    self.assertNotIn(bad, "\n".join(err))
+        self.assertEqual(self.keys_seen, [])
+        self.assertEqual(self.cli_runs(), [])
+
+    def test_integrator_secret_file_refusals_and_read_errors_on_cold_and_warm_cache(self):
+        from unittest import mock
+        int_key = self._write_integrator_key()
+        int_path = self.folder / judge.KEY_MAP["integrator"][0]
+        # Warm cache with a valid mechanics call on the same question.
+        q = "Warm cache refusal question?"
+        code, _, _ = self.call(body=request(question=q),
+                               outcomes=[response('{"repeats": true, "reason": "cached"}')])
+        self.assertEqual(code, 0)
+        calls_before = len(self.ledger()["calls"])
+
+        def assert_refused(question):
+            code, out, err = self.call(body=request(question=question, key="integrator"), outcomes=[])
+            self.assertEqual((code, out), (1, ""))
+            self.assertEqual(len(err), 1)
+            self.assertIn("refused", err[0])
+            self.assertNotIn(int_key, err[0])
+            self.assertEqual(self.cli_runs(), [])
+            self.assertEqual(len(self.ledger()["calls"]), calls_before)
+
+        # (a) Extra variable in integrator key file.
+        secretfile.write_private_file(int_path, "%s=%s\nOTHER=x\n" % (judge.KEY_MAP["integrator"][1], int_key))
+        assert_refused("Cold extra var?")
+        assert_refused(q)
+
+        # (b) Invalid UTF-8 bytes in integrator key file.
+        secretfile.write_private_file(int_path, "placeholder\n")
+        int_path.write_bytes(b"\xff\xfe\xfd")
+        assert_refused("Cold bad utf8?")
+        assert_refused(q)
+
+        # (c) Post-permission OSError (Windows sharing violation).
+        self._write_integrator_key(int_key)
+        orig_read_text = Path.read_text
+
+        def sharing_violation(p, *a, **kw):
+            if p == int_path:
+                raise PermissionError("sharing violation")
+            return orig_read_text(p, *a, **kw)
+
+        with mock.patch.object(Path, "read_text", sharing_violation):
+            assert_refused("Cold sharing violation?")
+            assert_refused(q)
+
+        # (d) Loose permissions on integrator key file.
+        self._loosen(int_path)
+        assert_refused("Cold loose file?")
+        assert_refused(q)
+
+        # (e) Dangling symlink on key file AND dangling symlink on secrets directory.
+        int_path.unlink()
+        missing_target = Path(self.tmp.name) / "missing-target"
+        symlink_ok = False
+        try:
+            os.symlink(str(missing_target), str(int_path))
+            symlink_ok = True
+        except OSError:
+            symlink_ok = False
+        if symlink_ok:
+            assert_refused("Cold dangling file symlink?")
+            assert_refused(q)
+            int_path.unlink()
+        else:
+            orig_is_symlink = Path.is_symlink
+            with mock.patch.object(Path, "is_symlink", lambda p: True if p == int_path else orig_is_symlink(p)):
+                assert_refused("Cold dangling file symlink?")
+                assert_refused(q)
+        # Dangling secrets directory symlink.
+        orig_exists = Path.exists
+        orig_is_symlink = Path.is_symlink
+        with mock.patch.object(Path, "exists", lambda p: False if p == self.folder else orig_exists(p)), \
+                mock.patch.object(Path, "is_symlink", lambda p: True if p == self.folder else orig_is_symlink(p)):
+            assert_refused("Cold dangling dir symlink?")
+            assert_refused(q)
+
+    def test_integrator_env_var_stripped_from_subscription_fallback(self):
+        int_key = "sk-ant-test-integrator-env-strip-999"
+        self.environ["ANTHROPIC_API_KEY_INTEGRATOR"] = int_key
+        # No integrator key file -> triggers subscription fallback for integrator.
+        code, out, err = self.call(body=request(question="Fallback strip?", key="integrator"), outcomes=[])
+        self.assertEqual(code, 3, err)
+        self.assertIn("anthropic-integrator.env", err[0])
+        self.assertIn("ANTHROPIC_API_KEY_INTEGRATOR", err[0])
+        runs = self.cli_runs()
+        self.assertEqual(len(runs), 1)
+        self.assertNotIn("ANTHROPIC_API_KEY_INTEGRATOR", runs[0]["env"])
+        self.assertNotIn("ANTHROPIC_API_KEY_MECHANICS", runs[0]["env"])
+        self.assertNotIn("ANTHROPIC_API_KEY", runs[0]["env"])
+        for text in (out, "\n".join(err), json.dumps(runs[0]["argv"]), self.ledger_text()):
+            self.assertNotIn(int_key, text)
+
+    def test_per_key_switches_isolate_keys_and_upgrade_legacy_switches(self):
+        int_key = self._write_integrator_key()
+        # (a) Missing integrator key switches only integrator; mechanics stays on API.
+        (self.folder / judge.KEY_MAP["integrator"][0]).unlink()
+        code, _, err = self.call(body=request(question="Int missing?", key="integrator"), outcomes=[])
+        self.assertEqual(code, 3, err)
+        self.assertIn("anthropic-integrator.env", err[0])
+        code, _, err = self.call(body=request(question="Mech healthy?", key="mechanics"),
+                                 outcomes=[response('{"repeats": false, "reason": "ok"}')])
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(self.keys_seen, [KEY])
+        # Now remove mechanics key too: reports anthropic-mechanics.env independently.
+        (self.folder / judge.KEY_FILE).unlink()
+        code, _, err = self.call(body=request(question="Mech missing?", key="mechanics"), outcomes=[])
+        self.assertEqual(code, 3, err)
+        self.assertIn("anthropic-mechanics.env", err[0])
+        # Restore integrator key: integrator returns to API while mechanics stays switched.
+        self._write_integrator_key(int_key)
+        code, _, err = self.call(body=request(question="Int restored?", key="integrator"),
+                                 outcomes=[response('{"repeats": true, "reason": "restored"}')])
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(self.keys_seen[-1], int_key)
+        st = judge.status(self.home)
+        self.assertNotIn("integrator", st["switches_by_key"])
+        self.assertIn("mechanics", st["switches_by_key"])
+
+        # (b) Credit exhaustion on integrator does not affect healthy mechanics.
+        secretfile.write_private_file(self.folder / judge.KEY_FILE, "%s=%s\n" % (judge.KEY_VAR, KEY))
+        judge.reset_switch(self.home)
+        code, _, err = self.call(body=request(question="Int credit?", key="integrator"), outcomes=[CreditError()])
+        self.assertEqual(code, 3, err)
+        code, _, err = self.call(body=request(question="Mech still API?", key="mechanics"),
+                                 outcomes=[response('{"repeats": false, "reason": "still api"}')])
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(self.keys_seen[-1], KEY)
+
+        # (c) Legacy pre-s2 upgrade: global credit/no-key switch maps to mechanics only.
+        for kind in ("credit", "no-key"):
+            with self.subTest(legacy_kind=kind):
+                self.setUp()
+                int_key = self._write_integrator_key()
+                if kind == "no-key":
+                    (self.folder / judge.KEY_FILE).unlink()
+                self._seed_ledger([], switch={"at": "2026-12-03T10:00:00Z", "reported": False,
+                                              "kind": kind, "reason": "legacy " + kind})
+                # Remove switches_by_key to simulate exact pre-s2 file on disk.
+                raw = json.loads((self.home / ".conclave" / "mechanics-spend.json").read_text(encoding="utf-8"))
+                raw.pop("switches_by_key", None)
+                raw.pop("spend_by_key", None)
+                (self.home / ".conclave" / "mechanics-spend.json").write_text(json.dumps(raw), encoding="utf-8")
+                # First request for integrator uses API!
+                code, _, err = self.call(body=request(question="Upgrade int?", key="integrator"),
+                                         outcomes=[response('{"repeats": false, "reason": "int api"}')])
+                self.assertEqual((code, err), (0, []))
+                self.assertEqual(self.keys_seen, [int_key])
+                # First request for mechanics uses subscription and reports exit 3 once.
+                code, _, err = self.call(body=request(question="Upgrade mech?", key="mechanics"), outcomes=[])
+                self.assertEqual(code, 3, err)
+                self.assertIn("legacy " + kind, err[0])
+                # Read back after restart: reported=True in switches_by_key["mechanics"].
+                st = judge.status(self.home)
+                self.assertTrue(st["switches_by_key"]["mechanics"]["reported"])
+                self.assertNotIn("integrator", st["switches_by_key"])
+
+        # (d) Global $180 spend switch routes BOTH keys to subscription.
+        self.setUp()
+        self._write_integrator_key()
+        self._seed_ledger([{"at": "2026-12-01T01:00:00Z", "backend": "api", "cost_usd": 180.0,
+                            "use": "u", "repository": "r", "key": "mechanics"}])
+        code, _, err = self.call(body=request(question="Spend switch int?", key="integrator"), outcomes=[])
+        self.assertEqual(code, 3, err)
+        self.assertIn("$180", err[0])
+        code, _, err = self.call(body=request(question="Spend switch mech?", key="mechanics"), outcomes=[])
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(self.keys_seen, [])
+
+    def test_cross_key_cache_reuse_records_selected_key_at_zero_cost(self):
+        self._write_integrator_key()
+        q = "Shared cache question?"
+        code, out1, err = self.call(
+            body=request(question=q, key="mechanics"),
+            outcomes=[response('{"repeats": true, "reason": "paid by mech"}', input_tokens=1000, output_tokens=500)],
+        )
+        self.assertEqual((code, err), (0, []))
+        code, out2, err = self.call(body=request(question=q, key="integrator"), outcomes=[])
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(out1, out2)
+        led = self.ledger()
+        self.assertEqual([(c["backend"], c["key"], c["cost_usd"]) for c in led["calls"]],
+                         [("api", "mechanics", 0.014), ("cache", "integrator", 0.0)])
+        self.assertEqual(led["spend_by_key"], {"integrator": 0.0, "mechanics": 0.014})
+
+    def test_interrupted_integrator_admission_and_reset_pending_key_validation(self):
+        self._write_integrator_key()
+        # Real interrupted integrator admission (provider raises without a usage record).
+        code, _, _ = self.call(body=request(question="Lost int?", key="integrator"),
+                               outcomes=[RuntimeError("connection dropped")])
+        self.assertEqual(code, 1)
+        self.assertEqual(judge.status(self.home)["pending"]["key"], "integrator")
+        st = judge.reset_pending(self.home, cost_usd=0.07)
+        self.assertIsNone(st["pending"])
+        self.assertEqual(st["spend_by_key"], {"integrator": 0.07})
+        self.assertEqual(self.ledger()["calls"][-1]["key"], "integrator")
+
+        # Legacy keyless pending record (absent "key") recovers as mechanics.
+        self.setUp()
+        self._seed_ledger([], pending={"id": "leg1", "at": "2026-12-03T10:00:00Z", "use": "u", "repository": "r"})
+        st = judge.reset_pending(self.home, cost_usd=0.03)
+        self.assertEqual(st["spend_by_key"], {"mechanics": 0.03})
+        self.assertEqual(self.ledger()["calls"][-1]["key"], "mechanics")
+
+        # Present invalid pending["key"] refuses without mutating either file.
+        for bad in ("", None, False, "evil"):
+            with self.subTest(bad_pending_key=bad):
+                self.setUp()
+                self._seed_ledger([], pending={"id": "bad1", "at": "2026-12-03T10:00:00Z",
+                                               "use": "u", "repository": "r", "key": bad})
+                before = self._ledger_bytes()
+                with self.assertRaises(judge.JudgeFailure):
+                    judge.reset_pending(self.home, cost_usd=0.01)
+                self.assertEqual(self._ledger_bytes(), before)
+
+    def test_pre_s2_keyless_ledger_and_tampered_key_attribution_refusals(self):
+        self._write_integrator_key()
+        # (a) Pre-s2 ledger without spend_by_key or per-row "key" loads cleanly as mechanics.
+        self._seed_ledger([{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 0.05,
+                            "use": "u", "repository": "r"}])
+        spend_path = self.home / ".conclave" / "mechanics-spend.json"
+        raw = json.loads(spend_path.read_text(encoding="utf-8"))
+        raw.pop("spend_by_key", None)
+        raw.pop("switches_by_key", None)
+        spend_path.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(judge.status(self.home)["spend_by_key"], {"mechanics": 0.05})
+        code, _, err = self.call(body=request(question="After upgrade?", key="integrator"),
+                                 outcomes=[response('{"repeats": false, "reason": "ok"}',
+                                                    input_tokens=1000, output_tokens=500)])
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(judge.status(self.home)["spend_by_key"], {"integrator": 0.014, "mechanics": 0.05})
+
+        # (b) Tampered spend_by_key refuses byte-for-byte unchanged.
+        tampered = json.loads(spend_path.read_text(encoding="utf-8"))
+        tampered["spend_by_key"]["integrator"] = 0.99
+        spend_path.write_text(json.dumps(tampered), encoding="utf-8")
+        before = self._ledger_bytes()
+        code, _, _ = self.call(body=request(question="Tampered?"), outcomes=[])
+        self.assertEqual(code, 1)
+        self.assertEqual(self._ledger_bytes(), before)
+
+        # (c) Unknown "key" in mechanics-calls.jsonl refuses byte-for-byte unchanged.
+        self.setUp()
+        self._seed_ledger([{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 0.05,
+                            "use": "u", "repository": "r", "key": "evil"}])
+        before = self._ledger_bytes()
+        with self.assertRaises(judge.JudgeFailure):
+            judge.status(self.home)
+        self.assertEqual(self._ledger_bytes(), before)
+
+        # (d) Invalid "key" in pending_commit refuses before mutating either file.
+        self.setUp()
+        spend_path = self.home / ".conclave" / "mechanics-spend.json"
+        bad_entry = {"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 0.05,
+                     "use": "u", "repository": "r", "key": "evil"}
+        self._seed_ledger([], pending_commit={"entry": bad_entry, "offset": 0})
+        raw = json.loads(spend_path.read_text(encoding="utf-8"))
+        raw["calls"] = 1
+        raw["total_usd"] = 0.05
+        spend_path.write_text(json.dumps(raw), encoding="utf-8")
+        before = self._ledger_bytes()
+        with self.assertRaises(judge.JudgeFailure):
+            judge.status(self.home)
+        self.assertEqual(self._ledger_bytes(), before)
+
+        # (e) Invalid "key" in schema-1 inline calls refuses before migrating either file.
+        self.setUp()
+        spend_path = self.home / ".conclave" / "mechanics-spend.json"
+        spend_path.parent.mkdir(parents=True, exist_ok=True)
+        spend_path.write_text(json.dumps({"schema_version": 1, "switch": None,
+                                          "calls": [{"cost_usd": 0.05, "use": "u", "key": "evil"}]}), encoding="utf-8")
+        before = self._ledger_bytes()
+        with self.assertRaises(judge.JudgeFailure):
+            judge.status(self.home)
+        self.assertEqual(self._ledger_bytes(), before)
+
+    def test_injected_io_failures_during_pending_commit_repair_and_schema1_migration(self):
+        from unittest import mock
+        # (a) Interrupted pending_commit with injected OSError during save -> retry yields 1 keyed charge.
+        entry = {"at": "2026-12-03T12:00:00Z", "backend": "api", "cost_usd": 0.04,
+                 "use": "u", "repository": "r", "key": "integrator"}
+        raw_line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+        calls_path = self.home / ".conclave" / "mechanics-calls.jsonl"
+        spend_path = self.home / ".conclave" / "mechanics-spend.json"
+        calls_path.parent.mkdir(parents=True, exist_ok=True)
+        calls_path.write_bytes(raw_line[:15])  # partial prefix
+        spend_path.write_text(json.dumps({
+            "schema_version": 2, "total_usd": 0.04, "baseline_usd": 0.0, "calls": 1,
+            "switch": None, "switches_by_key": {}, "spend_by_key": {"integrator": 0.04},
+            "pending": None, "pending_commit": {"entry": entry, "offset": 0},
+        }), encoding="utf-8")
+        with mock.patch.object(judge.Ledger, "save", side_effect=judge.JudgeFailure("disk full")):
+            with self.assertRaises(judge.JudgeFailure):
+                judge.status(self.home)
+        # Retry succeeds with exactly one keyed charge and zero redispatch.
+        st = judge.status(self.home)
+        self.assertEqual((st["calls"], st["total_usd"], st["spend_by_key"]), (1, 0.04, {"integrator": 0.04}))
+
+        # (b) Schema-1 migration with injected OSError on save after _write_calls_atomic -> retry succeeds cleanly.
+        self.setUp()
+        spend_path = self.home / ".conclave" / "mechanics-spend.json"
+        spend_path.parent.mkdir(parents=True, exist_ok=True)
+        spend_path.write_text(json.dumps({
+            "schema_version": 1, "switch": None,
+            "calls": [{"at": "2026-12-03T12:00:00Z", "cost_usd": 0.06, "use": "u", "key": "integrator"}],
+        }), encoding="utf-8")
+        with mock.patch.object(judge.Ledger, "save", side_effect=judge.JudgeFailure("sharing violation")):
+            with self.assertRaises(judge.JudgeFailure):
+                judge.status(self.home)
+        st = judge.status(self.home)
+        self.assertEqual((st["calls"], st["total_usd"], st["spend_by_key"]), (1, 0.06, {"integrator": 0.06}))
+
+    def test_cli_status_subprocess_reports_spend_by_key_and_switches_by_key_before_and_after_reset(self):
+        import subprocess
+        self._write_integrator_key()
+        self.call(body=request(question="CLI mech?", key="mechanics"),
+                  outcomes=[response('{"repeats": false, "reason": "m"}', input_tokens=1000, output_tokens=500)])
+        self.call(body=request(question="CLI int?", key="integrator"),
+                  outcomes=[response('{"repeats": false, "reason": "i"}', input_tokens=2000, output_tokens=1000)])
+        # Trigger per-key credit switch on integrator.
+        self.call(body=request(question="CLI int credit?", key="integrator"), outcomes=[CreditError()])
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        judge_py = str(GLOBAL / "mechanics" / "judge.py")
+        proc = subprocess.run([sys.executable, judge_py, "--status"], capture_output=True, text=True,
+                              env=env, timeout=30, creationflags=no_win)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        st1 = json.loads(proc.stdout)
+        self.assertEqual(st1["spend_by_key"], {"integrator": 0.028, "mechanics": 0.014})
+        self.assertIn("integrator", st1["switches_by_key"])
+        self.assertEqual(st1["switches_by_key"]["integrator"]["kind"], "credit")
+        self.assertNotIn("mechanics", st1["switches_by_key"])
+        # Reset switch in fresh subprocess, then re-read --status.
+        proc_rst = subprocess.run([sys.executable, judge_py, "--reset-switch"], capture_output=True, text=True,
+                                  env=env, timeout=30, creationflags=no_win)
+        self.assertEqual(proc_rst.returncode, 0, proc_rst.stderr)
+        proc2 = subprocess.run([sys.executable, judge_py, "--status"], capture_output=True, text=True,
+                               env=env, timeout=30, creationflags=no_win)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        st2 = json.loads(proc2.stdout)
+        self.assertEqual(st2["switches_by_key"], {})
+        self.assertIsNone(st2["switch"])
+        self.assertEqual(st2["spend_by_key"], {"integrator": 0.028, "mechanics": 0.014})
+
 
 if __name__ == "__main__":
     unittest.main()

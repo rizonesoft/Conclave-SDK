@@ -64,9 +64,19 @@ SPEND_SWITCH_USD = 180.0
 DAILY_SPEND_CAP_USD = 8.0
 DAILY_SPEND_CAP_MICROS = 8_000_000
 UTC_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-KEY_FILE, KEY_VAR = "anthropic-mechanics.env", "ANTHROPIC_API_KEY_MECHANICS"
+KEY_MAP = {
+    "mechanics": ("anthropic-mechanics.env", "ANTHROPIC_API_KEY_MECHANICS"),
+    "integrator": ("anthropic-integrator.env", "ANTHROPIC_API_KEY_INTEGRATOR"),
+}
+DEFAULT_KEY = "mechanics"
+KEY_FILE, KEY_VAR = KEY_MAP[DEFAULT_KEY]
 OAUTH_FILE, OAUTH_VAR = "claude-oauth-token.env", "CLAUDE_CODE_OAUTH_TOKEN"
-STRIPPED_FROM_FALLBACK = ("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_MECHANICS", "ANTHROPIC_AUTH_TOKEN")
+STRIPPED_FROM_FALLBACK = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_API_KEY_MECHANICS",
+    "ANTHROPIC_API_KEY_INTEGRATOR",
+    "ANTHROPIC_AUTH_TOKEN",
+)
 
 MAX_QUESTION_CHARS = 4000
 MAX_EXCERPTS = 40
@@ -271,10 +281,10 @@ def parse_request(use, text):
         raise BadRequest("the request is not JSON: %s" % exc)
     if not isinstance(req, dict):
         raise BadRequest("the request must be a JSON object")
-    unknown = set(req) - {"use", "question", "evidence", "schema", "model", "repository"}
+    unknown = set(req) - {"use", "question", "evidence", "schema", "model", "repository", "key"}
     if unknown:
         raise BadRequest("the request holds %d unknown key(s); allowed: use, question, evidence, schema, model, "
-                         "repository" % len(unknown))  # never echo a caller's key, which may hold a value
+                         "repository, key" % len(unknown))  # never echo a caller's key, which may hold a value
     if req.setdefault("use", use) != use:
         raise BadRequest("the request's use is not the command's %r" % use)  # never echo the caller's value
     question = req.get("question")
@@ -306,6 +316,9 @@ def parse_request(use, text):
         raise BadRequest("model must be a Claude model id")
     if "repository" in req and not isinstance(req["repository"], str):
         raise BadRequest("repository must be a string")
+    req.setdefault("key", DEFAULT_KEY)
+    if not isinstance(req["key"], str) or req["key"] not in KEY_MAP:
+        raise BadRequest("key must be one of: %s" % ", ".join(sorted(KEY_MAP)))
     _encodable(req)
     return req
 
@@ -383,24 +396,33 @@ def usage_cost(response, requested_model):
 
 # ---- the API path ------------------------------------------------------------------------------------------
 
-def read_api_key(folder):
-    """Return the mechanics key, or None when its file is missing or holds no value.
+def read_api_key(folder, key_name=DEFAULT_KEY):
+    """Return the selected named API key, or None when its file is missing or holds no value.
 
-    A folder or file looser than owner-only raises secretfile.SecretError: that is refused, not switched around.
+    A folder or file looser than owner-only, symlinked (including dangling symlinks), or unreadable raises
+    secretfile.SecretError: that is refused, not switched around.
     """
+    if not isinstance(key_name, str) or key_name not in KEY_MAP:
+        raise secretfile.SecretError("unknown API key name")
+    key_file, key_var = KEY_MAP[key_name]
     folder = Path(folder)
-    if not folder.exists():
+    if not folder.exists() and not folder.is_symlink():
         return None
     secretfile.check_private_dir(folder)
-    if not (folder / KEY_FILE).exists():
+    path = folder / key_file
+    if not path.exists() and not path.is_symlink():
         return None
-    secretfile.check_private_file(folder / KEY_FILE)  # the folder is already checked: one check per path
-    pairs = secretfile.parse_env((folder / KEY_FILE).read_text(encoding="utf-8"))
-    others = sorted(set(pairs) - {KEY_VAR})
+    secretfile.check_private_file(path)  # the folder is already checked: one check per path
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise secretfile.SecretError("cannot read %s: %s" % (path, type(exc).__name__))
+    pairs = secretfile.parse_env(text)
+    others = sorted(set(pairs) - {key_var})
     if others:
         raise secretfile.SecretError("%s holds %s besides %s; one file holds one secret"
-                                     % (folder / KEY_FILE, ", ".join(others), KEY_VAR))
-    return pairs.get(KEY_VAR) or None
+                                     % (path, ", ".join(others), key_var))
+    return pairs.get(key_var) or None
 
 
 def default_client(api_key):
@@ -605,10 +627,58 @@ def _micros_to_usd(micros):
     return round(micros / 1_000_000, 6)
 
 
-class Ledger:
-    """The spend ledger: totals and the switch in mechanics-spend.json, one line per call in mechanics-calls.jsonl.
+def _validate_key_name(value, label="key"):
+    if not isinstance(value, str) or value not in KEY_MAP:
+        raise JudgeFailure("the spend ledger holds an invalid %s" % label)
+    return value
 
-    Daily UTC spend is derived from verified mechanics-calls.jsonl entries at six-decimal micro-dollar precision.
+
+def _validate_spend_by_key(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise JudgeFailure("the spend ledger holds an invalid spend_by_key")
+    out = {}
+    for k, v in raw.items():
+        _validate_key_name(k, "spend_by_key key")
+        out[k] = _usd_to_micros(v, "spend_by_key.%s" % k)
+    return out
+
+
+def _validate_switches_by_key(raw):
+    if not isinstance(raw, dict):
+        raise JudgeFailure("the spend ledger holds an invalid switches_by_key")
+    out = {}
+    for k, v in raw.items():
+        _validate_key_name(k, "switches_by_key key")
+        if v is not None:
+            if not isinstance(v, dict):
+                raise JudgeFailure("the spend ledger holds an invalid switches_by_key.%s" % k)
+            out[k] = v
+    return out
+
+
+def _sync_legacy_switch(data):
+    sw = data.get("switch")
+    if isinstance(sw, dict) and sw.get("kind") == "spend":
+        return
+    data["switch"] = data.get("switches_by_key", {}).get(DEFAULT_KEY)
+
+
+def _normalize_switches(data):
+    switches_by_key = _validate_switches_by_key(data.get("switches_by_key", {}))
+    sw = data.get("switch")
+    if isinstance(sw, dict) and sw.get("kind") in ("credit", "no-key"):
+        if DEFAULT_KEY not in switches_by_key:
+            switches_by_key[DEFAULT_KEY] = sw
+    data["switches_by_key"] = switches_by_key
+    _sync_legacy_switch(data)
+
+
+class Ledger:
+    """The spend ledger: totals and switches in mechanics-spend.json, one line per call in mechanics-calls.jsonl.
+
+    Daily UTC spend and per-key totals are verified from mechanics-calls.jsonl at six-decimal micro-dollar precision.
     """
 
     def __init__(self, home):
@@ -616,6 +686,7 @@ class Ledger:
         self.calls = self.path.with_name("mechanics-calls.jsonl")
         self.lock = self.path.with_name(self.path.name + ".lock")
         self.dispatch_lock = self.path.with_name("mechanics-dispatch.lock")
+        self.last_spend_by_key = {}
 
     def _write_calls_atomic(self, entries):
         self.calls.parent.mkdir(parents=True, exist_ok=True)
@@ -638,20 +709,39 @@ class Ledger:
                 raise JudgeFailure("the spend ledger %s is missing while %s exists; fix or restore it"
                                    % (self.path, self.calls))
             return {"schema_version": 2, "total_usd": 0.0, "baseline_usd": 0.0, "calls": 0, "switch": None,
-                    "pending": None, "pending_commit": None}
+                    "switches_by_key": {}, "spend_by_key": {}, "pending": None, "pending_commit": None}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise TypeError("root")
-            if isinstance(data.get("calls"), list):  # schema 1 kept every call inline: migrate atomically
+            if isinstance(data.get("calls"), list):  # schema 1 kept every call inline: validate before migrating
                 old = data["calls"]
                 if not all(isinstance(c, dict) for c in old):
                     raise TypeError("calls")
-                total_micros = sum(_usd_to_micros(c.get("cost_usd", 0.0)) for c in old)
+                total_micros = 0
+                by_key_micros = {}
+                for c in old:
+                    cm = _usd_to_micros(c.get("cost_usd", 0.0), "cost_usd")
+                    at = c.get("at")
+                    if at is not None and not _valid_utc_ts(at):
+                        raise JudgeFailure("the spend ledger %s holds a malformed timestamp" % self.path)
+                    if "key" in c:
+                        row_key = _validate_key_name(c["key"], "call log key")
+                    else:
+                        row_key = DEFAULT_KEY
+                    total_micros += cm
+                    by_key_micros[row_key] = by_key_micros.get(row_key, 0) + cm
+                old_switch = data.get("switch")
+                if old_switch is not None and not isinstance(old_switch, dict):
+                    raise TypeError("switch")
+                migrated = {"schema_version": 2, "total_usd": _micros_to_usd(total_micros), "baseline_usd": 0.0,
+                            "calls": len(old), "switch": old_switch, "switches_by_key": {},
+                            "spend_by_key": {k: _micros_to_usd(m) for k, m in sorted(by_key_micros.items())},
+                            "pending": None, "pending_commit": None}
+                _normalize_switches(migrated)
                 self._write_calls_atomic(old)
-                data = {"schema_version": 2, "total_usd": _micros_to_usd(total_micros), "baseline_usd": 0.0,
-                        "calls": len(old), "switch": data.get("switch"), "pending": None, "pending_commit": None}
-                self.save(data)
+                self.save(migrated)
+                data = migrated
             total_micros = _usd_to_micros(data["total_usd"], "total_usd")
             baseline_micros = _usd_to_micros(data.get("baseline_usd", 0.0), "baseline_usd")
             calls = data.get("calls", 0)
@@ -666,6 +756,10 @@ class Ledger:
             for key in ("switch", "pending", "pending_commit"):
                 if data[key] is not None and not isinstance(data[key], dict):
                     raise TypeError(key)
+            if "spend_by_key" in data and data["spend_by_key"] is not None:
+                sbk = _validate_spend_by_key(data["spend_by_key"])
+                data["spend_by_key"] = {k: _micros_to_usd(m) for k, m in sorted(sbk.items())}
+            _normalize_switches(data)
             return data
         except JudgeFailure:
             raise
@@ -682,57 +776,15 @@ class Ledger:
         except OSError as exc:
             raise JudgeFailure("could not append to %s: %s" % (self.calls, type(exc).__name__))
 
-    def _finish_pending_commit(self, data):
-        pc = data.get("pending_commit")
-        if pc is None:
-            return
-        entry = pc.get("entry")
-        offset = pc.get("offset")
-        if not isinstance(entry, dict) or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise JudgeFailure("the spend ledger %s holds a malformed pending_commit" % self.path)
-        expected_raw = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
-        try:
-            existing = self.calls.read_bytes() if self.calls.exists() else b""
-        except OSError:
-            raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
-        if len(existing) < offset:
-            raise JudgeFailure("the call log %s is shorter than expected; fix or restore it" % self.calls)
-        tail = existing[offset:]
-        if tail == b"":
-            self._append_raw(expected_raw)
-        elif len(tail) < len(expected_raw) and expected_raw.startswith(tail):
-            try:
-                self.calls.parent.mkdir(parents=True, exist_ok=True)
-                with open(self.calls, "r+b") as handle:
-                    handle.truncate(offset)
-                    handle.seek(offset)
-                    handle.write(expected_raw)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            except OSError as exc:
-                raise JudgeFailure("could not repair %s: %s" % (self.calls, type(exc).__name__))
-        elif tail != expected_raw:
-            raise JudgeFailure("the call log %s has unexpected trailing bytes; fix or restore it" % self.calls)
-        data["pending_commit"] = None
-        self.save(data)
-
-    def verify_and_daily_spend(self, data, day_utc):
-        """Finish any interrupted commit, verify summary/log consistency, and return `day_utc` spend in micro-dollars."""
-        self._finish_pending_commit(data)
+    def _scan_calls_text(self, raw_text, data, day_utc):
         expected_total_micros = _usd_to_micros(data["total_usd"], "total_usd")
-        if not self.calls.exists():
-            if data["calls"] == 0 and expected_total_micros == 0:
-                return 0
-            raise JudgeFailure("the call log %s is missing for a non-empty ledger; fix or restore it" % self.calls)
-        try:
-            raw_text = self.calls.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
+        stored_by_key = _validate_spend_by_key(data.get("spend_by_key"))
         if raw_text and not raw_text.endswith("\n"):
             raise JudgeFailure("the call log %s is missing its trailing newline; fix or restore it" % self.calls)
         lines = raw_text.splitlines()
         total_micros = 0
         daily_micros = 0
+        by_key_micros = {}
         count = 0
         for line in lines:
             if not line.strip():
@@ -744,7 +796,12 @@ class Ledger:
             if not isinstance(row, dict):
                 raise JudgeFailure("the call log %s holds a non-object row; fix or restore it" % self.calls)
             cost_micros = _usd_to_micros(row.get("cost_usd", 0.0), "cost_usd")
+            if "key" in row:
+                row_key = _validate_key_name(row["key"], "call log key")
+            else:
+                row_key = DEFAULT_KEY
             total_micros += cost_micros
+            by_key_micros[row_key] = by_key_micros.get(row_key, 0) + cost_micros
             count += 1
             at = row.get("at")
             if at is not None:
@@ -758,12 +815,90 @@ class Ledger:
         if total_micros != expected_total_micros:
             raise JudgeFailure("the spend ledger %s and call log %s disagree on total spend; fix or restore them"
                                % (self.path, self.calls))
+        if stored_by_key is not None:
+            nz_stored = {k: m for k, m in stored_by_key.items() if m > 0}
+            nz_derived = {k: m for k, m in by_key_micros.items() if m > 0}
+            if nz_stored != nz_derived:
+                raise JudgeFailure("the spend ledger %s and call log %s disagree on per-key spend; fix or restore them"
+                                   % (self.path, self.calls))
+        return daily_micros, by_key_micros
+
+    def _finish_pending_commit(self, data):
+        pc = data.get("pending_commit")
+        if pc is None:
+            return
+        entry = pc.get("entry")
+        offset = pc.get("offset")
+        if not isinstance(entry, dict) or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise JudgeFailure("the spend ledger %s holds a malformed pending_commit" % self.path)
+        _usd_to_micros(entry.get("cost_usd", 0.0), "pending_commit cost_usd")
+        if entry.get("at") is not None and not _valid_utc_ts(entry["at"]):
+            raise JudgeFailure("the spend ledger %s holds a malformed pending_commit timestamp" % self.path)
+        if "key" in entry:
+            _validate_key_name(entry["key"], "pending_commit key")
+        expected_raw = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+        try:
+            existing = self.calls.read_bytes() if self.calls.exists() else b""
+        except OSError:
+            raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
+        if len(existing) < offset:
+            raise JudgeFailure("the call log %s is shorter than expected; fix or restore it" % self.calls)
+        tail = existing[offset:]
+        if tail != b"" and not (len(tail) < len(expected_raw) and expected_raw.startswith(tail)) and tail != expected_raw:
+            raise JudgeFailure("the call log %s has unexpected trailing bytes; fix or restore it" % self.calls)
+        try:
+            prospective_text = (existing[:offset] + expected_raw).decode("utf-8")
+        except UnicodeDecodeError:
+            raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
+        self._scan_calls_text(prospective_text, data, _now()[:10])
+        if tail == b"":
+            self._append_raw(expected_raw)
+        elif len(tail) < len(expected_raw) and expected_raw.startswith(tail):
+            try:
+                self.calls.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.calls, "r+b") as handle:
+                    handle.truncate(offset)
+                    handle.seek(offset)
+                    handle.write(expected_raw)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError as exc:
+                raise JudgeFailure("could not repair %s: %s" % (self.calls, type(exc).__name__))
+        data["pending_commit"] = None
+        self.save(data)
+
+    def verify_and_daily_spend(self, data, day_utc):
+        """Finish any interrupted commit, verify summary/log/per-key consistency, and return `day_utc` spend in micro-dollars."""
+        self._finish_pending_commit(data)
+        expected_total_micros = _usd_to_micros(data["total_usd"], "total_usd")
+        stored_by_key = _validate_spend_by_key(data.get("spend_by_key"))
+        if not self.calls.exists():
+            if data["calls"] == 0 and expected_total_micros == 0:
+                if stored_by_key is not None and any(m > 0 for m in stored_by_key.values()):
+                    raise JudgeFailure("the spend ledger %s and call log %s disagree on per-key spend; fix or restore them"
+                                       % (self.path, self.calls))
+                self.last_spend_by_key = {}
+                return 0
+            raise JudgeFailure("the call log %s is missing for a non-empty ledger; fix or restore it" % self.calls)
+        try:
+            raw_text = self.calls.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
+        daily_micros, by_key_micros = self._scan_calls_text(raw_text, data, day_utc)
+        self.last_spend_by_key = {k: _micros_to_usd(m) for k, m in sorted(by_key_micros.items())}
         return daily_micros
 
     def record(self, data, entry, clear_pending=False):
         """Count one call in `data` and log it crash-safely via `pending_commit`."""
         self._finish_pending_commit(data)
+        entry_key = _validate_key_name(entry["key"], "entry key") if "key" in entry else DEFAULT_KEY
         cost_micros = _usd_to_micros(entry.get("cost_usd", 0.0), "cost_usd")
+        if data.get("spend_by_key") is None:
+            self.verify_and_daily_spend(data, _now()[:10])
+            by_key_micros = {k: _usd_to_micros(v, "spend_by_key") for k, v in self.last_spend_by_key.items()}
+        else:
+            by_key_micros = _validate_spend_by_key(data["spend_by_key"])
+        by_key_micros[entry_key] = by_key_micros.get(entry_key, 0) + cost_micros
         new_total_micros = _usd_to_micros(data["total_usd"], "total_usd") + cost_micros
         raw = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
         try:
@@ -771,6 +906,7 @@ class Ledger:
         except OSError as exc:
             raise JudgeFailure("could not stat %s: %s" % (self.calls, type(exc).__name__))
         data["total_usd"] = _micros_to_usd(new_total_micros)
+        data["spend_by_key"] = {k: _micros_to_usd(m) for k, m in sorted(by_key_micros.items())}
         data["calls"] += 1
         if clear_pending:
             data["pending"] = None
@@ -860,11 +996,13 @@ def _record_cache_hit(ledger, req, entry, cached):
 def _answer(req, key, repository, home, environ, client_factory, claude_command):
     folder = secretfile.secrets_dir(home)
     ledger = Ledger(home)
-    entry = {"use": req["use"], "repository": repository, "cache_key": key}
+    key_name = req["key"]
+    key_file, key_var = KEY_MAP[key_name]
+    entry = {"use": req["use"], "repository": repository, "cache_key": key, "key": key_name}
     try:
-        api_key = read_api_key(folder)
+        api_key = read_api_key(folder, key_name)
     except secretfile.SecretError as exc:
-        # A looser folder or key file is refused on every route, the cache included, never worked around.
+        # A looser, symlinked, or unreadable folder or key file is refused on every route, the cache included.
         return EXIT_FAILED, "", ["judge: refused: %s" % exc]
     cached = read_cache(home, key, req["schema"])
     if cached is not None:
@@ -890,21 +1028,28 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
                 return EXIT_FAILED, "", [
                     "judge: daily spend cap reached ($%.2f / $%.2f UTC); try again tomorrow UTC"
                     % (_micros_to_usd(today_micros), DAILY_SPEND_CAP_USD)]
-            if (data["switch"] or {}).get("kind") == "no-key" and api_key:
-                data["switch"] = None  # the key is back: the API answers again
+            global_switch = data["switch"] if (data["switch"] or {}).get("kind") == "spend" else None
+            switches_by_key = data["switches_by_key"]
+            key_switch = switches_by_key.get(key_name)
+            if (key_switch or {}).get("kind") == "no-key" and api_key:
+                switches_by_key.pop(key_name, None)  # the key is back: the API answers again
+                key_switch = None
             spent_micros = (_usd_to_micros(data["total_usd"], "total_usd")
                             - _usd_to_micros(data["baseline_usd"], "baseline_usd"))
-            if data["switch"] is None and spent_micros >= _usd_to_micros(SPEND_SWITCH_USD, "switch_at_usd"):
-                data["switch"] = {"at": admit_at, "reported": False, "kind": "spend",
-                                  "reason": "recorded spend $%.2f reached $%.0f"
-                                  % (_micros_to_usd(spent_micros), SPEND_SWITCH_USD)}
-            elif data["switch"] is None and api_key is None:
-                data["switch"] = {"at": admit_at, "reported": False, "kind": "no-key",
-                                  "reason": "%s is missing or holds no %s" % (KEY_FILE, KEY_VAR)}
+            if global_switch is None and spent_micros >= _usd_to_micros(SPEND_SWITCH_USD, "switch_at_usd"):
+                global_switch = {"at": admit_at, "reported": False, "kind": "spend",
+                                 "reason": "recorded spend $%.2f reached $%.0f"
+                                 % (_micros_to_usd(spent_micros), SPEND_SWITCH_USD)}
+                data["switch"] = global_switch
+            elif global_switch is None and key_switch is None and api_key is None:
+                key_switch = {"at": admit_at, "reported": False, "kind": "no-key",
+                              "reason": "%s is missing or holds no %s" % (key_file, key_var)}
+                switches_by_key[key_name] = key_switch
+            _sync_legacy_switch(data)
             data["pending"] = {"id": uuid.uuid4().hex[:12], "at": admit_at, "use": req["use"],
-                               "repository": repository, "model": req["model"]}
+                               "repository": repository, "model": req["model"], "key": key_name}
             ledger.save(data)
-            switched = data["switch"] is not None
+            switched = (global_switch is not None) or (key_switch is not None)
 
         answer, record, failure, keep_pending = None, None, None, False
         if not switched:
@@ -947,13 +1092,19 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
             data = ledger.load()
             ledger._finish_pending_commit(data)
             recorded_at = _now()
-            if switched and data["switch"] is None:
-                data["switch"] = {"at": recorded_at, "reported": False, "kind": "credit",
-                                  "reason": notes[0] if notes else "switched"}
+            global_switch = data["switch"] if (data["switch"] or {}).get("kind") == "spend" else None
+            switches_by_key = data["switches_by_key"]
+            key_switch = switches_by_key.get(key_name)
+            if switched and global_switch is None and key_switch is None:
+                key_switch = {"at": recorded_at, "reported": False, "kind": "credit",
+                              "reason": notes[0] if notes else "switched"}
+                switches_by_key[key_name] = key_switch
+            active_sw = global_switch or key_switch
             if (answer is not None and (record or {}).get("backend") == "subscription"
-                    and data["switch"] is not None and not data["switch"].get("reported")):  # only a fallback answer
-                data["switch"]["reported"] = True
-                report_switch = data["switch"]["reason"]
+                    and active_sw is not None and not active_sw.get("reported")):  # only a fallback answer
+                active_sw["reported"] = True
+                report_switch = active_sw["reason"]
+            _sync_legacy_switch(data)
             if record is not None:
                 ledger.record(data, dict(record, **entry, at=recorded_at, ok=answer is not None), clear_pending=True)
             else:
@@ -986,17 +1137,19 @@ def status(home=None):
     return {"total_usd": data["total_usd"], "since_reset_usd": round(data["total_usd"] - data["baseline_usd"], 6),
             "switch_at_usd": SPEND_SWITCH_USD, "daily_utc_date": today,
             "daily_spend_usd": _micros_to_usd(today_micros), "daily_cap_usd": DAILY_SPEND_CAP_USD,
-            "calls": data["calls"], "switch": data["switch"], "pending": data.get("pending")}
+            "spend_by_key": ledger.last_spend_by_key, "calls": data["calls"], "switch": data["switch"],
+            "switches_by_key": data["switches_by_key"], "pending": data.get("pending")}
 
 
 def reset_switch(home=None):
-    """Return to the API after a top-up: clear the switch and count spend toward $180 from now."""
+    """Return to the API after a top-up: clear global and per-key switches and count spend toward $180 from now."""
     ledger = Ledger(Path(home) if home is not None else Path.home())
     with locked(ledger.lock):
         data = ledger.load()
         today = _now()[:10]
         ledger.verify_and_daily_spend(data, today)  # validate before mutating
         data["switch"] = None
+        data["switches_by_key"] = {}
         data["baseline_usd"] = data["total_usd"]
         ledger.save(data)
     return status(home)
@@ -1023,6 +1176,7 @@ def reset_pending(home=None, cost_usd=None, zero_cost=False, at=None):
             ledger.verify_and_daily_spend(data, now_ts[:10])
             pending = data.get("pending")
             if pending is not None:
+                pend_key = _validate_key_name(pending.get("key", DEFAULT_KEY), "pending key")
                 if zero_cost:
                     data["pending"] = None
                     ledger.save(data)
@@ -1039,6 +1193,7 @@ def reset_pending(home=None, cost_usd=None, zero_cost=False, at=None):
                         "use": pending.get("use") or "unknown",
                         "repository": pending.get("repository") or "unknown",
                         "cache_key": pending.get("id") or "recovery",
+                        "key": pend_key,
                         "at": rec_at,
                         "ok": False,
                     }
