@@ -37,7 +37,7 @@ title: "TODO-03 -- Public core and private overlay"
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Overlay folder and the settings reader that falls back to it | -- | [x] |
 | 2 | §2 | Overlay clone in setup and pull after merge | §1 | [x] |
-| 3 | §3 | One sync command for both repositories | §2 | [ ] |
+| 3 | §3 | One sync command for both repositories | §2 | [x] |
 | 4 | §4 | Pre-push leak guard over commits and messages | §1 | [ ] |
 | 5 | §5 | Full-history secret scan in CI | §4 | [ ] |
 | 6 | §6 | Machine-wide rules and skills moved into the overlay | §2 | [ ] |
@@ -130,6 +130,9 @@ One place shows whether anything is waiting in either repository, and one run br
 - [x] Commit: `overlay: one command shows and syncs the public repo and its overlay`
 
 **Test checkpoint:** `python -m unittest tests.test_overlay_sync` ends `OK`, and fails when `--check` ignores a dirty overlay.
+
+> **Verified:** 2026-12-04 | §3 | b54ddade44acce396cfb3b52c72d26b520e09f82
+> **Review:** `docs/reviews/d06-t03-s3.json`
 
 ## 4. Pre-push leak guard over commits and messages
 

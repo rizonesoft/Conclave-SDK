@@ -249,7 +249,7 @@ Sections: 29 | Checklist items: 169
 | [x]    | D00 T04 §5  | SDK copies, documents and tests follow the kits                      | none        | 5     |
 | [x]    | D06 T03 §1  | Overlay folder and the settings reader that falls back to it         | none        | 8     |
 | [x]    | D06 T03 §2  | Overlay clone in setup and pull after merge                          | none        | 7     |
-| [ ]    | D06 T03 §3  | One sync command for both repositories                               | none        | 7     |
+| [x]    | D06 T03 §3  | One sync command for both repositories                               | none        | 7     |
 | [ ]    | D06 T03 §4  | Pre-push leak guard over commits and messages                        | none        | 8     |
 | [ ]    | D06 T03 §5  | Full-history secret scan in CI                                       | none        | 4     |
 | [ ]    | D06 T03 §6  | Machine-wide rules and skills moved into the overlay                 | none        | 6     |
@@ -283,6 +283,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 164/193 verified sections, 6 ready to run now.
+Progress: 165/193 verified sections, 5 ready to run now.
 
 Checklist: 1245/1407 items completed (includes Commit items).
