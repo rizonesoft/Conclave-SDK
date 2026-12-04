@@ -107,6 +107,8 @@ The owner should never have to remember the overlay: the setup step that turns o
 
 ## 3. One sync command for both repositories
 
+> **Started:** 2026-12-04
+
 One place shows whether anything is waiting in either repository, and one run brings both level, so nothing is left unsynced by accident.
 
 **Phase:** 10
@@ -125,7 +127,7 @@ One place shows whether anything is waiting in either repository, and one run br
 - [x] Never stage or commit for the user. Done when: a dirty test repository is unchanged after a run.
 - [x] Add `tests/test_overlay_sync.py` and its file to `tests/shard-seconds.json`. Done when: `python forge.py check-all --only tests` runs them.
 - [x] Document `python forge.py sync` in `README.md`. Done when: the README names it under development setup.
-- [ ] Commit: `overlay: one command shows and syncs the public repo and its overlay`
+- [x] Commit: `overlay: one command shows and syncs the public repo and its overlay`
 
 **Test checkpoint:** `python -m unittest tests.test_overlay_sync` ends `OK`, and fails when `--check` ignores a dirty overlay.
 
