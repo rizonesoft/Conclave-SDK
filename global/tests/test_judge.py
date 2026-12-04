@@ -1176,8 +1176,8 @@ class JudgeTest(unittest.TestCase):
         self.assertIn("declined", err[0])
         led = self.ledger()
         self.assertEqual([c["key"] for c in led["calls"]], ["integrator", "mechanics", "mechanics", "integrator"])
-        expected_int = round((2000 * 4 + 1000 * 20 + 1000 * 4 + 250 * 20) / 1e6, 6)
-        expected_mech = round(2 * (1000 * 4 + 500 * 20) / 1e6, 6)
+        expected_int = 2000 * 4 + 1000 * 20 + 1000 * 4 + 250 * 20
+        expected_mech = 2 * (1000 * 4 + 500 * 20)
         self.assertEqual(led["spend_by_key"], {"integrator": expected_int, "mechanics": expected_mech})
         self.assertEqual(judge.status(self.home)["spend_by_key"], led["spend_by_key"])
         for secret in (KEY, int_key):
@@ -1209,6 +1209,12 @@ class JudgeTest(unittest.TestCase):
                 self.assertIn("bad request", err[0])
                 if isinstance(bad, str) and bad:
                     self.assertNotIn(bad, "\n".join(err))
+        # Duplicate JSON key member (e.g. {"key":"../bad","key":"mechanics"}) exits 2 without echoing.
+        dup_body = '{"use":"spiral-detector","question":"Dup?","evidence":[],"schema":' + json.dumps(SCHEMA) + ',"key":"../bad","key":"mechanics"}'
+        code, out, err = self.call(body=dup_body, outcomes=[])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("duplicate JSON key", err[0])
+        self.assertNotIn("../bad", err[0])
         self.assertEqual(self.keys_seen, [])
         self.assertEqual(self.cli_runs(), [])
 
@@ -1393,63 +1399,99 @@ class JudgeTest(unittest.TestCase):
         led = self.ledger()
         self.assertEqual([(c["backend"], c["key"], c["cost_usd"]) for c in led["calls"]],
                          [("api", "mechanics", 0.014), ("cache", "integrator", 0.0)])
-        self.assertEqual(led["spend_by_key"], {"integrator": 0.0, "mechanics": 0.014})
+        self.assertEqual(led["spend_by_key"], {"integrator": 0, "mechanics": 14000})
 
     def test_interrupted_integrator_admission_and_reset_pending_key_validation(self):
+        import subprocess
         self._write_integrator_key()
         # Real interrupted integrator admission (provider raises without a usage record).
         code, _, _ = self.call(body=request(question="Lost int?", key="integrator"),
                                outcomes=[RuntimeError("connection dropped")])
         self.assertEqual(code, 1)
         self.assertEqual(judge.status(self.home)["pending"]["key"], "integrator")
-        st = judge.reset_pending(self.home, cost_usd=0.07)
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        judge_py = str(GLOBAL / "mechanics" / "judge.py")
+        proc = subprocess.run([sys.executable, judge_py, "--reset-pending", "--cost-usd", "0.07"],
+                              capture_output=True, text=True, env=env, timeout=30, creationflags=no_win)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        st = json.loads(proc.stdout)
         self.assertIsNone(st["pending"])
-        self.assertEqual(st["spend_by_key"], {"integrator": 0.07})
+        self.assertEqual(st["spend_by_key"], {"integrator": 70000})
         self.assertEqual(self.ledger()["calls"][-1]["key"], "integrator")
 
         # Legacy keyless pending record (absent "key") recovers as mechanics.
         self.setUp()
         self._seed_ledger([], pending={"id": "leg1", "at": "2026-12-03T10:00:00Z", "use": "u", "repository": "r"})
         st = judge.reset_pending(self.home, cost_usd=0.03)
-        self.assertEqual(st["spend_by_key"], {"mechanics": 0.03})
+        self.assertEqual(st["spend_by_key"], {"mechanics": 30000})
         self.assertEqual(self.ledger()["calls"][-1]["key"], "mechanics")
 
-        # Present invalid pending["key"] refuses without mutating either file.
-        for bad in ("", None, False, "evil"):
+        # Present invalid pending["key"] (including raw secret) refuses in BOTH --status and --reset-pending.
+        for bad in ("", None, False, "evil", "sk-ant-pending-secret-999"):
             with self.subTest(bad_pending_key=bad):
                 self.setUp()
                 self._seed_ledger([], pending={"id": "bad1", "at": "2026-12-03T10:00:00Z",
                                                "use": "u", "repository": "r", "key": bad})
                 before = self._ledger_bytes()
+                with self.assertRaises(judge.JudgeFailure) as ctx_s:
+                    judge.status(self.home)
+                if isinstance(bad, str) and bad:
+                    self.assertNotIn(bad, str(ctx_s.exception))
                 with self.assertRaises(judge.JudgeFailure):
                     judge.reset_pending(self.home, cost_usd=0.01)
                 self.assertEqual(self._ledger_bytes(), before)
 
     def test_pre_s2_keyless_ledger_and_tampered_key_attribution_refusals(self):
+        from unittest import mock
         self._write_integrator_key()
         # (a) Pre-s2 ledger without spend_by_key or per-row "key" loads cleanly as mechanics.
         self._seed_ledger([{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 0.05,
                             "use": "u", "repository": "r"}])
         spend_path = self.home / ".conclave" / "mechanics-spend.json"
+        calls_path = self.home / ".conclave" / "mechanics-calls.jsonl"
         raw = json.loads(spend_path.read_text(encoding="utf-8"))
         raw.pop("spend_by_key", None)
         raw.pop("switches_by_key", None)
         spend_path.write_text(json.dumps(raw), encoding="utf-8")
-        self.assertEqual(judge.status(self.home)["spend_by_key"], {"mechanics": 0.05})
+        self.assertEqual(judge.status(self.home)["spend_by_key"], {"mechanics": 50000})
+        # Cache hit on legacy ledger scans mechanics-calls.jsonl only once.
+        q_cache = "Legacy single-scan cache?"
+        req_obj = judge.parse_request("spiral-detector", request(question=q_cache, key="mechanics"))
+        ck = judge.cache_key(req_obj)
+        judge._write_json(judge.cache_path(self.home, ck),
+                          {"answer": {"repeats": True, "reason": "c"}, "at": "2026-12-03T02:00:00Z",
+                           "use": req_obj["use"], "model": req_obj["model"]})
+        orig_read_text = Path.read_text
+        scan_count = 0
+
+        def count_reads(p, *a, **kw):
+            nonlocal scan_count
+            if p == calls_path:
+                scan_count += 1
+            return orig_read_text(p, *a, **kw)
+
+        with mock.patch.object(Path, "read_text", count_reads):
+            code, _, err = self.call(body=request(question=q_cache, key="mechanics"), outcomes=[])
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(scan_count, 1)
+
         code, _, err = self.call(body=request(question="After upgrade?", key="integrator"),
                                  outcomes=[response('{"repeats": false, "reason": "ok"}',
                                                     input_tokens=1000, output_tokens=500)])
         self.assertEqual((code, err), (0, []))
-        self.assertEqual(judge.status(self.home)["spend_by_key"], {"integrator": 0.014, "mechanics": 0.05})
+        self.assertEqual(judge.status(self.home)["spend_by_key"], {"integrator": 14000, "mechanics": 50000})
 
-        # (b) Tampered spend_by_key refuses byte-for-byte unchanged.
-        tampered = json.loads(spend_path.read_text(encoding="utf-8"))
-        tampered["spend_by_key"]["integrator"] = 0.99
-        spend_path.write_text(json.dumps(tampered), encoding="utf-8")
-        before = self._ledger_bytes()
-        code, _, _ = self.call(body=request(question="Tampered?"), outcomes=[])
-        self.assertEqual(code, 1)
-        self.assertEqual(self._ledger_bytes(), before)
+        # (b) Tampered spend_by_key OR explicit null spend_by_key refuses byte-for-byte unchanged.
+        for bad_sbk in ({"integrator": 990000, "mechanics": 50000}, None, {"integrator": 0.014, "mechanics": 50000}):
+            with self.subTest(bad_sbk=bad_sbk):
+                tampered = json.loads(spend_path.read_text(encoding="utf-8"))
+                tampered["spend_by_key"] = bad_sbk
+                spend_path.write_text(json.dumps(tampered), encoding="utf-8")
+                before = self._ledger_bytes()
+                code, _, _ = self.call(body=request(question="Tampered?"), outcomes=[])
+                self.assertEqual(code, 1)
+                self.assertEqual(self._ledger_bytes(), before)
 
         # (c) Unknown "key" in mechanics-calls.jsonl refuses byte-for-byte unchanged.
         self.setUp()
@@ -1487,8 +1529,11 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(self._ledger_bytes(), before)
 
     def test_injected_io_failures_during_pending_commit_repair_and_schema1_migration(self):
+        import subprocess
         from unittest import mock
-        # (a) Interrupted pending_commit with injected OSError during save -> retry yields 1 keyed charge.
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        judge_py = str(GLOBAL / "mechanics" / "judge.py")
+        # (a) Interrupted pending_commit with real OSError in _write_json -> fresh-process retry yields 1 keyed charge.
         entry = {"at": "2026-12-03T12:00:00Z", "backend": "api", "cost_usd": 0.04,
                  "use": "u", "repository": "r", "key": "integrator"}
         raw_line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
@@ -1498,17 +1543,21 @@ class JudgeTest(unittest.TestCase):
         calls_path.write_bytes(raw_line[:15])  # partial prefix
         spend_path.write_text(json.dumps({
             "schema_version": 2, "total_usd": 0.04, "baseline_usd": 0.0, "calls": 1,
-            "switch": None, "switches_by_key": {}, "spend_by_key": {"integrator": 0.04},
+            "switch": None, "switches_by_key": {}, "spend_by_key": {"integrator": 40000},
             "pending": None, "pending_commit": {"entry": entry, "offset": 0},
         }), encoding="utf-8")
-        with mock.patch.object(judge.Ledger, "save", side_effect=judge.JudgeFailure("disk full")):
+        with mock.patch.object(judge, "_write_json", side_effect=OSError("disk full")):
             with self.assertRaises(judge.JudgeFailure):
                 judge.status(self.home)
-        # Retry succeeds with exactly one keyed charge and zero redispatch.
-        st = judge.status(self.home)
-        self.assertEqual((st["calls"], st["total_usd"], st["spend_by_key"]), (1, 0.04, {"integrator": 0.04}))
+        # Fresh subprocess retry succeeds with exactly one keyed charge and zero redispatch.
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        proc = subprocess.run([sys.executable, judge_py, "--status"], capture_output=True, text=True,
+                              env=env, timeout=30, creationflags=no_win)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        st = json.loads(proc.stdout)
+        self.assertEqual((st["calls"], st["total_usd"], st["spend_by_key"]), (1, 0.04, {"integrator": 40000}))
 
-        # (b) Schema-1 migration with injected OSError on save after _write_calls_atomic -> retry succeeds cleanly.
+        # (b) Schema-1 migration with real OSError in _write_json after _write_calls_atomic -> fresh-process retry succeeds.
         self.setUp()
         spend_path = self.home / ".conclave" / "mechanics-spend.json"
         spend_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1516,11 +1565,15 @@ class JudgeTest(unittest.TestCase):
             "schema_version": 1, "switch": None,
             "calls": [{"at": "2026-12-03T12:00:00Z", "cost_usd": 0.06, "use": "u", "key": "integrator"}],
         }), encoding="utf-8")
-        with mock.patch.object(judge.Ledger, "save", side_effect=judge.JudgeFailure("sharing violation")):
+        with mock.patch.object(judge, "_write_json", side_effect=PermissionError("sharing violation")):
             with self.assertRaises(judge.JudgeFailure):
                 judge.status(self.home)
-        st = judge.status(self.home)
-        self.assertEqual((st["calls"], st["total_usd"], st["spend_by_key"]), (1, 0.06, {"integrator": 0.06}))
+        env2 = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        proc2 = subprocess.run([sys.executable, judge_py, "--status"], capture_output=True, text=True,
+                               env=env2, timeout=30, creationflags=no_win)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        st2 = json.loads(proc2.stdout)
+        self.assertEqual((st2["calls"], st2["total_usd"], st2["spend_by_key"]), (1, 0.06, {"integrator": 60000}))
 
     def test_cli_status_subprocess_reports_spend_by_key_and_switches_by_key_before_and_after_reset(self):
         import subprocess
@@ -1538,7 +1591,7 @@ class JudgeTest(unittest.TestCase):
                               env=env, timeout=30, creationflags=no_win)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         st1 = json.loads(proc.stdout)
-        self.assertEqual(st1["spend_by_key"], {"integrator": 0.028, "mechanics": 0.014})
+        self.assertEqual(st1["spend_by_key"], {"integrator": 28000, "mechanics": 14000})
         self.assertIn("integrator", st1["switches_by_key"])
         self.assertEqual(st1["switches_by_key"]["integrator"]["kind"], "credit")
         self.assertNotIn("mechanics", st1["switches_by_key"])
@@ -1552,7 +1605,7 @@ class JudgeTest(unittest.TestCase):
         st2 = json.loads(proc2.stdout)
         self.assertEqual(st2["switches_by_key"], {})
         self.assertIsNone(st2["switch"])
-        self.assertEqual(st2["spend_by_key"], {"integrator": 0.028, "mechanics": 0.014})
+        self.assertEqual(st2["spend_by_key"], {"integrator": 28000, "mechanics": 14000})
 
 
 if __name__ == "__main__":

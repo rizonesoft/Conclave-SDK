@@ -272,11 +272,20 @@ def validate(value, schema, where="answer"):
 
 # ---- request -----------------------------------------------------------------------------------------------
 
+def _no_duplicate_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise BadRequest("the request holds a duplicate JSON key")
+        out[k] = v
+    return out
+
+
 def parse_request(use, text):
     if not USE_NAME.match(use or ""):
         raise BadRequest("the use must be lower-case letters, digits and hyphens")
     try:
-        req = json.loads(text)
+        req = json.loads(text, object_pairs_hook=_no_duplicate_keys)
     except ValueError as exc:
         raise BadRequest("the request is not JSON: %s" % exc)
     if not isinstance(req, dict):
@@ -634,14 +643,14 @@ def _validate_key_name(value, label="key"):
 
 
 def _validate_spend_by_key(raw):
-    if raw is None:
-        return None
     if not isinstance(raw, dict):
         raise JudgeFailure("the spend ledger holds an invalid spend_by_key")
     out = {}
     for k, v in raw.items():
         _validate_key_name(k, "spend_by_key key")
-        out[k] = _usd_to_micros(v, "spend_by_key.%s" % k)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise JudgeFailure("the spend ledger holds an invalid spend_by_key.%s" % k)
+        out[k] = v
     return out
 
 
@@ -687,6 +696,7 @@ class Ledger:
         self.lock = self.path.with_name(self.path.name + ".lock")
         self.dispatch_lock = self.path.with_name("mechanics-dispatch.lock")
         self.last_spend_by_key = {}
+        self._verified_snapshot = None
 
     def _write_calls_atomic(self, entries):
         self.calls.parent.mkdir(parents=True, exist_ok=True)
@@ -736,7 +746,7 @@ class Ledger:
                     raise TypeError("switch")
                 migrated = {"schema_version": 2, "total_usd": _micros_to_usd(total_micros), "baseline_usd": 0.0,
                             "calls": len(old), "switch": old_switch, "switches_by_key": {},
-                            "spend_by_key": {k: _micros_to_usd(m) for k, m in sorted(by_key_micros.items())},
+                            "spend_by_key": {k: m for k, m in sorted(by_key_micros.items())},
                             "pending": None, "pending_commit": None}
                 _normalize_switches(migrated)
                 self._write_calls_atomic(old)
@@ -756,9 +766,11 @@ class Ledger:
             for key in ("switch", "pending", "pending_commit"):
                 if data[key] is not None and not isinstance(data[key], dict):
                     raise TypeError(key)
-            if "spend_by_key" in data and data["spend_by_key"] is not None:
+            if data["pending"] is not None and "key" in data["pending"]:
+                _validate_key_name(data["pending"]["key"], "pending key")
+            if "spend_by_key" in data:
                 sbk = _validate_spend_by_key(data["spend_by_key"])
-                data["spend_by_key"] = {k: _micros_to_usd(m) for k, m in sorted(sbk.items())}
+                data["spend_by_key"] = {k: m for k, m in sorted(sbk.items())}
             _normalize_switches(data)
             return data
         except JudgeFailure:
@@ -778,7 +790,7 @@ class Ledger:
 
     def _scan_calls_text(self, raw_text, data, day_utc):
         expected_total_micros = _usd_to_micros(data["total_usd"], "total_usd")
-        stored_by_key = _validate_spend_by_key(data.get("spend_by_key"))
+        stored_by_key = _validate_spend_by_key(data["spend_by_key"]) if "spend_by_key" in data else None
         if raw_text and not raw_text.endswith("\n"):
             raise JudgeFailure("the call log %s is missing its trailing newline; fix or restore it" % self.calls)
         lines = raw_text.splitlines()
@@ -871,13 +883,14 @@ class Ledger:
         """Finish any interrupted commit, verify summary/log/per-key consistency, and return `day_utc` spend in micro-dollars."""
         self._finish_pending_commit(data)
         expected_total_micros = _usd_to_micros(data["total_usd"], "total_usd")
-        stored_by_key = _validate_spend_by_key(data.get("spend_by_key"))
+        stored_by_key = _validate_spend_by_key(data["spend_by_key"]) if "spend_by_key" in data else None
         if not self.calls.exists():
             if data["calls"] == 0 and expected_total_micros == 0:
                 if stored_by_key is not None and any(m > 0 for m in stored_by_key.values()):
                     raise JudgeFailure("the spend ledger %s and call log %s disagree on per-key spend; fix or restore them"
                                        % (self.path, self.calls))
                 self.last_spend_by_key = {}
+                self._verified_snapshot = (data["calls"], expected_total_micros)
                 return 0
             raise JudgeFailure("the call log %s is missing for a non-empty ledger; fix or restore it" % self.calls)
         try:
@@ -885,7 +898,8 @@ class Ledger:
         except (OSError, UnicodeDecodeError):
             raise JudgeFailure("the call log %s is unreadable; fix or move it" % self.calls)
         daily_micros, by_key_micros = self._scan_calls_text(raw_text, data, day_utc)
-        self.last_spend_by_key = {k: _micros_to_usd(m) for k, m in sorted(by_key_micros.items())}
+        self.last_spend_by_key = {k: m for k, m in sorted(by_key_micros.items())}
+        self._verified_snapshot = (data["calls"], expected_total_micros)
         return daily_micros
 
     def record(self, data, entry, clear_pending=False):
@@ -893,20 +907,22 @@ class Ledger:
         self._finish_pending_commit(data)
         entry_key = _validate_key_name(entry["key"], "entry key") if "key" in entry else DEFAULT_KEY
         cost_micros = _usd_to_micros(entry.get("cost_usd", 0.0), "cost_usd")
-        if data.get("spend_by_key") is None:
-            self.verify_and_daily_spend(data, _now()[:10])
-            by_key_micros = {k: _usd_to_micros(v, "spend_by_key") for k, v in self.last_spend_by_key.items()}
+        cur_total_micros = _usd_to_micros(data["total_usd"], "total_usd")
+        if "spend_by_key" not in data:
+            if self._verified_snapshot != (data["calls"], cur_total_micros):
+                self.verify_and_daily_spend(data, _now()[:10])
+            by_key_micros = dict(self.last_spend_by_key)
         else:
             by_key_micros = _validate_spend_by_key(data["spend_by_key"])
         by_key_micros[entry_key] = by_key_micros.get(entry_key, 0) + cost_micros
-        new_total_micros = _usd_to_micros(data["total_usd"], "total_usd") + cost_micros
+        new_total_micros = cur_total_micros + cost_micros
         raw = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
         try:
             offset = self.calls.stat().st_size if self.calls.exists() else 0
         except OSError as exc:
             raise JudgeFailure("could not stat %s: %s" % (self.calls, type(exc).__name__))
         data["total_usd"] = _micros_to_usd(new_total_micros)
-        data["spend_by_key"] = {k: _micros_to_usd(m) for k, m in sorted(by_key_micros.items())}
+        data["spend_by_key"] = {k: m for k, m in sorted(by_key_micros.items())}
         data["calls"] += 1
         if clear_pending:
             data["pending"] = None
@@ -915,6 +931,8 @@ class Ledger:
         self._append_raw(raw)
         data["pending_commit"] = None
         self.save(data)
+        self.last_spend_by_key = dict(data["spend_by_key"])
+        self._verified_snapshot = (data["calls"], new_total_micros)
 
     def save(self, data):
         try:
