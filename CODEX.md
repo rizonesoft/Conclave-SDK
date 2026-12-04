@@ -8,4 +8,4 @@ This file configures OpenAI Codex for this repository. Shared working rules live
 
 ## Role
 
-Codex writes when the operator starts a Codex campaign. Use the installed process-plan skills and shared campaign guard. Gemini 4 Neon independently reviews Codex work. Codex also reviews work written by Claude Code and Antigravity.
+Claude Code and Antigravity are the writers. Codex is a read-only reviewer: inspect, test and report findings, but do not implement changes or launch writer campaigns unless the owner explicitly authorizes a role change.

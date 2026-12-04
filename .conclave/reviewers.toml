@@ -24,14 +24,10 @@ cli = "codex"
 model = "gpt-6.2-astra"
 effort = "medium"
 
-[reviewers.neon]
-cli = "agy"
-model = "gemini-4-neon-medium"
-
+# Claude and Antigravity write. Codex (Astra) only reviews.
 [routes]
 claude = ["astra"]
 agy = ["astra"]
-codex = ["neon"]
 
 # The review schedule: three passes per section. Decision 2026-11-11: new
 # installs start on three-pass, the shape the projects built on this SDK run.

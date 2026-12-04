@@ -66,7 +66,7 @@ The owner's standing directive (2026-11-11), binding on every agent and every ru
 
 ## Writer standard
 
-Claude, Gemini and Codex work to one writer standard in this repository, backed by `.conclave/reviewers.toml` (`audit_rate = 0.1`, `plan_self_check = true`, `done_when_check = true`).
+Both Claude (via `CLAUDE.md`) and Gemini (via `GEMINI.md`) work to one writer standard in this repository, backed by `.conclave/reviewers.toml` (`audit_rate = 0.1`, `plan_self_check = true`, `done_when_check = true`).
 
 - **Writer model on every pass (`D00 T06 §2`):** Every review dispatch supplies an exact, non-moving model ID via `--writer-model <model>` or `CONCLAVE_WRITER_MODEL` (moving aliases are refused) so scores compare writers per model without blending generations; checked by `scripts/review-dispatch.py` and `scripts/writer-scorecard.py`.
 - **Plan self-check before plan review (`D00 T06 §3`):** With `[schedule] plan_self_check = true`, every `--kind plan` dispatch requires the 13 numbered answers under `## Plan self-check:` in the section's findings file passed via `--record` covering file paths, symbols, commands, and threat model; checked by `scripts/review-dispatch.py`.

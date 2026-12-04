@@ -63,16 +63,9 @@ class StartRunTests(unittest.TestCase):
         return run("-ClaudePath", str(self.stub), "-GuardFile", str(guard or self.no_guard), *arguments,
                    environment=env, drop=drop)
 
-    def test_codex_launches_with_pinned_writer_model_effort_and_guarded_goal(self):
-        proc = run("-Runner", "codex", "-CodexPath", str(self.stub), "-GuardFile", str(self.no_guard),
-                   environment={"STUB_REPORT": str(self.report)})
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        got = self.received()
-        self.assertEqual(got["arguments"][:-1], ["--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="medium"',
-                                                   "--dangerously-bypass-approvals-and-sandbox", "--"])
-        self.assertIn("never use --handover", got["arguments"][-1])
-        self.assertEqual(got["writer_model"], "gpt-6.2-astra")
-        self.assertEqual(got["title"], "Conclave-SDK Codex campaign")
+    def test_codex_cannot_launch_as_writer(self):
+        result = run("-Runner", "codex", "-DryRun")
+        self.assertNotEqual(result.returncode, 0)
 
     def received(self):
         return json.loads(self.report.read_text(encoding="utf-8-sig"))
@@ -204,7 +197,7 @@ class StartRunTests(unittest.TestCase):
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, f"Software\\{name}")
 
     @unittest.skipUnless(os.name == "nt", "a .lnk shortcut is a Windows file")
-    def test_the_campaign_shortcuts_start_this_script_for_their_runner_with_a_badged_icon(self):
+    def test_the_two_campaign_shortcuts_start_this_script_for_their_runner_with_a_badged_icon(self):
         # The owner's shape (2026-11-12), as Office's and Isotone's launchers have it: "<project> Claude campaign" and
         # "<project> Gemini campaign", each with the project's mark and its runner's badge, locking the Windows
         # Terminal tab title with --title and --suppressApplicationTitle when wt.exe is available.
@@ -236,11 +229,10 @@ class StartRunTests(unittest.TestCase):
                    "-WtPath", str(fake_wt))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(retired.exists(), "the old shortcut was left on the desktop")
-        self.assertTrue(codex_link.exists())
+        self.assertFalse(codex_link.exists(), "Codex is reviewer only")
         pwsh_resolved = pathlib.Path(PWSH).resolve()
         for name, runner, ico in (("Conclave-SDK Claude campaign", "claude", "conclave-sdk-campaign-claude.ico"),
-                                  ("Conclave-SDK Gemini campaign", "agy", "conclave-sdk-campaign-gemini.ico"),
-                                  ("Conclave-SDK Codex campaign", "codex", "conclave-sdk-campaign-codex.ico")):
+                                  ("Conclave-SDK Gemini campaign", "agy", "conclave-sdk-campaign-gemini.ico")):
             with self.subTest(mode="wt", runner=runner):
                 link = self.folder / f"{name}.lnk"
                 self.assertTrue(link.is_file(), proc.stdout)
@@ -265,8 +257,7 @@ class StartRunTests(unittest.TestCase):
         fallback = run("-InstallShortcut", "-ShortcutDir", str(fallback_dir), "-IconDir", str(icons), "-WtPath", "none")
         self.assertEqual(fallback.returncode, 0, fallback.stdout + fallback.stderr)
         for name, runner in (("Conclave-SDK Claude campaign", "claude"),
-                             ("Conclave-SDK Gemini campaign", "agy"),
-                             ("Conclave-SDK Codex campaign", "codex")):
+                             ("Conclave-SDK Gemini campaign", "agy")):
             with self.subTest(mode="fallback", runner=runner):
                 target, arguments, folder_set, _ = read_shortcut(fallback_dir / f"{name}.lnk")
                 self.assertEqual(pathlib.Path(target).name.lower(), "pwsh.exe")
