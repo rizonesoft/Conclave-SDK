@@ -405,6 +405,15 @@ def usage_cost(response, requested_model):
 
 # ---- the API path ------------------------------------------------------------------------------------------
 
+def _lstat_or_none(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise secretfile.SecretError("cannot inspect %s: %s" % (path, type(exc).__name__))
+
+
 def read_api_key(folder, key_name=DEFAULT_KEY):
     """Return the selected named API key, or None when its file is missing or holds no value.
 
@@ -415,11 +424,11 @@ def read_api_key(folder, key_name=DEFAULT_KEY):
         raise secretfile.SecretError("unknown API key name")
     key_file, key_var = KEY_MAP[key_name]
     folder = Path(folder)
-    if not folder.exists() and not folder.is_symlink():
+    if _lstat_or_none(folder) is None:
         return None
     secretfile.check_private_dir(folder)
     path = folder / key_file
-    if not path.exists() and not path.is_symlink():
+    if _lstat_or_none(path) is None:
         return None
     secretfile.check_private_file(path)  # the folder is already checked: one check per path
     try:
@@ -636,6 +645,15 @@ def _micros_to_usd(micros):
     return round(micros / 1_000_000, 6)
 
 
+def _no_duplicate_ledger_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise JudgeFailure("the spend ledger holds a duplicate JSON key")
+        out[k] = v
+    return out
+
+
 def _validate_key_name(value, label="key"):
     if not isinstance(value, str) or value not in KEY_MAP:
         raise JudgeFailure("the spend ledger holds an invalid %s" % label)
@@ -721,7 +739,7 @@ class Ledger:
             return {"schema_version": 2, "total_usd": 0.0, "baseline_usd": 0.0, "calls": 0, "switch": None,
                     "switches_by_key": {}, "spend_by_key": {}, "pending": None, "pending_commit": None}
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_ledger_keys)
             if not isinstance(data, dict):
                 raise TypeError("root")
             if isinstance(data.get("calls"), list):  # schema 1 kept every call inline: validate before migrating
@@ -802,7 +820,8 @@ class Ledger:
             if not line.strip():
                 raise JudgeFailure("the call log %s holds a blank or corrupt line; fix or restore it" % self.calls)
             try:
-                row = json.loads(line, parse_constant=_no_constant, parse_float=_finite)
+                row = json.loads(line, parse_constant=_no_constant, parse_float=_finite,
+                                 object_pairs_hook=_no_duplicate_ledger_keys)
             except ValueError:
                 raise JudgeFailure("the call log %s holds invalid JSON; fix or restore it" % self.calls)
             if not isinstance(row, dict):

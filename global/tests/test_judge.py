@@ -1281,16 +1281,38 @@ class JudgeTest(unittest.TestCase):
             assert_refused(q)
             int_path.unlink()
         else:
+            orig_lstat = Path.lstat
             orig_is_symlink = Path.is_symlink
-            with mock.patch.object(Path, "is_symlink", lambda p: True if p == int_path else orig_is_symlink(p)):
+            fake_stat = self.folder.lstat()
+            with mock.patch.object(Path, "lstat", lambda p: fake_stat if p == int_path else orig_lstat(p)), \
+                    mock.patch.object(Path, "is_symlink", lambda p: True if p == int_path else orig_is_symlink(p)):
                 assert_refused("Cold dangling file symlink?")
                 assert_refused(q)
         # Dangling secrets directory symlink.
-        orig_exists = Path.exists
+        orig_lstat = Path.lstat
         orig_is_symlink = Path.is_symlink
-        with mock.patch.object(Path, "exists", lambda p: False if p == self.folder else orig_exists(p)), \
+        fake_stat = self.folder.lstat()
+        with mock.patch.object(Path, "lstat", lambda p: fake_stat if p == self.folder else orig_lstat(p)), \
                 mock.patch.object(Path, "is_symlink", lambda p: True if p == self.folder else orig_is_symlink(p)):
             assert_refused("Cold dangling dir symlink?")
+            assert_refused(q)
+
+        # (f) Metadata access denial (PermissionError from Path.lstat) on secrets dir and key file.
+        self._write_integrator_key(int_key)
+        orig_lstat = Path.lstat
+
+        def deny_lstat(target):
+            def _lstat(p):
+                if p == target:
+                    raise PermissionError("metadata access denied")
+                return orig_lstat(p)
+            return _lstat
+
+        with mock.patch.object(Path, "lstat", deny_lstat(self.folder)):
+            assert_refused("Cold dir lstat denied?")
+            assert_refused(q)
+        with mock.patch.object(Path, "lstat", deny_lstat(int_path)):
+            assert_refused("Cold file lstat denied?")
             assert_refused(q)
 
     def test_integrator_env_var_stripped_from_subscription_fallback(self):
@@ -1523,6 +1545,35 @@ class JudgeTest(unittest.TestCase):
         spend_path.parent.mkdir(parents=True, exist_ok=True)
         spend_path.write_text(json.dumps({"schema_version": 1, "switch": None,
                                           "calls": [{"cost_usd": 0.05, "use": "u", "key": "evil"}]}), encoding="utf-8")
+        before = self._ledger_bytes()
+        with self.assertRaises(judge.JudgeFailure):
+            judge.status(self.home)
+        self.assertEqual(self._ledger_bytes(), before)
+
+        # (f) Duplicate JSON members in call log or spend_by_key refuse byte-for-byte unchanged in either order.
+        for dup_row in (
+            '{"at":"2026-12-03T01:00:00Z","backend":"api","cost_usd":0.05,"key":"unknown","key":"mechanics","repository":"r","use":"u"}\n',
+            '{"at":"2026-12-03T01:00:00Z","backend":"api","cost_usd":0.05,"key":"mechanics","key":"unknown","repository":"r","use":"u"}\n',
+        ):
+            with self.subTest(dup_row=dup_row[:60]):
+                self.setUp()
+                self._seed_ledger([{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 0.05,
+                                    "use": "u", "repository": "r", "key": "mechanics"}])
+                (self.home / ".conclave" / "mechanics-calls.jsonl").write_text(dup_row, encoding="utf-8")
+                before = self._ledger_bytes()
+                with self.assertRaises(judge.JudgeFailure):
+                    judge.status(self.home)
+                self.assertEqual(self._ledger_bytes(), before)
+
+        self.setUp()
+        self._seed_ledger([{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 0.05,
+                            "use": "u", "repository": "r", "key": "mechanics"}])
+        sp = self.home / ".conclave" / "mechanics-spend.json"
+        sp.write_text(
+            '{"baseline_usd":0.0,"calls":1,"pending":null,"pending_commit":null,"schema_version":2,'
+            '"spend_by_key":{"mechanics":50000,"mechanics":50000},"switch":null,"switches_by_key":{},"total_usd":0.05}\n',
+            encoding="utf-8",
+        )
         before = self._ledger_bytes()
         with self.assertRaises(judge.JudgeFailure):
             judge.status(self.home)
