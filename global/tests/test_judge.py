@@ -1730,6 +1730,9 @@ class JudgeTest(unittest.TestCase):
             "bad anthropic model": [{"provider": "anthropic", "model": "gpt-5.4"}],
             "bad google model": [{"provider": "google", "model": "gpt-5.4"}],
             "bad openai model": [{"provider": "openai", "model": "BAD MODEL!"}],
+            "newline openai model": [{"provider": "openai", "model": "gpt-5.4\n"}],
+            "newline anthropic model": [{"provider": "anthropic", "model": "claude-opus-5-5\n"}],
+            "newline google model": [{"provider": "google", "model": "gemini-3.1-pro\n"}],
             "duplicate entry": [{"provider": "openai", "model": "gpt-5.4"},
                                 {"provider": "openai", "model": "gpt-5.4"}],
         }
@@ -1867,6 +1870,25 @@ class JudgeTest(unittest.TestCase):
                          [("anthropic", "integrator", "api"), ("openai", "integrator", "recovery")])
         self.assertEqual(rows[1]["model"], "gpt-5.4")
 
+        # HTTP 504 (Gateway Timeout) and 408 (Request Timeout) are uncertain: keep pending and do not advance.
+        for code_num in (504, 408):
+            with self.subTest(timeout_status=code_num):
+                self.setUp()
+                self._write_provider_key("openai")
+                self._write_provider_key("google")
+                goo_calls2, goo_keys2, oai_calls2, oai_keys2 = [], [], [], []
+                gw_timeout = type("GatewayTimeoutError", (Exception,), {"status_code": code_num})("timeout")
+                pf_to = {
+                    "openai": self._openai_factory([gw_timeout], oai_calls2, oai_keys2),
+                    "google": self._google_factory([self._fake_google_response('{"repeats": true, "reason": "no"}')],
+                                                   goo_calls2, goo_keys2),
+                }
+                code, out, _ = judge.run("spiral-detector", request(question="GW %d?" % code_num, providers=routes[1:]),
+                                         home=self.home, environ=self.environ, provider_factories=pf_to, cwd=self.tmp.name)
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(len(goo_calls2), 0)
+                self.assertEqual(judge.status(self.home)["pending"]["provider"], "openai")
+
     def test_daily_cap_and_lifetime_spend_switch_halt_between_providers_and_anthropic_isolation(self):
         from unittest import mock
         self._write_provider_key("openai")
@@ -2000,8 +2022,17 @@ class JudgeTest(unittest.TestCase):
             self.assertEqual(captured["openai_init"], {"api_key": "sk-oai-test", "timeout": judge.API_TIMEOUT,
                                                        "max_retries": 0})
             self.assertEqual(captured["openai_call"]["reasoning"], {"effort": judge.EFFORT})
+            self.assertEqual(captured["openai_call"]["max_output_tokens"], judge.MAX_TOKENS)
             self.assertEqual(rec_oai["provider"], "openai")
-            self.assertGreater(rec_oai["cost_usd"], 0)
+            self.assertEqual(rec_oai["cost_usd"], 0.01)  # 1000 * 2.50 + 500 * 15.0 = 10000 micro-dollars
+            # OpenAI snapshot ID resolves to base gpt-5.4 rate while preserving served_by, and gpt-6.2-astra uses $40/M out.
+            self.assertEqual(round(judge._price("gpt-5.4-2026-03-05", {"input_tokens": 0, "output_tokens": 1000,
+                                                                        "cache_creation_input_tokens": 0,
+                                                                        "cache_read_input_tokens": 0}), 6), 0.015)
+            self.assertEqual(round(judge._price("gpt-6.2-astra", {"input_tokens": 0, "output_tokens": 1000,
+                                                                   "cache_creation_input_tokens": 0,
+                                                                   "cache_read_input_tokens": 0}), 6), 0.04)
+            self.assertGreaterEqual(judge.DISPATCH_LOCK_WAIT, judge.MAX_PROVIDERS * int(judge.API_TIMEOUT) + 60)
 
             goo_client = judge.default_google_client("sk-goo-test")
             ans_goo, rec_goo = judge.call_google_api(judge.parse_request("spiral-detector", request()),
@@ -2012,8 +2043,9 @@ class JudgeTest(unittest.TestCase):
             self.assertEqual(http_opts.kwargs["timeout"], int(judge.API_TIMEOUT * 1000))
             self.assertEqual(http_opts.kwargs["retry_options"].kwargs["attempts"], 1)
             self.assertEqual(captured["google_call"]["config"]["thinking_config"], {"thinking_level": "MEDIUM"})
+            self.assertEqual(captured["google_call"]["config"]["max_output_tokens"], judge.MAX_TOKENS)
             self.assertEqual(rec_goo["provider"], "google")
-            self.assertGreater(rec_goo["cost_usd"], 0)
+            self.assertEqual(rec_goo["cost_usd"], 0.00625)  # 1000 * 1.25 + 500 * 10.0 = 6250 micro-dollars
 
     def test_provider_secret_error_refused_without_fallback_on_cold_and_warm_cache(self):
         self._write_provider_key("openai")
@@ -2116,6 +2148,7 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(self._ledger_bytes(), before)
 
     def test_readme_documents_all_provider_key_mappings_and_example(self):
+        from unittest import mock
         readme = (GLOBAL / "README.md").read_text(encoding="utf-8")
         self.assertIn('"providers":', readme)
         self.assertIn("served by", readme)
@@ -2123,6 +2156,26 @@ class JudgeTest(unittest.TestCase):
             for _kname, (fname, varname) in kmap.items():
                 self.assertIn(fname, readme, prov)
                 self.assertIn(varname, readme, prov)
+        # Missing-key skips over 8 models scan mechanics-calls.jsonl only once.
+        self._seed_ledger([{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 0.05,
+                            "use": "u", "repository": "r", "key": "mechanics", "provider": "anthropic"}])
+        calls_path = self.home / ".conclave" / "mechanics-calls.jsonl"
+        orig_read_text = Path.read_text
+        scan_count = 0
+
+        def count_reads(p, *a, **kw):
+            nonlocal scan_count
+            if p == calls_path:
+                scan_count += 1
+            return orig_read_text(p, *a, **kw)
+
+        eight_missing = [{"provider": "openai", "model": "gpt-5.%d" % i} for i in range(8)]
+        with mock.patch.object(Path, "read_text", count_reads):
+            code, _, err = judge.run("spiral-detector", request(question="Eight skips?", providers=eight_missing),
+                                     home=self.home, environ=self.environ, cwd=self.tmp.name)
+        self.assertEqual(code, 1)
+        self.assertIn("all providers failed", err[0])
+        self.assertEqual(scan_count, 1)
 
 
 if __name__ == "__main__":

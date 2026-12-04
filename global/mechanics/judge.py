@@ -59,7 +59,10 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOKENS = 16000
 API_TIMEOUT = 300.0
 CLI_TIMEOUT = 600
-DISPATCH_LOCK_WAIT = CLI_TIMEOUT + int(API_TIMEOUT) + 60
+MAX_PROVIDERS = 8
+DISPATCH_LOCK_WAIT = max(CLI_TIMEOUT + int(API_TIMEOUT) + 60, MAX_PROVIDERS * int(API_TIMEOUT) + 60)
+DEFINITE_UNBILLED_STATUS = frozenset({400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 429, 500, 502, 503, 529})
+PRICE_SNAPSHOT_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{3})$")
 SPEND_SWITCH_USD = 180.0
 DAILY_SPEND_CAP_USD = 8.0
 DAILY_SPEND_CAP_MICROS = 8_000_000
@@ -81,7 +84,6 @@ PROVIDER_KEY_MAP = {
 }
 PROVIDERS = ("anthropic", "openai", "google")
 DEFAULT_PROVIDER = "anthropic"
-MAX_PROVIDERS = 8
 DEFAULT_KEY = "mechanics"
 KEY_FILE, KEY_VAR = KEY_MAP[DEFAULT_KEY]
 OAUTH_FILE, OAUTH_VAR = "claude-oauth-token.env", "CLAUDE_CODE_OAUTH_TOKEN"
@@ -127,8 +129,8 @@ PRICES = {
     "claude-sonnet-5": (2.0, 10.0, 2.50, 0.20),
     "claude-haiku-5-5": (0.10, 0.50, 0.125, 0.01),
     "claude-fable-5-2": (8.0, 40.0, 10.0, 0.20),
-    "gpt-6.2-astra": (2.50, 10.0, 0.0, 0.25),
-    "gpt-5.4": (2.50, 10.0, 0.0, 0.25),
+    "gpt-6.2-astra": (5.0, 40.0, 0.0, 0.50),
+    "gpt-5.4": (2.50, 15.0, 0.0, 0.25),
     "o3": (2.0, 8.0, 0.0, 0.50),
     "o4-mini": (1.10, 4.40, 0.0, 0.275),
     "gemini-4-neon": (1.25, 10.0, 0.0, 0.31),
@@ -360,7 +362,7 @@ def parse_request(use, text):
     if schema.get("type") != "object":
         raise BadRequest("the answer schema must be an object schema")
     req.setdefault("model", DEFAULT_MODEL)
-    if not isinstance(req["model"], str) or not MODEL_NAME.match(req["model"]):
+    if not isinstance(req["model"], str) or not MODEL_NAME.fullmatch(req["model"]):
         raise BadRequest("model must be a Claude model id")
     if "repository" in req and not isinstance(req["repository"], str):
         raise BadRequest("repository must be a string")
@@ -378,7 +380,7 @@ def parse_request(use, text):
             provider, model = item["provider"], item["model"]
             if not isinstance(provider, str) or provider not in PROVIDERS:
                 raise BadRequest("providers[%d].provider must be one of: %s" % (index, ", ".join(PROVIDERS)))
-            if not isinstance(model, str) or not PROVIDER_MODEL_RE[provider].match(model):
+            if not isinstance(model, str) or not PROVIDER_MODEL_RE[provider].fullmatch(model):
                 raise BadRequest("providers[%d].model is not a valid model id for %s" % (index, provider))
             pair = (provider, model)
             if pair in seen:
@@ -444,8 +446,15 @@ def _tokens(entry):
             ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")}
 
 
+def _resolve_price(model):
+    if model in PRICES:
+        return PRICES[model]
+    base = PRICE_SNAPSHOT_RE.sub("", model)
+    return PRICES.get(base, UNKNOWN_PRICE)
+
+
 def _price(model, tokens):
-    rate_in, rate_out, rate_write, rate_read = PRICES.get(model, UNKNOWN_PRICE)
+    rate_in, rate_out, rate_write, rate_read = _resolve_price(model)
     return (tokens["input_tokens"] * rate_in + tokens["output_tokens"] * rate_out
             + tokens["cache_creation_input_tokens"] * rate_write
             + tokens["cache_read_input_tokens"] * rate_read) / 1_000_000
@@ -556,7 +565,7 @@ def _classify_provider_exc(exc, provider_label="API"):
     label = "%s%s" % (type(exc).__name__, " %s" % status if status else "")
     if _is_credit_exhausted(exc):
         raise CreditExhausted("the %s account is out of credit (%s)" % (provider_label, label))
-    if isinstance(status, int) and not isinstance(status, bool):
+    if isinstance(status, int) and not isinstance(status, bool) and status in DEFINITE_UNBILLED_STATUS:
         raise PreDispatchFailure("the %s call failed: %s" % (provider_label, label))
     raise JudgeFailure("the %s call failed: %s" % (provider_label, label))
 
@@ -603,6 +612,7 @@ def call_openai_api(req, model, client):
     try:
         response = client.responses.create(
             model=model,
+            max_output_tokens=MAX_TOKENS,
             reasoning={"effort": EFFORT},
             instructions=SYSTEM_PROMPT,
             input=user_prompt(req),
@@ -645,6 +655,7 @@ def call_openai_api(req, model, client):
 def call_google_api(req, model, client):
     config = {
         "system_instruction": SYSTEM_PROMPT,
+        "max_output_tokens": MAX_TOKENS,
         "response_mime_type": "application/json",
         "response_json_schema": api_schema(req["schema"]),
         "thinking_config": {"thinking_level": EFFORT.upper()},
@@ -1228,8 +1239,9 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
         # One caller per question at a time: a second asker of the same question waits, then reads the cache,
         # so the question is never paid for twice.
         # One lock per question (an empty file beside its cache entry), held as long as one answer can take.
-        with locked(Path(home) / ".conclave" / "mechanics-locks" / ("%s.lock" % key),
-                    wait=CLI_TIMEOUT + 3 * API_TIMEOUT + 60):
+        q_wait = max(CLI_TIMEOUT + 3 * API_TIMEOUT + 60,
+                     (len(req["providers"]) if "providers" in req else 1) * int(API_TIMEOUT) + 60)
+        with locked(Path(home) / ".conclave" / "mechanics-locks" / ("%s.lock" % key), wait=q_wait):
             if "providers" in req:
                 return _answer_providers(req, key, repository, home, client_factory, provider_factories)
             return _answer(req, key, repository, home, environ, client_factory, claude_command)
@@ -1308,47 +1320,66 @@ def _answer_providers(req, key, repository, home, client_factory, provider_facto
             return hit
 
         notes = []
+
+        def _check_admission_state(data, admit_at):
+            if data.get("pending") is not None:
+                pend = data["pending"]
+                return EXIT_FAILED, "", [
+                    "judge: previous paid call (%s at %s) did not finish recording; inspect spend and run "
+                    "judge.py --reset-pending --cost-usd <amount> or --zero-cost"
+                    % (pend.get("use", "?"), pend.get("at", "?"))]
+            today_micros = ledger.verify_and_daily_spend(data, admit_at[:10])
+            if today_micros >= DAILY_SPEND_CAP_MICROS:
+                return EXIT_FAILED, "", [
+                    "judge: daily spend cap reached ($%.2f / $%.2f UTC); try again tomorrow UTC"
+                    % (_micros_to_usd(today_micros), DAILY_SPEND_CAP_USD)]
+            global_switch = data["switch"] if (data["switch"] or {}).get("kind") == "spend" else None
+            spent_micros = (_usd_to_micros(data["total_usd"], "total_usd")
+                            - _usd_to_micros(data["baseline_usd"], "baseline_usd"))
+            if global_switch is None and spent_micros >= _usd_to_micros(SPEND_SWITCH_USD, "switch_at_usd"):
+                global_switch = {"at": admit_at, "reported": False, "kind": "spend",
+                                 "reason": "recorded spend $%.2f reached $%.0f"
+                                 % (_micros_to_usd(spent_micros), SPEND_SWITCH_USD)}
+                data["switch"] = global_switch
+                _sync_legacy_switch(data)
+                ledger.save(data)
+            if global_switch is not None:
+                return EXIT_FAILED, "", [
+                    "judge: lifetime spend switch ($%.0f) is active; run judge.py --reset-switch after topping up"
+                    % SPEND_SWITCH_USD]
+            return None
+
+        # One upfront integrity + cap + switch check so missing-key skips never rescan the call log.
+        with locked(ledger.lock):
+            data = ledger.load()
+            admit_at = _now()
+            blocked = _check_admission_state(data, admit_at)
+            if blocked is not None:
+                return blocked
+            anthropic_credit_switched = (data["switches_by_key"].get(key_name) or {}).get("kind") == "credit"
+
+        needs_recheck = False
         for route in req["providers"]:
             prov, model = route["provider"], route["model"]
+            if prov == "anthropic" and anthropic_credit_switched:
+                notes.append("%s/%s: credit switch active for %s" % (prov, model, key_name))
+                continue
+            api_key = api_keys[prov]
+            if api_key is None:
+                key_file, key_var = PROVIDER_KEY_MAP[prov][key_name]
+                notes.append("%s/%s: %s is missing or holds no %s" % (prov, model, key_file, key_var))
+                continue
             with locked(ledger.lock):
                 data = ledger.load()
                 admit_at = _now()
-                today_micros = ledger.verify_and_daily_spend(data, admit_at[:10])
-                if data.get("pending") is not None:
-                    pend = data["pending"]
-                    return EXIT_FAILED, "", [
-                        "judge: previous paid call (%s at %s) did not finish recording; inspect spend and run "
-                        "judge.py --reset-pending --cost-usd <amount> or --zero-cost"
-                        % (pend.get("use", "?"), pend.get("at", "?"))]
-                if today_micros >= DAILY_SPEND_CAP_MICROS:
-                    return EXIT_FAILED, "", [
-                        "judge: daily spend cap reached ($%.2f / $%.2f UTC); try again tomorrow UTC"
-                        % (_micros_to_usd(today_micros), DAILY_SPEND_CAP_USD)]
-                global_switch = data["switch"] if (data["switch"] or {}).get("kind") == "spend" else None
-                spent_micros = (_usd_to_micros(data["total_usd"], "total_usd")
-                                - _usd_to_micros(data["baseline_usd"], "baseline_usd"))
-                if global_switch is None and spent_micros >= _usd_to_micros(SPEND_SWITCH_USD, "switch_at_usd"):
-                    global_switch = {"at": admit_at, "reported": False, "kind": "spend",
-                                     "reason": "recorded spend $%.2f reached $%.0f"
-                                     % (_micros_to_usd(spent_micros), SPEND_SWITCH_USD)}
-                    data["switch"] = global_switch
-                    _sync_legacy_switch(data)
-                    ledger.save(data)
-                if global_switch is not None:
-                    return EXIT_FAILED, "", [
-                        "judge: lifetime spend switch ($%.0f) is active; run judge.py --reset-switch after topping up"
-                        % SPEND_SWITCH_USD]
-                if prov == "anthropic" and (data["switches_by_key"].get(key_name) or {}).get("kind") == "credit":
-                    notes.append("%s/%s: credit switch active for %s" % (prov, model, key_name))
-                    continue
-                api_key = api_keys[prov]
-                if api_key is None:
-                    key_file, key_var = PROVIDER_KEY_MAP[prov][key_name]
-                    notes.append("%s/%s: %s is missing or holds no %s" % (prov, model, key_file, key_var))
-                    continue
+                if needs_recheck:
+                    blocked = _check_admission_state(data, admit_at)
+                    if blocked is not None:
+                        return blocked
                 data["pending"] = {"id": uuid.uuid4().hex[:12], "at": admit_at, "use": req["use"],
                                    "repository": repository, "provider": prov, "model": model, "key": key_name}
                 ledger.save(data)
+            needs_recheck = True
 
             answer, record, failure, keep_pending, credit_out = None, None, None, False, False
             client = None
@@ -1374,10 +1405,12 @@ def _answer_providers(req, key, repository, home, client_factory, provider_facto
                 data = ledger.load()
                 ledger._finish_pending_commit(data)
                 recorded_at = _now()
-                if credit_out and prov == "anthropic" and key_name not in data["switches_by_key"]:
-                    data["switches_by_key"][key_name] = {"at": recorded_at, "reported": False, "kind": "credit",
-                                                         "reason": failure}
-                    _sync_legacy_switch(data)
+                if credit_out and prov == "anthropic":
+                    if key_name not in data["switches_by_key"]:
+                        data["switches_by_key"][key_name] = {"at": recorded_at, "reported": False, "kind": "credit",
+                                                             "reason": failure}
+                        _sync_legacy_switch(data)
+                    anthropic_credit_switched = True
                 if record is not None:
                     ledger.record(data, dict(record, **entry, at=recorded_at, ok=answer is not None),
                                   clear_pending=True)
