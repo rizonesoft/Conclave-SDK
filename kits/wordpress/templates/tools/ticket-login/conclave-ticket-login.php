@@ -54,10 +54,18 @@ if ( ! defined( 'CONCLAVE_TICKET_LOADED' ) ) {
 		if ( ! isset( $_GET[ CONCLAVE_TICKET_QUERY ] ) ) {
 			return;
 		}
+		// Only the browser's GET redeems: a HEAD or other probe of the link never spends the ticket.
+		// The method is compared exactly as the server reports it, never normalised, so no other token can pass for GET.
+		if ( ! isset( $_SERVER['REQUEST_METHOD'] ) || 'GET' !== $_SERVER['REQUEST_METHOD'] ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- compared to a literal, never used.
+			return;
+		}
 		nocache_headers();
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- the one-use ticket is the proof; the value is held to 64 hex characters below before any use.
 		$token = wp_unslash( $_GET[ CONCLAVE_TICKET_QUERY ] );
 		$token = is_string( $token ) ? $token : '';
+		if ( conclave_ticket_login_is_spent( $token ) ) {
+			conclave_ticket_login_refuse();
+		}
 
 		// Consumed before it is judged, and bound to the very ticket read. The Options API deletes by name only, so a
 		// request that read ticket A could delete a newer ticket B stored in between and still log in with A. The row
@@ -96,11 +104,42 @@ if ( ! defined( 'CONCLAVE_TICKET_LOADED' ) ) {
 			conclave_ticket_login_refuse();
 		}
 
+		// Record the redeemed hash until its expiry so replaying this token (including --redeem-check) is refused
+		// without burning a newer ticket stored by another operator in the meantime.
+		update_option(
+			CONCLAVE_TICKET_OPTION . '_spent',
+			array(
+				'hash'    => $ticket['hash'],
+				'expires' => $ticket['expires'],
+			),
+			false
+		);
+
 		wp_set_current_user( $user->ID );
 		wp_set_auth_cookie( $user->ID, false );
 		do_action( 'wp_login', $user->user_login, $user ); // WordPress's own login action, so an activity log records this login.
 		wp_safe_redirect( admin_url() );
 		exit;
+	}
+
+	/**
+	 * True when `$token` matches the hash of a recently redeemed ticket that has not yet expired.
+	 *
+	 * @param string $token Candidate 64-character hex token from the query string.
+	 * @return bool
+	 */
+	function conclave_ticket_login_is_spent( $token ) {
+		if ( ! is_string( $token ) || 1 !== preg_match( '/^[0-9a-f]{64}$/', $token ) ) {
+			return false;
+		}
+		$spent = get_option( CONCLAVE_TICKET_OPTION . '_spent', false );
+		if ( ! is_array( $spent ) || ! isset( $spent['hash'], $spent['expires'] ) ) {
+			return false;
+		}
+		if ( ! is_string( $spent['hash'] ) || ! is_int( $spent['expires'] ) || time() > $spent['expires'] ) {
+			return false;
+		}
+		return hash_equals( $spent['hash'], hash( 'sha256', $token ) );
 	}
 
 	add_action( 'init', 'conclave_ticket_login_redeem', 1 );

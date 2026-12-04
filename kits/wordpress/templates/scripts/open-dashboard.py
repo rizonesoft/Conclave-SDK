@@ -13,13 +13,15 @@ removed again; `--check` stores a ticket, removes it again and opens nothing.
 It runs in WSL or on Linux: the pinned SSH hands its password to `sshpass` on a private pipe, which native Windows
 has not, so there it refuses before it makes a ticket.
 
-    python3 scripts/open-dashboard.py           open the dashboard in the browser, logged in
-    python3 scripts/open-dashboard.py --check   prove the site stores and removes a ticket; open nothing
+    python3 scripts/open-dashboard.py                  open the dashboard in the browser, logged in
+    python3 scripts/open-dashboard.py --check          prove the site stores and removes a ticket; open nothing
+    python3 scripts/open-dashboard.py --redeem-check   redeem a fresh ticket over HTTPS, verify one session and 403 replay, then clean up; open nothing
 """
 import argparse
 import errno
 import hashlib
 import html
+import http.cookiejar
 import json
 import os
 from pathlib import Path
@@ -31,6 +33,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 _LOCAL_SETTINGS_ERROR = None
@@ -54,36 +59,61 @@ QUERY = "conclave_ticket"
 OPTION = "conclave_login_ticket"
 LIFETIME = 60
 HEX64 = re.compile(r"[0-9a-f]{64}")
+AGENT = "conclave-redeem-check/"
+AGENT_RE = re.compile(r"conclave-redeem-check/[0-9a-f]{32}")
 REMOTE_TIMEOUT = 90
+HTTP_TIMEOUT = 30
 CHILD_TIMEOUT = 60
 LAUNCH_CHECK = 0.3
 PAGES = Path.home() / ".cache" / "conclave-dashboard"
 
-# Both run through `wp eval` on the site with the digest on standard input. STORE writes the ticket only where the
-# ticket login plugin is loaded, with an expiry on the site's own clock (the plugin judges it by the same clock), and
-# echoes `stored` only when the option reads back as written. DROP removes the ticket only when it is the one this
-# run stored, by its exact row, as the plugin's redemption does: another run's newer ticket is left alone.
-STORE = """if ( ! defined( 'CONCLAVE_TICKET_LOADED' ) ) { echo 'no plugin'; return; }
+# Remote programs run through `wp eval` on the site with their input on standard input. Every answer is printed on its
+# own PHP_EOL-delimited line and matched against ANSWER so surrounding PHP notices cannot be mistaken for a reply.
+ANSWER = re.compile(r"stored|not stored|no plugin|bad digest|dropped|absent|gone|not ours|removed|failed|sessions:\d+")
+
+STORE = """if ( ! defined( 'CONCLAVE_TICKET_LOADED' ) ) { echo PHP_EOL . 'no plugin' . PHP_EOL; return; }
 $h = trim( (string) fgets( STDIN ) );
-if ( 1 !== preg_match( '/^[0-9a-f]{64}$/', $h ) ) { echo 'bad digest'; return; }
+if ( 1 !== preg_match( '/^[0-9a-f]{64}$/', $h ) ) { echo PHP_EOL . 'bad digest' . PHP_EOL; return; }
 $t = array( 'hash' => $h, 'expires' => time() + %(lifetime)d, 'user' => %(user)d );
 update_option( '%(option)s', $t, false );
 wp_cache_delete( '%(option)s', 'options' );
 $r = get_option( '%(option)s' );
-echo ( is_array( $r ) && $r === $t ) ? 'stored' : 'not stored';"""
+echo PHP_EOL . ( ( is_array( $r ) && $r === $t ) ? 'stored' : 'not stored' ) . PHP_EOL;"""
 
 DROP = """$h = trim( (string) fgets( STDIN ) );
-if ( 1 !== preg_match( '/^[0-9a-f]{64}$/', $h ) ) { echo 'bad digest'; return; }
+if ( 1 !== preg_match( '/^[0-9a-f]{64}$/', $h ) ) { echo PHP_EOL . 'bad digest' . PHP_EOL; return; }
 global $wpdb;
 $raw = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %%s", '%(option)s' ) );
-if ( null === $raw && '' !== (string) $wpdb->last_error ) { echo 'failed'; return; }
-if ( ! is_string( $raw ) ) { echo 'absent'; return; }
+if ( null === $raw && '' !== (string) $wpdb->last_error ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
+if ( ! is_string( $raw ) ) { echo PHP_EOL . 'absent' . PHP_EOL; return; }
 $t = maybe_unserialize( $raw );
-if ( ! is_array( $t ) || ! isset( $t['hash'] ) || ! is_string( $t['hash'] ) || ! hash_equals( $t['hash'], $h ) ) { echo 'not ours'; return; }
+if ( ! is_array( $t ) || ! isset( $t['hash'] ) || ! is_string( $t['hash'] ) || ! hash_equals( $t['hash'], $h ) ) { echo PHP_EOL . 'not ours' . PHP_EOL; return; }
 // WORKAROUND: the Options API has no compare-and-delete, so the row is deleted by its exact value, as the plugin does.
 $n = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %%s AND option_value = %%s", '%(option)s', $raw ) );
 wp_cache_delete( '%(option)s', 'options' );
-echo ( 1 === $n ) ? 'dropped' : ( 0 === $n ? 'gone' : 'failed' );"""
+echo PHP_EOL . ( ( 1 === $n ) ? 'dropped' : ( 0 === $n ? 'gone' : 'failed' ) ) . PHP_EOL;"""
+
+# Counts (and when %(end)s is true, destroys) only the pinned user's sessions carrying this run's fresh User-Agent,
+# through an anonymous subclass of WP_User_Meta_Session_Tokens. Answers `failed` when the site uses a custom
+# non-user-meta session store so custom stores are never misread and unrelated user sessions are never touched.
+CHECK_SESSIONS = """$agent = trim( (string) fgets( STDIN ) );
+if ( 1 !== preg_match( '#^conclave-redeem-check/[0-9a-f]{32}$#', $agent ) ) { exit( 1 ); }
+if ( ! ( WP_Session_Tokens::get_instance( %(user)d ) instanceof WP_User_Meta_Session_Tokens ) ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
+$sessions = new class( %(user)d ) extends WP_User_Meta_Session_Tokens {
+    public function __construct( $id ) { parent::__construct( $id ); }
+    public function mine( $agent, $end ) {
+        $n = 0;
+        foreach ( $this->get_sessions() as $verifier => $session ) {
+            if ( ( $session['ua'] ?? '' ) === $agent ) {
+                $n++;
+                if ( $end ) { $this->update_session( $verifier, null ); }
+            }
+        }
+        return $n;
+    }
+};
+$found = $sessions->mine( $agent, %(end)s );
+echo PHP_EOL . 'sessions:' . ( %(end)s ? $sessions->mine( $agent, false ) : $found ) . PHP_EOL;"""
 
 # What DROP may answer when the ticket this run stored is no longer on the site.
 REMOVED = {"dropped", "absent", "gone", "not ours"}
@@ -182,13 +212,166 @@ def pinned_user(pin):
     return named[0]
 
 
-def _remote(pin, program, digest):
-    """Run one of the two programs on the site with the digest on its standard input; its trimmed answer, or None
-    when the connection did not finish cleanly."""
+def _remote(pin, program, stdin_value):
+    """Run one of the remote PHP programs on the site with `stdin_value` on its standard input; the final anchored
+    whole-line answer matching `ANSWER`, or None when the connection did not finish cleanly or gave no answer."""
     # --url: on a multisite every site shares ssh.wp_path, and WP-CLI acts on the main site unless told which. It goes
     # before the command: Pressable's wp refuses a global flag after `eval <code>` ("unknown --url parameter").
-    done = site_ssh.wp(["--url=" + pin["url"], "eval", program], input=digest + "\n", timeout=REMOTE_TIMEOUT, pin=pin)
-    return (done.stdout or "").strip() if done.returncode == 0 else None
+    done = site_ssh.wp(["--url=" + pin["url"], "eval", program], input=stdin_value + "\n", timeout=REMOTE_TIMEOUT, pin=pin)
+    if done.returncode != 0:
+        return None
+    answers = [line.strip() for line in (done.stdout or "").splitlines() if ANSWER.fullmatch(line.strip())]
+    return answers[-1] if answers else None
+
+
+remote_eval = _remote
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch(url, jar=None, agent="conclave-open-dashboard", body=False):
+    """(status, headers), or with body (status, page text), for one GET that follows no redirect, keeping cookies in
+    `jar` when one is given. Tests may replace this function or drive it against a loopback HTTP server."""
+    handlers = [_NoRedirect] + ([urllib.request.HTTPCookieProcessor(jar)] if jar is not None else [])
+    opener = urllib.request.build_opener(*handlers)
+    request = urllib.request.Request(url, headers={"User-Agent": agent, "Cache-Control": "no-cache"})
+    try:
+        with opener.open(request, timeout=HTTP_TIMEOUT) as response:
+            return response.status, (response.read(2_000_000).decode("utf-8", "replace") if body else response.headers)
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, ("" if body else error.headers)
+        finally:
+            error.close()
+
+
+def signed_in_as(page, user_id):
+    """Whether a wp-admin page was rendered for this user: wp-admin prints `userSettings` with the user's ID ("uid")
+    only for a request WordPress authenticated."""
+    return f'"uid":"{user_id}"' in page
+
+
+def is_dashboard(location, site_url):
+    """True only for the pinned site's own /wp-admin/ (or a page under it, including subpath sites), parsed."""
+    target, site = urllib.parse.urlsplit(location), urllib.parse.urlsplit(site_url)
+    base = site.path.rstrip("/")
+    admin = base + "/wp-admin"
+    return (target.scheme, target.netloc) == (site.scheme, site.netloc) and (
+        target.path in (admin, admin + "/") or target.path.startswith(admin + "/"))
+
+
+def _is_auth_cookie_name(name):
+    lower = (name or "").lower()
+    if lower == "wordpress_test_cookie":
+        return False
+    return lower.startswith(("wordpress_logged_in_", "wordpress_sec_", "wordpress_"))
+
+
+def _has_auth_cookie(jar):
+    return any(_is_auth_cookie_name(cookie.name) for cookie in jar)
+
+
+def _has_auth_set_cookie(headers):
+    if headers is None:
+        return False
+    getter = getattr(headers, "get_all", None)
+    raw = getter("Set-Cookie") if callable(getter) else ([headers.get("Set-Cookie")] if headers.get("Set-Cookie") else [])
+    for item in raw or ():
+        name = item.split("=", 1)[0].strip()
+        if _is_auth_cookie_name(name):
+            return True
+    return False
+
+
+def check_sessions(pin, user_id, agent, end=False):
+    """How many sessions of the pinned user carry this check's User-Agent; with end, how many are left after ending
+    them all (0 when every one ended)."""
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1 \
+            or not isinstance(agent, str) or not AGENT_RE.fullmatch(agent):
+        raise Refusal("refused to check sessions with malformed arguments")
+    flag = "true" if end else "false"
+    answer = _remote(pin, CHECK_SESSIONS % {"user": user_id, "end": flag}, agent)
+    if not answer or not answer.startswith("sessions:") or not answer[9:].isdigit():
+        raise Refusal("the site did not report the check's sessions (or keeps sessions outside WordPress's own store)")
+    return int(answer[9:])
+
+
+def redeem_check(pin, site_url, user_id):
+    """Redeem a fresh ticket over HTTPS and prove the login from both ends: 302 to the site's own wp-admin with an
+    auth cookie, exactly one new session for the pinned user, the exact redirect target opens with 200 and the user's
+    ID (no second redirect followed), a fresh-jar replay returns 403 with no auth cookie and unchanged session count,
+    and a fresh-jar probe of the target does not return the user's page. Cleans up sessions and ticket in finally."""
+    token, digest = ticket()
+    url = link(site_url, token)
+    agent = AGENT + secrets.token_hex(16)
+    store_attempted = False
+    session_armed = False
+    sent = False
+    succeeded = False
+    try:
+        if check_sessions(pin, user_id, agent) != 0:
+            session_armed = True
+            raise Refusal("the site already holds a session with this check's User-Agent")
+        store_attempted = True
+        try:
+            store(pin, digest, user_id)
+        except Refusal as error:
+            if not error.landed:
+                store_attempted = False
+            raise
+        jar = http.cookiejar.CookieJar()
+        session_armed = True
+        sent = True
+        status, headers = fetch(url, jar, agent)
+        sent = False
+        location = (headers.get("Location") or "") if headers is not None else ""
+        if status not in (301, 302, 303, 307) or not is_dashboard(location, site_url):
+            raise Refusal(f"the ticket was not redeemed: HTTP {status}, no redirect to wp-admin")
+        if not _has_auth_cookie(jar):
+            raise Refusal("the ticket redirect set no WordPress login cookie")
+        if check_sessions(pin, user_id, agent) != 1:
+            raise Refusal("the ticket did not give the pinned user exactly one new session")
+        dashboard, page = fetch(location, jar, agent, body=True)
+        if dashboard != 200 or not signed_in_as(page, user_id):
+            raise Refusal(f"the ticket's cookies did not open {urllib.parse.urlsplit(location).path} as the pinned user: "
+                          f"HTTP {dashboard}")
+        replay_jar = http.cookiejar.CookieJar()
+        replay, replay_headers = fetch(url, replay_jar, agent)
+        if replay != 403:
+            raise Refusal(f"a replayed ticket answered HTTP {replay}, not 403")
+        if _has_auth_set_cookie(replay_headers) or _has_auth_cookie(replay_jar):
+            raise Refusal("a replayed ticket was refused with 403 but set a WordPress auth cookie")
+        if check_sessions(pin, user_id, agent) != 1:
+            raise Refusal("a replayed ticket changed the check's session count")
+        replay_dash, replay_page = fetch(location, replay_jar, agent, body=True)
+        if replay_dash == 200 and signed_in_as(replay_page, user_id):
+            raise Refusal("wp-admin returned the pinned user's page without a valid login cookie")
+        succeeded = True
+    finally:
+        left = 0
+        if session_armed:
+            try:
+                left = check_sessions(pin, user_id, agent, end=True)
+            except Exception:
+                left = None
+        drop_failed = False
+        if store_attempted:
+            try:
+                drop(pin, digest)
+            except Exception:
+                drop_failed = True
+        if session_armed and left != 0:
+            raise Refusal("the sessions this check made could not all be ended; end them in wp-admin under Users "
+                          "(their browser is " + AGENT + "...)")
+        if sent:
+            raise Refusal("the redemption got no answer, so whether it logged in is unknown (indeterminate); in a "
+                          "minute, end any session in wp-admin under Users whose browser is " + AGENT + "...")
+        if succeeded and drop_failed:
+            raise Refusal("the site did not confirm that it removed the ticket")
+    return status
 
 
 def store(pin, digest, user_id):
@@ -607,7 +790,7 @@ class _FixedParser(argparse.ArgumentParser):
     """ArgumentParser whose parse failures become a fixed Refusal without echoing caller-supplied arguments."""
 
     def error(self, message):
-        raise Refusal("invalid arguments; pass --check or --help", 2)
+        raise Refusal("invalid arguments; pass --check, --redeem-check or --help", 2)
 
 
 def main(argv=None, out=None, err=None):
@@ -615,55 +798,61 @@ def main(argv=None, out=None, err=None):
     parser = _FixedParser(prog="open-dashboard.py", description=(
         "Launch the browser on a one-use WordPress dashboard login link that works for "
         f"{LIFETIME} seconds. Run it from WSL or Linux."))
-    parser.add_argument("--check", action="store_true",
-                        help="store a ticket on the site, remove it again and open nothing")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true",
+                      help="store a ticket on the site, remove it again and open nothing")
+    mode.add_argument("--redeem-check", action="store_true",
+                      help="redeem a fresh ticket over HTTPS, verify one session and 403 replay, then clean up; open nothing")
     try:
         args = parser.parse_args(argv)
         if native_windows():
             raise Refusal(WINDOWS, 2)
         pin, user = _pin()
+        if args.redeem_check:
+            status = redeem_check(pin, pin["url"], user)
+            _say(out, f"redeemed a one-use ticket on {pin['url']} (HTTP {status} to wp-admin, cookies opened it as the "
+                      "pinned user, one session verified, replay refused with 403, check session ended and ticket "
+                      "removed; nothing opened)")
+            return 0
         token, digest = ticket()
         url = link(pin["url"], token)
+    except KeyboardInterrupt:
+        _say(err, "interrupted")
+        return 130
     except Exception as error:   # every failure is reported by `_failed`, never by its own text
         _say(err, _failed(error))
         return error.code if isinstance(error, Refusal) else 1
+    handed_over = False
+    drop_needed = True
     try:
         store(pin, digest, user)
-    except KeyboardInterrupt:
-        _say(err, "interrupted")
-        _clean_up(pin, digest, err)   # the write may have landed
-        return 130
-    except Exception as error:   # every failure is reported by `_failed`, never by its own text
-        _say(err, _failed(error))
-        if not (isinstance(error, Refusal) and not error.landed):
-            _clean_up(pin, digest, err)   # the write may have landed though its reply was lost
-        return 1
-    if args.check:
-        try:
-            removed = drop(pin, digest)
-        except KeyboardInterrupt:
-            _say(err, "interrupted")
-            _clean_up(pin, digest, err)
-            return 130
-        except Exception as error:   # every failure is reported by `_failed`, never by its own text
-            _say(err, _failed(error))
-            _say(err, f"the ticket expires within {LIFETIME} seconds")
-            return 1
-        if removed != "dropped":
-            _say(err, "the ticket was replaced or gone before --check could remove it")
-            return 1
-        _say(out, "the site stored a ticket and removed it again; nothing was opened")
-        return 0
-    try:
+        if args.check:
+            try:
+                removed = drop(pin, digest)
+                handed_over = True
+            except Exception as error:   # every failure is reported by `_failed`, never by its own text
+                drop_needed = False
+                _say(err, _failed(error))
+                _say(err, f"the ticket expires within {LIFETIME} seconds")
+                return 1
+            if removed != "dropped":
+                _say(err, "the ticket was replaced or gone before --check could remove it")
+                return 1
+            _say(out, "the site stored a ticket and removed it again; nothing was opened")
+            return 0
         open_browser(url)
+        handed_over = True
     except KeyboardInterrupt:
         _say(err, "interrupted")
-        _clean_up(pin, digest, err)
         return 130
     except Exception as error:   # every failure is reported by `_failed`, never by its own text
         _say(err, _failed(error))
-        _clean_up(pin, digest, err)
+        if isinstance(error, Refusal) and not error.landed:
+            drop_needed = False
         return 1
+    finally:
+        if not handed_over and drop_needed:
+            _clean_up(pin, digest, err)
     _say(out, f"launched the browser with a one-use dashboard login link (works once, within {LIFETIME} seconds)")
     return 0
 

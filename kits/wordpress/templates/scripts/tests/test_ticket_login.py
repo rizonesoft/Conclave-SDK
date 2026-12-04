@@ -59,7 +59,23 @@ def _hash_equals_not_equality(code):
     return "hash_equals(" in code and re.search(r"\[\s*'hash'\s*\]\s*[!=]==?|[!=]==?\s*\$ticket\[\s*'hash'", code) is None
 
 
+def _only_exact_get_redeems(code):
+    match = re.search(
+        r"if\s*\(\s*!\s*isset\(\s*\$_SERVER\['REQUEST_METHOD'\]\s*\)\s*\|\|\s*'GET'\s*!==\s*\$_SERVER\['REQUEST_METHOD'\]\s*\)\s*\{\s*return;\s*\}",
+        code,
+    )
+    return match is not None and match.start() < code.find("DELETE FROM")
+
+
 PROPERTIES = {
+    "only exact GET redeems": (
+        _only_exact_get_redeems,
+        lambda text: text.replace(
+            "if ( ! isset( $_SERVER['REQUEST_METHOD'] ) || 'GET' !== $_SERVER['REQUEST_METHOD'] )",
+            "if ( false )",
+            1,
+        ),
+    ),
     "the ticket is deleted before the hash is compared": (
         _delete_before_compare,
         lambda text: text.replace(HASH_CHECK, "", 1).replace("\t\tglobal $wpdb;\n", HASH_CHECK + "\t\tglobal $wpdb;\n", 1)),
@@ -118,11 +134,15 @@ class TextTest(unittest.TestCase):
         self.assertNotRegex(self.text, r"\b[\w-]+\.(?:com|net|org|co\.za|io|site|test)\b")
 
     def test_every_phpcs_ignore_is_a_nonce_read_with_its_reason(self):
-        # The two reads of the query (the ticket is the proof); the direct queries are WordPress-Extra clean and
-        # carry their reason as the WORKAROUND line (round 1: the Options API has no compare-and-delete).
+        # The two reads of the query (the ticket is the proof) and the exact literal REQUEST_METHOD comparison;
+        # the direct queries are WordPress-Extra clean and carry their reason as the WORKAROUND line.
         ignores = re.findall(r"phpcs:ignore ([^\n]*)", self.text)
         nonce = "WordPress.Security.NonceVerification.Recommended -- the one-use ticket is the proof"
-        self.assertEqual([line.startswith(nonce) for line in ignores], [True, True])
+        method = "WordPress.Security.ValidatedSanitizedInput -- compared to a literal, never used."
+        self.assertEqual(len(ignores), 3, ignores)
+        self.assertTrue(ignores[0].startswith(nonce), ignores[0])
+        self.assertEqual(ignores[1], method)
+        self.assertTrue(ignores[2].startswith(nonce), ignores[2])
         self.assertIn("WORKAROUND: the Options API (the owning layer) has no compare-and-delete", self.text)
 
 @unittest.skipUnless(PHP, "the behaviour tests run the plugin under PHP, which is not on this machine's PATH")
@@ -159,15 +179,68 @@ class BehaviourTest(unittest.TestCase):
 
     def test_a_valid_ticket_logs_the_user_in_once_and_redirects(self):
         report = self.run_case(query=TOKEN, option=self.ticket(), users=ADMIN)
-        self.assertEqual(report["names"], ["add_action", "nocache_headers", "wpdb_get_var", "wpdb_delete",
-                                           "wp_cache_delete", "get_userdata", "user_can", "wp_set_current_user", "wp_set_auth_cookie",
-                                           "do_action", "wp_safe_redirect"])
+        self.assertEqual(report["names"], ["add_action", "nocache_headers", "get_option", "wpdb_get_var", "wpdb_delete",
+                                           "wp_cache_delete", "get_userdata", "user_can", "update_option",
+                                           "wp_set_current_user", "wp_set_auth_cookie", "do_action",
+                                           "wp_safe_redirect"])
         calls = dict((c[0], c[1]) for c in report["calls"])
         self.assertEqual(calls["user_can"], [7, "manage_options"])
+        self.assertEqual(calls["update_option"], ["conclave_login_ticket_spent", False])
         self.assertEqual(calls["wp_set_auth_cookie"], [7, False])
         self.assertEqual(calls["do_action"], ["wp_login", "site-admin", {"object": 7}])
         self.assertEqual(calls["wp_safe_redirect"], ["https://example.com/wp-admin/"])
         self.assertNotIn("conclave_login_ticket", report["options"], "the ticket was not consumed")
+        self.assertEqual(report["options"]["conclave_login_ticket_spent"]["hash"], HASH)
+
+    def test_non_get_methods_never_touch_the_ticket_and_subsequent_get_redeems(self):
+        for method in ("HEAD", "POST", "get", "GET ", "OPTIONS", None):
+            with self.subTest(method=method):
+                probe = self.run_case(query=TOKEN, option=self.ticket(), users=ADMIN, method=method)
+                self.assertEqual(probe["names"], ["add_action"])
+                self.assertIn("conclave_login_ticket", probe["options"], f"{method!r} consumed the ticket")
+        redeemed = self.run_case(query=TOKEN, option=self.ticket(), users=ADMIN, method="GET")
+        self.assertIn("wp_safe_redirect", redeemed["names"])
+        self.assertNotIn("conclave_login_ticket", redeemed["options"])
+
+    def test_replaying_a_redeemed_token_returns_403_without_consuming_another_operators_ticket(self):
+        first = self.run_case(query=TOKEN, option=self.ticket(), users=ADMIN)
+        self.assertIn("wp_safe_redirect", first["names"])
+        second_token = "fedcba9876543210" * 4
+        second_hash = hashlib.sha256(second_token.encode()).hexdigest()
+        second_ticket = self.ticket(hash=second_hash)
+        options_with_second = dict(first["options"])
+        options_with_second["conclave_login_ticket"] = second_ticket
+        replay = self.run_case(query=TOKEN, options=options_with_second, users=ADMIN)
+        self.assert_refused(replay, "replaying a redeemed token")
+        self.assertEqual(replay["options"].get("conclave_login_ticket"), second_ticket,
+                         "replaying the first token consumed the second operator's ticket")
+        self.assertNotIn("wpdb_delete", replay["names"])
+        second_redeem = self.run_case(query=second_token, options=replay["options"], users=ADMIN)
+        self.assertIn("wp_safe_redirect", second_redeem["names"])
+        self.assertNotIn("conclave_login_ticket", second_redeem["options"])
+
+    def test_php_harness_catches_mutations_of_get_check_and_claim_check(self):
+        source = PLUGIN.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            no_get = Path(tmp) / "no-get.php"
+            no_get.write_text(
+                source.replace(
+                    "if ( ! isset( $_SERVER['REQUEST_METHOD'] ) || 'GET' !== $_SERVER['REQUEST_METHOD'] )",
+                    "if ( false )",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            mutated_head = self.run_case(plugins=[str(no_get)], query=TOKEN, option=self.ticket(), users=ADMIN,
+                                         method="HEAD")
+            self.assertNotIn("conclave_login_ticket", mutated_head["options"],
+                             "mutated plugin without GET check should have consumed the ticket on HEAD")
+            no_claim = Path(tmp) / "no-claim.php"
+            no_claim.write_text(source.replace("if ( 1 !== $removed ) {", "if ( false ) {", 1), encoding="utf-8")
+            mutated_race = self.run_case(plugins=[str(no_claim)], query=TOKEN, option=self.ticket(),
+                                         gone_before_delete=True, users=ADMIN)
+            self.assertIn("wp_safe_redirect", mutated_race["names"],
+                          "mutated plugin without claim check should have logged in on gone_before_delete")
 
     def test_every_refusal_is_the_fixed_403_with_no_login(self):
         expired = self.ticket(expires=int(time.time()) - 1)

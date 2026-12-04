@@ -7,8 +7,11 @@ replaced by recorders.
 """
 from __future__ import annotations
 
+import email.message
 import hashlib
 import html
+import http.cookiejar
+import http.server
 import importlib.util
 import io
 import json
@@ -67,16 +70,19 @@ class PhpSite:
     """`site_ssh.wp` as the site would answer it: each program runs under PHP against the harness, the options
     table carried from one call to the next. `plugin` False is a site without section 1's plugin."""
 
-    def __init__(self, test, *, plugin=True, option=None, **case):
+    def __init__(self, test, *, plugin=True, option=None, sessions=None, custom_session_store=False, **case):
         self.test, self.plugin, self.case, self.calls = test, plugin, case, []
         self.options = {} if option is None else {od.OPTION: option}
+        self.sessions = {} if sessions is None else {str(k): dict(v) for k, v in sessions.items()}
+        self.custom_session_store = custom_session_store
         self.autoload = {}
 
     def wp(self, arguments, *, input=None, timeout=None, pin=None):
         self.calls.append((list(arguments), input))
         # Pressable's wp refuses a global flag after the command ("unknown --url parameter"), so --url comes first.
         self.test.assertEqual(arguments[:2], ["--url=https://example.com/blog", "eval"])
-        case = {"plugins": [str(PLUGIN)] if self.plugin else [], "eval": arguments[2], **self.case}
+        case = {"plugins": [str(PLUGIN)] if self.plugin else [], "eval": arguments[2],
+                "sessions": self.sessions, "custom_session_store": self.custom_session_store, **self.case}
         if od.OPTION in self.options:
             case["option"] = self.options[od.OPTION]
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,6 +93,7 @@ class PhpSite:
         self.test.assertEqual(done.returncode, 0, done.stderr)
         report = json.loads(done.stdout)
         self.options = dict(report["options"])
+        self.sessions = dict(report.get("sessions", {}))
         self.autoload.update(report["autoload"])
         return subprocess.CompletedProcess(arguments, 0, report["echo"], "")
 
@@ -1619,7 +1626,7 @@ class CommandLineTest(unittest.TestCase):
             done = subprocess.run([sys.executable, "-B", str(scripts / "open-dashboard.py"), "--help"],
                                   capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("usage: open-dashboard.py [-h] [--check]", done.stdout)
+        self.assertIn("usage: open-dashboard.py [-h] [--check | --redeem-check]", done.stdout)
         self.assertIn("Run it from WSL or Linux.", done.stdout)
 
     def test_invalid_cli_arguments_and_unwritable_cache_refuse_without_echoing_sentinels(self):
@@ -1629,14 +1636,14 @@ class CommandLineTest(unittest.TestCase):
         code = od.main([arg_sentinel], out=out, err=err)
         self.assertEqual(code, 2)
         self.assertEqual(out.getvalue(), "")
-        self.assertEqual(err.getvalue(), "open-dashboard: invalid arguments; pass --check or --help\n")
+        self.assertEqual(err.getvalue(), "open-dashboard: invalid arguments; pass --check, --redeem-check or --help\n")
         self.assertNotIn(arg_sentinel, err.getvalue())
         # 2. Real CLI subprocess refusal never echoes unknown CLI flags on stdout or stderr.
         done = subprocess.run([sys.executable, "-B", str(OPENER), arg_sentinel],
                               capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW)
         self.assertEqual(done.returncode, 2)
         self.assertEqual(done.stdout, "")
-        self.assertEqual(done.stderr, "open-dashboard: invalid arguments; pass --check or --help\n")
+        self.assertEqual(done.stderr, "open-dashboard: invalid arguments; pass --check, --redeem-check or --help\n")
         self.assertNotIn(arg_sentinel, done.stdout + done.stderr)
         # 3. Unwritable local redirect cache refusal never echoes the home-derived sentinel path.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1689,7 +1696,7 @@ class CommandLineTest(unittest.TestCase):
             bad = subprocess.run([sys.executable, "-B", opener_path, "--invalid-review-marker"],
                                  capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW)
             self.assertEqual(bad.returncode, 2)
-            self.assertEqual(bad.stderr, "open-dashboard: invalid arguments; pass --check or --help\n")
+            self.assertEqual(bad.stderr, "open-dashboard: invalid arguments; pass --check, --redeem-check or --help\n")
             self.assertNotIn("sentinel-bad-toml-proj", bad.stdout + bad.stderr)
             self.assertNotIn("Traceback", bad.stdout + bad.stderr)
             # 3. Direct non-Windows launch reports fixed local.toml refusal with exit 2 and no traceback/path leak.
@@ -1743,6 +1750,370 @@ class OverflowUserIdTest(unittest.TestCase):
         with mock.patch.object(od.wp_site, "pinned_user", None):
             with self.assertRaises(od.Refusal):
                 od.pinned_user(self._pin_dict())
+
+
+def _msg_headers(location=None, cookies=()):
+    msg = email.message.Message()
+    if location is not None:
+        msg["Location"] = location
+    for cookie in cookies:
+        msg["Set-Cookie"] = cookie
+    return msg
+
+
+def _seed_auth_cookie(jar, name="wordpress_logged_in_test", value="session-cookie"):
+    jar.set_cookie(http.cookiejar.Cookie(
+        version=0, name=name, value=value, port=None, port_specified=False,
+        domain="example.com", domain_specified=True, domain_initial_dot=False,
+        path="/", path_specified=True, secure=True, expires=None, discard=True,
+        comment=None, comment_url=None, rest={}, rfc2109=False,
+    ))
+
+
+class RedeemCheckTest(unittest.TestCase):
+    SITE = "https://example.com/blog"
+    REDEEMED = (302, _msg_headers(SITE + "/wp-admin/"))
+    DASHBOARD = (200, '<script>var userSettings = {"url":"/blog/","uid":"7","time":"1"};</script>')
+    REFUSED = (403, _msg_headers())
+    LOGIN_REDIRECT = (302, "")
+    OK = [REDEEMED, DASHBOARD, REFUSED, LOGIN_REDIRECT]
+
+    def run_check(self, responses, counts=(0, 1, 1), left=0, store_error=None, end_error=None, drop_error=None,
+                  set_cookie_on_redeem=True):
+        calls = {"fetch": [], "sessions": []}
+        counts = list(counts)
+
+        def fake_fetch(url, jar=None, agent=None, body=False):
+            idx = len(calls["fetch"])
+            calls["fetch"].append((url, jar, agent, body))
+            resp = responses[idx]
+            if idx == 0 and set_cookie_on_redeem and jar is not None and resp[0] in (301, 302, 303, 307):
+                _seed_auth_cookie(jar)
+            return resp
+
+        def fake_sessions(the_pin, user_id, agent, end=False):
+            calls["sessions"].append((user_id, agent, end))
+            if end:
+                if end_error:
+                    raise end_error
+                return left
+            return counts.pop(0)
+
+        with mock.patch.object(od, "fetch", side_effect=fake_fetch), \
+                mock.patch.object(od, "store", side_effect=store_error) as store_mock, \
+                mock.patch.object(od, "drop", side_effect=drop_error) as drop_mock, \
+                mock.patch.object(od, "check_sessions", side_effect=fake_sessions):
+            try:
+                result = od.redeem_check(pin(), self.SITE, 7)
+            except BaseException as error:
+                result = error
+        calls["drop"] = drop_mock.call_count
+        calls["ended"] = [end for _, _, end in calls["sessions"]].count(True)
+        return result, calls, store_mock
+
+    def test_pass_verifies_cookie_single_session_replay_and_cleans_up(self):
+        result, calls, store_mock = self.run_check(self.OK)
+        self.assertEqual(result, 302)
+        (redeem, jar, agent, b0), (target, same_jar, _, b1), (replay, fresh_jar, _, b2), (again, replay_jar, _, b3) = calls["fetch"]
+        self.assertEqual((b0, b1, b2, b3), (False, True, False, True))
+        self.assertRegex(redeem, r"^https://example\.com/blog/\?conclave_ticket=[0-9a-f]{64}$")
+        self.assertRegex(agent, r"^conclave-redeem-check/[0-9a-f]{32}$")
+        self.assertEqual(target, self.SITE + "/wp-admin/")
+        self.assertIs(jar, same_jar)
+        self.assertEqual(replay, redeem)
+        self.assertIsNot(fresh_jar, jar)
+        self.assertEqual((again, replay_jar), (target, fresh_jar))
+        self.assertEqual({a for _, a, _ in calls["sessions"]}, {agent})
+        self.assertEqual({u for u, _, _ in calls["sessions"]}, {7})
+        # Exactly 3 non-end counts (before, after redeem, after replay; no redundant second baseline) + 1 end call.
+        self.assertEqual([end for _, _, end in calls["sessions"]], [False, False, False, True])
+        self.assertEqual((calls["ended"], calls["drop"]), (1, 1))
+        store_mock.assert_called_once()
+
+    def test_each_run_uses_a_fresh_agent(self):
+        first = self.run_check(self.OK)[1]["fetch"][0][2]
+        second = self.run_check(self.OK)[1]["fetch"][0][2]
+        self.assertNotEqual(first, second)
+
+    def test_dashboard_redirect_validation_covers_root_and_subpath(self):
+        for good in (self.SITE + "/wp-admin/", self.SITE + "/wp-admin", self.SITE + "/wp-admin/index.php"):
+            self.assertTrue(od.is_dashboard(good, self.SITE), good)
+        for bad in ("https://example.com/wp-admin/", self.SITE + "/wp-admin-evil", self.SITE + "/wp-adminx/",
+                    "https://evil.example/blog/wp-admin/", "http://example.com/blog/wp-admin/", "/blog/wp-admin/"):
+            with self.subTest(location=bad):
+                self.assertFalse(od.is_dashboard(bad, self.SITE), bad)
+                result, calls, _ = self.run_check([(302, _msg_headers(bad))])
+                self.assertIsInstance(result, od.Refusal)
+                self.assertEqual(len(calls["fetch"]), 1)
+        self.assertTrue(od.is_dashboard("https://example.com/wp-admin/", "https://example.com"))
+        self.assertFalse(od.is_dashboard("https://example.com/wp-admin-other/", "https://example.com"))
+
+    def test_missing_auth_cookie_on_redeem_302_refuses_and_cleans_up(self):
+        result, calls, _ = self.run_check([self.REDEEMED], set_cookie_on_redeem=False)
+        self.assertIsInstance(result, od.Refusal)
+        self.assertIn("no WordPress login cookie", str(result))
+        self.assertEqual((calls["ended"], calls["drop"]), (1, 1))
+
+    def test_non_redirect_wrong_session_count_and_bad_dashboard_fail(self):
+        for resp in ((200, _msg_headers()), (302, _msg_headers(self.SITE + "/")), (403, _msg_headers())):
+            result, calls, _ = self.run_check([resp])
+            self.assertIsInstance(result, od.Refusal)
+            self.assertIn("not redeemed", str(result))
+            self.assertEqual((calls["ended"], calls["drop"]), (1, 1))
+        for count in (0, 2):
+            result, calls, _ = self.run_check(self.OK, counts=(0, count))
+            self.assertIsInstance(result, od.Refusal)
+            self.assertIn("exactly one new session", str(result))
+            self.assertEqual(len(calls["fetch"]), 1)
+        for dash in ((200, "<html>anon</html>"), (200, '{"uid":"8"}'), (302, ""), (403, ""), (500, "")):
+            result, calls, _ = self.run_check([self.REDEEMED, dash])
+            self.assertIsInstance(result, od.Refusal)
+            self.assertIn("did not open /blog/wp-admin/", str(result))
+            self.assertEqual(calls["ended"], 1)
+
+    def test_replay_failures_and_cached_200_without_cookie_are_refused(self):
+        res1, _, _ = self.run_check([self.REDEEMED, self.DASHBOARD, self.REDEEMED])
+        self.assertIsInstance(res1, od.Refusal)
+        self.assertIn("replayed ticket answered HTTP 302", str(res1))
+        res2, _, _ = self.run_check([self.REDEEMED, self.DASHBOARD,
+                                     (403, _msg_headers(cookies=("wordpress_logged_in_x=abc; Path=/",)))])
+        self.assertIsInstance(res2, od.Refusal)
+        self.assertIn("set a WordPress auth cookie", str(res2))
+        res3, _, _ = self.run_check(self.OK, counts=(0, 1, 2))
+        self.assertIsInstance(res3, od.Refusal)
+        self.assertIn("changed the check's session count", str(res3))
+        res4, _, _ = self.run_check([self.REDEEMED, self.DASHBOARD, self.REFUSED, self.DASHBOARD])
+        self.assertIsInstance(res4, od.Refusal)
+        self.assertIn("without a valid login cookie", str(res4))
+
+    def test_cleanup_edge_cases_indeterminate_unconfirmed_and_pre_existing_session(self):
+        res_pre, calls_pre, store_pre = self.run_check(self.OK, counts=(1,))
+        self.assertIsInstance(res_pre, od.Refusal)
+        store_pre.assert_not_called()
+        self.assertEqual((calls_pre["ended"], calls_pre["drop"]), (1, 0))
+        for left, err in ((1, None), (0, TimeoutError("ssh dropped"))):
+            res_end, calls_end, _ = self.run_check(self.OK, left=left, end_error=err)
+            self.assertIsInstance(res_end, od.Refusal)
+            self.assertIn("could not all be ended", str(res_end))
+            self.assertEqual(calls_end["drop"], 1)
+        res_drop, _, _ = self.run_check(self.OK, drop_error=od.Refusal("the site did not confirm that it removed the ticket"))
+        self.assertIsInstance(res_drop, od.Refusal)
+        self.assertIn("did not confirm that it removed the ticket", str(res_drop))
+        res_no_plugin, calls_np, _ = self.run_check(self.OK, store_error=od.Refusal("no plugin", landed=False))
+        self.assertIsInstance(res_no_plugin, od.Refusal)
+        self.assertEqual(calls_np["drop"], 0)
+        res_lost_store, calls_ls, _ = self.run_check(self.OK, store_error=TimeoutError("lost"))
+        self.assertIsInstance(res_lost_store, TimeoutError)
+        self.assertEqual(calls_ls["drop"], 1)
+        # Lost redemption reply -> indeterminate refusal after sweeping sessions and dropping ticket.
+        with mock.patch.object(od, "fetch", side_effect=TimeoutError("dropped")), \
+                mock.patch.object(od, "store"), \
+                mock.patch.object(od, "drop") as drop_mock, \
+                mock.patch.object(od, "check_sessions", side_effect=[0, 0]) as sess_mock:
+            with self.assertRaises(od.Refusal) as caught:
+                od.redeem_check(pin(), self.SITE, 7)
+        self.assertIn("indeterminate", str(caught.exception))
+        self.assertTrue(sess_mock.call_args.kwargs.get("end"))
+        drop_mock.assert_called_once()
+
+    def test_remote_eval_ignores_php_notices_and_refuses_missing_session_answers(self):
+        noisy = subprocess.CompletedProcess(["wp"], 0, "PHP Notice: sessions:9 in x.php\nsessions:1\nPHP Warning: end\n", "")
+        with mock.patch.object(od.site_ssh, "wp", return_value=noisy):
+            self.assertEqual(od.remote_eval(pin(), "php", "x"), "sessions:1")
+        for bad in (None, "", "failed", "sessions:", "sessions:abc"):
+            with mock.patch.object(od, "_remote", return_value=bad):
+                with self.assertRaises(od.Refusal):
+                    od.check_sessions(pin(), 7, "conclave-redeem-check/" + "a" * 32)
+
+    def test_cli_redeem_check_mutual_exclusion_fixed_diagnostics_and_no_leak(self):
+        code, out, err, _ = run_main(["--check", "--redeem-check"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "open-dashboard: invalid arguments; pass --check, --redeem-check or --help\n")
+        with mock.patch.object(od, "redeem_check", return_value=302):
+            code, out, err, opened = run_main(["--redeem-check"])
+        self.assertEqual((code, err, opened), (0, "", []))
+        self.assertIn("HTTP 302 to wp-admin", out)
+        secret_tok = "ab" * 32
+        secret_cookie = "wordpress_logged_in_secret=topsecretcookie"
+        with mock.patch.object(od, "redeem_check", side_effect=RuntimeError(f"{secret_tok} {secret_cookie}")):
+            code, out, err, _ = run_main(["--redeem-check"])
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, "open-dashboard: RuntimeError: unexpected failure\n")
+        self.assertNotIn(secret_tok, err)
+        self.assertNotIn(secret_cookie, err)
+        with mock.patch.object(od, "redeem_check", side_effect=KeyboardInterrupt):
+            code, out, err, _ = run_main(["--redeem-check"])
+        self.assertEqual((code, out, err), (130, "", "open-dashboard: interrupted\n"))
+
+
+class RedeemCheckLoopbackHttpTest(unittest.TestCase):
+    """Drives the real urllib/CookieJar/_NoRedirect HTTP client against a loopback server."""
+
+    def _start_server(self, mode):
+        seen = []
+        state = {"redeemed": False}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 5
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                cookie = self.headers.get("Cookie") or ""
+                ua = self.headers.get("User-Agent") or ""
+                seen.append((self.path, cookie, ua))
+                host = f"127.0.0.1:{self.server.server_port}"
+                base = f"http://{host}/blog"
+                if self.path.startswith("/blog/?conclave_ticket="):
+                    if not state["redeemed"]:
+                        state["redeemed"] = True
+                        self.send_response(302)
+                        self.send_header("Location", base + "/wp-admin/")
+                        self.send_header("Set-Cookie", "wordpress_logged_in_test=valid123; Path=/; HttpOnly")
+                        self.end_headers()
+                    else:
+                        self.send_response(403)
+                        self.end_headers()
+                        self.wfile.write(b"Login link not valid")
+                    return
+                if self.path == "/blog/wp-admin/":
+                    if mode == "second-redirect":
+                        self.send_response(302)
+                        self.send_header("Location", base + "/second-hop")
+                        self.end_headers()
+                        return
+                    if mode == "cached-200" or "wordpress_logged_in_test=valid123" in cookie:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html")
+                        self.end_headers()
+                        self.wfile.write(b'<script>var userSettings = {"uid":"7"};</script>')
+                    else:
+                        self.send_response(302)
+                        self.send_header("Location", base + "/wp-login.php")
+                        self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        import threading
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/blog", seen
+
+    def test_real_http_client_redeem_cookie_delivery_and_replay(self):
+        site_url, seen = self._start_server("ok")
+        the_pin = pin()
+        counts = [0, 1, 1]
+        with mock.patch.object(od.wp_site, "URL", re.compile(r"https?://127\.0\.0\.1:\d+/blog")), \
+                mock.patch.object(od.urllib.request, "getproxies", return_value={}), \
+                mock.patch.object(od, "store"), \
+                mock.patch.object(od, "drop", return_value="dropped"), \
+                mock.patch.object(od, "check_sessions", side_effect=lambda *a, end=False: 0 if end else counts.pop(0)):
+            status = od.redeem_check(the_pin, site_url, 7)
+        self.assertEqual(status, 302)
+        self.assertEqual(len(seen), 4)
+        self.assertTrue(seen[0][0].startswith("/blog/?conclave_ticket="))
+        self.assertEqual(seen[0][1], "")
+        self.assertEqual(seen[1][0], "/blog/wp-admin/")
+        self.assertIn("wordpress_logged_in_test=valid123", seen[1][1])
+        self.assertEqual(seen[2][0], seen[0][0])
+        self.assertEqual(seen[2][1], "")
+        self.assertEqual(seen[3][0], "/blog/wp-admin/")
+        self.assertEqual(seen[3][1], "")
+        self.assertEqual(len({ua for _, _, ua in seen}), 1)
+        self.assertRegex(seen[0][2], r"^conclave-redeem-check/[0-9a-f]{32}$")
+
+    def test_real_http_client_rejects_cached_200_without_cookie_and_second_redirect(self):
+        site_cached, seen_cached = self._start_server("cached-200")
+        the_pin = pin()
+        counts = [0, 1, 1]
+        with mock.patch.object(od.wp_site, "URL", re.compile(r"https?://127\.0\.0\.1:\d+/blog")), \
+                mock.patch.object(od.urllib.request, "getproxies", return_value={}), \
+                mock.patch.object(od, "store"), \
+                mock.patch.object(od, "drop", return_value="dropped"), \
+                mock.patch.object(od, "check_sessions", side_effect=lambda *a, end=False: 0 if end else counts.pop(0)):
+            with self.assertRaisesRegex(od.Refusal, "without a valid login cookie"):
+                od.redeem_check(the_pin, site_cached, 7)
+        self.assertEqual(seen_cached[3][1], "")
+
+        site_redir, seen_redir = self._start_server("second-redirect")
+        counts2 = [0, 1]
+        with mock.patch.object(od.wp_site, "URL", re.compile(r"https?://127\.0\.0\.1:\d+/blog")), \
+                mock.patch.object(od.urllib.request, "getproxies", return_value={}), \
+                mock.patch.object(od, "store"), \
+                mock.patch.object(od, "drop", return_value="dropped"), \
+                mock.patch.object(od, "check_sessions", side_effect=lambda *a, end=False: 0 if end else counts2.pop(0)):
+            with self.assertRaisesRegex(od.Refusal, "did not open /blog/wp-admin/.*HTTP 302"):
+                od.redeem_check(the_pin, site_redir, 7)
+        self.assertEqual([path for path, _, _ in seen_redir], [seen_redir[0][0], "/blog/wp-admin/"])
+        self.assertNotIn("/blog/second-hop", [path for path, _, _ in seen_redir])
+
+
+@unittest.skipUnless(PHP, "CHECK_SESSIONS runs under PHP, which is not on this machine's PATH")
+class PhpSessionCheckTest(unittest.TestCase):
+    """Runs CHECK_SESSIONS under real PHP CLI via ticket_login_harness.php."""
+
+    def test_check_sessions_counts_and_destroys_only_matching_agent_preserving_ordinary_sessions(self):
+        agent = "conclave-redeem-check/" + "a" * 32
+        site = PhpSite(self, sessions={
+            "7": {
+                "ordinary_verifier": {"ua": "Mozilla/5.0 Ordinary Browser"},
+                "check_verifier": {"ua": agent},
+            }
+        })
+        with mock.patch.object(od.site_ssh, "wp", site.wp):
+            self.assertEqual(od.check_sessions(pin(), 7, agent, end=False), 1)
+            self.assertEqual(od.check_sessions(pin(), 7, agent, end=True), 0)
+        self.assertEqual(site.sessions["7"], {"ordinary_verifier": {"ua": "Mozilla/5.0 Ordinary Browser"}})
+
+    def test_custom_non_user_meta_session_store_answers_failed_and_is_refused(self):
+        agent = "conclave-redeem-check/" + "b" * 32
+        site = PhpSite(self, custom_session_store=True)
+        with mock.patch.object(od.site_ssh, "wp", site.wp):
+            with self.assertRaisesRegex(od.Refusal, "outside WordPress's own store"):
+                od.check_sessions(pin(), 7, agent, end=False)
+
+    def test_ordinary_session_survives_redeem_check_success_interrupt_and_lost_reply(self):
+        ordinary = {"ua": "Mozilla/5.0 Ordinary Browser"}
+        for scenario in ("success", "interrupt", "lost"):
+            with self.subTest(scenario=scenario):
+                site = PhpSite(self, sessions={"7": {"ordinary_verifier": dict(ordinary)}})
+                calls = []
+
+                def fake_fetch(url, jar=None, agent=None, body=False):
+                    idx = len(calls)
+                    calls.append((url, body))
+                    if idx == 0:
+                        site.sessions.setdefault("7", {})["check_verifier"] = {"ua": agent}
+                        if scenario == "lost":
+                            raise TimeoutError("lost reply")
+                        _seed_auth_cookie(jar)
+                        return 302, _msg_headers("https://example.com/blog/wp-admin/")
+                    if idx == 1:
+                        if scenario == "interrupt":
+                            raise KeyboardInterrupt
+                        return 200, '<script>var userSettings = {"uid":"7"};</script>'
+                    if idx == 2:
+                        return 403, _msg_headers()
+                    return 302, ""
+
+                with mock.patch.object(od.site_ssh, "wp", site.wp), \
+                        mock.patch.object(od, "fetch", side_effect=fake_fetch):
+                    if scenario == "success":
+                        self.assertEqual(od.redeem_check(pin(), "https://example.com/blog", 7), 302)
+                    elif scenario == "interrupt":
+                        with self.assertRaises(KeyboardInterrupt):
+                            od.redeem_check(pin(), "https://example.com/blog", 7)
+                    else:
+                        with self.assertRaisesRegex(od.Refusal, "indeterminate"):
+                            od.redeem_check(pin(), "https://example.com/blog", 7)
+                self.assertEqual(site.sessions.get("7"), {"ordinary_verifier": ordinary})
+                self.assertEqual(site.options, {})
 
 
 if __name__ == "__main__":

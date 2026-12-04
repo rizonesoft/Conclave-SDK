@@ -27,12 +27,27 @@ $GLOBALS['harness_echo']    = '';
 $GLOBALS['harness_autoload'] = array();
 $GLOBALS['harness_calls']   = array();
 $GLOBALS['harness_actions'] = array();
-$GLOBALS['harness_options'] = array();
+$GLOBALS['harness_options'] = isset( $GLOBALS['harness_case']['options'] ) && is_array( $GLOBALS['harness_case']['options'] )
+	? $GLOBALS['harness_case']['options']
+	: array();
+$GLOBALS['harness_sessions'] = isset( $GLOBALS['harness_case']['sessions'] ) && is_array( $GLOBALS['harness_case']['sessions'] )
+	? $GLOBALS['harness_case']['sessions']
+	: array();
+$GLOBALS['harness_custom_session_store'] = ! empty( $GLOBALS['harness_case']['custom_session_store'] );
 if ( array_key_exists( 'option', $GLOBALS['harness_case'] ) ) {
 	$GLOBALS['harness_options']['conclave_login_ticket'] = $GLOBALS['harness_case']['option'];
 }
 if ( array_key_exists( 'query', $GLOBALS['harness_case'] ) ) {
 	$_GET['conclave_ticket'] = $GLOBALS['harness_case']['query'];
+}
+if ( array_key_exists( 'method', $GLOBALS['harness_case'] ) ) {
+	if ( null === $GLOBALS['harness_case']['method'] ) {
+		unset( $_SERVER['REQUEST_METHOD'] );
+	} else {
+		$_SERVER['REQUEST_METHOD'] = $GLOBALS['harness_case']['method'];
+	}
+} else {
+	$_SERVER['REQUEST_METHOD'] = 'GET';
 }
 
 function harness_record( $name, $args ) {
@@ -49,11 +64,12 @@ register_shutdown_function(
 		}
 		echo json_encode(
 			array(
-				'calls'   => $GLOBALS['harness_calls'],
-				'options' => (object) $GLOBALS['harness_options'],
-				'init'    => $init,
-				'echo'    => $GLOBALS['harness_echo'],
+				'calls'    => $GLOBALS['harness_calls'],
+				'options'  => (object) $GLOBALS['harness_options'],
+				'init'     => $init,
+				'echo'     => $GLOBALS['harness_echo'],
 				'autoload' => (object) $GLOBALS['harness_autoload'],
+				'sessions' => (object) $GLOBALS['harness_sessions'],
 			)
 		);
 	}
@@ -212,6 +228,44 @@ function wp_safe_redirect( $location ) {
 function wp_die( $message = '', $title = '', $args = array() ) {
 	harness_record( 'wp_die', array( $message, isset( $args['response'] ) ? $args['response'] : null ) );
 	exit;
+}
+
+class WP_Session_Tokens {
+	protected $user_id;
+
+	public function __construct( $user_id ) {
+		$this->user_id = (int) $user_id;
+	}
+
+	public static function get_instance( $user_id ) {
+		if ( ! empty( $GLOBALS['harness_custom_session_store'] ) ) {
+			return new Harness_Custom_Session_Tokens( $user_id );
+		}
+		return new WP_User_Meta_Session_Tokens( $user_id );
+	}
+}
+
+class Harness_Custom_Session_Tokens extends WP_Session_Tokens {}
+
+class WP_User_Meta_Session_Tokens extends WP_Session_Tokens {
+	protected function get_sessions() {
+		$key = (string) $this->user_id;
+		return isset( $GLOBALS['harness_sessions'][ $key ] ) && is_array( $GLOBALS['harness_sessions'][ $key ] )
+			? $GLOBALS['harness_sessions'][ $key ]
+			: array();
+	}
+
+	protected function update_session( $verifier, $session = null ) {
+		$key = (string) $this->user_id;
+		if ( ! isset( $GLOBALS['harness_sessions'][ $key ] ) || ! is_array( $GLOBALS['harness_sessions'][ $key ] ) ) {
+			$GLOBALS['harness_sessions'][ $key ] = array();
+		}
+		if ( null === $session ) {
+			unset( $GLOBALS['harness_sessions'][ $key ][ $verifier ] );
+		} else {
+			$GLOBALS['harness_sessions'][ $key ][ $verifier ] = $session;
+		}
+	}
 }
 
 foreach ( $GLOBALS['harness_case']['plugins'] as $plugin ) {
