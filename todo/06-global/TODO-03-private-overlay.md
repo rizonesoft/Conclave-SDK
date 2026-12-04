@@ -112,6 +112,7 @@ One place shows whether anything is waiting in either repository, and one run br
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** Platforms: Windows 11 and Linux/WSL (Python 3.11+ stdlib only, Git 2.30+). Concurrent writers: another agent or shell editing/committing/swapping `.private` or `.private/.git` while `sync` runs; pre-flight inspects both repos before mutating either and refuses to pull over dirty edits or diverged history. Hostile/special filesystem objects: symlinks, Windows junctions/reparse points, regular files, or missing `.git` at `.private` or `.private/.git`, plus untracked files masked by `status.showUntrackedFiles=no` or ambient `GIT_DIR`/`GIT_WORK_TREE` env vars. Input origin: local git repo state, remote refs fetched via `git fetch --quiet`, and CLI flags (`--check`); remote stderr/URLs are untrusted and never echoed with credentials.
 
 **Build order:**
 
