@@ -106,6 +106,7 @@ def _make_fake_gh(
     clone_map: dict[str, str] | None = None,
     clone_rc: int = 0,
     clone_stderr: str = "",
+    clone_bad_bytes: bool = False,
     create_competing_dir: str | None = None,
 ) -> Path:
     """Create a cross-platform fake `gh` executable on `bin_dir` (Windows `.cmd` + POSIX `gh`)."""
@@ -117,6 +118,7 @@ def _make_fake_gh(
         "clone_map": clone_map or {},
         "clone_rc": clone_rc,
         "clone_stderr": clone_stderr,
+        "clone_bad_bytes": clone_bad_bytes,
         "create_competing_dir": create_competing_dir,
     }
     cfg_path = bin_dir / "fake_gh_cfg.json"
@@ -134,7 +136,10 @@ def _make_fake_gh(
         "    sys.exit(cfg['view_rc'])\n"
         "if args[:2] == ['repo', 'clone']:\n"
         "    repo, dst = args[2], args[3]\n"
-        "    if cfg['clone_stderr']:\n"
+        "    if cfg['clone_bad_bytes']:\n"
+        "        sys.stderr.buffer.write(b'fatal: \\xff\\xfe\\x80\\x81\\n')\n"
+        "        sys.stderr.buffer.flush()\n"
+        "    elif cfg['clone_stderr']:\n"
         "        sys.stderr.write(cfg['clone_stderr'])\n"
         "    if cfg['create_competing_dir']:\n"
         "        pathlib.Path(cfg['create_competing_dir']).mkdir(parents=True, exist_ok=True)\n"
@@ -355,12 +360,12 @@ class OverlaySetupTest(unittest.TestCase):
                 self.assertEqual(_read_gh_log(log_file), [])
                 toml_link.unlink()
 
-            # 5. Failed clone cleans up staging directory and a later retry succeeds.
-            _make_fake_gh(bin_dir, log_file, clone_rc=1)
+            # 5. Failed clone (including undecodable diagnostic bytes) cleans up staging and a later retry succeeds.
+            _make_fake_gh(bin_dir, log_file, clone_rc=1, clone_bad_bytes=True)
             res_fail = forge.setup_overlay(pub, env=env)
             self.assertEqual(res_fail["status"], "skipped")
             self.assertFalse((pub / ".private").exists())
-            self.assertEqual(list(pub.glob(".private-clone-*")), [])
+            self.assertEqual(list((pub / ".git").glob("conclave-overlay-stage-*")), [])
             _make_fake_gh(bin_dir, log_file, clone_map={forge.DEFAULT_OVERLAY_REPO: str(overlay_bare)})
             res_retry = forge.setup_overlay(pub, env=env)
             self.assertEqual(res_retry["status"], "cloned")
@@ -503,6 +508,27 @@ class OverlaySetupTest(unittest.TestCase):
             self.assertEqual(pulled7.returncode, 0)
             self.assertIn("post-merge: overlay skipped", pulled7.stdout + pulled7.stderr)
             self.assertEqual(_git(outside_repo, "rev-parse", "HEAD").stdout.strip(), overlay_v1)
+
+            # 8. Fail closed when no Python interpreter is available for junction/top-level validation.
+            forge._rmtree_force(pub / ".private")
+            _git(tmp, "clone", str(overlay_bare), str(pub / ".private"))
+            _git(pub / ".private", "reset", "--hard", overlay_v1)
+            no_py_bin = tmp / "no-py-bin"
+            no_py_bin.mkdir()
+            for shim_name in ("python3", "python", "py"):
+                p = no_py_bin / shim_name
+                p.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                os.chmod(p, 0o755)
+                if os.name == "nt":
+                    (no_py_bin / f"{shim_name}.exe").write_text("", encoding="utf-8")
+                    (no_py_bin / f"{shim_name}.cmd").write_text("@exit /b 1\r\n", encoding="utf-8")
+            _push_commit(pub_bare, tmp, "pub-9", "pub.txt", "pub9\n")
+            pulled8 = _git(pub, "pull", "--ff-only",
+                           env={"PATH": str(no_py_bin) + os.pathsep + os.environ.get("PATH", "")})
+            self.assertEqual(pulled8.returncode, 0)
+            self.assertIn("post-merge: overlay skipped (python unavailable to validate .private)",
+                          pulled8.stdout + pulled8.stderr)
+            self.assertEqual(_git(pub / ".private", "rev-parse", "HEAD").stdout.strip(), overlay_v1)
 
     def test_post_merge_hook_is_executable_in_git_index(self):
         done = _git(ROOT, "ls-files", "-s", "scripts/hooks/post-merge")

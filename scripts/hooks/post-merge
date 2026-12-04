@@ -19,15 +19,25 @@ if [ -L "$private" ]; then
 fi
 
 # Verify .private is not a Windows junction/reparse point and resolves directly under $root.
-python=
+# Fail closed: if no Python interpreter (python3, python, py -3) is available to run the
+# reparse-point and top-level validation, skip pulling instead of entering an unverified path.
+py_cmd=
 for candidate in python3 python; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -I -c "" >/dev/null 2>&1; then
-        python=$candidate
+        py_cmd="$candidate"
         break
     fi
 done
-if [ -n "$python" ]; then
-    if ! "$python" -I -c '
+if [ -z "$py_cmd" ] && command -v py >/dev/null 2>&1 && py -3 -I -c "" >/dev/null 2>&1; then
+    py_cmd="py -3"
+fi
+if [ -z "$py_cmd" ]; then
+    echo "post-merge: overlay skipped (python unavailable to validate .private)"
+    exit 0
+fi
+
+# shellcheck disable=SC2086
+if ! $py_cmd -I -c '
 import os, stat, sys
 root = os.path.realpath(sys.argv[1])
 priv = os.path.join(root, ".private")
@@ -39,9 +49,8 @@ if stat.S_ISLNK(st.st_mode) or (attrs & reparse):
 if os.path.realpath(priv) != os.path.normpath(priv):
     sys.exit(1)
 ' "$root" 2>/dev/null; then
-        echo "post-merge: overlay skipped (.private is a link or junction)"
-        exit 0
-    fi
+    echo "post-merge: overlay skipped (.private is a link or junction)"
+    exit 0
 fi
 
 # Bind subsequent commands to the validated directory's inode via cwd so a concurrent swap of
@@ -51,15 +60,14 @@ cd "$private" 2>/dev/null || {
     exit 0
 }
 actual_cwd=$(pwd -P 2>/dev/null) || exit 0
-if [ -n "$python" ]; then
-    if ! "$python" -I -c '
+# shellcheck disable=SC2086
+if ! $py_cmd -I -c '
 import os, sys
 a, b = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
 sys.exit(0 if os.path.normcase(a) == os.path.normcase(b) else 1)
 ' "$actual_cwd" "$private" 2>/dev/null; then
-        echo "post-merge: overlay skipped (.private path changed during validation)"
-        exit 0
-    fi
+    echo "post-merge: overlay skipped (.private path changed during validation)"
+    exit 0
 fi
 
 # Reject redirected metadata (.git file or symlink) or non-repo .private/.
@@ -76,15 +84,14 @@ overlay_top=$(git rev-parse --show-toplevel 2>/dev/null) || {
     echo "post-merge: overlay skipped (.private is not a valid git repository)"
     exit 0
 }
-if [ -n "$python" ]; then
-    if ! "$python" -I -c '
+# shellcheck disable=SC2086
+if ! $py_cmd -I -c '
 import os, sys
 a, b = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
 sys.exit(0 if os.path.normcase(a) == os.path.normcase(b) else 1)
 ' "$overlay_top" "$actual_cwd" 2>/dev/null; then
-        echo "post-merge: overlay skipped (.private top-level mismatch)"
-        exit 0
-    fi
+    echo "post-merge: overlay skipped (.private top-level mismatch)"
+    exit 0
 fi
 
 # Dirty-checkout policy: always include untracked files (overriding status.showUntrackedFiles=no).

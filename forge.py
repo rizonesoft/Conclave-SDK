@@ -1412,8 +1412,8 @@ def setup_overlay(
             cloned = subprocess.run(
                 [gh, "repo", "clone", chosen, str(staging)],
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 timeout=OVERLAY_TIMEOUT * 3,
                 env=run_env,
                 creationflags=no_window,
@@ -1430,14 +1430,13 @@ def setup_overlay(
                 ["git", "-C", str(staging), "remote", "get-url", "origin"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
                 timeout=OVERLAY_TIMEOUT,
                 env=run_env,
                 creationflags=no_window,
             )
         except (OSError, subprocess.TimeoutExpired):
             return {"status": "skipped", "message": f"overlay: skipped (could not verify origin for {chosen})", "repo": chosen}
-        if origin_res.returncode != 0 or not (origin_res.stdout or "").strip():
+        if origin_res.returncode != 0 or not (origin_res.stdout or b"").strip():
             return {"status": "skipped", "message": f"overlay: skipped (could not verify origin for {chosen})", "repo": chosen}
 
         # Re-check destination and publish atomically without replacing any competing directory (even an empty one).
