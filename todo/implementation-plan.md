@@ -269,7 +269,7 @@ Sections: 29 | Checklist items: 169
 | [ ]    | D06 T05 §6  | Rollout to opted-in repositories, report-only to acting              | third-party | 6     |
 | [x]    | D06 T06 §1  | Daily $8 spend cap across uses and repositories                      | none        | 4     |
 | [x]    | D06 T06 §2  | Named API key per request and ledger attribution                     | none        | 4     |
-| [ ]    | D06 T06 §3  | Ordered provider routing with fallback and logging                   | none        | 4     |
+| [x]    | D06 T06 §3  | Ordered provider routing with fallback and logging                   | none        | 4     |
 | [ ]    | D07 T02 §10 | Redeem-check, GET-only atomic claim and PHP harness in WordPress kit | none        | 4     |
 
 ### Phase 99: Manual, operator only
@@ -283,6 +283,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 161/193 verified sections, 7 ready to run now.
+Progress: 162/193 verified sections, 6 ready to run now.
 
-Checklist: 1226/1407 items completed (includes Commit items).
+Checklist: 1227/1407 items completed (includes Commit items).

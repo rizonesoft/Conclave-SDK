@@ -1,0 +1,119 @@
+{
+  "ref": "D06 T06 \u00a73",
+  "title": "Ordered provider routing with fallback and logging",
+  "implementation_sha": "590615af6365510987072fb3b693cf83f35aa7d3",
+  "date": "2026-12-04",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T06-s3.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "python -m unittest discover -s global/tests -p test_judge.py -> Ran 59 tests in 60.528s (OK)",
+    "python -m unittest tests.test_forge -k markdown_table -k no_em_or_en_dashes -> Ran 2 tests in 0.734s (OK)",
+    "CI tests.yml https://github.com/rizonesoft/Conclave-SDK/actions/runs/47258848280 -> success (7/7 jobs)",
+    "CI pre-commit-commits.yml https://github.com/rizonesoft/Conclave-SDK/actions/runs/47258848270 -> success"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T06-s3.md",
+    "verdict": "capped",
+    "candidate": "2835dddc27340a7d779159f037cd407151e887d2",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T06-s3.md",
+    "candidate": "6337330b5520df2849c51c80addb7d12e5e96599",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "6337330b5520df2849c51c80addb7d12e5e96599",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 6,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-04T03:11:18Z",
+      "candidate": "60e34333e0dd940d6f89b275b8639ac080e43438",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-04T03:16:37Z",
+      "candidate": "86f347e598675870eb1c6e1367b73eeb7e85c2db",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-04T03:21:35Z",
+      "candidate": "2835dddc27340a7d779159f037cd407151e887d2",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}
