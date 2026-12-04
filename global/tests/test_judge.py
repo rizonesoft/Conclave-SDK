@@ -1718,7 +1718,7 @@ class JudgeTest(unittest.TestCase):
         return make
 
     def test_providers_validation_exits_2_without_disk_read_or_echo(self):
-        self._loosen(self.folder)  # would exit 1 if disk were touched before validation
+        from unittest import mock
         bad_cases = {
             "not list": "openai",
             "empty list": [],
@@ -1736,14 +1736,24 @@ class JudgeTest(unittest.TestCase):
             "duplicate entry": [{"provider": "openai", "model": "gpt-5.4"},
                                 {"provider": "openai", "model": "gpt-5.4"}],
         }
-        for label, bad in bad_cases.items():
-            with self.subTest(label=label):
-                code, out, err = judge.run("spiral-detector", request(providers=bad), home=self.home,
-                                           environ=self.environ, cwd=self.tmp.name)
-                self.assertEqual((code, out), (2, ""), label)
-                self.assertIn("bad request", err[0], label)
-                self.assertNotIn("evil-provider-secret", "\n".join(err))
-                self.assertNotIn("BAD MODEL!", "\n".join(err))
+
+        def fail_io(*_a, **_kw):
+            self.fail("unexpected filesystem access before providers validation")
+
+        with mock.patch.object(judge, "read_provider_key", side_effect=fail_io), \
+                mock.patch.object(judge, "_lstat_or_none", side_effect=fail_io), \
+                mock.patch.object(Path, "lstat", side_effect=fail_io), \
+                mock.patch.object(Path, "exists", side_effect=fail_io), \
+                mock.patch.object(Path, "read_text", side_effect=fail_io), \
+                mock.patch.object(Path, "open", side_effect=fail_io):
+            for label, bad in bad_cases.items():
+                with self.subTest(label=label):
+                    code, out, err = judge.run("spiral-detector", request(providers=bad), home=self.home,
+                                               environ=self.environ, cwd=self.tmp.name)
+                    self.assertEqual((code, out), (2, ""), label)
+                    self.assertIn("bad request", err[0], label)
+                    self.assertNotIn("evil-provider-secret", "\n".join(err))
+                    self.assertNotIn("BAD MODEL!", "\n".join(err))
 
     def test_ordered_provider_fallback_across_missing_key_sdk_credit_http_and_refusal(self):
         oai_key = self._write_provider_key("openai")
@@ -1888,6 +1898,57 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertEqual(len(goo_calls2), 0)
                 self.assertEqual(judge.status(self.home)["pending"]["provider"], "openai")
+
+        # Missing usage metadata on OpenAI or Google keeps pending set and halts without trying next provider.
+        for label, first_prov, bad_resp in (
+            ("openai-no-usage", "openai", SimpleNamespace(id="r1", model="gpt-5.4", status="completed",
+                                                          output_text='{"repeats": true, "reason": "x"}', usage=None)),
+            ("google-no-usage", "google", SimpleNamespace(response_id="g1", model_version="gemini-3.1-pro",
+                                                          text='{"repeats": true, "reason": "x"}', usage_metadata=None)),
+        ):
+            with self.subTest(absent_usage=label):
+                self.setUp()
+                self._write_provider_key("openai")
+                self._write_provider_key("google")
+                next_calls, next_keys, first_calls, first_keys = [], [], [], []
+                if first_prov == "openai":
+                    pair = [{"provider": "openai", "model": "gpt-5.4"}, {"provider": "google", "model": "gemini-3.1-pro"}]
+                    pf_u = {
+                        "openai": self._openai_factory([bad_resp], first_calls, first_keys),
+                        "google": self._google_factory([self._fake_google_response('{"repeats": true, "reason": "no"}')],
+                                                       next_calls, next_keys),
+                    }
+                else:
+                    pair = [{"provider": "google", "model": "gemini-3.1-pro"}, {"provider": "openai", "model": "gpt-5.4"}]
+                    pf_u = {
+                        "google": self._google_factory([bad_resp], first_calls, first_keys),
+                        "openai": self._openai_factory([self._fake_openai_response('{"repeats": true, "reason": "no"}')],
+                                                       next_calls, next_keys),
+                    }
+                code, out, err = judge.run("spiral-detector", request(question="No usage %s?" % label, providers=pair),
+                                           home=self.home, environ=self.environ, provider_factories=pf_u, cwd=self.tmp.name)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("omitted usage metadata", err[0])
+                self.assertEqual(len(next_calls), 0)
+                self.assertEqual(judge.status(self.home)["pending"]["provider"], first_prov)
+
+        # Google MAX_TOKENS finish_reason is refused and not cached even when JSON matches schema.
+        self.setUp()
+        self._write_provider_key("google")
+        goo_calls3, goo_keys3 = [], []
+        trunc_resp = self._fake_google_response('{"repeats": true, "reason": "looks valid"}')
+        trunc_resp.candidates = [SimpleNamespace(finish_reason="MAX_TOKENS")]
+        code, out, err = judge.run(
+            "spiral-detector",
+            request(question="Google max tokens?", providers=[{"provider": "google", "model": "gemini-3.1-pro"}]),
+            home=self.home, environ=self.environ,
+            provider_factories={"google": self._google_factory([trunc_resp], goo_calls3, goo_keys3)},
+            cwd=self.tmp.name,
+        )
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("MAX_TOKENS", err[0])
+        self.assertFalse((self.home / ".conclave" / "mechanics-cache").exists())
+        self.assertEqual(self.ledger()["calls"][-1]["ok"], False)
 
     def test_daily_cap_and_lifetime_spend_switch_halt_between_providers_and_anthropic_isolation(self):
         from unittest import mock

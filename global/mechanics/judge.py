@@ -622,12 +622,14 @@ def call_openai_api(req, model, client):
     except Exception as exc:
         _classify_provider_exc(exc, "openai API")
     usage = getattr(response, "usage", None)
-    details = getattr(usage, "input_tokens_details", None) if usage is not None else None
+    if usage is None:
+        raise JudgeFailure("the openai API response omitted usage metadata")
+    details = getattr(usage, "input_tokens_details", None)
     cached_in = int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
-    raw_in = int(getattr(usage, "input_tokens", 0) or 0) if usage is not None else 0
+    raw_in = int(getattr(usage, "input_tokens", 0) or 0)
     tokens = {
         "input_tokens": max(0, raw_in - cached_in),
-        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0) if usage is not None else 0,
+        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": cached_in,
     }
@@ -665,10 +667,12 @@ def call_google_api(req, model, client):
     except Exception as exc:
         _classify_provider_exc(exc, "google API")
     usage = getattr(response, "usage_metadata", None)
-    cached_in = int(getattr(usage, "cached_content_token_count", 0) or 0) if usage is not None else 0
-    prompt_in = int(getattr(usage, "prompt_token_count", 0) or 0) if usage is not None else 0
-    cand_out = int(getattr(usage, "candidates_token_count", 0) or 0) if usage is not None else 0
-    thought_out = int(getattr(usage, "thoughts_token_count", 0) or 0) if usage is not None else 0
+    if usage is None:
+        raise JudgeFailure("the google API response omitted usage metadata")
+    cached_in = int(getattr(usage, "cached_content_token_count", 0) or 0)
+    prompt_in = int(getattr(usage, "prompt_token_count", 0) or 0)
+    cand_out = int(getattr(usage, "candidates_token_count", 0) or 0)
+    thought_out = int(getattr(usage, "thoughts_token_count", 0) or 0)
     tokens = {
         "input_tokens": max(0, prompt_in - cached_in),
         "output_tokens": cand_out + thought_out,
@@ -679,6 +683,14 @@ def call_google_api(req, model, client):
     cost = round(_price(served, tokens), 6)
     record = {"backend": "api", "provider": "google", "model": model, "served_by": served,
               "tokens": tokens, "cost_usd": cost, "request_id": getattr(response, "response_id", None)}
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        reason = getattr(candidates[0], "finish_reason", None)
+        reason_name = getattr(reason, "name", None) or (str(reason) if reason is not None else None)
+        if reason_name is not None:
+            norm = reason_name.split(".")[-1].upper()
+            if norm != "STOP":
+                raise JudgeFailure("the answer stopped early (%s)" % norm, record)
     text = getattr(response, "text", None)
     if not isinstance(text, str) or not text.strip():
         raise JudgeFailure("the answer stopped early (empty response)", record)
