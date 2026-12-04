@@ -577,6 +577,29 @@ class OverlaySyncTest(unittest.TestCase):
             self.assertEqual(_git(fork_bare, "rev-parse", "refs/heads/main").stdout.strip(), fork_before)
             self.assertEqual(_git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip(), ov_before)
 
+    def test_sync_allows_unrelated_pushinsteadof_and_reconciles_stale_tracking_ref(self):
+        """An unrelated url.*.pushInsteadOf rule does not block sync, and a stale tracking ref is healed on retry."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            pair = _setup_pair(tmp, with_overlay=False)
+            pub, pub_bare = pair["pub"], pair["pub_bare"]
+            old_sha = _git(pub, "rev-parse", "HEAD").stdout.strip()
+            new_sha = _push_remote_commit(pub_bare, tmp, "heal-2", "public.txt", "heal2\n")
+            _git(pub, "pull", "--ff-only")
+            self.assertEqual(_git(pub, "rev-parse", "HEAD").stdout.strip(), new_sha)
+
+            # Simulate an unrelated host pushInsteadOf rule AND a stale refs/remotes/origin/main left at old_sha.
+            _git(pub, "config", "url.https://unrelated.example/push/.pushInsteadOf", "https://unrelated.example/fetch/")
+            _git(pub, "update-ref", "refs/remotes/origin/main", old_sha)
+            self.assertIn("ahead 1", _git(pub, "status", "-sb").stdout)
+
+            chk = _run_sync_cli(pub, "--check")
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            run = _run_sync_cli(pub)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertNotIn("ahead", _git(pub, "status", "-sb").stdout)
+            self.assertEqual(_git(pub, "rev-parse", "refs/remotes/origin/main").stdout.strip(), new_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

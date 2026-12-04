@@ -1696,15 +1696,22 @@ def _inspect_sync_repo(bound: _BoundRepo, name: str, *, env: dict[str, str]) -> 
     push_urls_res = bound.run_git(["remote", "get-url", "--push", "--all", remote_name], env=env)
     if fetch_urls_res.returncode != 0 or push_urls_res.returncode != 0:
         return {"name": name, "present": True, "state": "error", "reason": "could not resolve remote URLs", "ok": False}
-    # Preserve exact characters (including trailing spaces on POSIX paths) by splitting lines without stripping.
-    fetch_urls = [u for u in (fetch_urls_res.stdout or b"").decode("utf-8", "replace").splitlines() if u != ""]
-    push_urls = [u for u in (push_urls_res.stdout or b"").decode("utf-8", "replace").splitlines() if u != ""]
-    if len(fetch_urls) != 1 or len(push_urls) != 1 or fetch_urls != push_urls:
+    # Compare raw URL lines as bytes (no lossy decode or whitespace stripping) so distinct POSIX paths never alias.
+    fetch_url_bytes = [u for u in (fetch_urls_res.stdout or b"").splitlines() if u != b""]
+    push_url_bytes = [u for u in (push_urls_res.stdout or b"").splitlines() if u != b""]
+    if len(fetch_url_bytes) != 1 or len(push_url_bytes) != 1 or fetch_url_bytes != push_url_bytes:
         return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (push URL differs from fetch URL)", "ok": False}
-    push_instead_res = bound.run_git(["config", "--get-regexp", r"^url\..*\.pushinsteadof$"], env=env)
-    if push_instead_res.returncode == 0 and (push_instead_res.stdout or b"").strip():
-        return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (url.*.pushInsteadOf configured)", "ok": False}
-    remote_url = fetch_urls[0]
+    remote_url_bytes = fetch_url_bytes[0]
+    remote_url = os.fsdecode(remote_url_bytes)
+    # Refuse only when a configured url.<base>.pushInsteadOf prefix actually matches this remote URL.
+    push_instead_res = bound.run_git(["config", "--null", "--get-regexp", r"^url\..*\.pushinsteadof$"], env=env)
+    if push_instead_res.returncode == 0 and push_instead_res.stdout:
+        for entry in push_instead_res.stdout.split(b"\x00"):
+            if b"\n" not in entry:
+                continue
+            _, prefix = entry.split(b"\n", 1)
+            if prefix and remote_url_bytes.startswith(prefix):
+                return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (url.*.pushInsteadOf matches remote URL)", "ok": False}
     track_res = bound.run_git(["rev-parse", "--symbolic-full-name", "@{u}"], env=env)
     tracking_ref = _sync_git_text(track_res) if track_res.returncode == 0 else ""
     if not tracking_ref.startswith("refs/remotes/"):
@@ -1770,6 +1777,7 @@ def _inspect_sync_repo(bound: _BoundRepo, name: str, *, env: dict[str, str]) -> 
         "head_sha": head_sha,
         "remote": remote_name,
         "remote_url": remote_url,
+        "remote_url_bytes": remote_url_bytes,
         "remote_branch": remote_branch,
         "tracking_ref": tracking_ref,
         "remote_sha": remote_sha,
@@ -1847,6 +1855,13 @@ def sync_repo(
             if not info.get("present", True):
                 continue
             if info["ahead"] == 0 and info["behind"] == 0:
+                # Reconcile a stale remote-tracking ref (for example after a prior interrupted or locked update-ref).
+                cur_tr = bound.run_git(["rev-parse", "--verify", info["tracking_ref"]], env=base_env)
+                if cur_tr.returncode != 0 or _sync_git_text(cur_tr) != info["remote_sha"]:
+                    upd = bound.run_git(["update-ref", info["tracking_ref"], info["remote_sha"]], env=base_env)
+                    if upd.returncode != 0:
+                        sync_errors.append(f"{name}: could not update remote-tracking ref")
+                        break
                 completed.append(f"{name}: already level")
                 continue
 
@@ -1883,24 +1898,29 @@ def sync_repo(
                 completed.append(f"{name}: pulled")
 
             if info["ahead"] > 0:
-                # Re-verify remote URLs and pushInsteadOf rules right before push, then push directly to the exact
-                # inspected URL (never by mutable remote name) so neither config edits nor pushInsteadOf can redirect.
+                # Re-verify remote URLs right before push, then override remote.<name>.pushurl via -c on the command
+                # line (highest precedence in Git, and explicit pushurl is immune to url.*.pushInsteadOf rewrites).
                 cur_f = bound.run_git(["remote", "get-url", "--all", info["remote"]], env=base_env)
                 cur_p = bound.run_git(["remote", "get-url", "--push", "--all", info["remote"]], env=base_env)
-                cur_f_urls = [u for u in (cur_f.stdout or b"").decode("utf-8", "replace").splitlines() if u != ""]
-                cur_p_urls = [u for u in (cur_p.stdout or b"").decode("utf-8", "replace").splitlines() if u != ""]
-                cur_pio = bound.run_git(["config", "--get-regexp", r"^url\..*\.pushinsteadof$"], env=base_env)
+                cur_f_bytes = [u for u in (cur_f.stdout or b"").splitlines() if u != b""]
+                cur_p_bytes = [u for u in (cur_p.stdout or b"").splitlines() if u != b""]
                 if (
                     cur_f.returncode != 0
                     or cur_p.returncode != 0
-                    or cur_f_urls != [info["remote_url"]]
-                    or cur_p_urls != [info["remote_url"]]
-                    or (cur_pio.returncode == 0 and bool((cur_pio.stdout or b"").strip()))
+                    or cur_f_bytes != [info["remote_url_bytes"]]
+                    or cur_p_bytes != [info["remote_url_bytes"]]
                 ):
                     sync_errors.append(f"{name}: remote URL changed during sync; aborting safely")
                     break
                 push_res = bound.run_git(
-                    ["push", "--", info["remote_url"], f"{info['head_sha']}:refs/heads/{info['remote_branch']}"],
+                    [
+                        "-c",
+                        f"remote.{info['remote']}.pushurl={info['remote_url']}",
+                        "push",
+                        "--",
+                        info["remote"],
+                        f"{info['head_sha']}:refs/heads/{info['remote_branch']}",
+                    ],
                     env=base_env,
                 )
                 if push_res.returncode != 0:
