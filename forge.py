@@ -1194,6 +1194,262 @@ def _approve_codex_hook(target_root: Path) -> str:
     return "approved" if any(r["approved"] for r in results) else "trusted"
 
 
+DEFAULT_OVERLAY_REPO = "rizonetech/Conclave-SDK-private"
+OVERLAY_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+OVERLAY_TIMEOUT = 60
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """True when `path` is a symlink or a Windows NTFS reparse point (junction); never follows the target."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse)
+
+
+def _valid_overlay_repo(value: object) -> bool:
+    """True only for a safe `owner/repo` slug with no leading dash, whitespace, control characters, or `..`."""
+    if not isinstance(value, str) or not OVERLAY_REPO_RE.fullmatch(value):
+        return False
+    owner, name = value.split("/", 1)
+    return ".." not in owner and ".." not in name and owner not in (".", "..") and name not in (".", "..")
+
+
+def _read_overlay_repo_from_local_toml(target_root: Path) -> tuple[str | None, str | None]:
+    """Read optional `[overlay] repo` from `.conclave/local.toml` without following symlinks or junctions.
+
+    Returns `(repo_or_none, error_reason_or_none)`. Never raises on malformed or linked files."""
+    conclave_dir = target_root / ".conclave"
+    local_toml = conclave_dir / "local.toml"
+    if _is_link_or_reparse(conclave_dir) or _is_link_or_reparse(local_toml):
+        return None, ".conclave/local.toml is a link"
+    try:
+        st = os.lstat(local_toml)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, ".conclave/local.toml cannot be read"
+    if not stat.S_ISREG(st.st_mode):
+        return None, ".conclave/local.toml is not a regular file"
+    try:
+        raw = local_toml.read_bytes()
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None, "invalid TOML in .conclave/local.toml"
+    if "overlay" not in data:
+        return None, None
+    overlay = data["overlay"]
+    if not isinstance(overlay, dict):
+        return None, "invalid [overlay] table in .conclave/local.toml"
+    if "repo" not in overlay:
+        return None, None
+    repo = overlay["repo"]
+    if not _valid_overlay_repo(repo):
+        return None, "invalid [overlay] repo in .conclave/local.toml"
+    return repo, None
+
+
+def resolve_overlay_repo(
+    target_root: Path,
+    *,
+    env: dict[str, str] | None = None,
+    default: str = DEFAULT_OVERLAY_REPO,
+) -> tuple[str | None, str | None]:
+    """Resolve the overlay repository slug: `CONCLAVE_OVERLAY_REPO` > `[overlay] repo` > `default`.
+
+    Returns `(repo, None)` on success, or `(None, reason)` when an explicit override or settings entry is invalid."""
+    source_env = os.environ if env is None else env
+    if "CONCLAVE_OVERLAY_REPO" in source_env:
+        env_val = source_env["CONCLAVE_OVERLAY_REPO"]
+        if env_val != "":
+            if not _valid_overlay_repo(env_val):
+                return None, "invalid CONCLAVE_OVERLAY_REPO"
+            return env_val, None
+    from_toml, err = _read_overlay_repo_from_local_toml(target_root)
+    if err is not None:
+        return None, err
+    if from_toml is not None:
+        return from_toml, None
+    if not _valid_overlay_repo(default):
+        return None, "invalid default overlay repo"
+    return default, None
+
+
+def _overlay_existing_state(private_dir: Path) -> tuple[str, str] | None:
+    """Inspect `.private` via `lstat` without following links; returns `(status, message)` if it exists, else None."""
+    try:
+        st = os.lstat(private_dir)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ("skipped", "overlay: skipped (.private cannot be inspected)")
+    if _is_link_or_reparse(private_dir):
+        return ("skipped", "overlay: skipped (.private is a link)")
+    if stat.S_ISDIR(st.st_mode):
+        return ("present", "overlay: already present (.private)")
+    return ("skipped", "overlay: skipped (.private exists and is not a directory)")
+
+
+def _overlay_git_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Copy `env` with repository-local Git variables removed so a child repo is never redirected."""
+    cleaned = dict(os.environ if env is None else env)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX"):
+        cleaned.pop(key, None)
+    return cleaned
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a directory tree even when Git marked object files read-only on Windows."""
+    def _clear_readonly(func, p, _exc):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_readonly)
+    else:
+        shutil.rmtree(path, onerror=_clear_readonly)
+
+
+def setup_overlay(
+    target_root: Path,
+    *,
+    repo: str | None = None,
+    env: dict[str, str] | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Clone the private overlay into `<target_root>/.private` when absent and accessible via `gh`.
+
+    Inspects `.private` via `lstat` before reading any settings or invoking `gh`, clones into an exclusively owned
+    sibling staging directory, verifies `.git` and `origin`, and publishes without replacing an existing destination.
+    Never prints credentials or raw child stderr, and never raises on missing/signed-out/refused `gh`."""
+    target_root = Path(target_root).resolve()
+    private_dir = target_root / ".private"
+    existing = _overlay_existing_state(private_dir)
+    if existing is not None:
+        status, message = existing
+        return {"status": status, "message": message, "repo": None}
+
+    if repo is not None:
+        if not _valid_overlay_repo(repo):
+            return {"status": "skipped", "message": "overlay: skipped (invalid overlay repo)", "repo": None}
+        chosen = repo
+    else:
+        chosen, err = resolve_overlay_repo(target_root, env=env)
+        if err is not None or chosen is None:
+            return {"status": "skipped", "message": f"overlay: skipped ({err or 'invalid overlay repo'})", "repo": None}
+
+    run_env = _overlay_git_env(env)
+    gh = shutil.which("gh", path=run_env.get("PATH"))
+    if not gh:
+        return {"status": "skipped", "message": "overlay: skipped (gh not found)", "repo": chosen}
+
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        viewed = subprocess.run(
+            [gh, "repo", "view", chosen],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=OVERLAY_TIMEOUT,
+            env=run_env,
+            creationflags=no_window,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "skipped", "message": f"overlay: skipped (gh could not check {chosen})", "repo": chosen}
+    if viewed.returncode != 0:
+        return {"status": "skipped", "message": f"overlay: skipped (no access to {chosen} or gh not signed in)", "repo": chosen}
+
+    if dry_run:
+        return {"status": "would_clone", "message": f"overlay: would clone {chosen} into .private", "repo": chosen}
+
+    staging = Path(tempfile.mkdtemp(prefix=".private-clone-", dir=target_root))
+    published = False
+    try:
+        try:
+            cloned = subprocess.run(
+                [gh, "repo", "clone", chosen, str(staging)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=OVERLAY_TIMEOUT * 3,
+                env=run_env,
+                creationflags=no_window,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {"status": "skipped", "message": f"overlay: skipped (clone of {chosen} failed)", "repo": chosen}
+        if cloned.returncode != 0:
+            return {"status": "skipped", "message": f"overlay: skipped (clone of {chosen} failed)", "repo": chosen}
+        git_dir = staging / ".git"
+        if _is_link_or_reparse(git_dir) or not git_dir.is_dir():
+            return {"status": "skipped", "message": f"overlay: skipped (clone of {chosen} produced no .git directory)", "repo": chosen}
+        try:
+            origin_res = subprocess.run(
+                ["git", "-C", str(staging), "remote", "get-url", "origin"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=OVERLAY_TIMEOUT,
+                env=run_env,
+                creationflags=no_window,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {"status": "skipped", "message": f"overlay: skipped (could not verify origin for {chosen})", "repo": chosen}
+        if origin_res.returncode != 0 or not (origin_res.stdout or "").strip():
+            return {"status": "skipped", "message": f"overlay: skipped (could not verify origin for {chosen})", "repo": chosen}
+
+        # Re-check destination right before publish so a competing directory (including an empty one) is never replaced.
+        competing = _overlay_existing_state(private_dir)
+        if competing is not None:
+            status, message = competing
+            return {"status": status, "message": message, "repo": chosen}
+        try:
+            os.rename(staging, private_dir)
+            published = True
+        except OSError:
+            competing = _overlay_existing_state(private_dir)
+            if competing is not None:
+                status, message = competing
+                return {"status": status, "message": message, "repo": chosen}
+            return {"status": "skipped", "message": f"overlay: skipped (could not publish .private for {chosen})", "repo": chosen}
+    finally:
+        if not published:
+            _rmtree_force(staging)
+
+    return {"status": "cloned", "message": f"overlay: cloned {chosen} into .private", "repo": chosen}
+
+
+def setup_repo(
+    target_root: Path = FORGE_ROOT,
+    *,
+    dry_run: bool = False,
+    env: dict[str, str] | None = None,
+) -> dict:
+    """Configure repository hooks (`core.hooksPath`) and clone the private overlay when accessible."""
+    target_root = Path(target_root).resolve()
+    hook_state = "dry-run" if dry_run else _enable_pre_commit_hook(target_root)
+    overlay = setup_overlay(target_root, env=env, dry_run=dry_run)
+    post_merge_note = None
+    if hook_state.startswith("left:"):
+        post_merge_note = ("hooks: post-merge is inactive under your existing hooks setup; call scripts/hooks/post-merge "
+                           "from your own post-merge hook to pull .private automatically")
+    return {
+        "target": target_root.as_posix(),
+        "dry_run": dry_run,
+        "hooks": hook_state,
+        "overlay": overlay,
+        "post_merge_note": post_merge_note,
+    }
+
+
 # What `diff` says of each kit file. With a record entry: the first six. Without one (a kit installed before the
 # record existed, or a file the project had before the install): missing, identical or differs. Never read: unsafe.
 # A read that fails: unreadable. The generated Laravel .mcp.json has no template to compare: generated.
@@ -5647,6 +5903,10 @@ def main(argv: list[str] | None = None) -> int:
     p_self = sub.add_parser("self-sync", help="Refresh the SDK's own installed copy of base, todo, reviewer and automations")
     p_self.add_argument("--dry-run", action="store_true", help="List the files that would change without writing")
 
+    p_setup = sub.add_parser("setup", help="Enable repository hooks and clone the private overlay when accessible")
+    p_setup.add_argument("--dry-run", action="store_true", help="Report what setup would do without writing")
+    p_setup.add_argument("--root", default=None, help=argparse.SUPPRESS)
+
     p_copies = sub.add_parser("skill-copies", help="Write each kit's Antigravity and Codex skill files from its "
                                                    "Claude files and skill-patches/")
     p_copies.add_argument("--check", action="store_true",
@@ -5682,6 +5942,14 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if args.command == "self-sync":
         print(json.dumps(self_sync(dry_run=args.dry_run), indent=2))
+        return 0
+    if args.command == "setup":
+        root = Path(args.root).resolve() if args.root else FORGE_ROOT
+        report = setup_repo(root, dry_run=args.dry_run)
+        print(f"hooks: {report['hooks']}")
+        print(report["overlay"]["message"])
+        if report["post_merge_note"]:
+            print(report["post_merge_note"])
         return 0
 
     if args.command == "skill-copies":

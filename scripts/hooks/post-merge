@@ -1,0 +1,92 @@
+#!/bin/sh
+# Pull the private overlay (.private/) after a merge-based git pull of the public repository.
+# Always exits 0 so it never fails a public merge, never follows symlinks or Windows junctions,
+# never pulls over local edits in .private/, and never prints remote credentials.
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+private="$root/.private"
+
+# Absent overlay: stay quiet and exit 0.
+if [ ! -e "$private" ] && [ ! -L "$private" ]; then
+    exit 0
+fi
+
+# Reject symlinks immediately without following them.
+if [ -L "$private" ]; then
+    echo "post-merge: overlay skipped (.private is a link)"
+    exit 0
+fi
+
+# Reject redirected metadata (.git file or symlink) or non-repo .private/.
+if [ -L "$private/.git" ] || [ ! -d "$private/.git" ]; then
+    echo "post-merge: overlay skipped (.private/.git is not a real git directory)"
+    exit 0
+fi
+
+# Verify .private is not a Windows junction/reparse point and resolves directly under $root.
+python=
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -I -c "" >/dev/null 2>&1; then
+        python=$candidate
+        break
+    fi
+done
+if [ -n "$python" ]; then
+    if ! "$python" -I -c '
+import os, stat, sys
+root = os.path.realpath(sys.argv[1])
+priv = os.path.join(root, ".private")
+st = os.lstat(priv)
+attrs = getattr(st, "st_file_attributes", 0)
+reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+if stat.S_ISLNK(st.st_mode) or (attrs & reparse):
+    sys.exit(1)
+if os.path.realpath(priv) != os.path.normpath(priv):
+    sys.exit(1)
+' "$root" 2>/dev/null; then
+        echo "post-merge: overlay skipped (.private is a link or junction)"
+        exit 0
+    fi
+fi
+
+# Clear repository-local Git variables inherited from the public merge hook.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_SUPER_PREFIX
+
+# Verify Git resolves the overlay's own top-level inside .private.
+overlay_top=$(git -C "$private" rev-parse --show-toplevel 2>/dev/null) || {
+    echo "post-merge: overlay skipped (.private is not a valid git repository)"
+    exit 0
+}
+if [ -n "$python" ]; then
+    if ! "$python" -I -c '
+import os, sys
+a, b = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
+sys.exit(0 if os.path.normcase(a) == os.path.normcase(b) else 1)
+' "$overlay_top" "$private" 2>/dev/null; then
+        echo "post-merge: overlay skipped (.private top-level mismatch)"
+        exit 0
+    fi
+fi
+
+# Dirty-checkout policy: preserve local edits instead of pulling over them.
+status_out=$(git -C "$private" status --porcelain 2>/dev/null) || {
+    echo "post-merge: overlay pull failed (could not inspect .private status)" >&2
+    exit 0
+}
+if [ -n "$status_out" ]; then
+    echo "post-merge: overlay skipped (local edits present)"
+    exit 0
+fi
+
+before=$(git -C "$private" rev-parse HEAD 2>/dev/null) || before=""
+if git -C "$private" pull --ff-only >/dev/null 2>&1; then
+    after=$(git -C "$private" rev-parse HEAD 2>/dev/null) || after=""
+    if [ -n "$before" ] && [ "$before" = "$after" ]; then
+        echo "post-merge: overlay up to date"
+    else
+        echo "post-merge: overlay fast-forwarded"
+    fi
+else
+    echo "post-merge: overlay pull failed (diverged or remote unavailable; run git -C .private pull --ff-only)" >&2
+fi
+exit 0
