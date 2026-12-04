@@ -561,15 +561,22 @@ class OverlaySetupTest(unittest.TestCase):
                 f"priv = pathlib.Path({str(pub / '.private')!r})\n"
                 f"other = pathlib.Path({str(other_checkout)!r})\n"
                 f"moved = pathlib.Path({str(tmp / 'moved-private')!r})\n"
+                f"moved_git = pathlib.Path({str(tmp / 'moved-git')!r})\n"
                 f"log = pathlib.Path({str(swap_log)!r})\n"
                 "args = sys.argv[1:]\n"
                 "if args[:1] == ['status'] and not log.exists():\n"
+                "    git_blocked = False\n"
+                "    try:\n"
+                "        os.rename(priv / '.git', moved_git)\n"
+                "        os.symlink(other / '.git', priv / '.git', target_is_directory=True)\n"
+                "    except OSError:\n"
+                "        git_blocked = True\n"
                 "    try:\n"
                 "        os.rename(priv, moved)\n"
                 "        os.symlink(other, priv, target_is_directory=True)\n"
                 "        log.write_text('swapped\\n', encoding='utf-8')\n"
                 "    except OSError:\n"
-                "        log.write_text('blocked\\n', encoding='utf-8')\n"
+                "        log.write_text('blocked:' + str(git_blocked) + '\\n', encoding='utf-8')\n"
                 "if os.name == 'nt':\n"
                 "    sys.exit(subprocess.run([real_git, *args]).returncode)\n"
                 "os.execv(real_git, [real_git, *args])\n",
@@ -603,13 +610,13 @@ class OverlaySetupTest(unittest.TestCase):
             self.assertTrue(swap_log.is_file(), "swap hook did not fire during status")
             outcome = swap_log.read_text(encoding="utf-8").strip()
             if os.name == "nt":
-                # On Windows, holding .private open without FILE_SHARE_DELETE blocks concurrent rename.
-                self.assertEqual(outcome, "blocked")
+                # On Windows, holding both .private and .private/.git open without FILE_SHARE_DELETE blocks renames.
+                self.assertEqual(outcome, "blocked:True")
             else:
-                # On POSIX, even when .private is swapped to a symlink mid-run, fchdir + GIT_DIR=/proc/self/fd keeps
-                # git bound to the original directory and other_checkout is never pulled.
+                # On POSIX, even when both .private and .private/.git are swapped to symlinks mid-run, fchdir +
+                # GIT_DIR=/proc/self/fd keeps git bound to the original checkout/metadata and other_checkout is untouched.
                 self.assertEqual(outcome, "swapped")
-                self.assertEqual(_git(tmp / "moved-private", "rev-parse", "HEAD").stdout.strip(), overlay_v2)
+                self.assertEqual(_git(tmp / "moved-private", "--git-dir", str(tmp / "moved-git"), "rev-parse", "HEAD").stdout.strip(), overlay_v2)
             self.assertEqual(_git(other_checkout, "rev-parse", "HEAD").stdout.strip(), other_v1)
 
 

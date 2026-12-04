@@ -52,7 +52,7 @@ for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"
 def open_win_dir_locked(path):
     """Open `path` without FILE_SHARE_DELETE and verify it is a real directory (not a reparse point/junction)."""
     k32 = ctypes.windll.kernel32
-    FILE_READ_ATTRIBUTES = 0x80
+    FILE_LIST_AND_READ_ATTRS = 0x81
     FILE_SHARE_READ = 0x1
     FILE_SHARE_WRITE = 0x2
     OPEN_EXISTING = 3
@@ -63,7 +63,7 @@ def open_win_dir_locked(path):
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
     k32.CreateFileW.restype = ctypes.c_void_p
     h = k32.CreateFileW(
-        path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        path, FILE_LIST_AND_READ_ATTRS, FILE_SHARE_READ | FILE_SHARE_WRITE,
         None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
     )
     if h is None or h == INVALID_HANDLE_VALUE:
@@ -125,24 +125,29 @@ try:
         except OSError:
             print("post-merge: overlay skipped (.private/.git is not a real git directory)")
             sys.exit(0)
-        if os.path.isdir(f"/proc/self/fd/{posix_git_fd}"):
-            env["GIT_DIR"] = f"/proc/self/fd/{posix_git_fd}"
-            env["GIT_WORK_TREE"] = "."
-            pass_fds = (posix_git_fd,)
+        if not os.path.isdir(f"/proc/self/fd/{posix_git_fd}"):
+            print("post-merge: overlay skipped (.private/.git descriptor cannot be bound)")
+            sys.exit(0)
+        env["GIT_DIR"] = f"/proc/self/fd/{posix_git_fd}"
+        env["GIT_WORK_TREE"] = "."
+        pass_fds = (posix_git_fd,)
 
     git_exe = shutil.which("git", path=env.get("PATH")) or "git"
 
     def run_git(*args):
-        return subprocess.run(
-            [git_exe, *args],
-            cwd=".",
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=60,
-            pass_fds=pass_fds,
-            creationflags=no_window,
-        )
+        try:
+            return subprocess.run(
+                [git_exe, *args],
+                cwd=".",
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=60,
+                pass_fds=pass_fds,
+                creationflags=no_window,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return subprocess.CompletedProcess([git_exe, *args], 124, b"", b"")
 
     # Verify Git top-level matches the pinned working directory.
     top = run_git("rev-parse", "--show-toplevel")
