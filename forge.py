@@ -1221,7 +1221,7 @@ def _valid_overlay_repo(value: object) -> bool:
 
 
 def _read_overlay_repo_from_local_toml(target_root: Path) -> tuple[str | None, str | None]:
-    """Read optional `[overlay] repo` from `.conclave/local.toml` without following symlinks or junctions.
+    """Read optional `[overlay] repo` from `.conclave/local.toml` via the shared settings reader without following links.
 
     Returns `(repo_or_none, error_reason_or_none)`. Never raises on malformed or linked files."""
     conclave_dir = target_root / ".conclave"
@@ -1237,9 +1237,8 @@ def _read_overlay_repo_from_local_toml(target_root: Path) -> tuple[str | None, s
     if not stat.S_ISREG(st.st_mode):
         return None, ".conclave/local.toml is not a regular file"
     try:
-        raw = local_toml.read_bytes()
-        data = tomllib.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        data = _local_settings_module().read_local_settings(target_root)
+    except (OSError, ValueError):
         return None, "invalid TOML in .conclave/local.toml"
     if "overlay" not in data:
         return None, None
@@ -1319,6 +1318,38 @@ def _rmtree_force(path: Path) -> None:
         shutil.rmtree(path, onerror=_clear_readonly)
 
 
+def _publish_dir_noreplace(src: Path, dst: Path) -> None:
+    """Atomically rename `src` to `dst` without replacing an existing destination (including an empty directory)."""
+    if os.name == "nt":
+        os.rename(src, dst)
+        return
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is not None:
+            AT_FDCWD = -100
+            RENAME_NOREPLACE = 1
+            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            renameat2.restype = ctypes.c_int
+            rc = renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE)
+            if rc == 0:
+                return
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(src), None, str(dst))
+    if _overlay_existing_state(dst) is not None:
+        raise FileExistsError(str(dst))
+    os.rename(src, dst)
+
+
+def _overlay_staging_parent(target_root: Path) -> Path:
+    """Keep overlay staging outside the public worktree (under `.git/` when it is a real directory) so a killed
+    clone never leaves untracked private files visible to `git status`."""
+    git_dir = target_root / ".git"
+    if not _is_link_or_reparse(git_dir) and git_dir.is_dir():
+        return git_dir
+    return Path(tempfile.gettempdir())
+
+
 def setup_overlay(
     target_root: Path,
     *,
@@ -1329,8 +1360,8 @@ def setup_overlay(
     """Clone the private overlay into `<target_root>/.private` when absent and accessible via `gh`.
 
     Inspects `.private` via `lstat` before reading any settings or invoking `gh`, clones into an exclusively owned
-    sibling staging directory, verifies `.git` and `origin`, and publishes without replacing an existing destination.
-    Never prints credentials or raw child stderr, and never raises on missing/signed-out/refused `gh`."""
+    staging directory outside the public worktree, verifies `.git` and `origin`, and publishes without replacing an
+    existing destination. Never prints credentials or raw child stderr, and never raises on missing/signed-out/refused `gh`."""
     target_root = Path(target_root).resolve()
     private_dir = target_root / ".private"
     existing = _overlay_existing_state(private_dir)
@@ -1355,10 +1386,10 @@ def setup_overlay(
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         viewed = subprocess.run(
-            [gh, "repo", "view", chosen],
+            [gh, "repo", "view", chosen, "--json", "name"],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=OVERLAY_TIMEOUT,
             env=run_env,
             creationflags=no_window,
@@ -1371,7 +1402,10 @@ def setup_overlay(
     if dry_run:
         return {"status": "would_clone", "message": f"overlay: would clone {chosen} into .private", "repo": chosen}
 
-    staging = Path(tempfile.mkdtemp(prefix=".private-clone-", dir=target_root))
+    try:
+        staging = Path(tempfile.mkdtemp(prefix="conclave-overlay-stage-", dir=_overlay_staging_parent(target_root)))
+    except OSError:
+        return {"status": "skipped", "message": f"overlay: skipped (could not create staging directory for {chosen})", "repo": chosen}
     published = False
     try:
         try:
@@ -1406,13 +1440,13 @@ def setup_overlay(
         if origin_res.returncode != 0 or not (origin_res.stdout or "").strip():
             return {"status": "skipped", "message": f"overlay: skipped (could not verify origin for {chosen})", "repo": chosen}
 
-        # Re-check destination right before publish so a competing directory (including an empty one) is never replaced.
+        # Re-check destination and publish atomically without replacing any competing directory (even an empty one).
         competing = _overlay_existing_state(private_dir)
         if competing is not None:
             status, message = competing
             return {"status": status, "message": message, "repo": chosen}
         try:
-            os.rename(staging, private_dir)
+            _publish_dir_noreplace(staging, private_dir)
             published = True
         except OSError:
             competing = _overlay_existing_state(private_dir)

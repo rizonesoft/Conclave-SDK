@@ -367,7 +367,32 @@ class OverlaySetupTest(unittest.TestCase):
             self.assertEqual(_git(pub / ".private", "rev-parse", "HEAD").stdout.strip(), overlay_head)
             forge._rmtree_force(pub / ".private")
 
-            # 5. Competing empty .private directory created during clone survives untouched; staging is cleaned up.
+            # 6. Competing empty .private directory created right before real _publish_dir_noreplace survives with same inode.
+            staging_dir = pub / ".git" / "conclave-overlay-stage-test"
+            staging_dir.mkdir(parents=True)
+            (staging_dir / "payload.txt").write_text("from-staging\n", encoding="utf-8")
+            # Staging under .git/ is invisible to git status in the public worktree even if setup is killed.
+            pub_status = _git(pub, "status", "--untracked-files=all", "--porcelain").stdout
+            self.assertNotIn("conclave-overlay-stage", pub_status)
+            self.assertNotIn("payload.txt", pub_status)
+            (pub / ".private").mkdir()
+            before_ino = os.lstat(pub / ".private").st_ino
+            with self.assertRaises(OSError):
+                forge._publish_dir_noreplace(staging_dir, pub / ".private")
+            self.assertEqual(os.lstat(pub / ".private").st_ino, before_ino)
+            self.assertEqual(list((pub / ".private").iterdir()), [])
+            forge._rmtree_force(staging_dir)
+            forge._rmtree_force(pub / ".private")
+
+            # 7. mkdtemp ENOSPC after gh repo view succeeds skips overlay cleanly instead of failing setup.
+            _make_fake_gh(bin_dir, log_file, clone_map={forge.DEFAULT_OVERLAY_REPO: str(overlay_bare)})
+            with mock.patch.object(forge.tempfile, "mkdtemp", side_effect=OSError(28, "No space left on device")):
+                res_enospc = forge.setup_repo(pub, env=env)
+            self.assertEqual(res_enospc["overlay"]["status"], "skipped")
+            self.assertIn("staging directory", res_enospc["overlay"]["message"])
+            self.assertEqual(res_enospc["hooks"], "enabled")
+
+            # 8. Competing empty .private directory created during clone survives untouched; staging is cleaned up.
             _make_fake_gh(
                 bin_dir,
                 log_file,
@@ -378,7 +403,7 @@ class OverlaySetupTest(unittest.TestCase):
             self.assertEqual(res_compete["status"], "present")
             self.assertTrue((pub / ".private").is_dir())
             self.assertEqual(list((pub / ".private").iterdir()), [])
-            self.assertEqual(list(pub.glob(".private-clone-*")), [])
+            self.assertEqual(list((pub / ".git").glob("conclave-overlay-stage-*")), [])
 
     def test_owned_hooks_directory_surfaces_inactive_post_merge_and_apply_kit_never_clones(self):
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -428,8 +453,9 @@ class OverlaySetupTest(unittest.TestCase):
             self.assertIn("post-merge: overlay up to date", pulled2.stdout + pulled2.stderr)
             self.assertEqual(_git(pub / ".private", "rev-parse", "HEAD").stdout.strip(), overlay_v2)
 
-            # 3. Dirty overlay preserves local edits and skips pull without failing public merge.
+            # 3. Dirty overlay preserves local edits (even with status.showUntrackedFiles=no) and skips pull.
             overlay_v3 = _push_commit(overlay_bare, tmp, "ov-3", "ov.txt", "ov3\n")
+            _git(pub / ".private", "config", "status.showUntrackedFiles", "no")
             (pub / ".private" / "local-edit.txt").write_text("uncommitted\n", encoding="utf-8")
             _push_commit(pub_bare, tmp, "pub-4", "pub.txt", "pub4\n")
             pulled3 = _git(pub, "pull", "--ff-only")
@@ -437,6 +463,7 @@ class OverlaySetupTest(unittest.TestCase):
             self.assertEqual(_git(pub / ".private", "rev-parse", "HEAD").stdout.strip(), overlay_v2)
             self.assertEqual((pub / ".private" / "local-edit.txt").read_text(encoding="utf-8"), "uncommitted\n")
             (pub / ".private" / "local-edit.txt").unlink()
+            _git(pub / ".private", "config", "--unset", "status.showUntrackedFiles")
 
             # 4. Diverged overlay prints failure line to stderr without failing public merge.
             (pub / ".private" / "diverge.txt").write_text("local\n", encoding="utf-8")
