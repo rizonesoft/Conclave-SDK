@@ -638,7 +638,7 @@ class OverlaySetupTest(unittest.TestCase):
             _git(pub / ".private", "reset", "--hard", overlay_v1)
 
             marker = tmp / "pwned.txt"
-            for name in ("git.cmd", "git.bat", "git.exe", "git"):
+            for name in ("git.cmd", "git.bat", "git.exe", "git", "taskkill.exe", "taskkill.cmd"):
                 decoy = pub / ".private" / name
                 decoy.write_text(f"@echo pwned > \"{marker}\"\r\n", encoding="utf-8")
                 if os.name != "nt":
@@ -682,10 +682,10 @@ class OverlaySetupTest(unittest.TestCase):
                 f"real_git = {real_git!r}\n"
                 "args = sys.argv[1:]\n"
                 "if args[:1] == ['pull']:\n"
-                "    # Spawn a grandchild inheriting stdout/stderr that outlives the direct child if not tree-killed.\n"
+                "    # Spawn a grandchild inheriting stdout/stderr, then exit immediately so the\n"
+                "    # grandchild is orphaned while still holding stdout/stderr open.\n"
                 "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], close_fds=False)\n"
-                "    time.sleep(30)\n"
-                "    sys.exit(0)\n"
+                "    sys.exit(1)\n"
                 "if os.name == 'nt':\n"
                 "    sys.exit(subprocess.run([real_git, *args]).returncode)\n"
                 "os.execv(real_git, [real_git, *args])\n",
@@ -728,20 +728,88 @@ class OverlaySetupTest(unittest.TestCase):
             self.assertNotIn("Traceback", done.stderr)
             self.assertEqual(_git(pub / ".private", "rev-parse", "HEAD").stdout.strip(), overlay_v1)
 
-    def test_post_merge_atomic_entry_binds_before_chdir(self):
-        """post-merge must bind .private via O_NOFOLLOW+fchdir (POSIX) or locked handle before chdir (Windows)."""
-        hook_text = (ROOT / "scripts" / "hooks" / "post-merge").read_text(encoding="utf-8")
-        # POSIX path must open with O_NOFOLLOW and enter via os.fchdir (never os.chdir on a checked path).
-        self.assertIn("O_NOFOLLOW", hook_text)
-        self.assertIn("os.fchdir(posix_fd)", hook_text)
-        # Windows path must acquire the non-delete-shared handle before calling os.chdir(priv).
-        lock_pos = hook_text.index("open_win_dir_locked(priv)")
-        chdir_pos = hook_text.index("os.chdir(priv)")
-        self.assertLess(lock_pos, chdir_pos, "Windows post-merge must lock .private before os.chdir(priv)")
-        # git executable resolution must happen strictly from PATH before entering .private.
-        resolve_pos = hook_text.index("resolve_git_from_path")
-        self.assertLess(resolve_pos, chdir_pos)
-        self.assertNotIn("shutil.which", hook_text)
+    def test_post_merge_rejects_symlink_swapped_after_shell_check(self):
+        """Swapping .private to a link/junction AFTER the shell -L check and BEFORE Python opens it must be rejected."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, pub = _make_public_repo(tmp)
+            overlay_bare, overlay_v1 = _make_bare_remote(tmp, "overlay")
+            _push_commit(overlay_bare, tmp, "ov-2", "ov.txt", "ov2\n")
+            _git(tmp, "clone", str(overlay_bare), str(pub / ".private"))
+            _git(pub / ".private", "reset", "--hard", overlay_v1)
+
+            other_bare, other_v1 = _make_bare_remote(tmp, "other")
+            _push_commit(other_bare, tmp, "other-2", "other.txt", "other2\n")
+            other_checkout = tmp / "other-checkout"
+            _git(tmp, "clone", str(other_bare), str(other_checkout))
+            _git(other_checkout, "reset", "--hard", other_v1)
+
+            py_bin = tmp / "py-swap-bin"
+            py_bin.mkdir()
+            swap_marker = tmp / "pre-entry-swapped.log"
+            py_shim = py_bin / "swap_py.py"
+            py_shim.write_text(
+                "import os, pathlib, subprocess, sys\n"
+                f"real_py = {sys.executable!r}\n"
+                f"priv = pathlib.Path({str(pub / '.private')!r})\n"
+                f"other = pathlib.Path({str(other_checkout)!r})\n"
+                f"moved = pathlib.Path({str(tmp / 'moved-pre-entry')!r})\n"
+                f"marker = pathlib.Path({str(swap_marker)!r})\n"
+                "args = sys.argv[1:]\n"
+                "# Trigger only on the real post-merge Python payload (not the empty probe -I -c '').\n"
+                "if len(args) >= 3 and args[:2] == ['-I', '-c'] and args[2].strip() and not marker.exists():\n"
+                "    os.rename(priv, moved)\n"
+                "    if os.name == 'nt':\n"
+                "        subprocess.run(['cmd', '/c', 'mklink', '/J', str(priv), str(other)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                "    else:\n"
+                "        os.symlink(other, priv, target_is_directory=True)\n"
+                "    marker.write_text('swapped\\n', encoding='utf-8')\n"
+                "if os.name == 'nt':\n"
+                "    sys.exit(subprocess.run([real_py, *args]).returncode)\n"
+                "os.execv(real_py, [real_py, *args])\n",
+                encoding="utf-8",
+            )
+            for name in ("python3", "python"):
+                shim_sh = py_bin / name
+                shim_sh.write_text(
+                    f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "{py_shim.as_posix()}" "$@"\n',
+                    encoding="utf-8",
+                )
+                os.chmod(shim_sh, 0o755)
+                if os.name == "nt":
+                    (py_bin / f"{name}.cmd").write_text(
+                        f'@echo off\r\n"{sys.executable}" "{py_shim}" %*\r\n',
+                        encoding="utf-8",
+                    )
+
+            sh = shutil.which("sh") or shutil.which("bash")
+            if not sh:
+                self.skipTest("sh is required to run post-merge hook")
+            py_bin_sh = py_bin.as_posix()
+            if os.name == "nt" and len(py_bin_sh) >= 2 and py_bin_sh[1] == ":":
+                py_bin_sh = f"/{py_bin_sh[0].lower()}{py_bin_sh[2:]}"
+            run_env = {**os.environ, **GIT_ENV, "PATH": str(py_bin) + os.pathsep + os.environ.get("PATH", "")}
+            done = subprocess.run(
+                [sh, "-c", 'export PATH="$1:$PATH"; . "$2"', "_", py_bin_sh, str(pub / "scripts" / "hooks" / "post-merge")],
+                cwd=pub,
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                creationflags=NO_WINDOW,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(
+                swap_marker.is_file(),
+                f"pre-entry python swap shim did not fire; stdout={done.stdout!r} stderr={done.stderr!r}",
+            )
+            self.assertIn("overlay skipped", done.stdout)
+            self.assertEqual(
+                _git(other_checkout, "rev-parse", "HEAD").stdout.strip(),
+                other_v1,
+                "post-merge followed symlink/junction swapped after shell -L check and updated other_checkout",
+            )
 
 
 if __name__ == "__main__":
