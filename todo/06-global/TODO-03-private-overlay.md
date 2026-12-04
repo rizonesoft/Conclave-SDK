@@ -119,12 +119,12 @@ One place shows whether anything is waiting in either repository, and one run br
 1. Add `python forge.py sync --check`. Done when: it prints `public` and `overlay` lines with ahead, behind and dirty, and exits 1 when either needs attention.
 2. Make a plain run pull and push both. Done when: a behind and ahead pair ends level in a test.
 
-- [ ] Add the `sync` subcommand with `--check`, printing one line per repository and `overlay: not present` without `.private/`. Done when: output matches a fixture for each state. Cheaper substitute: forwarding raw `git status` text.
-- [ ] Exit 1 under `--check` when either repository is dirty, ahead or behind. Done when: tests assert each exit code.
-- [ ] Without `--check`, pull with `--ff-only` and push each repository that is ahead, overlay first, stopping with the reason on divergence or a refused push. Done when: a diverged test leaves both untouched and exits 1. Cheaper substitute: an unasked merge or rebase.
-- [ ] Never stage or commit for the user. Done when: a dirty test repository is unchanged after a run.
-- [ ] Add `tests/test_overlay_sync.py` and its file to `tests/shard-seconds.json`. Done when: `python forge.py check-all --only tests` runs them.
-- [ ] Document `python forge.py sync` in `README.md`. Done when: the README names it under development setup.
+- [x] Add the `sync` subcommand with `--check`, printing one line per repository and `overlay: not present` without `.private/`. Done when: output matches a fixture for each state. Cheaper substitute: forwarding raw `git status` text.
+- [x] Exit 1 under `--check` when either repository is dirty, ahead or behind. Done when: tests assert each exit code.
+- [x] Without `--check`, pull with `--ff-only` and push each repository that is ahead, overlay first, stopping with the reason on divergence or a refused push. Done when: a diverged test leaves both untouched and exits 1. Cheaper substitute: an unasked merge or rebase.
+- [x] Never stage or commit for the user. Done when: a dirty test repository is unchanged after a run.
+- [x] Add `tests/test_overlay_sync.py` and its file to `tests/shard-seconds.json`. Done when: `python forge.py check-all --only tests` runs them.
+- [x] Document `python forge.py sync` in `README.md`. Done when: the README names it under development setup.
 - [ ] Commit: `overlay: one command shows and syncs the public repo and its overlay`
 
 **Test checkpoint:** `python -m unittest tests.test_overlay_sync` ends `OK`, and fails when `--check` ignores a dirty overlay.

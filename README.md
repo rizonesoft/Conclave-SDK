@@ -283,6 +283,9 @@ On Windows, `pwsh scripts/start-run.ps1` starts a Claude Code session in this ch
 ## Development
 
 ```powershell
+python forge.py setup                                                    # enable hooks and clone the private overlay when accessible
+python forge.py sync --check                                             # report public and overlay ahead, behind and dirty state
+python forge.py sync                                                     # fast-forward and push both repositories (overlay first)
 python forge.py check-all --full                                         # every suite with the gated tests (CI runs this on each push)
 python forge.py check-all --only tests                                   # one suite by name; --skip <name> leaves one out
 python -m unittest tests.test_forge -k markdown_table                    # while building: only the tests that cover the change

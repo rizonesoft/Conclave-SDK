@@ -1483,6 +1483,413 @@ def setup_repo(
     }
 
 
+def _win_open_dir_locked(path: Path) -> tuple[int | None, str | None]:
+    """Open `path` on Windows without FILE_SHARE_DELETE and verify it is a real directory (not a reparse point)."""
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    file_list_and_read_attrs = 0x81
+    file_share_read = 0x1
+    file_share_write = 0x2
+    open_existing = 3
+    file_flag_backup_semantics = 0x02000000
+    file_flag_open_reparse_point = 0x00200000
+    file_attribute_directory = 0x10
+    file_attribute_reparse_point = 0x400
+    invalid_handle_value = ctypes.c_void_p(-1).value
+    k32.CreateFileW.restype = ctypes.c_void_p
+    h = k32.CreateFileW(
+        str(path),
+        file_list_and_read_attrs,
+        file_share_read | file_share_write,
+        None,
+        open_existing,
+        file_flag_backup_semantics | file_flag_open_reparse_point,
+        None,
+    )
+    if h is None or h == invalid_handle_value:
+        return None, "cannot be opened safely"
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", ctypes.c_uint32),
+            ("ftCreationTime", ctypes.c_uint64),
+            ("ftLastAccessTime", ctypes.c_uint64),
+            ("ftLastWriteTime", ctypes.c_uint64),
+            ("dwVolumeSerialNumber", ctypes.c_uint32),
+            ("nFileSizeHigh", ctypes.c_uint32),
+            ("nFileSizeLow", ctypes.c_uint32),
+            ("nNumberOfLinks", ctypes.c_uint32),
+            ("nFileIndexHigh", ctypes.c_uint32),
+            ("nFileIndexLow", ctypes.c_uint32),
+        ]
+
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not k32.GetFileInformationByHandle(ctypes.c_void_p(h), ctypes.byref(info)):
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return None, "attributes could not be verified"
+    if (info.dwFileAttributes & file_attribute_reparse_point) or not (info.dwFileAttributes & file_attribute_directory):
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return None, "is a link or not a directory"
+    return h, None
+
+
+class _BoundRepo:
+    """Bind a repository directory and its `.git` directory across inspection and sync operations."""
+
+    def __init__(self, repo_dir: Path, *, require_real_dir: bool = False) -> None:
+        self.repo_dir = repo_dir
+        self.require_real_dir = require_real_dir
+        self._win_handles: list[int] = []
+        self._posix_dir_fd: int | None = None
+        self._posix_git_fd: int | None = None
+        self.pass_fds: tuple[int, ...] = ()
+        self.git_env_extra: dict[str, str] = {}
+        self.error: str | None = None
+        self.absent: bool = False
+
+    def __enter__(self) -> _BoundRepo:
+        try:
+            st = os.lstat(self.repo_dir)
+        except FileNotFoundError:
+            self.absent = True
+            return self
+        except OSError:
+            self.error = "cannot be opened safely"
+            return self
+
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            self.error = "is a link or not a directory"
+            return self
+
+        if os.name == "nt":
+            h_dir, err = _win_open_dir_locked(self.repo_dir)
+            if h_dir is None:
+                self.error = err or "cannot be opened safely"
+                return self
+            self._win_handles.append(h_dir)
+            h_git, err = _win_open_dir_locked(self.repo_dir / ".git")
+            if h_git is None:
+                self.error = ".git is missing or not a real directory"
+                return self
+            self._win_handles.append(h_git)
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                self._posix_dir_fd = os.open(self.repo_dir, flags)
+            except OSError:
+                self.error = "is a link or not a directory"
+                return self
+            try:
+                self._posix_git_fd = os.open(".git", flags, dir_fd=self._posix_dir_fd)
+            except OSError:
+                self.error = ".git is missing or not a real directory"
+                return self
+            if not os.path.isdir(f"/proc/self/fd/{self._posix_dir_fd}") or not os.path.isdir(f"/proc/self/fd/{self._posix_git_fd}"):
+                self.error = ".git descriptor cannot be bound"
+                return self
+            self.git_env_extra = {
+                "GIT_DIR": f"/proc/self/fd/{self._posix_git_fd}",
+                "GIT_WORK_TREE": ".",
+            }
+            self.pass_fds = (self._posix_dir_fd, self._posix_git_fd)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        for fd in (self._posix_git_fd, self._posix_dir_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:  # WORKAROUND: best-effort descriptor close on exit
+                    pass
+        if self._win_handles:
+            import ctypes
+            for h in reversed(self._win_handles):
+                try:
+                    ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(h))
+                except OSError:  # WORKAROUND: best-effort Win32 handle close on exit
+                    pass
+        self._win_handles.clear()
+        self._posix_dir_fd = None
+        self._posix_git_fd = None
+
+    def run_git(self, args: list[str], *, env: dict[str, str], timeout: int = OVERLAY_TIMEOUT) -> subprocess.CompletedProcess:
+        run_env = _overlay_git_env(env)
+        run_env.update(self.git_env_extra)
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = ["git", *args]
+        cwd = f"/proc/self/fd/{self._posix_dir_fd}" if (os.name != "nt" and self._posix_dir_fd is not None) else str(self.repo_dir)
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
+                pass_fds=self.pass_fds,
+                creationflags=no_window,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return subprocess.CompletedProcess(cmd, 124, b"", b"")
+
+
+def _sync_git_text(done: subprocess.CompletedProcess) -> str:
+    return (done.stdout or b"").decode("utf-8", "replace").strip()
+
+
+def _inspect_sync_repo(bound: _BoundRepo, name: str, *, env: dict[str, str]) -> dict:
+    """Inspect a bound git repository via live fetch against its unambiguous tracking upstream."""
+    if bound.absent:
+        return {"name": name, "present": False, "state": "not present", "ok": True}
+    if bound.error is not None:
+        return {"name": name, "present": True, "state": "error", "reason": bound.error, "ok": False}
+
+    # Verify top-level matches this exact directory (prevents parent-repo discovery).
+    top = bound.run_git(["rev-parse", "--show-toplevel"], env=env)
+    if top.returncode != 0:
+        return {"name": name, "present": True, "state": "error", "reason": "not a valid git repository", "ok": False}
+    top_real = os.path.realpath(_sync_git_text(top))
+    dir_real = os.path.realpath(bound.repo_dir)
+    if os.path.normcase(top_real) != os.path.normcase(dir_real):
+        return {"name": name, "present": True, "state": "error", "reason": "repository top-level mismatch", "ok": False}
+
+    # Require an attached branch (not detached HEAD).
+    sym = bound.run_git(["symbolic-ref", "-q", "HEAD"], env=env)
+    if sym.returncode != 0:
+        return {"name": name, "present": True, "state": "error", "reason": "detached HEAD", "ok": False}
+    branch_ref = _sync_git_text(sym)
+    if not branch_ref.startswith("refs/heads/"):
+        return {"name": name, "present": True, "state": "error", "reason": "detached HEAD", "ok": False}
+    branch_short = branch_ref[len("refs/heads/"):]
+
+    head_res = bound.run_git(["rev-parse", "--verify", "HEAD"], env=env)
+    if head_res.returncode != 0:
+        return {"name": name, "present": True, "state": "error", "reason": "unborn HEAD", "ok": False}
+    head_sha = _sync_git_text(head_res)
+
+    # Resolve tracking upstream remote and branch unambiguously.
+    remote_res = bound.run_git(["config", "--get", f"branch.{branch_short}.remote"], env=env)
+    merge_res = bound.run_git(["config", "--get", f"branch.{branch_short}.merge"], env=env)
+    remote_name = _sync_git_text(remote_res) if remote_res.returncode == 0 else ""
+    merge_ref = _sync_git_text(merge_res) if merge_res.returncode == 0 else ""
+    if not remote_name or not merge_ref.startswith("refs/heads/"):
+        return {"name": name, "present": True, "state": "error", "reason": "no upstream branch configured", "ok": False}
+    remote_branch = merge_ref[len("refs/heads/"):]
+
+    # Refuse ambiguous push destinations (different pushRemote, remote.pushDefault, custom push refspec, or matching/nothing).
+    push_remote_res = bound.run_git(["config", "--get", f"branch.{branch_short}.pushRemote"], env=env)
+    if push_remote_res.returncode == 0:
+        pr = _sync_git_text(push_remote_res)
+        if pr and pr != remote_name:
+            return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (branch pushRemote differs)", "ok": False}
+    else:
+        push_default_remote = bound.run_git(["config", "--get", "remote.pushDefault"], env=env)
+        if push_default_remote.returncode == 0:
+            pdr = _sync_git_text(push_default_remote)
+            if pdr and pdr != remote_name:
+                return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (remote.pushDefault differs)", "ok": False}
+    push_specs_res = bound.run_git(["config", "--get-all", f"remote.{remote_name}.push"], env=env)
+    if push_specs_res.returncode == 0 and _sync_git_text(push_specs_res):
+        return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (custom remote push refspec)", "ok": False}
+
+    # Check dirty state (including all untracked files, overriding status.showUntrackedFiles=no).
+    st_res = bound.run_git(["status", "--porcelain", "--untracked-files=all"], env=env)
+    if st_res.returncode != 0:
+        return {"name": name, "present": True, "state": "error", "reason": "could not inspect working tree status", "ok": False}
+    dirty = bool((st_res.stdout or b"").strip())
+
+    # Live fetch of the exact tracking branch into FETCH_HEAD (never trust a stale cached tracking ref).
+    fetch_res = bound.run_git(["fetch", "--no-tags", "--quiet", remote_name, f"refs/heads/{remote_branch}"], env=env)
+    if fetch_res.returncode != 0:
+        reason = "fetch timed out" if fetch_res.returncode == 124 else "fetch failed"
+        return {"name": name, "present": True, "state": "error", "reason": reason, "ok": False}
+
+    fh_res = bound.run_git(["rev-parse", "--verify", "FETCH_HEAD"], env=env)
+    if fh_res.returncode != 0:
+        return {"name": name, "present": True, "state": "error", "reason": "upstream ref missing", "ok": False}
+    remote_sha = _sync_git_text(fh_res)
+
+    counts_res = bound.run_git(["rev-list", "--left-right", "--count", f"{head_sha}...{remote_sha}"], env=env)
+    if counts_res.returncode != 0:
+        return {"name": name, "present": True, "state": "error", "reason": "could not compare HEAD with upstream", "ok": False}
+    parts = _sync_git_text(counts_res).split()
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return {"name": name, "present": True, "state": "error", "reason": "could not parse ahead/behind counts", "ok": False}
+    ahead, behind = int(parts[0]), int(parts[1])
+
+    if dirty:
+        state = "dirty"
+    elif ahead > 0 and behind > 0:
+        state = "diverged"
+    else:
+        state = "clean"
+    needs_attention = dirty or ahead > 0 or behind > 0
+    return {
+        "name": name,
+        "present": True,
+        "state": state,
+        "dirty": dirty,
+        "ahead": ahead,
+        "behind": behind,
+        "branch": branch_ref,
+        "branch_short": branch_short,
+        "head_sha": head_sha,
+        "remote": remote_name,
+        "remote_branch": remote_branch,
+        "remote_sha": remote_sha,
+        "needs_attention": needs_attention,
+        "ok": True,
+    }
+
+
+def _format_sync_line(info: dict) -> str:
+    name = info["name"]
+    if not info.get("present", True):
+        return f"{name}: not present"
+    if not info.get("ok", False):
+        return f"{name}: error ({info.get('reason', 'unknown error')})"
+    return f"{name}: {info['state']} (ahead {info['ahead']}, behind {info['behind']})"
+
+
+def sync_repo(
+    target_root: Path = FORGE_ROOT,
+    *,
+    check: bool = False,
+    env: dict[str, str] | None = None,
+) -> dict:
+    """Inspect (`check=True`) or sync (`check=False`) the public repository and its `.private` overlay.
+
+    Under `check=True`, prints one line per repository and returns exit_code 1 if either is dirty, ahead,
+    behind, diverged, or errored. Under `check=False`, refuses before mutating either repository if either
+    is errored, dirty, or diverged; otherwise fast-forwards and pushes overlay first, then public, pushing
+    only the exact inspected commit to the exact tracking remote and branch.
+    """
+    target_root = Path(target_root).resolve()
+    private_dir = target_root / ".private"
+    base_env = dict(os.environ if env is None else env)
+
+    with _BoundRepo(target_root) as pub_bound, _BoundRepo(private_dir, require_real_dir=True) as ov_bound:
+        pub = _inspect_sync_repo(pub_bound, "public", env=base_env)
+        ov = _inspect_sync_repo(ov_bound, "overlay", env=base_env)
+
+        if check:
+            lines = [_format_sync_line(pub), _format_sync_line(ov)]
+            exit_code = 0
+            for info in (pub, ov):
+                if not info.get("ok", False) or info.get("needs_attention", False):
+                    exit_code = 1
+            return {"check": True, "exit_code": exit_code, "lines": lines, "errors": [], "public": pub, "overlay": ov}
+
+        # Pre-flight: refuse before mutating EITHER repository if either is errored, dirty, or diverged.
+        preflight_errors: list[str] = []
+        for info in (pub, ov):
+            if not info.get("present", True):
+                continue
+            if not info.get("ok", False):
+                preflight_errors.append(f"{info['name']}: {info.get('reason', 'invalid repository')}")
+            elif info.get("dirty"):
+                preflight_errors.append(f"{info['name']}: dirty working tree (sync never stages or commits)")
+            elif info.get("ahead", 0) > 0 and info.get("behind", 0) > 0:
+                preflight_errors.append(
+                    f"{info['name']}: diverged (ahead {info['ahead']}, behind {info['behind']}); resolve manually"
+                )
+        if preflight_errors:
+            return {
+                "check": False,
+                "exit_code": 1,
+                "lines": [_format_sync_line(pub), _format_sync_line(ov)],
+                "errors": preflight_errors,
+                "public": pub,
+                "overlay": ov,
+            }
+
+        # Execute in order: overlay first, then public.
+        completed: list[str] = []
+        sync_errors: list[str] = []
+        order = [("overlay", ov_bound, ov), ("public", pub_bound, pub)]
+        for name, bound, info in order:
+            if not info.get("present", True):
+                continue
+            if info["ahead"] == 0 and info["behind"] == 0:
+                completed.append(f"{name}: already level")
+                continue
+
+            # Re-verify branch, HEAD, and clean working tree right before mutating (prevents TOCTOU).
+            cur_sym = bound.run_git(["symbolic-ref", "-q", "HEAD"], env=base_env)
+            cur_head = bound.run_git(["rev-parse", "--verify", "HEAD"], env=base_env)
+            cur_st = bound.run_git(["status", "--porcelain", "--untracked-files=all"], env=base_env)
+            if (
+                cur_sym.returncode != 0
+                or cur_head.returncode != 0
+                or cur_st.returncode != 0
+                or _sync_git_text(cur_sym) != info["branch"]
+                or _sync_git_text(cur_head) != info["head_sha"]
+                or bool((cur_st.stdout or b"").strip())
+            ):
+                sync_errors.append(f"{name}: repository changed during sync; aborting safely")
+                break
+
+            if info["behind"] > 0:
+                pull_env = dict(base_env)
+                if name == "public":
+                    # Give `forge.py sync` sole ownership of the overlay update so post-merge does not double-pull.
+                    pull_env["CONCLAVE_SYNC_ACTIVE"] = "1"
+                merge_res = bound.run_git(["merge", "--ff-only", info["remote_sha"]], env=pull_env)
+                if merge_res.returncode != 0:
+                    reason = "fast-forward pull timed out" if merge_res.returncode == 124 else "fast-forward pull failed"
+                    sync_errors.append(f"{name}: {reason}")
+                    break
+                # Update tracking ref cleanly so subsequent git status reflects the pulled tip.
+                bound.run_git(
+                    ["update-ref", f"refs/remotes/{info['remote']}/{info['remote_branch']}", info["remote_sha"]],
+                    env=base_env,
+                )
+                completed.append(f"{name}: pulled")
+
+            if info["ahead"] > 0:
+                # Push ONLY the exact inspected commit to the exact tracking remote and branch.
+                push_res = bound.run_git(
+                    ["push", info["remote"], f"{info['head_sha']}:refs/heads/{info['remote_branch']}"],
+                    env=base_env,
+                )
+                if push_res.returncode != 0:
+                    reason = "push timed out (remote state unconfirmed; re-run python forge.py sync)" if push_res.returncode == 124 else "push refused"
+                    sync_errors.append(f"{name}: {reason}")
+                    break
+                bound.run_git(
+                    ["update-ref", f"refs/remotes/{info['remote']}/{info['remote_branch']}", info["head_sha"]],
+                    env=base_env,
+                )
+                completed.append(f"{name}: pushed")
+
+        if sync_errors:
+            if completed:
+                sync_errors.append(f"completed before stop: {', '.join(completed)}; retry with: python forge.py sync")
+            pub_after = _inspect_sync_repo(pub_bound, "public", env=base_env)
+            ov_after = _inspect_sync_repo(ov_bound, "overlay", env=base_env)
+            return {
+                "check": False,
+                "exit_code": 1,
+                "lines": [_format_sync_line(pub_after), _format_sync_line(ov_after)],
+                "errors": sync_errors,
+                "public": pub_after,
+                "overlay": ov_after,
+            }
+
+        pub_after = _inspect_sync_repo(pub_bound, "public", env=base_env)
+        ov_after = _inspect_sync_repo(ov_bound, "overlay", env=base_env)
+        lines = [_format_sync_line(pub_after), _format_sync_line(ov_after)]
+        return {
+            "check": False,
+            "exit_code": 0 if (pub_after.get("ok") and ov_after.get("ok")) else 1,
+            "lines": lines,
+            "errors": [],
+            "public": pub_after,
+            "overlay": ov_after,
+        }
+
+
 # What `diff` says of each kit file. With a record entry: the first six. Without one (a kit installed before the
 # record existed, or a file the project had before the install): missing, identical or differs. Never read: unsafe.
 # A read that fails: unreadable. The generated Laravel .mcp.json has no template to compare: generated.
@@ -5940,6 +6347,10 @@ def main(argv: list[str] | None = None) -> int:
     p_setup.add_argument("--dry-run", action="store_true", help="Report what setup would do without writing")
     p_setup.add_argument("--root", default=None, help=argparse.SUPPRESS)
 
+    p_sync = sub.add_parser("sync", help="Show or sync the public repository and its private overlay")
+    p_sync.add_argument("--check", action="store_true", help="Report status without pulling or pushing; exit 1 if either needs attention")
+    p_sync.add_argument("--root", default=None, help=argparse.SUPPRESS)
+
     p_copies = sub.add_parser("skill-copies", help="Write each kit's Antigravity and Codex skill files from its "
                                                    "Claude files and skill-patches/")
     p_copies.add_argument("--check", action="store_true",
@@ -5984,6 +6395,14 @@ def _run(args: argparse.Namespace) -> int:
         if report["post_merge_note"]:
             print(report["post_merge_note"])
         return 0
+    if args.command == "sync":
+        root = Path(args.root).resolve() if args.root else FORGE_ROOT
+        report = sync_repo(root, check=args.check)
+        for line in report["lines"]:
+            print(line)
+        for err in report["errors"]:
+            print(f"sync: {err}", file=sys.stderr)
+        return report["exit_code"]
 
     if args.command == "skill-copies":
         report = skill_copy_report(check=args.check)

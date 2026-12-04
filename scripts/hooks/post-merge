@@ -6,6 +6,11 @@
 # + GetFileInformationByHandle on Windows), never pulls over local/untracked edits, and never
 # prints remote credentials.
 
+# When `forge.py sync` owns the overlay update, skip the duplicate post-merge pull.
+if [ "${CONCLAVE_SYNC_ACTIVE:-}" = "1" ]; then
+    exit 0
+fi
+
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 private="$root/.private"
 
