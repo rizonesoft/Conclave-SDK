@@ -874,6 +874,21 @@ class PluginOnSiteTest(unittest.TestCase):
             code, _out, err, _ = self.run_cli(["install", "--yes"])
             self.assertEqual(code, 0, err)
             self.assertEqual(mu.stat().st_mode & 0o777, 0o755)
+            # A folder others can already read and enter keeps its mode: a host that owns it (Pressable: root, 1775)
+            # refuses chmod, so changing it would fail the install.
+            mu.chmod(0o1775)
+            code, _out, err, _ = self.run_cli(["install", "--yes"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(mu.stat().st_mode & 0o7777, 0o1775)
+            # A world-writable folder, one the PHP group cannot read and enter, or one this account cannot write to
+            # (and owns, so chmod repairs it) is still made 0755.
+            for unsafe in (0o777, 0o1777, 0o705, 0o555):
+                with self.subTest(mode=oct(unsafe)):
+                    mu.chmod(unsafe)
+                    code, _out, err, _ = self.run_cli(["install", "--yes"])
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(mu.stat().st_mode & 0o7777, 0o755)
+            mu.chmod(0o755)
         # Core kept apart from wp-content (Pressable's __wp__ layout): ABSPATH is elsewhere, while WP_CONTENT_DIR and
         # WPMU_PLUGIN_DIR are the pinned wp_path's own, so WordPress loads the folder install writes: it installs.
         self.site.abspath_override = "/wordpress/core/7.1.5/"

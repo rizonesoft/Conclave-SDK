@@ -354,7 +354,11 @@ def cmd_install(pin: dict, yes: bool, out, err) -> int:
         f"cd {wp_path} || exit 20\n"
         f"if [ -e {qdir} ] && [ ! -d {qdir} ]; then echo 'ERR:not-dir'; exit 21; fi\n"
         f"if [ ! -d {qdir} ]; then mkdir -p {qdir} || exit 21; fi\n"
-        f"chmod 0755 {qdir} || exit 21\n"
+        # 0755 unless this account can write to it, group and others can already read and enter it, and others
+        # cannot write to it. Hosts that own the folder themselves (Pressable: root, mode 1775) let the site write
+        # files but not chmod it, so such a folder is left as it is; any other is made 0755, or the install stops.
+        f"if [ -w {qdir} ] && [ -n \"$(find {qdir} -maxdepth 0 -perm -055 ! -perm -002)\" ]; then :; "
+        f"else chmod 0755 {qdir} || exit 21; fi\n"
         f"if [ -d {qtarget} ]; then echo 'ERR:target-dir'; exit 22; fi\n"
         f"(umask 0022 && tr -d '\\r\\n' | base64 -d > {qtmp} && chmod 0644 {qtmp}) || {{ rm -f {qtmp}; exit 23; }}\n"
         "echo STAGED\n"
