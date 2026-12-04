@@ -1658,6 +1658,472 @@ class JudgeTest(unittest.TestCase):
         self.assertIsNone(st2["switch"])
         self.assertEqual(st2["spend_by_key"], {"integrator": 28000, "mechanics": 14000})
 
+    # ---- ordered multi-provider routing and fallback (D06 T06 s3) ----
+
+    def _write_provider_key(self, provider, key_name="mechanics", value=None):
+        key_file, key_var = judge.PROVIDER_KEY_MAP[provider][key_name]
+        val = value or ("sk-%s-%s-secret-012345" % (provider, key_name))
+        secretfile.write_private_file(self.folder / key_file, "%s=%s\n" % (key_var, val))
+        return val
+
+    def _fake_openai_response(self, answer_text, model="gpt-5.4", status="completed",
+                              input_tokens=1000, output_tokens=500, cached_tokens=0):
+        usage = SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens,
+                                input_tokens_details=SimpleNamespace(cached_tokens=cached_tokens))
+        return SimpleNamespace(id="resp_oai_1", model=model, status=status, output_text=answer_text, usage=usage)
+
+    def _fake_google_response(self, answer_text, model_version="gemini-3.1-pro",
+                              prompt_tokens=1000, cand_tokens=400, thought_tokens=100, cached_tokens=0):
+        usage = SimpleNamespace(prompt_token_count=prompt_tokens, candidates_token_count=cand_tokens,
+                                thoughts_token_count=thought_tokens, cached_content_token_count=cached_tokens)
+        return SimpleNamespace(response_id="resp_goo_1", model_version=model_version, text=answer_text,
+                               usage_metadata=usage)
+
+    def _openai_factory(self, outcomes, calls_out, keys_out):
+        outcomes = list(outcomes)
+
+        class FakeOpenAI:
+            def __init__(inner):
+                inner.responses = SimpleNamespace(create=inner._create)
+
+            def _create(inner, **kwargs):
+                calls_out.append(kwargs)
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+        def make(api_key):
+            keys_out.append(api_key)
+            return FakeOpenAI()
+        return make
+
+    def _google_factory(self, outcomes, calls_out, keys_out):
+        outcomes = list(outcomes)
+
+        class FakeGoogle:
+            def __init__(inner):
+                inner.models = SimpleNamespace(generate_content=inner._gen)
+
+            def _gen(inner, **kwargs):
+                calls_out.append(kwargs)
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+        def make(api_key):
+            keys_out.append(api_key)
+            return FakeGoogle()
+        return make
+
+    def test_providers_validation_exits_2_without_disk_read_or_echo(self):
+        self._loosen(self.folder)  # would exit 1 if disk were touched before validation
+        bad_cases = {
+            "not list": "openai",
+            "empty list": [],
+            "overlong": [{"provider": "openai", "model": "gpt-5.%d" % i} for i in range(9)],
+            "non-dict item": ["openai:gpt-5.4"],
+            "missing model": [{"provider": "openai"}],
+            "extra key": [{"provider": "openai", "model": "gpt-5.4", "extra": 1}],
+            "unknown provider": [{"provider": "evil-provider-secret", "model": "gpt-5.4"}],
+            "bad anthropic model": [{"provider": "anthropic", "model": "gpt-5.4"}],
+            "bad google model": [{"provider": "google", "model": "gpt-5.4"}],
+            "bad openai model": [{"provider": "openai", "model": "BAD MODEL!"}],
+            "duplicate entry": [{"provider": "openai", "model": "gpt-5.4"},
+                                {"provider": "openai", "model": "gpt-5.4"}],
+        }
+        for label, bad in bad_cases.items():
+            with self.subTest(label=label):
+                code, out, err = judge.run("spiral-detector", request(providers=bad), home=self.home,
+                                           environ=self.environ, cwd=self.tmp.name)
+                self.assertEqual((code, out), (2, ""), label)
+                self.assertIn("bad request", err[0], label)
+                self.assertNotIn("evil-provider-secret", "\n".join(err))
+                self.assertNotIn("BAD MODEL!", "\n".join(err))
+
+    def test_ordered_provider_fallback_across_missing_key_sdk_credit_http_and_refusal(self):
+        oai_key = self._write_provider_key("openai")
+        goo_key = self._write_provider_key("google")
+        oai_calls, oai_keys, goo_calls, goo_keys = [], [], [], []
+        # (a) Missing key on first provider (anthropic removed) -> falls through to openai.
+        (self.folder / judge.KEY_FILE).unlink()
+        pf = {
+            "openai": self._openai_factory([self._fake_openai_response('{"repeats": true, "reason": "from oai"}')],
+                                           oai_calls, oai_keys),
+            "google": self._google_factory([], goo_calls, goo_keys),
+        }
+        routes = [{"provider": "anthropic", "model": "claude-opus-5-5"},
+                  {"provider": "openai", "model": "gpt-5.4"},
+                  {"provider": "google", "model": "gemini-3.1-pro"}]
+        code, out, err = judge.run("spiral-detector", request(question="Fall 1?", providers=routes),
+                                   home=self.home, environ=self.environ, provider_factories=pf, cwd=self.tmp.name)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"repeats": True, "reason": "from oai"})
+        self.assertEqual(judge.validate(json.loads(out), SCHEMA), [])
+        self.assertEqual(err, ["judge: served by openai/gpt-5.4 (api)"])
+        self.assertEqual(oai_keys, [oai_key])
+        self.assertEqual(len(goo_calls), 0)
+        self.assertEqual(self.ledger()["calls"][-1]["provider"], "openai")
+        self.assertEqual(self.ledger()["calls"][-1]["model"], "gpt-5.4")
+        self.assertNotIn(oai_key, out + "\n".join(err) + self.ledger_text())
+
+        # (b) Missing SDK (PreDispatchFailure) on openai -> falls through to google.
+        def missing_sdk(_k):
+            raise judge.PreDispatchFailure("the openai Python package is not installed")
+        pf2 = {
+            "openai": missing_sdk,
+            "google": self._google_factory([self._fake_google_response('{"repeats": false, "reason": "from goo"}')],
+                                           goo_calls, goo_keys),
+        }
+        code, out, err = judge.run("spiral-detector", request(question="Fall 2?", providers=routes[1:]),
+                                   home=self.home, environ=self.environ, provider_factories=pf2, cwd=self.tmp.name)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"repeats": False, "reason": "from goo"})
+        self.assertEqual(err, ["judge: served by google/gemini-3.1-pro (api)"])
+        self.assertEqual(goo_keys, [goo_key])
+        self.assertEqual(self.ledger()["calls"][-1]["provider"], "google")
+
+        # (c) CreditExhausted on anthropic + HTTP 503 rejection on openai -> falls through to google.
+        secretfile.write_private_file(self.folder / judge.KEY_FILE, "%s=%s\n" % (judge.KEY_VAR, KEY))
+        http503 = type("ServiceUnavailableError", (Exception,), {"status_code": 503})("unavailable")
+        pf3 = {
+            "anthropic": self.factory([CreditError()]),
+            "openai": self._openai_factory([http503], oai_calls, oai_keys),
+            "google": self._google_factory([self._fake_google_response('{"repeats": true, "reason": "goo3"}')],
+                                           goo_calls, goo_keys),
+        }
+        code, out, err = judge.run("spiral-detector", request(question="Fall 3?", providers=routes),
+                                   home=self.home, environ=self.environ, provider_factories=pf3,
+                                   claude_command=self.claude, cwd=self.tmp.name)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, ["judge: served by google/gemini-3.1-pro (api)"])
+        self.assertEqual(self.cli_runs(), [])
+
+        # (d) Known billed refusal on anthropic -> records anthropic charge and falls through to openai.
+        judge.reset_switch(self.home)
+        calls_before = len(self.ledger()["calls"])
+        pf4 = {
+            "anthropic": self.factory([response("", stop_reason="refusal", input_tokens=1000, output_tokens=500)]),
+            "openai": self._openai_factory([self._fake_openai_response('{"repeats": false, "reason": "oai4"}')],
+                                           oai_calls, oai_keys),
+        }
+        code, out, err = judge.run("spiral-detector", request(question="Fall 4?", providers=routes[:2]),
+                                   home=self.home, environ=self.environ, provider_factories=pf4, cwd=self.tmp.name)
+        self.assertEqual(code, 0, err)
+        new_rows = self.ledger()["calls"][calls_before:]
+        self.assertEqual([(r["provider"], r["ok"]) for r in new_rows], [("anthropic", False), ("openai", True)])
+
+        # (e) All providers fail -> exit 1 and zero claude -p calls.
+        pf5 = {
+            "openai": self._openai_factory([http503], oai_calls, oai_keys),
+            "google": self._google_factory([http503], goo_calls, goo_keys),
+        }
+        code, out, err = judge.run("spiral-detector", request(question="All fail?", providers=routes[1:]),
+                                   home=self.home, environ=self.environ, provider_factories=pf5,
+                                   claude_command=self.claude, cwd=self.tmp.name)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("all providers failed", err[0])
+        self.assertEqual(self.cli_runs(), [])
+
+    def test_uncertain_transport_drop_keeps_pending_and_halts_without_next_provider(self):
+        import subprocess
+        self._write_integrator_key()
+        self._write_provider_key("openai", "integrator")
+        self._write_provider_key("google", "integrator")
+        oai_calls, oai_keys, goo_calls, goo_keys = [], [], [], []
+        routes = [
+            {"provider": "anthropic", "model": "claude-opus-5-5"},
+            {"provider": "openai", "model": "gpt-5.4"},
+            {"provider": "google", "model": "gemini-3.1-pro"},
+        ]
+        pf = {
+            "anthropic": self.factory([response("", stop_reason="refusal", input_tokens=1000, output_tokens=500)]),
+            "openai": self._openai_factory([RuntimeError("connection dropped mid-response")], oai_calls, oai_keys),
+            "google": self._google_factory([self._fake_google_response('{"repeats": true, "reason": "never"}')],
+                                           goo_calls, goo_keys),
+        }
+        code, out, err = judge.run("spiral-detector", request(question="Drop?", key="integrator", providers=routes),
+                                   home=self.home, environ=self.environ, provider_factories=pf, cwd=self.tmp.name)
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(len(goo_calls), 0)  # halted on uncertain transport drop, never called google
+        st = judge.status(self.home)
+        self.assertEqual(st["calls"], 1)  # anthropic billed refusal counted once
+        self.assertEqual(st["pending"]["provider"], "openai")
+        self.assertEqual(st["pending"]["model"], "gpt-5.4")
+        self.assertEqual(st["pending"]["key"], "integrator")
+        # Fresh-process --reset-pending --cost-usd attributes recovery to openai/gpt-5.4/integrator.
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        judge_py = str(GLOBAL / "mechanics" / "judge.py")
+        proc = subprocess.run([sys.executable, judge_py, "--reset-pending", "--cost-usd", "0.05"],
+                              capture_output=True, text=True, env=env, timeout=30, creationflags=no_win)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        st2 = json.loads(proc.stdout)
+        self.assertIsNone(st2["pending"])
+        self.assertEqual(st2["calls"], 2)
+        rows = self.ledger()["calls"]
+        self.assertEqual([(r["provider"], r["key"], r["backend"]) for r in rows],
+                         [("anthropic", "integrator", "api"), ("openai", "integrator", "recovery")])
+        self.assertEqual(rows[1]["model"], "gpt-5.4")
+
+    def test_daily_cap_and_lifetime_spend_switch_halt_between_providers_and_anthropic_isolation(self):
+        from unittest import mock
+        self._write_provider_key("openai")
+        routes = [{"provider": "anthropic", "model": "claude-opus-5-5"},
+                  {"provider": "openai", "model": "gpt-5.4"}]
+        # (a) Daily cap reached by billed refusal on provider 1 -> halts before provider 2.
+        self._seed_ledger([{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 7.99,
+                            "use": "u", "repository": "r", "key": "mechanics", "provider": "anthropic"}])
+        oai_calls, oai_keys = [], []
+        pf = {
+            "anthropic": self.factory([response("", stop_reason="refusal", input_tokens=5000, output_tokens=1000)]),
+            "openai": self._openai_factory([self._fake_openai_response('{"repeats": true, "reason": "no"}')],
+                                           oai_calls, oai_keys),
+        }
+        with mock.patch.object(judge, "_now", return_value="2026-12-03T12:00:00Z"):
+            code, _, err = judge.run("spiral-detector", request(question="Cap halt?", providers=routes),
+                                     home=self.home, environ=self.environ, provider_factories=pf, cwd=self.tmp.name)
+        self.assertEqual(code, 1)
+        self.assertIn("daily spend cap", err[0])
+        self.assertEqual(len(oai_calls), 0)
+
+        # (b) Lifetime $180 switch crossed by billed refusal on provider 1 (daily < $8) -> halts before provider 2.
+        self.setUp()
+        self._write_provider_key("openai")
+        self._seed_ledger([{"at": "2026-12-01T01:00:00Z", "backend": "api", "cost_usd": 179.99,
+                            "use": "u", "repository": "r", "key": "mechanics", "provider": "anthropic"}])
+        oai_calls, oai_keys = [], []
+        pf2 = {
+            "anthropic": self.factory([response("", stop_reason="refusal", input_tokens=5000, output_tokens=1000)]),
+            "openai": self._openai_factory([self._fake_openai_response('{"repeats": true, "reason": "no"}')],
+                                           oai_calls, oai_keys),
+        }
+        with mock.patch.object(judge, "_now", return_value="2026-12-03T12:00:00Z"):
+            code, _, err = judge.run("spiral-detector", request(question="180 halt?", providers=routes),
+                                     home=self.home, environ=self.environ, provider_factories=pf2,
+                                     claude_command=self.claude, cwd=self.tmp.name)
+        self.assertEqual(code, 1)
+        self.assertIn("$180", err[0])
+        self.assertEqual(len(oai_calls), 0)
+        self.assertEqual(self.cli_runs(), [])
+
+        # (c) Legacy Anthropic credit switch on mechanics does NOT disable OpenAI.
+        self.setUp()
+        self._write_provider_key("openai")
+        self._seed_ledger([], switch={"at": "2026-12-03T01:00:00Z", "reported": True,
+                                      "kind": "credit", "reason": "out of credit"})
+        oai_calls, oai_keys = [], []
+        pf3 = {
+            "anthropic": self.factory([]),
+            "openai": self._openai_factory([self._fake_openai_response('{"repeats": true, "reason": "oai ok"}')],
+                                           oai_calls, oai_keys),
+        }
+        code, out, err = judge.run("spiral-detector", request(question="Isolated?", providers=routes),
+                                   home=self.home, environ=self.environ, provider_factories=pf3,
+                                   claude_command=self.claude, cwd=self.tmp.name)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, ["judge: served by openai/gpt-5.4 (api)"])
+        self.assertEqual(len(oai_calls), 1)
+        self.assertEqual(self.cli_runs(), [])
+
+    def test_anthropic_server_fallback_disabled_on_explicit_routes_and_enabled_on_legacy(self):
+        # Legacy omitted providers sends betas and fallbacks="default".
+        code, _, err = self.call(body=request(question="Legacy betas?"),
+                                 outcomes=[response('{"repeats": true, "reason": "leg"}')])
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(self.client.calls[0]["fallbacks"], "default")
+        self.assertIn(judge.FALLBACK_BETA, self.client.calls[0]["betas"])
+        # Explicit providers route omits betas and fallbacks.
+        explicit_calls = []
+
+        class ExplicitAnthropic:
+            def __init__(inner):
+                inner.messages = SimpleNamespace(create=inner._create)
+
+            def _create(inner, **kwargs):
+                explicit_calls.append(kwargs)
+                return response('{"repeats": false, "reason": "exp"}')
+
+        routes = [{"provider": "anthropic", "model": "claude-opus-5-5"}]
+        code, _, err = judge.run("spiral-detector", request(question="Explicit no betas?", providers=routes),
+                                 home=self.home, environ=self.environ,
+                                 provider_factories={"anthropic": lambda _k: ExplicitAnthropic()}, cwd=self.tmp.name)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("fallbacks", explicit_calls[0])
+        self.assertNotIn("betas", explicit_calls[0])
+        self.assertEqual(err, ["judge: served by anthropic/claude-opus-5-5 (api)"])
+
+    def test_production_provider_factories_and_adapters_against_fake_sdks(self):
+        from unittest import mock
+        captured = {}
+
+        class FakeOpenAISDK:
+            def OpenAI(inner, **kwargs):
+                captured["openai_init"] = kwargs
+                return SimpleNamespace(responses=SimpleNamespace(
+                    create=lambda **kw: (captured.setdefault("openai_call", kw),
+                                         self._fake_openai_response('{"repeats": true, "reason": "sdk oai"}'))[1]))
+
+        class FakeHttpRetryOptions:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class FakeHttpOptions:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class FakeTypes:
+            HttpOptions = FakeHttpOptions
+            HttpRetryOptions = FakeHttpRetryOptions
+
+        class FakeGenAI:
+            def Client(inner, **kwargs):
+                captured["google_init"] = kwargs
+                return SimpleNamespace(models=SimpleNamespace(
+                    generate_content=lambda **kw: (captured.setdefault("google_call", kw),
+                                                   self._fake_google_response('{"repeats": false, "reason": "sdk goo"}'))[1]))
+
+        fake_google_pkg = SimpleNamespace(genai=FakeGenAI())
+        fake_genai_mod = fake_google_pkg.genai
+        fake_genai_mod.types = FakeTypes
+        with mock.patch.dict(sys.modules, {
+            "openai": FakeOpenAISDK(),
+            "google": fake_google_pkg,
+            "google.genai": fake_genai_mod,
+            "google.genai.types": FakeTypes,
+        }):
+            oai_client = judge.default_openai_client("sk-oai-test")
+            ans_oai, rec_oai = judge.call_openai_api(judge.parse_request("spiral-detector", request()),
+                                                     "gpt-5.4", oai_client)
+            self.assertEqual(ans_oai, {"repeats": True, "reason": "sdk oai"})
+            self.assertEqual(captured["openai_init"], {"api_key": "sk-oai-test", "timeout": judge.API_TIMEOUT,
+                                                       "max_retries": 0})
+            self.assertEqual(captured["openai_call"]["reasoning"], {"effort": judge.EFFORT})
+            self.assertEqual(rec_oai["provider"], "openai")
+            self.assertGreater(rec_oai["cost_usd"], 0)
+
+            goo_client = judge.default_google_client("sk-goo-test")
+            ans_goo, rec_goo = judge.call_google_api(judge.parse_request("spiral-detector", request()),
+                                                     "gemini-3.1-pro", goo_client)
+            self.assertEqual(ans_goo, {"repeats": False, "reason": "sdk goo"})
+            self.assertEqual(captured["google_init"]["api_key"], "sk-goo-test")
+            http_opts = captured["google_init"]["http_options"]
+            self.assertEqual(http_opts.kwargs["timeout"], int(judge.API_TIMEOUT * 1000))
+            self.assertEqual(http_opts.kwargs["retry_options"].kwargs["attempts"], 1)
+            self.assertEqual(captured["google_call"]["config"]["thinking_config"], {"thinking_level": "MEDIUM"})
+            self.assertEqual(rec_goo["provider"], "google")
+            self.assertGreater(rec_goo["cost_usd"], 0)
+
+    def test_provider_secret_error_refused_without_fallback_on_cold_and_warm_cache(self):
+        self._write_provider_key("openai")
+        oai_path = self.folder / judge.PROVIDER_KEY_MAP["openai"]["mechanics"][0]
+        routes = [{"provider": "anthropic", "model": "claude-opus-5-5"},
+                  {"provider": "openai", "model": "gpt-5.4"}]
+        q = "Warm provider secret refusal?"
+        # Warm cache while both keys are valid.
+        code, _, err = judge.run("spiral-detector", request(question=q, providers=routes),
+                                 home=self.home, environ=self.environ,
+                                 provider_factories={"anthropic": self.factory([response('{"repeats": true, "reason": "ok"}')])},
+                                 cwd=self.tmp.name)
+        self.assertEqual(code, 0, err)
+        calls_before = len(self.ledger()["calls"])
+        # Now loosen openai key file -> BOTH cold and warm cache requests must refuse with exit 1!
+        self._loosen(oai_path)
+        for question in ("Cold provider secret refusal?", q):
+            code, out, err = judge.run("spiral-detector", request(question=question, providers=routes),
+                                       home=self.home, environ=self.environ,
+                                       provider_factories={"anthropic": self.factory([])}, cwd=self.tmp.name)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("refused", err[0])
+            self.assertEqual(len(self.ledger()["calls"]), calls_before)
+
+    def test_prefix_env_stripping_removes_arbitrary_suffixed_provider_keys(self):
+        self.environ["OPENAI_API_KEY_CUSTOM"] = "sk-oai-custom"
+        self.environ["GOOGLE_API_KEY_TEAM2"] = "sk-goo-team2"
+        self.environ["GEMINI_API_KEY_PROD"] = "sk-gem-prod"
+        self.environ["ANTHROPIC_API_KEY_EXTRA"] = "sk-ant-extra"
+        (self.folder / judge.KEY_FILE).unlink()
+        code, _, err = self.call(body=request(question="Prefix strip?"), outcomes=[])
+        self.assertEqual(code, 3, err)
+        env_names = self.cli_runs()[0]["env"]
+        for forbidden in ("OPENAI_API_KEY_CUSTOM", "GOOGLE_API_KEY_TEAM2",
+                          "GEMINI_API_KEY_PROD", "ANTHROPIC_API_KEY_EXTRA"):
+            self.assertNotIn(forbidden, env_names)
+
+    def test_provider_cache_separation_metadata_and_ledger_provider_validation(self):
+        self._write_provider_key("openai")
+        self._write_provider_key("google")
+        q = "Cache separation question?"
+        # 1. Legacy omitted providers.
+        code, out_leg, err = self.call(body=request(question=q),
+                                       outcomes=[response('{"repeats": true, "reason": "legacy"}')])
+        self.assertEqual((code, err), (0, []))
+        # 2. Singleton anthropic -> distinct cache key from omitted providers!
+        code, out_ant, err = judge.run("spiral-detector",
+                                       request(question=q, providers=[{"provider": "anthropic", "model": "claude-opus-5-5"}]),
+                                       home=self.home, environ=self.environ,
+                                       provider_factories={"anthropic": self.factory([response('{"repeats": false, "reason": "singleton ant"}')])},
+                                       cwd=self.tmp.name)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out_ant)["reason"], "singleton ant")
+        # 3. Singleton google vs singleton openai vs reversed [openai, google] vs [google, openai].
+        goo_calls, goo_keys, oai_calls, oai_keys = [], [], [], []
+        pf = {
+            "google": self._google_factory([
+                self._fake_google_response('{"repeats": true, "reason": "goo-only"}'),
+                self._fake_google_response('{"repeats": true, "reason": "goo-first"}'),
+            ], goo_calls, goo_keys),
+            "openai": self._openai_factory([
+                self._fake_openai_response('{"repeats": false, "reason": "oai-only"}'),
+                self._fake_openai_response('{"repeats": false, "reason": "oai-first"}'),
+            ], oai_calls, oai_keys),
+        }
+        code, out_g, err_g = judge.run("spiral-detector",
+                                       request(question=q, providers=[{"provider": "google", "model": "gemini-3.1-pro"}]),
+                                       home=self.home, environ=self.environ, provider_factories=pf, cwd=self.tmp.name)
+        self.assertEqual((code, json.loads(out_g)["reason"]), (0, "goo-only"))
+        self.assertEqual(err_g, ["judge: served by google/gemini-3.1-pro (api)"])
+        # Warm cache hit on singleton google records cache hit with provider=google and stderr metadata.
+        code, out_g2, err_g2 = judge.run("spiral-detector",
+                                         request(question=q, providers=[{"provider": "google", "model": "gemini-3.1-pro"}]),
+                                         home=self.home, environ=self.environ, provider_factories=pf, cwd=self.tmp.name)
+        self.assertEqual((code, out_g2, err_g2), (0, out_g, ["judge: served by google/gemini-3.1-pro (cache)"]))
+        self.assertEqual(self.ledger()["calls"][-1]["provider"], "google")
+        self.assertEqual(self.ledger()["calls"][-1]["cost_usd"], 0.0)
+        # Singleton openai -> distinct cache key.
+        code, out_o, _ = judge.run("spiral-detector",
+                                   request(question=q, providers=[{"provider": "openai", "model": "gpt-5.4"}]),
+                                   home=self.home, environ=self.environ, provider_factories=pf, cwd=self.tmp.name)
+        self.assertEqual((code, json.loads(out_o)["reason"]), (0, "oai-only"))
+        # Reversed order [google, openai] vs [openai, google] -> distinct cache keys.
+        r_go = [{"provider": "google", "model": "gemini-3.1-pro"}, {"provider": "openai", "model": "gpt-5.4"}]
+        r_og = list(reversed(r_go))
+        code, out_go, _ = judge.run("spiral-detector", request(question=q, providers=r_go),
+                                    home=self.home, environ=self.environ, provider_factories=pf, cwd=self.tmp.name)
+        code2, out_og, _ = judge.run("spiral-detector", request(question=q, providers=r_og),
+                                     home=self.home, environ=self.environ, provider_factories=pf, cwd=self.tmp.name)
+        self.assertEqual((code, code2), (0, 0))
+        self.assertEqual((json.loads(out_go)["reason"], json.loads(out_og)["reason"]), ("goo-first", "oai-first"))
+
+        # Unknown "provider" in mechanics-calls.jsonl refuses byte-for-byte unchanged.
+        self.setUp()
+        self._seed_ledger([{"at": "2026-12-03T01:00:00Z", "backend": "api", "cost_usd": 0.05,
+                            "use": "u", "repository": "r", "key": "mechanics", "provider": "evil"}])
+        before = self._ledger_bytes()
+        with self.assertRaises(judge.JudgeFailure):
+            judge.status(self.home)
+        self.assertEqual(self._ledger_bytes(), before)
+
+    def test_readme_documents_all_provider_key_mappings_and_example(self):
+        readme = (GLOBAL / "README.md").read_text(encoding="utf-8")
+        self.assertIn('"providers":', readme)
+        self.assertIn("served by", readme)
+        for prov, kmap in judge.PROVIDER_KEY_MAP.items():
+            for _kname, (fname, varname) in kmap.items():
+                self.assertIn(fname, readme, prov)
+                self.assertIn(varname, readme, prov)
+
 
 if __name__ == "__main__":
     unittest.main()

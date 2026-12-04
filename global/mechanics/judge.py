@@ -68,6 +68,20 @@ KEY_MAP = {
     "mechanics": ("anthropic-mechanics.env", "ANTHROPIC_API_KEY_MECHANICS"),
     "integrator": ("anthropic-integrator.env", "ANTHROPIC_API_KEY_INTEGRATOR"),
 }
+PROVIDER_KEY_MAP = {
+    "anthropic": KEY_MAP,
+    "openai": {
+        "mechanics": ("openai-mechanics.env", "OPENAI_API_KEY_MECHANICS"),
+        "integrator": ("openai-integrator.env", "OPENAI_API_KEY_INTEGRATOR"),
+    },
+    "google": {
+        "mechanics": ("google-mechanics.env", "GOOGLE_API_KEY_MECHANICS"),
+        "integrator": ("google-integrator.env", "GOOGLE_API_KEY_INTEGRATOR"),
+    },
+}
+PROVIDERS = ("anthropic", "openai", "google")
+DEFAULT_PROVIDER = "anthropic"
+MAX_PROVIDERS = 8
 DEFAULT_KEY = "mechanics"
 KEY_FILE, KEY_VAR = KEY_MAP[DEFAULT_KEY]
 OAUTH_FILE, OAUTH_VAR = "claude-oauth-token.env", "CLAUDE_CODE_OAUTH_TOKEN"
@@ -76,6 +90,19 @@ STRIPPED_FROM_FALLBACK = (
     "ANTHROPIC_API_KEY_MECHANICS",
     "ANTHROPIC_API_KEY_INTEGRATOR",
     "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENAI_API_KEY_MECHANICS",
+    "OPENAI_API_KEY_INTEGRATOR",
+    "GOOGLE_API_KEY",
+    "GOOGLE_API_KEY_MECHANICS",
+    "GOOGLE_API_KEY_INTEGRATOR",
+    "GEMINI_API_KEY",
+)
+STRIPPED_FALLBACK_PREFIXES = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
 )
 
 MAX_QUESTION_CHARS = 4000
@@ -85,6 +112,11 @@ MAX_EVIDENCE_CHARS = 60000
 MAX_SOURCE_CHARS = 200
 USE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 MODEL_NAME = re.compile(r"^claude-[a-z0-9-]{1,60}$")
+PROVIDER_MODEL_RE = {
+    "anthropic": MODEL_NAME,
+    "openai": re.compile(r"^[a-z0-9][a-z0-9._-]{1,60}$"),
+    "google": re.compile(r"^gemini-[a-z0-9][a-z0-9._-]{0,60}$"),
+}
 
 # USD per million tokens: input, output (thinking is billed as output), 5-minute cache write, cache read.
 PRICES = {
@@ -95,6 +127,13 @@ PRICES = {
     "claude-sonnet-5": (2.0, 10.0, 2.50, 0.20),
     "claude-haiku-5-5": (0.10, 0.50, 0.125, 0.01),
     "claude-fable-5-2": (8.0, 40.0, 10.0, 0.20),
+    "gpt-6.2-astra": (2.50, 10.0, 0.0, 0.25),
+    "gpt-5.4": (2.50, 10.0, 0.0, 0.25),
+    "o3": (2.0, 8.0, 0.0, 0.50),
+    "o4-mini": (1.10, 4.40, 0.0, 0.275),
+    "gemini-4-neon": (1.25, 10.0, 0.0, 0.31),
+    "gemini-3.1-pro": (1.25, 10.0, 0.0, 0.31),
+    "gemini-2.5-pro": (1.25, 10.0, 0.0, 0.31),
 }
 UNKNOWN_PRICE = (10.0, 50.0, 12.5, 1.0)  # an unlisted model is priced high so the $180 switch errs early
 
@@ -290,10 +329,10 @@ def parse_request(use, text):
         raise BadRequest("the request is not JSON: %s" % exc)
     if not isinstance(req, dict):
         raise BadRequest("the request must be a JSON object")
-    unknown = set(req) - {"use", "question", "evidence", "schema", "model", "repository", "key"}
+    unknown = set(req) - {"use", "question", "evidence", "schema", "model", "repository", "key", "providers"}
     if unknown:
         raise BadRequest("the request holds %d unknown key(s); allowed: use, question, evidence, schema, model, "
-                         "repository, key" % len(unknown))  # never echo a caller's key, which may hold a value
+                         "repository, key, providers" % len(unknown))  # never echo a caller's key, which may hold a value
     if req.setdefault("use", use) != use:
         raise BadRequest("the request's use is not the command's %r" % use)  # never echo the caller's value
     question = req.get("question")
@@ -328,6 +367,23 @@ def parse_request(use, text):
     req.setdefault("key", DEFAULT_KEY)
     if not isinstance(req["key"], str) or req["key"] not in KEY_MAP:
         raise BadRequest("key must be one of: %s" % ", ".join(sorted(KEY_MAP)))
+    if "providers" in req:
+        provs = req["providers"]
+        if not isinstance(provs, list) or not provs or len(provs) > MAX_PROVIDERS:
+            raise BadRequest("providers must be a non-empty list of at most %d entries" % MAX_PROVIDERS)
+        seen = set()
+        for index, item in enumerate(provs):
+            if not isinstance(item, dict) or set(item) != {"provider", "model"}:
+                raise BadRequest("providers[%d] must be {\"provider\": str, \"model\": str}" % index)
+            provider, model = item["provider"], item["model"]
+            if not isinstance(provider, str) or provider not in PROVIDERS:
+                raise BadRequest("providers[%d].provider must be one of: %s" % (index, ", ".join(PROVIDERS)))
+            if not isinstance(model, str) or not PROVIDER_MODEL_RE[provider].match(model):
+                raise BadRequest("providers[%d].model is not a valid model id for %s" % (index, provider))
+            pair = (provider, model)
+            if pair in seen:
+                raise BadRequest("providers[%d] duplicates an earlier entry" % index)
+            seen.add(pair)
     _encodable(req)
     return req
 
@@ -340,7 +396,10 @@ def _encodable(req):
 
 
 def cache_key(req):
-    material = [req["use"], req["model"], req["question"], req["evidence"], req["schema"]]
+    if "providers" in req:
+        material = [req["use"], req["providers"], req["question"], req["evidence"], req["schema"]]
+    else:
+        material = [req["use"], req["model"], req["question"], req["evidence"], req["schema"]]
     return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -414,15 +473,18 @@ def _lstat_or_none(path):
         raise secretfile.SecretError("cannot inspect %s: %s" % (path, type(exc).__name__))
 
 
-def read_api_key(folder, key_name=DEFAULT_KEY):
-    """Return the selected named API key, or None when its file is missing or holds no value.
+def read_provider_key(folder, provider, key_name=DEFAULT_KEY):
+    """Return the selected provider's named API key, or None when its file is missing or holds no value.
 
     A folder or file looser than owner-only, symlinked (including dangling symlinks), or unreadable raises
     secretfile.SecretError: that is refused, not switched around.
     """
-    if not isinstance(key_name, str) or key_name not in KEY_MAP:
+    if not isinstance(provider, str) or provider not in PROVIDER_KEY_MAP:
+        raise secretfile.SecretError("unknown provider name")
+    key_map = PROVIDER_KEY_MAP[provider]
+    if not isinstance(key_name, str) or key_name not in key_map:
         raise secretfile.SecretError("unknown API key name")
-    key_file, key_var = KEY_MAP[key_name]
+    key_file, key_var = key_map[key_name]
     folder = Path(folder)
     if _lstat_or_none(folder) is None:
         return None
@@ -443,44 +505,86 @@ def read_api_key(folder, key_name=DEFAULT_KEY):
     return pairs.get(key_var) or None
 
 
+def read_api_key(folder, key_name=DEFAULT_KEY):
+    """Return the selected Anthropic API key, or None when its file is missing or holds no value."""
+    return read_provider_key(folder, DEFAULT_PROVIDER, key_name)
+
+
 def default_client(api_key):
     try:
         import anthropic
     except ImportError:
-        raise JudgeFailure("the anthropic Python package is not installed (pip install --user anthropic)")
+        raise PreDispatchFailure("the anthropic Python package is not installed (pip install --user anthropic)")
     return anthropic.Anthropic(api_key=api_key, timeout=API_TIMEOUT, max_retries=0)
 
 
+def default_openai_client(api_key):
+    try:
+        import openai
+    except ImportError:
+        raise PreDispatchFailure("the openai Python package is not installed (pip install --user openai)")
+    return openai.OpenAI(api_key=api_key, timeout=API_TIMEOUT, max_retries=0)
+
+
+def default_google_client(api_key):
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError:
+        raise PreDispatchFailure("the google-genai Python package is not installed (pip install --user google-genai)")
+    http_opts = types.HttpOptions(timeout=int(API_TIMEOUT * 1000), retry_options=types.HttpRetryOptions(attempts=1))
+    return genai.Client(api_key=api_key, http_options=http_opts)
+
+
 def _is_credit_exhausted(exc):
-    if getattr(exc, "status_code", None) == 402:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    if status == 402:
         return True
     if type(exc).__name__ in ("PaymentRequiredError", "EnforcedSpendLimitReachedError",
                               "ContractSpendLimitReachedError"):
         return True
-    return "credit balance" in str(exc).lower()
+    text = str(exc).lower()
+    return "credit balance" in text or "insufficient_quota" in text or "exceeded your current quota" in text
 
 
-def call_api(req, client):
+def _classify_provider_exc(exc, provider_label="API"):
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    label = "%s%s" % (type(exc).__name__, " %s" % status if status else "")
+    if _is_credit_exhausted(exc):
+        raise CreditExhausted("the %s account is out of credit (%s)" % (provider_label, label))
+    if isinstance(status, int) and not isinstance(status, bool):
+        raise PreDispatchFailure("the %s call failed: %s" % (provider_label, label))
+    raise JudgeFailure("the %s call failed: %s" % (provider_label, label))
+
+
+def call_api(req, client, model=None, allow_server_fallback=True):
+    target_model = model or req["model"]
+    kwargs = {
+        "model": target_model,
+        "max_tokens": MAX_TOKENS,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": EFFORT,
+                          "format": {"type": "json_schema", "schema": api_schema(req["schema"])}},
+        "system": SYSTEM_PROMPT,
+        "messages": [{"role": "user", "content": user_prompt(req)}],
+    }
     try:
-        response = client.beta.messages.create(
-            model=req["model"],
-            max_tokens=MAX_TOKENS,
-            betas=[FALLBACK_BETA],
-            fallbacks="default",
-            thinking={"type": "adaptive"},
-            output_config={"effort": EFFORT,
-                           "format": {"type": "json_schema", "schema": api_schema(req["schema"])}},
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": user_prompt(req)}],
-        )
-    except Exception as exc:  # any API or transport error is a failure the caller falls back from
-        status = getattr(exc, "status_code", None)
-        label = "%s%s" % (type(exc).__name__, " %s" % status if status else "")
-        if _is_credit_exhausted(exc):
-            raise CreditExhausted("the API account is out of credit (%s)" % label)
-        raise JudgeFailure("the API call failed: %s" % label)
-    tokens, cost = usage_cost(response, req["model"])
-    record = {"backend": "api", "model": req["model"], "served_by": getattr(response, "model", req["model"]),
+        if allow_server_fallback:
+            kwargs["betas"] = [FALLBACK_BETA]
+            kwargs["fallbacks"] = "default"
+            response = client.beta.messages.create(**kwargs)
+        else:
+            messages_api = getattr(client, "messages", None) or client.beta.messages
+            response = messages_api.create(**kwargs)
+    except Exception as exc:  # any API or transport error is classified cleanly
+        _classify_provider_exc(exc, "API")
+    tokens, cost = usage_cost(response, target_model)
+    record = {"backend": "api", "provider": "anthropic", "model": target_model,
+              "served_by": getattr(response, "model", None) or target_model,
               "tokens": tokens, "cost_usd": cost, "request_id": getattr(response, "_request_id", None)}
     if response.stop_reason == "refusal":
         details = getattr(response, "stop_details", None)
@@ -489,6 +593,84 @@ def call_api(req, client):
     if response.stop_reason != "end_turn":
         raise JudgeFailure("the answer stopped early (%s)" % response.stop_reason, record)
     text = "".join(block.text for block in response.content if getattr(block, "type", None) == "text")
+    try:
+        return parse_answer(text, req["schema"]), record
+    except JudgeFailure as exc:
+        raise JudgeFailure(str(exc), record)
+
+
+def call_openai_api(req, model, client):
+    try:
+        response = client.responses.create(
+            model=model,
+            reasoning={"effort": EFFORT},
+            instructions=SYSTEM_PROMPT,
+            input=user_prompt(req),
+            text={"format": {"type": "json_schema", "name": "judge_answer", "strict": True,
+                             "schema": api_schema(req["schema"])}},
+        )
+    except Exception as exc:
+        _classify_provider_exc(exc, "openai API")
+    usage = getattr(response, "usage", None)
+    details = getattr(usage, "input_tokens_details", None) if usage is not None else None
+    cached_in = int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
+    raw_in = int(getattr(usage, "input_tokens", 0) or 0) if usage is not None else 0
+    tokens = {
+        "input_tokens": max(0, raw_in - cached_in),
+        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0) if usage is not None else 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": cached_in,
+    }
+    served = getattr(response, "model", None) or model
+    cost = round(_price(served, tokens), 6)
+    record = {"backend": "api", "provider": "openai", "model": model, "served_by": served,
+              "tokens": tokens, "cost_usd": cost, "request_id": getattr(response, "id", None)}
+    status = getattr(response, "status", "completed")
+    if status != "completed":
+        raise JudgeFailure("the answer stopped early (%s)" % status, record)
+    text = getattr(response, "output_text", None)
+    if text is None:
+        chunks = []
+        for item in getattr(response, "output", None) or []:
+            for part in getattr(item, "content", None) or []:
+                if getattr(part, "type", None) in ("output_text", "text") and getattr(part, "text", None):
+                    chunks.append(part.text)
+        text = "".join(chunks)
+    try:
+        return parse_answer(text, req["schema"]), record
+    except JudgeFailure as exc:
+        raise JudgeFailure(str(exc), record)
+
+
+def call_google_api(req, model, client):
+    config = {
+        "system_instruction": SYSTEM_PROMPT,
+        "response_mime_type": "application/json",
+        "response_json_schema": api_schema(req["schema"]),
+        "thinking_config": {"thinking_level": EFFORT.upper()},
+    }
+    try:
+        response = client.models.generate_content(model=model, contents=user_prompt(req), config=config)
+    except Exception as exc:
+        _classify_provider_exc(exc, "google API")
+    usage = getattr(response, "usage_metadata", None)
+    cached_in = int(getattr(usage, "cached_content_token_count", 0) or 0) if usage is not None else 0
+    prompt_in = int(getattr(usage, "prompt_token_count", 0) or 0) if usage is not None else 0
+    cand_out = int(getattr(usage, "candidates_token_count", 0) or 0) if usage is not None else 0
+    thought_out = int(getattr(usage, "thoughts_token_count", 0) or 0) if usage is not None else 0
+    tokens = {
+        "input_tokens": max(0, prompt_in - cached_in),
+        "output_tokens": cand_out + thought_out,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": cached_in,
+    }
+    served = getattr(response, "model_version", None) or model
+    cost = round(_price(served, tokens), 6)
+    record = {"backend": "api", "provider": "google", "model": model, "served_by": served,
+              "tokens": tokens, "cost_usd": cost, "request_id": getattr(response, "response_id", None)}
+    text = getattr(response, "text", None)
+    if not isinstance(text, str) or not text.strip():
+        raise JudgeFailure("the answer stopped early (empty response)", record)
     try:
         return parse_answer(text, req["schema"]), record
     except JudgeFailure as exc:
@@ -506,8 +688,15 @@ def default_claude():
     return [found]
 
 
+def _is_stripped_env(name):
+    cmp_name = name.upper() if IS_WINDOWS else name
+    if cmp_name in STRIPPED_FROM_FALLBACK:
+        return True
+    return any(cmp_name.startswith(prefix) for prefix in STRIPPED_FALLBACK_PREFIXES)
+
+
 def fallback_env(environ, folder):
-    env = {k: v for k, v in environ.items() if k not in STRIPPED_FROM_FALLBACK}
+    env = {k: v for k, v in environ.items() if not _is_stripped_env(k)}
     if not env.get(OAUTH_VAR):
         try:
             env[OAUTH_VAR] = secretfile.read_private_value(folder, OAUTH_FILE, OAUTH_VAR)
@@ -559,7 +748,8 @@ def call_claude_cli(req, command, env):
         except BaseException:
             _kill_tree(proc)  # interrupted or terminated: the child's separate session must not outlive the judge
             raise
-    record = {"backend": "subscription", "model": model, "served_by": model, "tokens": {}, "cost_usd": 0.0}
+    record = {"backend": "subscription", "provider": DEFAULT_PROVIDER, "model": model, "served_by": model,
+              "tokens": {}, "cost_usd": 0.0}
     try:
         result = json.loads(out.decode("utf-8", "replace"))
     except ValueError:
@@ -656,6 +846,12 @@ def _no_duplicate_ledger_keys(pairs):
 
 def _validate_key_name(value, label="key"):
     if not isinstance(value, str) or value not in KEY_MAP:
+        raise JudgeFailure("the spend ledger holds an invalid %s" % label)
+    return value
+
+
+def _validate_provider_name(value, label="provider"):
+    if not isinstance(value, str) or value not in PROVIDERS:
         raise JudgeFailure("the spend ledger holds an invalid %s" % label)
     return value
 
@@ -757,6 +953,8 @@ class Ledger:
                         row_key = _validate_key_name(c["key"], "call log key")
                     else:
                         row_key = DEFAULT_KEY
+                    if "provider" in c:
+                        _validate_provider_name(c["provider"], "call log provider")
                     total_micros += cm
                     by_key_micros[row_key] = by_key_micros.get(row_key, 0) + cm
                 old_switch = data.get("switch")
@@ -786,6 +984,8 @@ class Ledger:
                     raise TypeError(key)
             if data["pending"] is not None and "key" in data["pending"]:
                 _validate_key_name(data["pending"]["key"], "pending key")
+            if data["pending"] is not None and "provider" in data["pending"]:
+                _validate_provider_name(data["pending"]["provider"], "pending provider")
             if "spend_by_key" in data:
                 sbk = _validate_spend_by_key(data["spend_by_key"])
                 data["spend_by_key"] = {k: m for k, m in sorted(sbk.items())}
@@ -831,6 +1031,8 @@ class Ledger:
                 row_key = _validate_key_name(row["key"], "call log key")
             else:
                 row_key = DEFAULT_KEY
+            if "provider" in row:
+                _validate_provider_name(row["provider"], "call log provider")
             total_micros += cost_micros
             by_key_micros[row_key] = by_key_micros.get(row_key, 0) + cost_micros
             count += 1
@@ -867,6 +1069,8 @@ class Ledger:
             raise JudgeFailure("the spend ledger %s holds a malformed pending_commit timestamp" % self.path)
         if "key" in entry:
             _validate_key_name(entry["key"], "pending_commit key")
+        if "provider" in entry:
+            _validate_provider_name(entry["provider"], "pending_commit provider")
         expected_raw = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
         try:
             existing = self.calls.read_bytes() if self.calls.exists() else b""
@@ -973,15 +1177,25 @@ def cache_path(home, key):
     return Path(home) / ".conclave" / "mechanics-cache" / ("%s.json" % key)
 
 
-def read_cache(home, key, schema):
+def read_cache_entry(home, key, schema):
     path = cache_path(home, key)
     try:
-        answer = json.loads(path.read_text(encoding="utf-8"))["answer"]
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or "answer" not in payload:
+            return None, None
+        answer = payload["answer"]
     except FileNotFoundError:
-        return None
+        return None, None
     except (OSError, ValueError, KeyError, TypeError):
-        return None  # a damaged cache entry is a miss; the fresh answer overwrites it
-    return answer if not validate(answer, schema) else None
+        return None, None  # a damaged cache entry is a miss; the fresh answer overwrites it
+    if validate(answer, schema):
+        return None, None
+    return answer, payload
+
+
+def read_cache(home, key, schema):
+    answer, _meta = read_cache_entry(home, key, schema)
+    return answer
 
 
 def repository_name(req, cwd=None):
@@ -999,7 +1213,8 @@ def repository_name(req, cwd=None):
 
 # ---- one call ----------------------------------------------------------------------------------------------
 
-def run(use, request_text, home=None, environ=None, client_factory=None, claude_command=None, cwd=None):
+def run(use, request_text, home=None, environ=None, client_factory=None, claude_command=None, cwd=None,
+        provider_factories=None):
     """Answer one request. Return (exit code, stdout text, stderr lines)."""
     home = Path(home) if home is not None else Path.home()
     environ = dict(os.environ if environ is None else environ)
@@ -1015,19 +1230,176 @@ def run(use, request_text, home=None, environ=None, client_factory=None, claude_
         # One lock per question (an empty file beside its cache entry), held as long as one answer can take.
         with locked(Path(home) / ".conclave" / "mechanics-locks" / ("%s.lock" % key),
                     wait=CLI_TIMEOUT + 3 * API_TIMEOUT + 60):
+            if "providers" in req:
+                return _answer_providers(req, key, repository, home, client_factory, provider_factories)
             return _answer(req, key, repository, home, environ, client_factory, claude_command)
     except JudgeFailure as exc:
         return EXIT_FAILED, "", ["judge: %s" % exc]
 
 
-def _record_cache_hit(ledger, req, entry, cached):
+def _record_cache_hit(ledger, req, entry, cached, provider=DEFAULT_PROVIDER, model=None, served_by=None,
+                      emit_meta=False):
+    hit_model = model or req["model"]
+    hit_served = served_by or hit_model
     with locked(ledger.lock):
         data = ledger.load()
         recorded_at = _now()
         ledger.verify_and_daily_spend(data, recorded_at[:10])
-        ledger.record(data, dict(entry, backend="cache", model=req["model"], tokens={}, cost_usd=0.0,
-                                 at=recorded_at, ok=True))
-    return EXIT_OK, json.dumps(cached, sort_keys=True) + chr(10), []
+        ledger.record(data, dict(entry, backend="cache", provider=provider, model=hit_model,
+                                 served_by=hit_served, tokens={}, cost_usd=0.0, at=recorded_at, ok=True))
+    err = ["judge: served by %s/%s (cache)" % (provider, hit_served)] if emit_meta else []
+    return EXIT_OK, json.dumps(cached, sort_keys=True) + chr(10), err
+
+
+def _factory_for(provider, client_factory, provider_factories):
+    if provider_factories and provider in provider_factories:
+        return provider_factories[provider]
+    if provider == "anthropic":
+        return client_factory or default_client
+    if provider == "openai":
+        return default_openai_client
+    if provider == "google":
+        return default_google_client
+    raise PreDispatchFailure("unsupported provider")
+
+
+def _call_provider(provider, req, model, client):
+    if provider == "anthropic":
+        return call_api(req, client, model=model, allow_server_fallback=False)
+    if provider == "openai":
+        return call_openai_api(req, model, client)
+    if provider == "google":
+        return call_google_api(req, model, client)
+    raise PreDispatchFailure("unsupported provider")
+
+
+def _answer_providers(req, key, repository, home, client_factory, provider_factories):
+    folder = secretfile.secrets_dir(home)
+    ledger = Ledger(home)
+    key_name = req["key"]
+    entry = {"use": req["use"], "repository": repository, "cache_key": key, "key": key_name}
+    api_keys = {}
+    for route in req["providers"]:
+        prov = route["provider"]
+        if prov not in api_keys:
+            try:
+                api_keys[prov] = read_provider_key(folder, prov, key_name)
+            except secretfile.SecretError as exc:
+                # A looser, symlinked, or unreadable folder or key file is refused on every route, cache included.
+                return EXIT_FAILED, "", ["judge: refused: %s" % exc]
+
+    def _hit_from_cache():
+        cached, meta = read_cache_entry(home, key, req["schema"])
+        if cached is None:
+            return None
+        c_prov = meta.get("provider") if isinstance(meta.get("provider"), str) and meta.get("provider") in PROVIDERS else req["providers"][0]["provider"]
+        c_model = meta.get("model") if isinstance(meta.get("model"), str) else req["providers"][0]["model"]
+        c_served = meta.get("served_by") if isinstance(meta.get("served_by"), str) else c_model
+        return _record_cache_hit(ledger, req, entry, cached, provider=c_prov, model=c_model,
+                                 served_by=c_served, emit_meta=True)
+
+    hit = _hit_from_cache()
+    if hit is not None:
+        return hit
+
+    with locked(ledger.dispatch_lock, wait=DISPATCH_LOCK_WAIT):
+        hit = _hit_from_cache()
+        if hit is not None:
+            return hit
+
+        notes = []
+        for route in req["providers"]:
+            prov, model = route["provider"], route["model"]
+            with locked(ledger.lock):
+                data = ledger.load()
+                admit_at = _now()
+                today_micros = ledger.verify_and_daily_spend(data, admit_at[:10])
+                if data.get("pending") is not None:
+                    pend = data["pending"]
+                    return EXIT_FAILED, "", [
+                        "judge: previous paid call (%s at %s) did not finish recording; inspect spend and run "
+                        "judge.py --reset-pending --cost-usd <amount> or --zero-cost"
+                        % (pend.get("use", "?"), pend.get("at", "?"))]
+                if today_micros >= DAILY_SPEND_CAP_MICROS:
+                    return EXIT_FAILED, "", [
+                        "judge: daily spend cap reached ($%.2f / $%.2f UTC); try again tomorrow UTC"
+                        % (_micros_to_usd(today_micros), DAILY_SPEND_CAP_USD)]
+                global_switch = data["switch"] if (data["switch"] or {}).get("kind") == "spend" else None
+                spent_micros = (_usd_to_micros(data["total_usd"], "total_usd")
+                                - _usd_to_micros(data["baseline_usd"], "baseline_usd"))
+                if global_switch is None and spent_micros >= _usd_to_micros(SPEND_SWITCH_USD, "switch_at_usd"):
+                    global_switch = {"at": admit_at, "reported": False, "kind": "spend",
+                                     "reason": "recorded spend $%.2f reached $%.0f"
+                                     % (_micros_to_usd(spent_micros), SPEND_SWITCH_USD)}
+                    data["switch"] = global_switch
+                    _sync_legacy_switch(data)
+                    ledger.save(data)
+                if global_switch is not None:
+                    return EXIT_FAILED, "", [
+                        "judge: lifetime spend switch ($%.0f) is active; run judge.py --reset-switch after topping up"
+                        % SPEND_SWITCH_USD]
+                if prov == "anthropic" and (data["switches_by_key"].get(key_name) or {}).get("kind") == "credit":
+                    notes.append("%s/%s: credit switch active for %s" % (prov, model, key_name))
+                    continue
+                api_key = api_keys[prov]
+                if api_key is None:
+                    key_file, key_var = PROVIDER_KEY_MAP[prov][key_name]
+                    notes.append("%s/%s: %s is missing or holds no %s" % (prov, model, key_file, key_var))
+                    continue
+                data["pending"] = {"id": uuid.uuid4().hex[:12], "at": admit_at, "use": req["use"],
+                                   "repository": repository, "provider": prov, "model": model, "key": key_name}
+                ledger.save(data)
+
+            answer, record, failure, keep_pending, credit_out = None, None, None, False, False
+            client = None
+            try:
+                client = _factory_for(prov, client_factory, provider_factories)(api_key)
+            except JudgeFailure as exc:
+                failure = str(exc.args[0])
+            if client is not None:
+                try:
+                    answer, record = _call_provider(prov, req, model, client)
+                except CreditExhausted as exc:
+                    failure = str(exc.args[0])
+                    credit_out = True
+                except PreDispatchFailure as exc:
+                    failure = str(exc.args[0])
+                except JudgeFailure as exc:
+                    failure = str(exc.args[0])
+                    record = exc.args[1] if len(exc.args) > 1 else None
+                    if record is None:
+                        keep_pending = True
+
+            with locked(ledger.lock):
+                data = ledger.load()
+                ledger._finish_pending_commit(data)
+                recorded_at = _now()
+                if credit_out and prov == "anthropic" and key_name not in data["switches_by_key"]:
+                    data["switches_by_key"][key_name] = {"at": recorded_at, "reported": False, "kind": "credit",
+                                                         "reason": failure}
+                    _sync_legacy_switch(data)
+                if record is not None:
+                    ledger.record(data, dict(record, **entry, at=recorded_at, ok=answer is not None),
+                                  clear_pending=True)
+                else:
+                    if keep_pending:
+                        if isinstance(data.get("pending"), dict):
+                            data["pending"]["reason"] = failure
+                    else:
+                        data["pending"] = None
+                    ledger.save(data)
+
+            if answer is not None:
+                served_by = (record or {}).get("served_by") or model
+                _write_json(cache_path(home, key), {"answer": answer, "at": recorded_at, "use": req["use"],
+                                                    "provider": prov, "model": model, "served_by": served_by})
+                return EXIT_OK, json.dumps(answer, sort_keys=True) + chr(10), [
+                    "judge: served by %s/%s (api)" % (prov, served_by)]
+            if keep_pending:
+                return EXIT_FAILED, "", ["judge: %s/%s: %s" % (prov, model, failure)]
+            notes.append("%s/%s: %s" % (prov, model, failure))
+
+        return EXIT_FAILED, "", ["judge: all providers failed: %s" % "; ".join(notes)]
 
 
 def _answer(req, key, repository, home, environ, client_factory, claude_command):
@@ -1084,7 +1456,8 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
                 switches_by_key[key_name] = key_switch
             _sync_legacy_switch(data)
             data["pending"] = {"id": uuid.uuid4().hex[:12], "at": admit_at, "use": req["use"],
-                               "repository": repository, "model": req["model"], "key": key_name}
+                               "repository": repository, "provider": DEFAULT_PROVIDER, "model": req["model"],
+                               "key": key_name}
             ledger.save(data)
             switched = (global_switch is not None) or (key_switch is not None)
 
@@ -1101,6 +1474,8 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
                 except CreditExhausted as exc:
                     switched = True
                     notes.append(str(exc))
+                except PreDispatchFailure as exc:
+                    failure = str(exc.args[0])
                 except JudgeFailure as exc:
                     failure = str(exc.args[0])
                     record = exc.args[1] if len(exc.args) > 1 else None
@@ -1158,7 +1533,7 @@ def _answer(req, key, repository, home, environ, client_factory, claude_command)
                 lines.insert(0, "judge: on the subscription fallback (claude -p)")
             return EXIT_FAILED, "", lines
         _write_json(cache_path(home, key), {"answer": answer, "at": recorded_at, "use": req["use"],
-                                            "model": req["model"]})
+                                            "provider": DEFAULT_PROVIDER, "model": req["model"]})
         if report_switch:
             return EXIT_SWITCHED, json.dumps(answer, sort_keys=True) + chr(10), [
                 "judge: switched to the subscription fallback (claude -p): %s" % report_switch]
@@ -1214,6 +1589,7 @@ def reset_pending(home=None, cost_usd=None, zero_cost=False, at=None):
             pending = data.get("pending")
             if pending is not None:
                 pend_key = _validate_key_name(pending.get("key", DEFAULT_KEY), "pending key")
+                pend_provider = _validate_provider_name(pending.get("provider", DEFAULT_PROVIDER), "pending provider")
                 if zero_cost:
                     data["pending"] = None
                     ledger.save(data)
@@ -1223,6 +1599,7 @@ def reset_pending(home=None, cost_usd=None, zero_cost=False, at=None):
                         rec_at = now_ts
                     entry = {
                         "backend": "recovery",
+                        "provider": pend_provider,
                         "model": pending.get("model") or DEFAULT_MODEL,
                         "served_by": pending.get("model") or DEFAULT_MODEL,
                         "tokens": {},
