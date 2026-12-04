@@ -46,9 +46,11 @@ WP_PROBE = (
     "$mu_raw = defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : ''; "
     "$mu_real = ( '' !== $mu_raw && false !== realpath( $mu_raw ) ) ? realpath( $mu_raw ) : $mu_raw; "
     "$mu = rtrim( str_replace( '\\\\', '/', (string) $mu_real ), '/' ); "
-    "$ab_raw = defined( 'ABSPATH' ) ? ABSPATH : ''; "
-    "$ab_real = ( '' !== $ab_raw && false !== realpath( $ab_raw ) ) ? realpath( $ab_raw ) : $ab_raw; "
-    "$expected = '' !== $ab_real ? rtrim( str_replace( '\\\\', '/', (string) $ab_real ), '/' ) . '/wp-content/mu-plugins' : ''; "
+    # Relocated means moved away from WP_CONTENT_DIR/mu-plugins, WordPress's own default. Not ABSPATH: a host that
+    # keeps core apart from wp-content (Pressable's __wp__ layout) has the default MU folder outside ABSPATH.
+    "$wc_raw = defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : ''; "
+    "$wc_real = ( '' !== $wc_raw && false !== realpath( $wc_raw ) ) ? realpath( $wc_raw ) : $wc_raw; "
+    "$expected = '' !== $wc_real ? rtrim( str_replace( '\\\\', '/', (string) $wc_real ), '/' ) . '/mu-plugins' : ''; "
     "echo 'CONCLAVE_WP:' . json_encode( array( "
     "'option' => ( (int) $c > 0 ) ? 'present' : 'absent', "
     "'multisite' => function_exists( 'is_multisite' ) && is_multisite(), "

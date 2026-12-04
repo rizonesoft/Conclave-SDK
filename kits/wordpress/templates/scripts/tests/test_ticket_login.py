@@ -414,6 +414,7 @@ class _FakeRemoteSite:
         self.multisite = False
         self.mu_dir_override: str | None = None
         self.abspath_override: str | None = None
+        self.content_dir_override: str | None = None
         self.config_path_override: str | None = None
         self.db_error = ""
         self.raw_stderr = "RAW_REMOTE_DIAGNOSTIC_DO_NOT_LEAK"
@@ -436,19 +437,22 @@ class _FakeRemoteSite:
             return subprocess.CompletedProcess(["wp"], 1, "", "PHP Fatal error: syntax error in mu-plugin\n")
         site_opts = self.options.setdefault(site_url, {})
         abspath = (self.abspath_override or self._posix_path(self.wp_dir)).rstrip("/") + "/"
-        mu_dir = self.mu_dir_override or (abspath.rstrip("/") + "/wp-content/mu-plugins")
+        content_dir = self.content_dir_override or (abspath.rstrip("/") + "/wp-content")
+        mu_dir = self.mu_dir_override or (content_dir.rstrip("/") + "/mu-plugins")
         if PHP:
             state = {
                 "options": site_opts,
                 "db_error": self.db_error,
                 "multisite": self.multisite,
                 "abspath": abspath,
+                "content_dir": content_dir,
                 "mu_dir": mu_dir,
             }
             runner = (
                 "<?php\n"
                 "$state = json_decode(file_get_contents('php://stdin'), true);\n"
                 "define('ABSPATH', $state['abspath']);\n"
+                "define('WP_CONTENT_DIR', $state['content_dir']);\n"
                 "define('WPMU_PLUGIN_DIR', $state['mu_dir']);\n"
                 "function is_multisite() { global $state; return (bool)$state['multisite']; }\n"
                 "function wp_cache_delete($k, $g = '') {}\n"
@@ -511,7 +515,7 @@ class _FakeRemoteSite:
             opt_name, like_prefix = m.group(1), m.group(2).rstrip("%")
             present = "present" if any(k == opt_name or k.startswith(like_prefix) for k in site_opts) else "absent"
             mu_norm = mu_dir.rstrip("/")
-            mu_match = mu_norm == abspath.rstrip("/") + "/wp-content/mu-plugins"
+            mu_match = mu_norm == content_dir.rstrip("/") + "/mu-plugins"
             return subprocess.CompletedProcess(
                 ["wp"], 0,
                 "CONCLAVE_WP:" + json.dumps({
@@ -870,6 +874,15 @@ class PluginOnSiteTest(unittest.TestCase):
             code, _out, err, _ = self.run_cli(["install", "--yes"])
             self.assertEqual(code, 0, err)
             self.assertEqual(mu.stat().st_mode & 0o777, 0o755)
+        # Core kept apart from wp-content (Pressable's __wp__ layout): ABSPATH is elsewhere, while WP_CONTENT_DIR and
+        # WPMU_PLUGIN_DIR are the pinned wp_path's own, so WordPress loads the folder install writes: it installs.
+        self.site.abspath_override = "/wordpress/core/7.1.5/"
+        self.site.content_dir_override = self.site._posix_path(self.wp_dir) + "/wp-content"
+        code, _out, err, _ = self.run_cli(["install", "--yes"])
+        self.site.abspath_override = None
+        self.site.content_dir_override = None
+        self.assertEqual(code, 0, err)
+        self.assertEqual(installed.read_bytes(), PLUGIN.read_bytes())
         # WP-CLI ABSPATH mismatch (e.g. wp-cli.yml path: src/) refuses before writing.
         self.site.abspath_override = self.site._posix_path(self.wp_dir) + "/src/"
         code, _out, err, _ = self.run_cli(["install", "--yes"])
