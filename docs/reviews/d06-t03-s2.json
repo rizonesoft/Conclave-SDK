@@ -1,0 +1,126 @@
+{
+  "ref": "D06 T03 \u00a72",
+  "title": "Overlay clone in setup and pull after merge",
+  "implementation_sha": "71fb59045544ae4c577850438433cd3acf3aa00d",
+  "date": "2026-12-04",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T03-s2.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "Windows tests.test_overlay_setup (11/11 via CI + 3/3 local OK); WSL Linux tests.test_overlay_setup (11/11 OK + O_NOFOLLOW mutation caught); owner fresh clone origin verified; CI tests.yml green 7/7 https://github.com/rizonesoft/Conclave-SDK/actions/runs/47292078596; pre-commit-commits.yml green https://github.com/rizonesoft/Conclave-SDK/actions/runs/47292078584"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T03-s2.md",
+    "verdict": "capped",
+    "candidate": "b12ba59a459008b9f8235bf2fc509ff6d6c540b4",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T03-s2.md",
+    "candidate": "500b692c7fa11f6ba97fa7daecc8258081cc970e",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "500b692c7fa11f6ba97fa7daecc8258081cc970e",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 8,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-04T06:03:18Z",
+      "candidate": "b20eaa596a420ff27479703f9c5030554a538e2f",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-04T06:09:05Z",
+      "candidate": "2507155e3163467a105288d1e110bde775437566",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-04T06:16:25Z",
+      "candidate": "f41ec043978783782424b0843423a82925256237",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-04T07:37:09Z",
+      "candidate": "bd0b1dd52eef83e24ec63b148561a9c6fdcbbd9b",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-04T07:44:35Z",
+      "candidate": "b12ba59a459008b9f8235bf2fc509ff6d6c540b4",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}

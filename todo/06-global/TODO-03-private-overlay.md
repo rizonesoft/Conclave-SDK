@@ -36,7 +36,7 @@ title: "TODO-03 -- Public core and private overlay"
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Overlay folder and the settings reader that falls back to it | -- | [x] |
-| 2 | §2 | Overlay clone in setup and pull after merge | §1 | [ ] |
+| 2 | §2 | Overlay clone in setup and pull after merge | §1 | [x] |
 | 3 | §3 | One sync command for both repositories | §2 | [ ] |
 | 4 | §4 | Pre-push leak guard over commits and messages | §1 | [ ] |
 | 5 | §5 | Full-history secret scan in CI | §4 | [ ] |
@@ -98,9 +98,12 @@ The owner should never have to remember the overlay: the setup step that turns o
 - [x] Add `scripts/hooks/post-merge` running `git -C "$root/.private" pull --ff-only` when `.private/.git` exists and `.private` is not a symlink, printing one plain line on update, up-to-date, symlink-skip, or pull failure and always exiting 0 so it never fails the public merge. Done when: a test with a behind overlay shows it fast-forwarded and a diverged overlay prints the failure line while exiting 0. Cheaper substitute: a hook that hides a failed pull.
 - [x] Record `scripts/hooks/post-merge` as executable in git. Done when: `git ls-files -s scripts/hooks/post-merge` starts with `100755`.
 - [x] Add `tests/test_overlay_setup.py` using a local bare repository as the overlay remote and a fake `gh` on `PATH` (with `CREATE_NO_WINDOW`). Done when: they pass and fail when the existing-folder guard is removed.
-- [ ] Commit: `overlay: setup clones the overlay and every pull keeps it current`
+- [x] Commit: `overlay: setup clones the overlay and every pull keeps it current`
 
 **Test checkpoint:** `python -m unittest tests.test_overlay_setup` ends `OK`, and fails when the existing-folder guard is removed.
+
+> **Verified:** 2026-12-04 | §2 | 71fb59045544ae4c577850438433cd3acf3aa00d
+> **Review:** `docs/reviews/d06-t03-s2.json`
 
 ## 3. One sync command for both repositories
 
