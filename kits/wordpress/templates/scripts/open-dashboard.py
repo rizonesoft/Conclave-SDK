@@ -94,27 +94,58 @@ $n = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_na
 wp_cache_delete( '%(option)s', 'options' );
 echo PHP_EOL . ( ( 1 === $n ) ? 'dropped' : ( 0 === $n ? 'gone' : 'failed' ) ) . PHP_EOL;"""
 
-# Counts (and when %(end)s is true, destroys) only the pinned user's sessions carrying this run's fresh User-Agent,
-# through an anonymous subclass of WP_User_Meta_Session_Tokens. Answers `failed` when the site uses a custom
-# non-user-meta session store so custom stores are never misread and unrelated user sessions are never touched.
+# Counts (and when %(end)s is true, destroys via compare-and-swap on usermeta) only the pinned user's sessions
+# carrying this run's fresh User-Agent. Requires the exact core WP_User_Meta_Session_Tokens class (refusing any custom
+# store or subclass) and retries CAS on concurrent login updates so an ordinary login created concurrently is never
+# overwritten.
 CHECK_SESSIONS = """$agent = trim( (string) fgets( STDIN ) );
 if ( 1 !== preg_match( '#^conclave-redeem-check/[0-9a-f]{32}$#', $agent ) ) { exit( 1 ); }
-if ( ! ( WP_Session_Tokens::get_instance( %(user)d ) instanceof WP_User_Meta_Session_Tokens ) ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
-$sessions = new class( %(user)d ) extends WP_User_Meta_Session_Tokens {
-    public function __construct( $id ) { parent::__construct( $id ); }
-    public function mine( $agent, $end ) {
-        $n = 0;
-        foreach ( $this->get_sessions() as $verifier => $session ) {
-            if ( ( $session['ua'] ?? '' ) === $agent ) {
-                $n++;
-                if ( $end ) { $this->update_session( $verifier, null ); }
-            }
-        }
-        return $n;
+$mgr = WP_Session_Tokens::get_instance( %(user)d );
+if ( ! is_object( $mgr ) || WP_User_Meta_Session_Tokens::class !== get_class( $mgr ) ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
+global $wpdb;
+$uid = %(user)d;
+$count_ua = function( $raw ) use ( $agent ) {
+    if ( ! is_string( $raw ) ) { return 0; }
+    $list = maybe_unserialize( $raw );
+    if ( ! is_array( $list ) ) { return 0; }
+    $n = 0;
+    foreach ( $list as $s ) {
+        if ( is_array( $s ) && ( $s['ua'] ?? '' ) === $agent ) { $n++; }
     }
+    return $n;
 };
-$found = $sessions->mine( $agent, %(end)s );
-echo PHP_EOL . 'sessions:' . ( %(end)s ? $sessions->mine( $agent, false ) : $found ) . PHP_EOL;"""
+if ( ! %(end)s ) {
+    $row = $wpdb->get_row( $wpdb->prepare( "SELECT umeta_id, meta_value FROM {$wpdb->usermeta} WHERE user_id = %%d AND meta_key = 'session_tokens' LIMIT 1", $uid ), ARRAY_A );
+    if ( null === $row && '' !== (string) $wpdb->last_error ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
+    echo PHP_EOL . 'sessions:' . ( is_array( $row ) ? $count_ua( $row['meta_value'] ) : 0 ) . PHP_EOL;
+    return;
+}
+for ( $try = 0; $try < 5; $try++ ) {
+    $row = $wpdb->get_row( $wpdb->prepare( "SELECT umeta_id, meta_value FROM {$wpdb->usermeta} WHERE user_id = %%d AND meta_key = 'session_tokens' LIMIT 1", $uid ), ARRAY_A );
+    if ( null === $row && '' !== (string) $wpdb->last_error ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
+    if ( ! is_array( $row ) ) { echo PHP_EOL . 'sessions:0' . PHP_EOL; return; }
+    $raw = $row['meta_value'];
+    $list = maybe_unserialize( $raw );
+    if ( ! is_array( $list ) ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
+    $kept = array();
+    $removed = 0;
+    foreach ( $list as $verifier => $s ) {
+        if ( is_array( $s ) && ( $s['ua'] ?? '' ) === $agent ) { $removed++; } else { $kept[ $verifier ] = $s; }
+    }
+    if ( 0 === $removed ) { echo PHP_EOL . 'sessions:0' . PHP_EOL; return; }
+    // WORKAROUND: WP_User_Meta_Session_Tokens::update_session overwrites the whole session_tokens meta row without
+    // compare-and-swap, so removal uses a compare-and-swap UPDATE on usermeta to preserve concurrent browser logins.
+    $updated = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->usermeta} SET meta_value = %%s WHERE umeta_id = %%d AND meta_value = %%s", serialize( $kept ), (int) $row['umeta_id'], $raw ) );
+    wp_cache_delete( $uid, 'user_meta' );
+    if ( false === $updated ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
+    if ( 1 === $updated ) {
+        $check = $wpdb->get_row( $wpdb->prepare( "SELECT umeta_id, meta_value FROM {$wpdb->usermeta} WHERE user_id = %%d AND meta_key = 'session_tokens' LIMIT 1", $uid ), ARRAY_A );
+        if ( null === $check && '' !== (string) $wpdb->last_error ) { echo PHP_EOL . 'failed' . PHP_EOL; return; }
+        echo PHP_EOL . 'sessions:' . ( is_array( $check ) ? $count_ua( $check['meta_value'] ) : 0 ) . PHP_EOL;
+        return;
+    }
+}
+echo PHP_EOL . 'failed' . PHP_EOL;"""
 
 # What DROP may answer when the ticket this run stored is no longer on the site.
 REMOVED = {"dropped", "absent", "gone", "not ours"}
@@ -244,7 +275,7 @@ def fetch(url, jar=None, agent="conclave-open-dashboard", body=False):
             return response.status, (response.read(2_000_000).decode("utf-8", "replace") if body else response.headers)
     except urllib.error.HTTPError as error:
         try:
-            return error.code, ("" if body else error.headers)
+            return error.code, (error.read(2_000_000).decode("utf-8", "replace") if body else error.headers)
         finally:
             error.close()
 
@@ -349,22 +380,29 @@ def redeem_check(pin, site_url, user_id):
             raise Refusal("a replayed ticket changed the check's session count")
         anon_jar = http.cookiejar.CookieJar()
         anon_status, anon_page = fetch(location, anon_jar, agent, body=True)
-        if anon_status == 200 and signed_in_as(anon_page, user_id):
+        if signed_in_as(anon_page, user_id):
             raise Refusal("wp-admin returned the pinned user's page without a valid login cookie")
         if anon_status not in (302, 401, 403):
             raise Refusal(f"unauthenticated wp-admin probe returned inconclusive HTTP {anon_status}")
         succeeded = True
     finally:
         left = 0
+        interrupted = False
         if session_armed:
             try:
                 left = check_sessions(pin, user_id, agent, end=True)
+            except KeyboardInterrupt:
+                left = None
+                interrupted = True
             except Exception:
                 left = None
         drop_failed = False
         if store_attempted:
             try:
                 drop(pin, digest)
+            except KeyboardInterrupt:
+                drop_failed = True
+                interrupted = True
             except Exception:
                 drop_failed = True
         if session_armed and left != 0:
@@ -378,6 +416,8 @@ def redeem_check(pin, site_url, user_id):
                 raise Refusal("the site did not confirm that it removed the ticket")
             raise Refusal("the check failed and the ticket could not be removed from the site; it expires within "
                           f"{LIFETIME} seconds")
+        if interrupted:
+            raise KeyboardInterrupt
     return status
 
 

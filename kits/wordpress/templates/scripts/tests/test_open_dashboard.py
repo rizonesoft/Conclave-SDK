@@ -1900,7 +1900,7 @@ class RedeemCheckTest(unittest.TestCase):
         self.assertIsInstance(res_pre, od.Refusal)
         store_pre.assert_not_called()
         self.assertEqual((calls_pre["ended"], calls_pre["drop"]), (0, 0))
-        for left, err in ((1, None), (0, TimeoutError("ssh dropped"))):
+        for left, err in ((1, None), (0, TimeoutError("ssh dropped")), (0, KeyboardInterrupt())):
             res_end, calls_end, _ = self.run_check(self.OK, left=left, end_error=err)
             self.assertIsInstance(res_end, od.Refusal)
             self.assertIn("could not all be ended", str(res_end))
@@ -2027,6 +2027,12 @@ class RedeemCheckLoopbackHttpTest(unittest.TestCase):
                         self.send_response(503)
                         self.end_headers()
                         return
+                    if mode == "anon-302-with-uid" and "wordpress_logged_in_test=valid123" not in cookie:
+                        self.send_response(302)
+                        self.send_header("Location", base + "/wp-login.php")
+                        self.end_headers()
+                        self.wfile.write(b'<script>var userSettings = {"uid":"7"};</script>')
+                        return
                     if mode == "cached-200" or "wordpress_logged_in_test=valid123" in cookie:
                         self.send_response(200)
                         self.send_header("Content-Type", "text/html")
@@ -2123,6 +2129,18 @@ class RedeemCheckLoopbackHttpTest(unittest.TestCase):
                 od.redeem_check(the_pin, site_503, 7)
         self.assertEqual(seen_503[3][1], "")
 
+        # Anonymous 302 carrying the pinned user's ID in its body is read and refused.
+        site_302_uid, seen_302_uid = self._start_server("anon-302-with-uid")
+        counts_302_uid = [0, 1, 1]
+        with mock.patch.object(od.wp_site, "URL", re.compile(r"https?://127\.0\.0\.1:\d+/blog")), \
+                mock.patch.object(od.urllib.request, "getproxies", return_value={}), \
+                mock.patch.object(od, "store"), \
+                mock.patch.object(od, "drop", return_value="dropped"), \
+                mock.patch.object(od, "check_sessions", side_effect=lambda *a, end=False: 0 if end else counts_302_uid.pop(0)):
+            with self.assertRaisesRegex(od.Refusal, "without a valid login cookie"):
+                od.redeem_check(the_pin, site_302_uid, 7)
+        self.assertEqual(seen_302_uid[3][1], "")
+
 
 @unittest.skipUnless(PHP, "CHECK_SESSIONS runs under PHP, which is not on this machine's PATH")
 class PhpSessionCheckTest(unittest.TestCase):
@@ -2141,12 +2159,30 @@ class PhpSessionCheckTest(unittest.TestCase):
             self.assertEqual(od.check_sessions(pin(), 7, agent, end=True), 0)
         self.assertEqual(site.sessions["7"], {"ordinary_verifier": {"ua": "Mozilla/5.0 Ordinary Browser"}})
 
-    def test_custom_non_user_meta_session_store_answers_failed_and_is_refused(self):
+    def test_custom_and_subclass_session_stores_answer_failed_and_are_refused(self):
         agent = "conclave-redeem-check/" + "b" * 32
-        site = PhpSite(self, custom_session_store=True)
+        for kwargs in ({"custom_session_store": True}, {"subclass_session_store": True}):
+            with self.subTest(**kwargs):
+                site = PhpSite(self, **kwargs)
+                with mock.patch.object(od.site_ssh, "wp", site.wp):
+                    with self.assertRaisesRegex(od.Refusal, "outside WordPress's own store"):
+                        od.check_sessions(pin(), 7, agent, end=False)
+
+    def test_concurrent_ordinary_browser_login_survives_cas_session_cleanup(self):
+        agent = "conclave-redeem-check/" + "c" * 32
+        ordinary = {"ua": "Mozilla/5.0 Ordinary Browser"}
+        concurrent = {"ua": "Firefox/130 Concurrent Browser"}
+        site = PhpSite(
+            self,
+            sessions={"7": {"ordinary_verifier": dict(ordinary), "check_verifier": {"ua": agent}}},
+            concurrent_login_before_session_update={"concurrent_verifier": dict(concurrent)},
+        )
         with mock.patch.object(od.site_ssh, "wp", site.wp):
-            with self.assertRaisesRegex(od.Refusal, "outside WordPress's own store"):
-                od.check_sessions(pin(), 7, agent, end=False)
+            self.assertEqual(od.check_sessions(pin(), 7, agent, end=True), 0)
+        self.assertEqual(
+            site.sessions["7"],
+            {"ordinary_verifier": ordinary, "concurrent_verifier": concurrent},
+        )
 
     def test_ordinary_session_survives_redeem_check_success_interrupt_and_lost_reply(self):
         ordinary = {"ua": "Mozilla/5.0 Ordinary Browser"}

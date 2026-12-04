@@ -180,18 +180,18 @@ class BehaviourTest(unittest.TestCase):
     def test_a_valid_ticket_logs_the_user_in_once_and_redirects(self):
         report = self.run_case(query=TOKEN, option=self.ticket(), users=ADMIN)
         self.assertEqual(report["names"], ["add_action", "nocache_headers", "wpdb_get_var", "wpdb_get_var",
-                                           "wpdb_get_var", "wpdb_delete", "wp_cache_delete", "get_userdata",
-                                           "user_can", "wpdb_get_var", "update_option", "wp_cache_delete",
+                                           "wpdb_get_var", "add_option", "wp_cache_delete", "wpdb_delete",
+                                           "wp_cache_delete", "get_userdata", "user_can",
                                            "wp_set_current_user", "wp_set_auth_cookie", "do_action",
                                            "wp_safe_redirect"])
         calls = dict((c[0], c[1]) for c in report["calls"])
         self.assertEqual(calls["user_can"], [7, "manage_options"])
-        self.assertEqual(calls["update_option"], ["conclave_login_ticket_spent", False])
+        self.assertEqual(calls["add_option"], [f"conclave_login_ticket_spent_{HASH}", False])
         self.assertEqual(calls["wp_set_auth_cookie"], [7, False])
         self.assertEqual(calls["do_action"], ["wp_login", "site-admin", {"object": 7}])
         self.assertEqual(calls["wp_safe_redirect"], ["https://example.com/wp-admin/"])
         self.assertNotIn("conclave_login_ticket", report["options"], "the ticket was not consumed")
-        self.assertIn(HASH, report["options"]["conclave_login_ticket_spent"])
+        self.assertIn(f"conclave_login_ticket_spent_{HASH}", report["options"])
 
     def test_non_get_methods_never_touch_the_ticket_and_subsequent_get_redeems(self):
         for method in ("HEAD", "POST", "get", "GET ", "OPTIONS", None):
@@ -216,6 +216,9 @@ class BehaviourTest(unittest.TestCase):
         opts_b["conclave_login_ticket"] = self.ticket(hash=hash_b)
         redeem_b = self.run_case(query=token_b, options=opts_b, users=ADMIN)
         self.assertIn("wp_safe_redirect", redeem_b["names"])
+        # Both per-hash spent options exist independently (concurrent redemptions cannot erase each other).
+        self.assertIn(f"conclave_login_ticket_spent_{HASH}", redeem_b["options"])
+        self.assertIn(f"conclave_login_ticket_spent_{hash_b}", redeem_b["options"])
         ticket_c = self.ticket(hash=hash_c)
         opts_c = dict(redeem_b["options"])
         opts_c["conclave_login_ticket"] = ticket_c
@@ -227,12 +230,13 @@ class BehaviourTest(unittest.TestCase):
         self.assertIn("wp_safe_redirect", redeem_c["names"])
         self.assertNotIn("conclave_login_ticket", redeem_c["options"])
 
-        # Interleaving: replay A pauses after its initial spent lookup; meanwhile A finishes and C is issued.
+        # Interleaving: replay A pauses after its initial spent lookup; meanwhile A claims its spent option before
+        # deleting active row and C is issued -> replay A sees the spent option on re-check and never deletes C.
         interleaved = self.run_case(
             query=token_a,
             option=self.ticket(),
             interleave_after_first_spent_read={
-                "conclave_login_ticket_spent": {HASH: int(time.time()) + 60},
+                f"conclave_login_ticket_spent_{HASH}": int(time.time()) + 60,
                 "conclave_login_ticket": ticket_c,
             },
             users=ADMIN,
@@ -243,20 +247,22 @@ class BehaviourTest(unittest.TestCase):
         redeem_c2 = self.run_case(query=token_c, options=interleaved["options"], users=ADMIN)
         self.assertIn("wp_safe_redirect", redeem_c2["names"])
 
-    def test_failed_spent_record_write_refuses_before_cookie_or_wp_login(self):
-        report = self.run_case(query=TOKEN, option=self.ticket(), users=ADMIN, update_option_fails=True)
-        self.assert_refused(report, "failed spent-record persistence")
-        self.assertNotIn("conclave_login_ticket", report["options"])
+    def test_failed_spent_record_write_or_spent_read_error_refuses_before_cookie_or_wp_login(self):
+        write_fail = self.run_case(query=TOKEN, option=self.ticket(), users=ADMIN, add_option_fails=True)
+        self.assert_refused(write_fail, "failed spent-record persistence")
+        read_fail = self.run_case(query=TOKEN, option=self.ticket(), users=ADMIN, spent_read_fails=True)
+        self.assert_refused(read_fail, "failed spent-record read")
+        self.assertIn("conclave_login_ticket", read_fail["options"])
 
     def test_ticket_login_remove_cleans_spent_option_and_is_idempotent(self):
         spec = importlib.util.spec_from_file_location("ticket_login_spent_test", ROOT / "scripts" / "ticket-login.py")
         assert spec is not None and spec.loader is not None
         tl = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(tl)
-        self.assertIn("conclave_login_ticket_spent", tl.WP_PROBE)
-        self.assertIn("conclave_login_ticket_spent", tl.WP_DELETE_OPTION)
-        # Execute WP_DELETE_OPTION under real PHP when only the spent option remains (active ticket already redeemed).
-        spent_only = {"conclave_login_ticket_spent": {HASH: int(time.time()) + 60}}
+        self.assertIn("conclave_login_ticket_spent_", tl.WP_PROBE)
+        self.assertIn("conclave_login_ticket_spent_", tl.WP_DELETE_OPTION)
+        # Execute WP_DELETE_OPTION under real PHP when only per-hash spent options remain (active ticket redeemed).
+        spent_only = {f"conclave_login_ticket_spent_{HASH}": int(time.time()) + 60}
         first = self.run_case(run_init=False, options=spent_only, eval=tl.WP_DELETE_OPTION)
         self.assertEqual(first["echo"], "CONCLAVE_DEL:ok")
         self.assertEqual(first["options"], {})
@@ -455,10 +461,23 @@ class _FakeRemoteSite:
                 "    global $state;\n"
                 "    if ($this->last_error !== '') return null;\n"
                 "    $count = 0;\n"
-                "    foreach ($q[1] as $name) {\n"
-                "      if (array_key_exists($name, $state['options'])) { $count++; }\n"
+                "    foreach ($state['options'] as $k => $v) {\n"
+                "      foreach ($q[1] as $arg) {\n"
+                "        if (substr($arg, -1) === '%') {\n"
+                "          if (strpos($k, substr($arg, 0, -1)) === 0) { $count++; break; }\n"
+                "        } elseif ($k === $arg) { $count++; break; }\n"
+                "      }\n"
                 "    }\n"
                 "    return (string)$count;\n"
+                "  }\n"
+                "  public function query($q) {\n"
+                "    global $state;\n"
+                "    if ($this->last_error !== '') return false;\n"
+                "    $prefix = rtrim((string)$q[1][0], '%');\n"
+                "    foreach (array_keys($state['options']) as $k) {\n"
+                "      if (strpos($k, $prefix) === 0) { unset($state['options'][$k]); }\n"
+                "    }\n"
+                "    return 1;\n"
                 "  }\n"
                 "}\n"
                 "$wpdb = new FakeWpdb();\n"
@@ -487,11 +506,10 @@ class _FakeRemoteSite:
         if "SELECT COUNT(*)" in code:
             if self.db_error:
                 return subprocess.CompletedProcess(["wp"], 0, 'CONCLAVE_WP:{"error":"db"}\n', self.raw_stderr)
-            m = re.search(r"WHERE option_name (?:= %s|IN \( %s, %s \))\",\s*(.+?)\s*\)\s*\);", code)
+            m = re.search(r"WHERE option_name = %s OR option_name LIKE %s\",\s*'([^']+)',\s*'([^']+)'", code)
             assert m is not None, f"could not parse option name from probe PHP: {code}"
-            opt_names = re.findall(r"'([^']+)'", m.group(1))
-            assert opt_names, f"could not parse option names from probe PHP: {code}"
-            present = "present" if any(name in site_opts for name in opt_names) else "absent"
+            opt_name, like_prefix = m.group(1), m.group(2).rstrip("%")
+            present = "present" if any(k == opt_name or k.startswith(like_prefix) for k in site_opts) else "absent"
             mu_norm = mu_dir.rstrip("/")
             mu_match = mu_norm == abspath.rstrip("/") + "/wp-content/mu-plugins"
             return subprocess.CompletedProcess(
@@ -508,6 +526,11 @@ class _FakeRemoteSite:
             assert deleted, f"could not parse option name from delete PHP: {code}"
             for name in deleted:
                 site_opts.pop(name, None)
+            for like_pat in re.findall(r"WHERE option_name LIKE %s\",\s*'([^']+)'", code):
+                prefix = like_pat.rstrip("%")
+                for k in list(site_opts):
+                    if k.startswith(prefix):
+                        site_opts.pop(k, None)
             return subprocess.CompletedProcess(["wp"], 0, "CONCLAVE_DEL:ok\n", self.raw_stderr)
         return subprocess.CompletedProcess(["wp"], 1, "", "unsupported eval")
 

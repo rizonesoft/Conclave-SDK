@@ -21,6 +21,7 @@
  */
 
 define( 'ABSPATH', __DIR__ . '/' );
+define( 'ARRAY_A', 'ARRAY_A' );
 
 $GLOBALS['harness_case']    = json_decode( isset( $argv[1] ) ? file_get_contents( $argv[1] ) : stream_get_contents( STDIN ), true );
 $GLOBALS['harness_echo']    = '';
@@ -34,6 +35,7 @@ $GLOBALS['harness_sessions'] = isset( $GLOBALS['harness_case']['sessions'] ) && 
 	? $GLOBALS['harness_case']['sessions']
 	: array();
 $GLOBALS['harness_custom_session_store'] = ! empty( $GLOBALS['harness_case']['custom_session_store'] );
+$GLOBALS['harness_subclass_session_store'] = ! empty( $GLOBALS['harness_case']['subclass_session_store'] );
 if ( array_key_exists( 'option', $GLOBALS['harness_case'] ) ) {
 	$GLOBALS['harness_options']['conclave_login_ticket'] = $GLOBALS['harness_case']['option'];
 }
@@ -95,6 +97,7 @@ function do_action( $hook, ...$args ) {
  */
 class Harness_Wpdb {
 	public $options    = 'wp_options';
+	public $usermeta   = 'wp_usermeta';
 	public $last_error = '';
 
 	public function prepare( $sql, ...$args ) {
@@ -108,6 +111,10 @@ class Harness_Wpdb {
 			$this->last_error = 'MySQL server has gone away';   // as wpdb reports a failed query: null and an error
 			return null;
 		}
+		if ( 0 === strpos( (string) $name, 'conclave_login_ticket_spent_' ) && ! empty( $GLOBALS['harness_case']['spent_read_fails'] ) ) {
+			$this->last_error = 'MySQL server has gone away';
+			return null;
+		}
 		if ( 'conclave_login_ticket' === $name && ! empty( $GLOBALS['harness_case']['interleave_after_first_spent_read'] ) ) {
 			$injected = $GLOBALS['harness_case']['interleave_after_first_spent_read'];
 			$GLOBALS['harness_case']['interleave_after_first_spent_read'] = null;
@@ -118,10 +125,62 @@ class Harness_Wpdb {
 		return array_key_exists( $name, $GLOBALS['harness_options'] ) ? serialize( $GLOBALS['harness_options'][ $name ] ) : null;
 	}
 
+	public function get_row( $query, $output = null ) {
+		$uid = (string) $query[1][0];
+		harness_record( 'wpdb_get_row', array( $uid ) );
+		if ( ! empty( $GLOBALS['harness_case']['read_fails'] ) ) {
+			$this->last_error = 'MySQL server has gone away';
+			return null;
+		}
+		if ( ! array_key_exists( $uid, $GLOBALS['harness_sessions'] ) ) {
+			return null;
+		}
+		return array(
+			'umeta_id'   => (int) $uid,
+			'meta_value' => serialize( $GLOBALS['harness_sessions'][ $uid ] ),
+		);
+	}
+
 	public function query( $query ) {
+		$sql = $query[0];
+		if ( "UPDATE wp_usermeta SET meta_value = %s WHERE umeta_id = %d AND meta_value = %s" === $sql ) {
+			$new_val  = $query[1][0];
+			$uid      = (string) $query[1][1];
+			$expected = $query[1][2];
+			harness_record( 'wpdb_update_usermeta', array( $uid ) );
+			if ( ! empty( $GLOBALS['harness_case']['concurrent_login_before_session_update'] ) ) {
+				$concurrent = $GLOBALS['harness_case']['concurrent_login_before_session_update'];
+				$GLOBALS['harness_case']['concurrent_login_before_session_update'] = null;
+				if ( ! isset( $GLOBALS['harness_sessions'][ $uid ] ) || ! is_array( $GLOBALS['harness_sessions'][ $uid ] ) ) {
+					$GLOBALS['harness_sessions'][ $uid ] = array();
+				}
+				foreach ( $concurrent as $k => $v ) {
+					$GLOBALS['harness_sessions'][ $uid ][ $k ] = $v;
+				}
+			}
+			if ( ! array_key_exists( $uid, $GLOBALS['harness_sessions'] ) ) {
+				return 0;
+			}
+			if ( serialize( $GLOBALS['harness_sessions'][ $uid ] ) !== $expected ) {
+				return 0;
+			}
+			$GLOBALS['harness_sessions'][ $uid ] = unserialize( $new_val );
+			return 1;
+		}
+		if ( 'DELETE FROM wp_options WHERE option_name LIKE %s' === $sql ) {
+			$prefix  = rtrim( (string) $query[1][0], '%' );
+			$deleted = 0;
+			foreach ( array_keys( $GLOBALS['harness_options'] ) as $opt_key ) {
+				if ( 0 === strpos( (string) $opt_key, $prefix ) ) {
+					unset( $GLOBALS['harness_options'][ $opt_key ] );
+					$deleted++;
+				}
+			}
+			return $deleted;
+		}
 		$name  = $query[1][0];
 		$value = isset( $query[1][1] ) ? $query[1][1] : null;
-		$case                 = $GLOBALS['harness_case'];
+		$case  = $GLOBALS['harness_case'];
 		if ( ! empty( $case['gone_before_delete'] ) ) {
 			unset( $GLOBALS['harness_options'][ $name ] );
 		}
@@ -166,6 +225,19 @@ function wp_cache_delete( $key, $group = '' ) {
 function get_option( $name, $default = false ) {
 	harness_record( 'get_option', array( $name ) );
 	return array_key_exists( $name, $GLOBALS['harness_options'] ) ? $GLOBALS['harness_options'][ $name ] : $default;
+}
+
+function add_option( $name, $value = '', $deprecated = '', $autoload = 'yes' ) {
+	harness_record( 'add_option', array( $name, $autoload ) );
+	if ( ! empty( $GLOBALS['harness_case']['add_option_fails'] ) || ! empty( $GLOBALS['harness_case']['update_option_fails'] ) ) {
+		return false;
+	}
+	if ( array_key_exists( $name, $GLOBALS['harness_options'] ) ) {
+		return false;
+	}
+	$GLOBALS['harness_options'][ $name ]  = $value;
+	$GLOBALS['harness_autoload'][ $name ] = $autoload;
+	return true;
 }
 
 function update_option( $name, $value, $autoload = null ) {
@@ -251,6 +323,9 @@ class WP_Session_Tokens {
 		if ( ! empty( $GLOBALS['harness_custom_session_store'] ) ) {
 			return new Harness_Custom_Session_Tokens( $user_id );
 		}
+		if ( ! empty( $GLOBALS['harness_subclass_session_store'] ) ) {
+			return new Harness_Subclass_Session_Tokens( $user_id );
+		}
 		return new WP_User_Meta_Session_Tokens( $user_id );
 	}
 }
@@ -277,6 +352,8 @@ class WP_User_Meta_Session_Tokens extends WP_Session_Tokens {
 		}
 	}
 }
+
+class Harness_Subclass_Session_Tokens extends WP_User_Meta_Session_Tokens {}
 
 foreach ( $GLOBALS['harness_case']['plugins'] as $plugin ) {
 	require $plugin;
