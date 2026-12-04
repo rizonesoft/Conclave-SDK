@@ -1,8 +1,9 @@
 #!/bin/sh
 # Pull the private overlay (.private/) after a merge-based git pull of the public repository.
 # Always exits 0 so it never fails a public merge, never follows symlinks or Windows junctions,
-# binds status and pull to the validated directory's working-directory inode, never pulls over
-# local or untracked edits in .private/, and never prints remote credentials.
+# binds validation and git execution atomically to the opened directory (O_DIRECTORY|O_NOFOLLOW +
+# fchdir on POSIX; CreateFileW without FILE_SHARE_DELETE + reparse check on Windows), never pulls
+# over local or untracked edits in .private/, and never prints remote credentials.
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 private="$root/.private"
@@ -12,15 +13,13 @@ if [ ! -e "$private" ] && [ ! -L "$private" ]; then
     exit 0
 fi
 
-# Reject symlinks immediately without following them.
+# Reject symlinks immediately before starting Python.
 if [ -L "$private" ]; then
     echo "post-merge: overlay skipped (.private is a link)"
     exit 0
 fi
 
-# Verify .private is not a Windows junction/reparse point and resolves directly under $root.
-# Fail closed: if no Python interpreter (python3, python, py -3) is available to run the
-# reparse-point and top-level validation, skip pulling instead of entering an unverified path.
+# Fail closed: require Python (python3, python, or py -3) for atomic link/junction binding.
 py_cmd=
 for candidate in python3 python; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -I -c "" >/dev/null 2>&1; then
@@ -37,82 +36,154 @@ if [ -z "$py_cmd" ]; then
 fi
 
 # shellcheck disable=SC2086
-if ! $py_cmd -I -c '
-import os, stat, sys
+$py_cmd -I -c '
+import ctypes, errno, os, stat, subprocess, sys
+
 root = os.path.realpath(sys.argv[1])
 priv = os.path.join(root, ".private")
-st = os.lstat(priv)
-attrs = getattr(st, "st_file_attributes", 0)
-reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-if stat.S_ISLNK(st.st_mode) or (attrs & reparse):
-    sys.exit(1)
-if os.path.realpath(priv) != os.path.normpath(priv):
-    sys.exit(1)
-' "$root" 2>/dev/null; then
-    echo "post-merge: overlay skipped (.private is a link or junction)"
-    exit 0
-fi
+no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-# Bind subsequent commands to the validated directory's inode via cwd so a concurrent swap of
-# $root/.private cannot redirect git pull to another repository.
-cd "$private" 2>/dev/null || {
-    echo "post-merge: overlay skipped (.private cannot be entered)"
-    exit 0
-}
-actual_cwd=$(pwd -P 2>/dev/null) || exit 0
-# shellcheck disable=SC2086
-if ! $py_cmd -I -c '
-import os, sys
-a, b = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
-sys.exit(0 if os.path.normcase(a) == os.path.normcase(b) else 1)
-' "$actual_cwd" "$private" 2>/dev/null; then
-    echo "post-merge: overlay skipped (.private path changed during validation)"
-    exit 0
-fi
+env = dict(os.environ)
+for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX"):
+    env.pop(key, None)
 
-# Reject redirected metadata (.git file or symlink) or non-repo .private/.
-if [ -L .git ] || [ ! -d .git ]; then
-    echo "post-merge: overlay skipped (.private/.git is not a real git directory)"
-    exit 0
-fi
+def run_git(*args):
+    return subprocess.run(
+        ["git", *args],
+        cwd=".",
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        creationflags=no_window,
+    )
 
-# Clear repository-local Git variables inherited from the public merge hook.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_SUPER_PREFIX
+def is_reparse_or_link(path):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
-# Verify Git resolves the overlay's own top-level inside this directory.
-overlay_top=$(git rev-parse --show-toplevel 2>/dev/null) || {
-    echo "post-merge: overlay skipped (.private is not a valid git repository)"
-    exit 0
-}
-# shellcheck disable=SC2086
-if ! $py_cmd -I -c '
-import os, sys
-a, b = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
-sys.exit(0 if os.path.normcase(a) == os.path.normcase(b) else 1)
-' "$overlay_top" "$actual_cwd" 2>/dev/null; then
-    echo "post-merge: overlay skipped (.private top-level mismatch)"
-    exit 0
-fi
+win_handle = None
+posix_fd = None
+try:
+    if os.name == "nt":
+        k32 = ctypes.windll.kernel32
+        FILE_READ_ATTRIBUTES = 0x80
+        FILE_SHARE_READ = 0x1
+        FILE_SHARE_WRITE = 0x2
+        OPEN_EXISTING = 3
+        FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+        FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+        FILE_ATTRIBUTE_DIRECTORY = 0x10
+        FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        # Hold .private open without FILE_SHARE_DELETE so no concurrent process can rename or replace it.
+        k32.CreateFileW.restype = ctypes.c_void_p
+        h = k32.CreateFileW(
+            priv, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if h is None or h == INVALID_HANDLE_VALUE:
+            print("post-merge: overlay skipped (.private cannot be opened safely)")
+            sys.exit(0)
+        win_handle = h
 
-# Dirty-checkout policy: always include untracked files (overriding status.showUntrackedFiles=no).
-status_out=$(git status --porcelain --untracked-files=all 2>/dev/null) || {
-    echo "post-merge: overlay pull failed (could not inspect .private status)" >&2
-    exit 0
-}
-if [ -n "$status_out" ]; then
-    echo "post-merge: overlay skipped (local edits present)"
-    exit 0
-fi
+        class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("dwFileAttributes", ctypes.c_uint32),
+                ("ftCreationTime", ctypes.c_uint64),
+                ("ftLastAccessTime", ctypes.c_uint64),
+                ("ftLastWriteTime", ctypes.c_uint64),
+                ("dwVolumeSerialNumber", ctypes.c_uint32),
+                ("nFileSizeHigh", ctypes.c_uint32),
+                ("nFileSizeLow", ctypes.c_uint32),
+                ("nNumberOfLinks", ctypes.c_uint32),
+                ("nFileIndexHigh", ctypes.c_uint32),
+                ("nFileIndexLow", ctypes.c_uint32),
+            ]
 
-before=$(git rev-parse HEAD 2>/dev/null) || before=""
-if git pull --ff-only >/dev/null 2>&1; then
-    after=$(git rev-parse HEAD 2>/dev/null) || after=""
-    if [ -n "$before" ] && [ "$before" = "$after" ]; then
-        echo "post-merge: overlay up to date"
-    else
-        echo "post-merge: overlay fast-forwarded"
-    fi
-else
-    echo "post-merge: overlay pull failed (diverged or remote unavailable; run git -C .private pull --ff-only)" >&2
-fi
+        info = BY_HANDLE_FILE_INFORMATION()
+        if not k32.GetFileInformationByHandle(ctypes.c_void_p(win_handle), ctypes.byref(info)):
+            print("post-merge: overlay skipped (.private attributes could not be verified)")
+            sys.exit(0)
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) or not (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY):
+            print("post-merge: overlay skipped (.private is a link or junction)")
+            sys.exit(0)
+        os.chdir(priv)
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            posix_fd = os.open(priv, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                print("post-merge: overlay skipped (.private is a link or not a directory)")
+            else:
+                print("post-merge: overlay skipped (.private cannot be opened safely)")
+            sys.exit(0)
+        os.fchdir(posix_fd)
+
+    # Validate .git inside the pinned working directory without following symlinks/junctions.
+    try:
+        if is_reparse_or_link(".git") or not stat.S_ISDIR(os.lstat(".git").st_mode):
+            print("post-merge: overlay skipped (.private/.git is not a real git directory)")
+            sys.exit(0)
+    except OSError:
+        print("post-merge: overlay skipped (.private/.git is not a real git directory)")
+        sys.exit(0)
+
+    if os.name != "nt":
+        try:
+            gfd = os.open(".git", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            os.close(gfd)
+        except OSError:
+            print("post-merge: overlay skipped (.private/.git is not a real git directory)")
+            sys.exit(0)
+
+    # Verify Git top-level matches the pinned working directory.
+    top = run_git("rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        print("post-merge: overlay skipped (.private is not a valid git repository)")
+        sys.exit(0)
+    top_path = os.path.realpath(top.stdout.decode("utf-8", "replace").strip())
+    cwd_path = os.path.realpath(os.getcwd())
+    if os.path.normcase(top_path) != os.path.normcase(cwd_path):
+        print("post-merge: overlay skipped (.private top-level mismatch)")
+        sys.exit(0)
+
+    # Dirty-checkout policy: include all untracked files, overriding status.showUntrackedFiles=no.
+    st_res = run_git("status", "--porcelain", "--untracked-files=all")
+    if st_res.returncode != 0:
+        print("post-merge: overlay pull failed (could not inspect .private status)", file=sys.stderr)
+        sys.exit(0)
+    if st_res.stdout.strip():
+        print("post-merge: overlay skipped (local edits present)")
+        sys.exit(0)
+
+    before_res = run_git("rev-parse", "HEAD")
+    before = before_res.stdout.strip() if before_res.returncode == 0 else b""
+    pulled = run_git("pull", "--ff-only")
+    if pulled.returncode == 0:
+        after_res = run_git("rev-parse", "HEAD")
+        after = after_res.stdout.strip() if after_res.returncode == 0 else b""
+        if before and before == after:
+            print("post-merge: overlay up to date")
+        else:
+            print("post-merge: overlay fast-forwarded")
+    else:
+        print("post-merge: overlay pull failed (diverged or remote unavailable; run git -C .private pull --ff-only)", file=sys.stderr)
+finally:
+    if posix_fd is not None:
+        try:
+            os.close(posix_fd)
+        except OSError:
+            pass
+    if win_handle is not None:
+        try:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(win_handle))
+        except OSError:
+            pass
+' "$root"
 exit 0
