@@ -1721,6 +1721,7 @@ class JudgeTest(unittest.TestCase):
 
     def test_providers_validation_exits_2_without_disk_read_or_echo(self):
         import io
+        from unittest import mock
         bad_cases = {
             "not list": "openai",
             "empty list": [],
@@ -1738,8 +1739,8 @@ class JudgeTest(unittest.TestCase):
             "duplicate entry": [{"provider": "openai", "model": "gpt-5.4"},
                                 {"provider": "openai", "model": "gpt-5.4"}],
         }
-        # Observe all CPython PEP 578 filesystem/process audit events (catches builtins.open, io.open, os.open,
-        # Path.read_text/open, os.listdir/scandir, subprocess.Popen, etc.) rather than patching individual wrappers.
+        # Combine CPython PEP 578 audit hook (for all open/dir/process events including direct io.open)
+        # with metadata-lookup interception (os.stat, os.lstat, Path.stat, Path.lstat, Path.exists, _lstat_or_none).
         watched_events = {
             "open", "os.listdir", "os.scandir", "os.mkdir", "os.remove", "os.rmdir", "os.rename",
             "subprocess.Popen",
@@ -1752,31 +1753,61 @@ class JudgeTest(unittest.TestCase):
                 observed.append((event, args))
 
         sys.addaudithook(audit_hook)
-        # Positive control: verify the hook actually catches direct io.open() before testing judge.run.
+
+        def record_meta(name):
+            def _wrapped(*args, **kwargs):
+                if active[0]:
+                    observed.append((name, args))
+                return orig_funcs[name](*args, **kwargs)
+            return _wrapped
+
+        orig_funcs = {
+            "os.stat": os.stat,
+            "os.lstat": os.lstat,
+            "Path.stat": Path.stat,
+            "Path.lstat": Path.lstat,
+            "Path.exists": Path.exists,
+            "judge._lstat_or_none": judge._lstat_or_none,
+            "judge.read_provider_key": judge.read_provider_key,
+        }
+
         probe_file = Path(self.tmp.name) / "audit_probe.txt"
         probe_file.write_text("ok", encoding="utf-8")
-        active[0] = True
-        try:
-            with io.open(str(probe_file), "r", encoding="utf-8") as fh:
-                fh.read(1)
-        finally:
-            active[0] = False
-        self.assertTrue(any(ev == "open" for ev, _ in observed), "audit hook did not observe io.open")
-        observed.clear()
 
-        for label, bad in bad_cases.items():
-            with self.subTest(label=label):
-                active[0] = True
-                try:
-                    code, out, err = judge.run("spiral-detector", request(providers=bad), home=self.home,
-                                               environ=self.environ, cwd=self.tmp.name)
-                finally:
-                    active[0] = False
-                self.assertEqual(observed, [], "filesystem/process audit events during %s: %r" % (label, observed))
-                self.assertEqual((code, out), (2, ""), label)
-                self.assertIn("bad request", err[0], label)
-                self.assertNotIn("evil-provider-secret", "\n".join(err))
-                self.assertNotIn("BAD MODEL!", "\n".join(err))
+        with mock.patch.object(os, "stat", side_effect=record_meta("os.stat")), \
+                mock.patch.object(os, "lstat", side_effect=record_meta("os.lstat")), \
+                mock.patch.object(Path, "stat", record_meta("Path.stat")), \
+                mock.patch.object(Path, "lstat", record_meta("Path.lstat")), \
+                mock.patch.object(Path, "exists", record_meta("Path.exists")), \
+                mock.patch.object(judge, "_lstat_or_none", side_effect=record_meta("judge._lstat_or_none")), \
+                mock.patch.object(judge, "read_provider_key", side_effect=record_meta("judge.read_provider_key")):
+            # Positive controls: verify both direct io.open() AND a successful metadata read (os.stat/Path.lstat) trip.
+            active[0] = True
+            try:
+                with io.open(str(probe_file), "r", encoding="utf-8") as fh:
+                    fh.read(1)
+                os.stat(str(probe_file))
+                probe_file.lstat()
+            finally:
+                active[0] = False
+            self.assertTrue(any(ev == "open" for ev, _ in observed), "audit hook did not observe io.open")
+            self.assertTrue(any(ev == "os.stat" for ev, _ in observed), "metadata spy did not observe os.stat")
+            self.assertTrue(any(ev == "Path.lstat" for ev, _ in observed), "metadata spy did not observe Path.lstat")
+            observed.clear()
+
+            for label, bad in bad_cases.items():
+                with self.subTest(label=label):
+                    active[0] = True
+                    try:
+                        code, out, err = judge.run("spiral-detector", request(providers=bad), home=self.home,
+                                                   environ=self.environ, cwd=self.tmp.name)
+                    finally:
+                        active[0] = False
+                    self.assertEqual(observed, [], "filesystem/process events during %s: %r" % (label, observed))
+                    self.assertEqual((code, out), (2, ""), label)
+                    self.assertIn("bad request", err[0], label)
+                    self.assertNotIn("evil-provider-secret", "\n".join(err))
+                    self.assertNotIn("BAD MODEL!", "\n".join(err))
 
     def test_ordered_provider_fallback_across_missing_key_sdk_credit_http_and_refusal(self):
         oai_key = self._write_provider_key("openai")
