@@ -315,7 +315,9 @@ Filed 2026-11-22 from the `D00 T01 §10` shadow audit of `D07 T02 §2` chain 3 (
 
 ## 10. Redeem-check, GET-only atomic claim and PHP harness in WordPress kit
 
-> **Started:** 2026-12-04
+> **Started:** 2026-12-04T04:24Z
+
+**Corrected 2026-12-04:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-04; its review chain is kept as `docs/reviews/07-launchers/D07-T02-s10-chain1.md`.
 
 Port the hardened WordPress one-use ticket login improvements from the `swisshotelschool-coza` handoff into `kits/wordpress/`: `GET`-only atomic claim in the must-use plugin, `--redeem-check` end-to-end HTTPS redemption and replay verification in `open-dashboard.py`, and extended PHP callback + session-store stubs in the existing `ticket_login_harness.php`, keeping the owner decision that the token stays in the query string and preserving the kit's single-option (`conclave_login_ticket` / `conclave_ticket`) compare-and-delete contract.
 
