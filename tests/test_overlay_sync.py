@@ -184,6 +184,10 @@ class OverlaySyncTest(unittest.TestCase):
             )
             self.assertEqual(_git(pub, "rev-parse", "HEAD").stdout.strip(), pub_remote_tip)
             self.assertEqual(_git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip(), ov_local_tip)
+            self.assertNotIn("ahead", _git(pub, "status", "-sb").stdout)
+            self.assertNotIn("behind", _git(pub, "status", "-sb").stdout)
+            self.assertNotIn("ahead", _git(ov, "status", "-sb").stdout)
+            self.assertNotIn("behind", _git(ov, "status", "-sb").stdout)
             self.assertEqual(_run_sync_cli(pub, "--check").returncode, 0)
 
             # Direction 2: overlay behind 1, public ahead 1.
@@ -545,6 +549,31 @@ class OverlaySyncTest(unittest.TestCase):
 
             self.assertEqual(report["exit_code"], 1)
             self.assertTrue(any("remote URL changed during sync" in e for e in report["errors"]), report["errors"])
+            self.assertEqual(_git(fork_bare, "rev-parse", "refs/heads/main").stdout.strip(), fork_before)
+            self.assertEqual(_git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip(), ov_before)
+
+    def test_sync_refuses_url_pushinsteadof_even_with_equal_explicit_pushurl(self):
+        """A url.<base>.pushInsteadOf rule refuses even when remote.origin.pushurl equals remote.origin.url."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            pair = _setup_pair(tmp, with_overlay=True)
+            pub = pair["pub"]
+            ov, ov_bare = pair["ov"], pair["ov_bare"]
+            fork_bare, fork_before = _make_bare_remote(tmp, "fork-pio")
+            ov_before = _git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip()
+
+            # Set explicit pushurl equal to url AND a matching url.<fork>.pushInsteadOf rule.
+            _git(ov, "config", "remote.origin.pushurl", str(ov_bare))
+            _git(ov, "config", f"url.{fork_bare}.pushInsteadOf", str(ov_bare))
+            _commit_local(ov, "secret-pio.txt", "private\n", "private pio commit")
+
+            chk = _run_sync_cli(pub, "--check")
+            self.assertEqual(chk.returncode, 1)
+            self.assertIn("pushInsteadOf", chk.stdout)
+
+            run = _run_sync_cli(pub)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("pushInsteadOf", run.stderr)
             self.assertEqual(_git(fork_bare, "rev-parse", "refs/heads/main").stdout.strip(), fork_before)
             self.assertEqual(_git(ov_bare, "rev-parse", "refs/heads/main").stdout.strip(), ov_before)
 

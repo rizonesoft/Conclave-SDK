@@ -1701,7 +1701,14 @@ def _inspect_sync_repo(bound: _BoundRepo, name: str, *, env: dict[str, str]) -> 
     push_urls = [u for u in (push_urls_res.stdout or b"").decode("utf-8", "replace").splitlines() if u != ""]
     if len(fetch_urls) != 1 or len(push_urls) != 1 or fetch_urls != push_urls:
         return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (push URL differs from fetch URL)", "ok": False}
+    push_instead_res = bound.run_git(["config", "--get-regexp", r"^url\..*\.pushinsteadof$"], env=env)
+    if push_instead_res.returncode == 0 and (push_instead_res.stdout or b"").strip():
+        return {"name": name, "present": True, "state": "error", "reason": "ambiguous push destination (url.*.pushInsteadOf configured)", "ok": False}
     remote_url = fetch_urls[0]
+    track_res = bound.run_git(["rev-parse", "--symbolic-full-name", "@{u}"], env=env)
+    tracking_ref = _sync_git_text(track_res) if track_res.returncode == 0 else ""
+    if not tracking_ref.startswith("refs/remotes/"):
+        tracking_ref = f"refs/remotes/{remote_name}/{remote_branch}"
 
     # Check dirty state (including all untracked files, overriding status.showUntrackedFiles=no).
     st_res = bound.run_git(["status", "--porcelain", "--untracked-files=all"], env=env)
@@ -1764,6 +1771,7 @@ def _inspect_sync_repo(bound: _BoundRepo, name: str, *, env: dict[str, str]) -> 
         "remote": remote_name,
         "remote_url": remote_url,
         "remote_branch": remote_branch,
+        "tracking_ref": tracking_ref,
         "remote_sha": remote_sha,
         "needs_attention": needs_attention,
         "ok": True,
@@ -1867,21 +1875,28 @@ def sync_repo(
                     reason = "fast-forward pull timed out" if merge_res.returncode == 124 else "fast-forward pull failed"
                     sync_errors.append(f"{name}: {reason}")
                     break
-                # Update tracking ref cleanly so subsequent git status reflects the pulled tip.
-                bound.run_git(
-                    ["update-ref", f"refs/remotes/{info['remote']}/{info['remote_branch']}", info["remote_sha"]],
-                    env=base_env,
-                )
+                # Update the resolved remote-tracking ref so ordinary `git status` agrees with sync.
+                upd = bound.run_git(["update-ref", info["tracking_ref"], info["remote_sha"]], env=base_env)
+                if upd.returncode != 0:
+                    sync_errors.append(f"{name}: could not update remote-tracking ref after pull")
+                    break
                 completed.append(f"{name}: pulled")
 
             if info["ahead"] > 0:
-                # Re-verify remote URLs are still identical to preflight, then push directly to the exact inspected URL
-                # (never by mutable remote name) so a concurrent config/pushurl edit cannot redirect the push.
+                # Re-verify remote URLs and pushInsteadOf rules right before push, then push directly to the exact
+                # inspected URL (never by mutable remote name) so neither config edits nor pushInsteadOf can redirect.
                 cur_f = bound.run_git(["remote", "get-url", "--all", info["remote"]], env=base_env)
                 cur_p = bound.run_git(["remote", "get-url", "--push", "--all", info["remote"]], env=base_env)
                 cur_f_urls = [u for u in (cur_f.stdout or b"").decode("utf-8", "replace").splitlines() if u != ""]
                 cur_p_urls = [u for u in (cur_p.stdout or b"").decode("utf-8", "replace").splitlines() if u != ""]
-                if cur_f.returncode != 0 or cur_p.returncode != 0 or cur_f_urls != [info["remote_url"]] or cur_p_urls != [info["remote_url"]]:
+                cur_pio = bound.run_git(["config", "--get-regexp", r"^url\..*\.pushinsteadof$"], env=base_env)
+                if (
+                    cur_f.returncode != 0
+                    or cur_p.returncode != 0
+                    or cur_f_urls != [info["remote_url"]]
+                    or cur_p_urls != [info["remote_url"]]
+                    or (cur_pio.returncode == 0 and bool((cur_pio.stdout or b"").strip()))
+                ):
                     sync_errors.append(f"{name}: remote URL changed during sync; aborting safely")
                     break
                 push_res = bound.run_git(
@@ -1892,10 +1907,10 @@ def sync_repo(
                     reason = "push timed out (remote state unconfirmed; re-run python forge.py sync)" if push_res.returncode == 124 else "push refused"
                     sync_errors.append(f"{name}: {reason}")
                     break
-                bound.run_git(
-                    ["update-ref", f"refs/remotes/{info['remote']}/{info['remote_branch']}", info["head_sha"]],
-                    env=base_env,
-                )
+                upd = bound.run_git(["update-ref", info["tracking_ref"], info["head_sha"]], env=base_env)
+                if upd.returncode != 0:
+                    sync_errors.append(f"{name}: could not update remote-tracking ref after push")
+                    break
                 completed.append(f"{name}: pushed")
 
         if sync_errors:
