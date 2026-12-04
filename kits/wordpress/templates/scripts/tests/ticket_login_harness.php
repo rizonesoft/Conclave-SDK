@@ -108,6 +108,13 @@ class Harness_Wpdb {
 			$this->last_error = 'MySQL server has gone away';   // as wpdb reports a failed query: null and an error
 			return null;
 		}
+		if ( 'conclave_login_ticket' === $name && ! empty( $GLOBALS['harness_case']['interleave_after_first_spent_read'] ) ) {
+			$injected = $GLOBALS['harness_case']['interleave_after_first_spent_read'];
+			$GLOBALS['harness_case']['interleave_after_first_spent_read'] = null;
+			foreach ( $injected as $opt_name => $opt_val ) {
+				$GLOBALS['harness_options'][ $opt_name ] = $opt_val;
+			}
+		}
 		return array_key_exists( $name, $GLOBALS['harness_options'] ) ? serialize( $GLOBALS['harness_options'][ $name ] ) : null;
 	}
 
@@ -163,6 +170,9 @@ function get_option( $name, $default = false ) {
 
 function update_option( $name, $value, $autoload = null ) {
 	harness_record( 'update_option', array( $name, $autoload ) );
+	if ( ! empty( $GLOBALS['harness_case']['update_option_fails'] ) ) {
+		return false;
+	}
 	if ( ! empty( $GLOBALS['harness_case']['read_back_differs'] ) ) {
 		$value = 'not the ticket';   // the write landed as something else: the read-back must catch it
 	}

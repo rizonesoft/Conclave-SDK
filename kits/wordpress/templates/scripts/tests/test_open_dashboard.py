@@ -1626,7 +1626,10 @@ class CommandLineTest(unittest.TestCase):
             done = subprocess.run([sys.executable, "-B", str(scripts / "open-dashboard.py"), "--help"],
                                   capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("usage: open-dashboard.py [-h] [--check | --redeem-check]", done.stdout)
+        self.assertIn("usage: open-dashboard.py [-h]", done.stdout)
+        self.assertIn("--check", done.stdout)
+        self.assertIn("--redeem-check", done.stdout)
+        self.assertIn("--end-check-sessions AGENT", done.stdout)
         self.assertIn("Run it from WSL or Linux.", done.stdout)
 
     def test_invalid_cli_arguments_and_unwritable_cache_refuse_without_echoing_sentinels(self):
@@ -1636,14 +1639,14 @@ class CommandLineTest(unittest.TestCase):
         code = od.main([arg_sentinel], out=out, err=err)
         self.assertEqual(code, 2)
         self.assertEqual(out.getvalue(), "")
-        self.assertEqual(err.getvalue(), "open-dashboard: invalid arguments; pass --check, --redeem-check or --help\n")
+        self.assertEqual(err.getvalue(), "open-dashboard: invalid arguments; pass --check, --redeem-check, --end-check-sessions or --help\n")
         self.assertNotIn(arg_sentinel, err.getvalue())
         # 2. Real CLI subprocess refusal never echoes unknown CLI flags on stdout or stderr.
         done = subprocess.run([sys.executable, "-B", str(OPENER), arg_sentinel],
                               capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW)
         self.assertEqual(done.returncode, 2)
         self.assertEqual(done.stdout, "")
-        self.assertEqual(done.stderr, "open-dashboard: invalid arguments; pass --check, --redeem-check or --help\n")
+        self.assertEqual(done.stderr, "open-dashboard: invalid arguments; pass --check, --redeem-check, --end-check-sessions or --help\n")
         self.assertNotIn(arg_sentinel, done.stdout + done.stderr)
         # 3. Unwritable local redirect cache refusal never echoes the home-derived sentinel path.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1696,7 +1699,7 @@ class CommandLineTest(unittest.TestCase):
             bad = subprocess.run([sys.executable, "-B", opener_path, "--invalid-review-marker"],
                                  capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW)
             self.assertEqual(bad.returncode, 2)
-            self.assertEqual(bad.stderr, "open-dashboard: invalid arguments; pass --check, --redeem-check or --help\n")
+            self.assertEqual(bad.stderr, "open-dashboard: invalid arguments; pass --check, --redeem-check, --end-check-sessions or --help\n")
             self.assertNotIn("sentinel-bad-toml-proj", bad.stdout + bad.stderr)
             self.assertNotIn("Traceback", bad.stdout + bad.stderr)
             # 3. Direct non-Windows launch reports fixed local.toml refusal with exit 2 and no traceback/path leak.
@@ -1814,7 +1817,7 @@ class RedeemCheckTest(unittest.TestCase):
     def test_pass_verifies_cookie_single_session_replay_and_cleans_up(self):
         result, calls, store_mock = self.run_check(self.OK)
         self.assertEqual(result, 302)
-        (redeem, jar, agent, b0), (target, same_jar, _, b1), (replay, fresh_jar, _, b2), (again, replay_jar, _, b3) = calls["fetch"]
+        (redeem, jar, agent, b0), (target, same_jar, _, b1), (replay, fresh_jar, _, b2), (again, anon_jar, _, b3) = calls["fetch"]
         self.assertEqual((b0, b1, b2, b3), (False, True, False, True))
         self.assertRegex(redeem, r"^https://example\.com/blog/\?conclave_ticket=[0-9a-f]{64}$")
         self.assertRegex(agent, r"^conclave-redeem-check/[0-9a-f]{32}$")
@@ -1822,7 +1825,9 @@ class RedeemCheckTest(unittest.TestCase):
         self.assertIs(jar, same_jar)
         self.assertEqual(replay, redeem)
         self.assertIsNot(fresh_jar, jar)
-        self.assertEqual((again, replay_jar), (target, fresh_jar))
+        self.assertEqual(again, target)
+        self.assertIsNot(anon_jar, jar)
+        self.assertIsNot(anon_jar, fresh_jar)
         self.assertEqual({a for _, a, _ in calls["sessions"]}, {agent})
         self.assertEqual({u for u, _, _ in calls["sessions"]}, {7})
         # Exactly 3 non-end counts (before, after redeem, after replay; no redundant second baseline) + 1 end call.
@@ -1835,18 +1840,21 @@ class RedeemCheckTest(unittest.TestCase):
         second = self.run_check(self.OK)[1]["fetch"][0][2]
         self.assertNotEqual(first, second)
 
-    def test_dashboard_redirect_validation_covers_root_and_subpath(self):
-        for good in (self.SITE + "/wp-admin/", self.SITE + "/wp-admin", self.SITE + "/wp-admin/index.php"):
-            self.assertTrue(od.is_dashboard(good, self.SITE), good)
-        for bad in ("https://example.com/wp-admin/", self.SITE + "/wp-admin-evil", self.SITE + "/wp-adminx/",
+    def test_dashboard_redirect_validation_requires_exact_admin_url_and_302(self):
+        self.assertTrue(od.is_dashboard(self.SITE + "/wp-admin/", self.SITE))
+        self.assertTrue(od.is_dashboard("https://example.com/wp-admin/", "https://example.com"))
+        for bad in ("https://example.com/wp-admin/", self.SITE + "/wp-admin", self.SITE + "/wp-admin/index.php",
+                    self.SITE + "/wp-admin/?x=1", self.SITE + "/wp-admin/#frag", self.SITE + "/wp-admin-evil",
                     "https://evil.example/blog/wp-admin/", "http://example.com/blog/wp-admin/", "/blog/wp-admin/"):
             with self.subTest(location=bad):
                 self.assertFalse(od.is_dashboard(bad, self.SITE), bad)
                 result, calls, _ = self.run_check([(302, _msg_headers(bad))])
                 self.assertIsInstance(result, od.Refusal)
                 self.assertEqual(len(calls["fetch"]), 1)
-        self.assertTrue(od.is_dashboard("https://example.com/wp-admin/", "https://example.com"))
-        self.assertFalse(od.is_dashboard("https://example.com/wp-admin-other/", "https://example.com"))
+        for status in (301, 303, 307):
+            result, calls, _ = self.run_check([(status, _msg_headers(self.SITE + "/wp-admin/"))])
+            self.assertIsInstance(result, od.Refusal)
+            self.assertEqual(len(calls["fetch"]), 1)
 
     def test_missing_auth_cookie_on_redeem_302_refuses_and_cleans_up(self):
         result, calls, _ = self.run_check([self.REDEEMED], set_cookie_on_redeem=False)
@@ -1887,25 +1895,34 @@ class RedeemCheckTest(unittest.TestCase):
         self.assertIn("without a valid login cookie", str(res4))
 
     def test_cleanup_edge_cases_indeterminate_unconfirmed_and_pre_existing_session(self):
+        # Pre-existing matching session refuses with ZERO destructive calls.
         res_pre, calls_pre, store_pre = self.run_check(self.OK, counts=(1,))
         self.assertIsInstance(res_pre, od.Refusal)
         store_pre.assert_not_called()
-        self.assertEqual((calls_pre["ended"], calls_pre["drop"]), (1, 0))
+        self.assertEqual((calls_pre["ended"], calls_pre["drop"]), (0, 0))
         for left, err in ((1, None), (0, TimeoutError("ssh dropped"))):
             res_end, calls_end, _ = self.run_check(self.OK, left=left, end_error=err)
             self.assertIsInstance(res_end, od.Refusal)
             self.assertIn("could not all be ended", str(res_end))
+            self.assertIn("--end-check-sessions conclave-redeem-check/", str(res_end))
             self.assertEqual(calls_end["drop"], 1)
         res_drop, _, _ = self.run_check(self.OK, drop_error=od.Refusal("the site did not confirm that it removed the ticket"))
         self.assertIsInstance(res_drop, od.Refusal)
         self.assertIn("did not confirm that it removed the ticket", str(res_drop))
+        # Failed store + failed drop together reports fixed unconfirmed-cleanup diagnostic with no token/exception leak.
+        res_both, _, _ = self.run_check(self.OK, store_error=TimeoutError("secret-store-err"),
+                                        drop_error=TimeoutError("secret-drop-err"))
+        self.assertIsInstance(res_both, od.Refusal)
+        self.assertIn("ticket could not be removed", str(res_both))
+        self.assertNotIn("secret-store-err", str(res_both))
+        self.assertNotIn("secret-drop-err", str(res_both))
         res_no_plugin, calls_np, _ = self.run_check(self.OK, store_error=od.Refusal("no plugin", landed=False))
         self.assertIsInstance(res_no_plugin, od.Refusal)
         self.assertEqual(calls_np["drop"], 0)
         res_lost_store, calls_ls, _ = self.run_check(self.OK, store_error=TimeoutError("lost"))
         self.assertIsInstance(res_lost_store, TimeoutError)
         self.assertEqual(calls_ls["drop"], 1)
-        # Lost redemption reply -> indeterminate refusal after sweeping sessions and dropping ticket.
+        # Lost redemption reply -> indeterminate refusal with full --end-check-sessions recovery command.
         with mock.patch.object(od, "fetch", side_effect=TimeoutError("dropped")), \
                 mock.patch.object(od, "store"), \
                 mock.patch.object(od, "drop") as drop_mock, \
@@ -1913,6 +1930,7 @@ class RedeemCheckTest(unittest.TestCase):
             with self.assertRaises(od.Refusal) as caught:
                 od.redeem_check(pin(), self.SITE, 7)
         self.assertIn("indeterminate", str(caught.exception))
+        self.assertRegex(str(caught.exception), r"--end-check-sessions conclave-redeem-check/[0-9a-f]{32}")
         self.assertTrue(sess_mock.call_args.kwargs.get("end"))
         drop_mock.assert_called_once()
 
@@ -1928,7 +1946,10 @@ class RedeemCheckTest(unittest.TestCase):
     def test_cli_redeem_check_mutual_exclusion_fixed_diagnostics_and_no_leak(self):
         code, out, err, _ = run_main(["--check", "--redeem-check"])
         self.assertEqual((code, out), (2, ""))
-        self.assertEqual(err, "open-dashboard: invalid arguments; pass --check, --redeem-check or --help\n")
+        self.assertEqual(err, "open-dashboard: invalid arguments; pass --check, --redeem-check, --end-check-sessions or --help\n")
+        code_bad_ua, _, err_bad_ua, _ = run_main(["--end-check-sessions", "bad-agent"])
+        self.assertEqual(code_bad_ua, 2)
+        self.assertIn("--end-check-sessions expects", err_bad_ua)
         with mock.patch.object(od, "redeem_check", return_value=302):
             code, out, err, opened = run_main(["--redeem-check"])
         self.assertEqual((code, err, opened), (0, "", []))
@@ -1968,12 +1989,31 @@ class RedeemCheckLoopbackHttpTest(unittest.TestCase):
                 if self.path.startswith("/blog/?conclave_ticket="):
                     if not state["redeemed"]:
                         state["redeemed"] = True
+                        if mode in ("status-301", "status-303", "status-307"):
+                            self.send_response(int(mode.split("-")[1]))
+                            self.send_header("Location", base + "/wp-admin/")
+                            self.send_header("Set-Cookie", "wordpress_logged_in_test=valid123; Path=/; HttpOnly")
+                            self.end_headers()
+                            return
+                        if mode == "child-admin":
+                            self.send_response(302)
+                            self.send_header("Location", base + "/wp-admin/index.php")
+                            self.send_header("Set-Cookie", "wordpress_logged_in_test=valid123; Path=/; HttpOnly")
+                            self.end_headers()
+                            return
+                        if mode == "query-admin":
+                            self.send_response(302)
+                            self.send_header("Location", base + "/wp-admin/?extra=1")
+                            self.send_header("Set-Cookie", "wordpress_logged_in_test=valid123; Path=/; HttpOnly")
+                            self.end_headers()
+                            return
                         self.send_response(302)
                         self.send_header("Location", base + "/wp-admin/")
                         self.send_header("Set-Cookie", "wordpress_logged_in_test=valid123; Path=/; HttpOnly")
                         self.end_headers()
                     else:
                         self.send_response(403)
+                        self.send_header("Set-Cookie", "proxy_cookie=ignored; Path=/")
                         self.end_headers()
                         self.wfile.write(b"Login link not valid")
                     return
@@ -1981,6 +2021,10 @@ class RedeemCheckLoopbackHttpTest(unittest.TestCase):
                     if mode == "second-redirect":
                         self.send_response(302)
                         self.send_header("Location", base + "/second-hop")
+                        self.end_headers()
+                        return
+                    if mode == "anon-503" and "wordpress_logged_in_test=valid123" not in cookie:
+                        self.send_response(503)
                         self.end_headers()
                         return
                     if mode == "cached-200" or "wordpress_logged_in_test=valid123" in cookie:
@@ -2053,6 +2097,32 @@ class RedeemCheckLoopbackHttpTest(unittest.TestCase):
         self.assertEqual([path for path, _, _ in seen_redir], [seen_redir[0][0], "/blog/wp-admin/"])
         self.assertNotIn("/blog/second-hop", [path for path, _, _ in seen_redir])
 
+        # Exact redirect status/URL refusals (301/303/307, admin child, query) send zero follow-up requests.
+        for bad_mode in ("status-301", "status-303", "status-307", "child-admin", "query-admin"):
+            with self.subTest(mode=bad_mode):
+                bad_url, bad_seen = self._start_server(bad_mode)
+                counts_b = [0]
+                with mock.patch.object(od.wp_site, "URL", re.compile(r"https?://127\.0\.0\.1:\d+/blog")), \
+                        mock.patch.object(od.urllib.request, "getproxies", return_value={}), \
+                        mock.patch.object(od, "store"), \
+                        mock.patch.object(od, "drop", return_value="dropped"), \
+                        mock.patch.object(od, "check_sessions", side_effect=lambda *a, end=False: 0 if end else counts_b.pop(0)):
+                    with self.assertRaisesRegex(od.Refusal, "no 302 redirect to wp-admin"):
+                        od.redeem_check(the_pin, bad_url, 7)
+                self.assertEqual(len(bad_seen), 1, f"{bad_mode} must not issue follow-up requests")
+
+        # Inconclusive 503 on anonymous probe fails and sends zero cookies (not even proxy_cookie from replay).
+        site_503, seen_503 = self._start_server("anon-503")
+        counts_503 = [0, 1, 1]
+        with mock.patch.object(od.wp_site, "URL", re.compile(r"https?://127\.0\.0\.1:\d+/blog")), \
+                mock.patch.object(od.urllib.request, "getproxies", return_value={}), \
+                mock.patch.object(od, "store"), \
+                mock.patch.object(od, "drop", return_value="dropped"), \
+                mock.patch.object(od, "check_sessions", side_effect=lambda *a, end=False: 0 if end else counts_503.pop(0)):
+            with self.assertRaisesRegex(od.Refusal, "inconclusive HTTP 503"):
+                od.redeem_check(the_pin, site_503, 7)
+        self.assertEqual(seen_503[3][1], "")
+
 
 @unittest.skipUnless(PHP, "CHECK_SESSIONS runs under PHP, which is not on this machine's PATH")
 class PhpSessionCheckTest(unittest.TestCase):
@@ -2114,6 +2184,28 @@ class PhpSessionCheckTest(unittest.TestCase):
                             od.redeem_check(pin(), "https://example.com/blog", 7)
                 self.assertEqual(site.sessions.get("7"), {"ordinary_verifier": ordinary})
                 self.assertEqual(site.options, {})
+
+    def test_delayed_session_after_indeterminate_is_removed_by_end_check_sessions_preserving_ordinary(self):
+        ordinary = {"ua": "Mozilla/5.0 Ordinary Browser"}
+        site = PhpSite(self, sessions={"7": {"ordinary_verifier": dict(ordinary)}})
+        captured = []
+
+        def lost_fetch(url, jar=None, agent=None, body=False):
+            captured.append(agent)
+            raise TimeoutError("timeout before WordPress finished creating session")
+
+        with mock.patch.object(od.site_ssh, "wp", site.wp), \
+                mock.patch.object(od, "fetch", side_effect=lost_fetch):
+            with self.assertRaisesRegex(od.Refusal, "indeterminate") as caught:
+                od.redeem_check(pin(), "https://example.com/blog", 7)
+        agent = captured[0]
+        self.assertIn(f"--end-check-sessions {agent}", str(caught.exception))
+        # Delayed session appears on the site after the initial sweep.
+        site.sessions["7"]["delayed_verifier"] = {"ua": agent}
+        code, out, err, _ = run_main(["--end-check-sessions", agent], site=site)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("0 remaining", out)
+        self.assertEqual(site.sessions.get("7"), {"ordinary_verifier": ordinary})
 
 
 if __name__ == "__main__":

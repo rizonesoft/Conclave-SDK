@@ -78,6 +78,11 @@ if ( ! defined( 'CONCLAVE_TICKET_LOADED' ) ) {
 		if ( ! is_string( $raw ) ) {
 			conclave_ticket_login_refuse();
 		}
+		// Re-check spent hashes from the database after reading the active row so an interleaving replay that started
+		// before a concurrent redemption recorded its spent hash never deletes a newer operator's ticket.
+		if ( conclave_ticket_login_is_spent( $token ) ) {
+			conclave_ticket_login_refuse();
+		}
 		$removed = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s", CONCLAVE_TICKET_OPTION, $raw ) );
 		wp_cache_delete( CONCLAVE_TICKET_OPTION, 'options' );
 		if ( 1 !== $removed ) {
@@ -104,16 +109,15 @@ if ( ! defined( 'CONCLAVE_TICKET_LOADED' ) ) {
 			conclave_ticket_login_refuse();
 		}
 
-		// Record the redeemed hash until its expiry so replaying this token (including --redeem-check) is refused
-		// without burning a newer ticket stored by another operator in the meantime.
-		update_option(
-			CONCLAVE_TICKET_OPTION . '_spent',
-			array(
-				'hash'    => $ticket['hash'],
-				'expires' => $ticket['expires'],
-			),
-			false
-		);
+		// Record every unexpired redeemed hash until its expiry so replaying any redeemed token (including overlapping
+		// A/B/C redemptions and --redeem-check) is refused without burning another operator's newer ticket.
+		// If persistence fails, refuse before issuing any auth cookie or firing wp_login.
+		$spent                    = conclave_ticket_login_read_spent();
+		$spent[ $ticket['hash'] ] = $ticket['expires'];
+		if ( ! update_option( CONCLAVE_TICKET_OPTION . '_spent', $spent, false ) ) {
+			conclave_ticket_login_refuse();
+		}
+		wp_cache_delete( CONCLAVE_TICKET_OPTION . '_spent', 'options' );
 
 		wp_set_current_user( $user->ID );
 		wp_set_auth_cookie( $user->ID, false );
@@ -123,7 +127,33 @@ if ( ! defined( 'CONCLAVE_TICKET_LOADED' ) ) {
 	}
 
 	/**
-	 * True when `$token` matches the hash of a recently redeemed ticket that has not yet expired.
+	 * Reads the map of unexpired redeemed ticket hashes (`hash => expires`) straight from the options table.
+	 *
+	 * @return array<string, int>
+	 */
+	function conclave_ticket_login_read_spent() {
+		global $wpdb;
+		$spent_option = CONCLAVE_TICKET_OPTION . '_spent';
+		$raw          = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $spent_option ) );
+		if ( ! is_string( $raw ) ) {
+			return array();
+		}
+		$decoded = maybe_unserialize( $raw );
+		if ( ! is_array( $decoded ) ) {
+			return array();
+		}
+		$now  = time();
+		$kept = array();
+		foreach ( $decoded as $hash => $expires ) {
+			if ( is_string( $hash ) && 1 === preg_match( '/^[0-9a-f]{64}$/', $hash ) && is_int( $expires ) && $now <= $expires ) {
+				$kept[ $hash ] = $expires;
+			}
+		}
+		return $kept;
+	}
+
+	/**
+	 * True when `$token` matches the hash of any recently redeemed ticket that has not yet expired.
 	 *
 	 * @param string $token Candidate 64-character hex token from the query string.
 	 * @return bool
@@ -132,14 +162,13 @@ if ( ! defined( 'CONCLAVE_TICKET_LOADED' ) ) {
 		if ( ! is_string( $token ) || 1 !== preg_match( '/^[0-9a-f]{64}$/', $token ) ) {
 			return false;
 		}
-		$spent = get_option( CONCLAVE_TICKET_OPTION . '_spent', false );
-		if ( ! is_array( $spent ) || ! isset( $spent['hash'], $spent['expires'] ) ) {
-			return false;
+		$candidate = hash( 'sha256', $token );
+		foreach ( conclave_ticket_login_read_spent() as $spent_hash => $expires ) {
+			if ( hash_equals( $spent_hash, $candidate ) ) {
+				return true;
+			}
 		}
-		if ( ! is_string( $spent['hash'] ) || ! is_int( $spent['expires'] ) || time() > $spent['expires'] ) {
-			return false;
-		}
-		return hash_equals( $spent['hash'], hash( 'sha256', $token ) );
+		return false;
 	}
 
 	add_action( 'init', 'conclave_ticket_login_redeem', 1 );

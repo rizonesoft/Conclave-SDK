@@ -27,6 +27,7 @@ import site_ssh
 import wp_site
 
 OPTION = "conclave_login_ticket"
+SPENT_OPTION = "conclave_login_ticket_spent"
 PLUGIN_NAME = "conclave-ticket-login.php"
 MU_REL = "wp-content/mu-plugins"
 PLUGIN_REL = f"{MU_REL}/{PLUGIN_NAME}"
@@ -39,7 +40,7 @@ WINDOWS = ("the pinned SSH hands its password to sshpass, which native Windows h
 
 WP_PROBE = (
     "global $wpdb; "
-    f"$c = $wpdb->get_var( $wpdb->prepare( \"SELECT COUNT(*) FROM {{$wpdb->options}} WHERE option_name = %s\", '{OPTION}' ) ); "
+    f"$c = $wpdb->get_var( $wpdb->prepare( \"SELECT COUNT(*) FROM {{$wpdb->options}} WHERE option_name IN ( %s, %s )\", '{OPTION}', '{SPENT_OPTION}' ) ); "
     "if ( '' !== (string) $wpdb->last_error || null === $c ) { "
     "echo 'CONCLAVE_WP:' . json_encode( array( 'error' => 'db' ) ); return; } "
     "$mu_raw = defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : ''; "
@@ -68,6 +69,8 @@ WP_DELETE_OPTION = (
     "global $wpdb; "
     f"delete_option( '{OPTION}' ); "
     f"wp_cache_delete( '{OPTION}', 'options' ); "
+    f"delete_option( '{SPENT_OPTION}' ); "
+    f"wp_cache_delete( '{SPENT_OPTION}', 'options' ); "
     "if ( '' !== (string) $wpdb->last_error ) { echo 'CONCLAVE_DEL:error'; return; } "
     "echo 'CONCLAVE_DEL:ok';"
 )

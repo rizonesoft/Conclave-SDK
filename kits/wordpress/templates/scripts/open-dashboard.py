@@ -13,9 +13,10 @@ removed again; `--check` stores a ticket, removes it again and opens nothing.
 It runs in WSL or on Linux: the pinned SSH hands its password to `sshpass` on a private pipe, which native Windows
 has not, so there it refuses before it makes a ticket.
 
-    python3 scripts/open-dashboard.py                  open the dashboard in the browser, logged in
-    python3 scripts/open-dashboard.py --check          prove the site stores and removes a ticket; open nothing
-    python3 scripts/open-dashboard.py --redeem-check   redeem a fresh ticket over HTTPS, verify one session and 403 replay, then clean up; open nothing
+    python3 scripts/open-dashboard.py                         open the dashboard in the browser, logged in
+    python3 scripts/open-dashboard.py --check                 prove the site stores and removes a ticket; open nothing
+    python3 scripts/open-dashboard.py --redeem-check          redeem a fresh ticket over HTTPS, verify one session and 403 replay, then clean up; open nothing
+    python3 scripts/open-dashboard.py --end-check-sessions UA end any delayed sessions from a prior --redeem-check run without touching ordinary sessions
 """
 import argparse
 import errno
@@ -255,12 +256,11 @@ def signed_in_as(page, user_id):
 
 
 def is_dashboard(location, site_url):
-    """True only for the pinned site's own /wp-admin/ (or a page under it, including subpath sites), parsed."""
+    """True only for the pinned site's exact /wp-admin/ URL (including subpath sites), with no query or fragment."""
     target, site = urllib.parse.urlsplit(location), urllib.parse.urlsplit(site_url)
-    base = site.path.rstrip("/")
-    admin = base + "/wp-admin"
-    return (target.scheme, target.netloc) == (site.scheme, site.netloc) and (
-        target.path in (admin, admin + "/") or target.path.startswith(admin + "/"))
+    expected_path = site.path.rstrip("/") + "/wp-admin/"
+    return ((target.scheme, target.netloc, target.path, target.query, target.fragment)
+            == (site.scheme, site.netloc, expected_path, "", ""))
 
 
 def _is_auth_cookie_name(name):
@@ -300,10 +300,11 @@ def check_sessions(pin, user_id, agent, end=False):
 
 
 def redeem_check(pin, site_url, user_id):
-    """Redeem a fresh ticket over HTTPS and prove the login from both ends: 302 to the site's own wp-admin with an
-    auth cookie, exactly one new session for the pinned user, the exact redirect target opens with 200 and the user's
+    """Redeem a fresh ticket over HTTPS and prove the login from both ends: exact 302 to the site's exact /wp-admin/
+    with an auth cookie, exactly one new session for the pinned user, the redirect target opens with 200 and the user's
     ID (no second redirect followed), a fresh-jar replay returns 403 with no auth cookie and unchanged session count,
-    and a fresh-jar probe of the target does not return the user's page. Cleans up sessions and ticket in finally."""
+    and a fresh empty-jar anonymous probe returns a recognized unauthenticated response (302/401/403) without the
+    user's ID. Cleans up only this run's sessions (never pre-existing or ordinary sessions) and ticket in finally."""
     token, digest = ticket()
     url = link(site_url, token)
     agent = AGENT + secrets.token_hex(16)
@@ -313,7 +314,7 @@ def redeem_check(pin, site_url, user_id):
     succeeded = False
     try:
         if check_sessions(pin, user_id, agent) != 0:
-            session_armed = True
+            # Never destroy a pre-existing session that predates this check.
             raise Refusal("the site already holds a session with this check's User-Agent")
         store_attempted = True
         try:
@@ -328,8 +329,8 @@ def redeem_check(pin, site_url, user_id):
         status, headers = fetch(url, jar, agent)
         sent = False
         location = (headers.get("Location") or "") if headers is not None else ""
-        if status not in (301, 302, 303, 307) or not is_dashboard(location, site_url):
-            raise Refusal(f"the ticket was not redeemed: HTTP {status}, no redirect to wp-admin")
+        if status != 302 or not is_dashboard(location, site_url):
+            raise Refusal(f"the ticket was not redeemed: HTTP {status}, no 302 redirect to wp-admin")
         if not _has_auth_cookie(jar):
             raise Refusal("the ticket redirect set no WordPress login cookie")
         if check_sessions(pin, user_id, agent) != 1:
@@ -346,9 +347,12 @@ def redeem_check(pin, site_url, user_id):
             raise Refusal("a replayed ticket was refused with 403 but set a WordPress auth cookie")
         if check_sessions(pin, user_id, agent) != 1:
             raise Refusal("a replayed ticket changed the check's session count")
-        replay_dash, replay_page = fetch(location, replay_jar, agent, body=True)
-        if replay_dash == 200 and signed_in_as(replay_page, user_id):
+        anon_jar = http.cookiejar.CookieJar()
+        anon_status, anon_page = fetch(location, anon_jar, agent, body=True)
+        if anon_status == 200 and signed_in_as(anon_page, user_id):
             raise Refusal("wp-admin returned the pinned user's page without a valid login cookie")
+        if anon_status not in (302, 401, 403):
+            raise Refusal(f"unauthenticated wp-admin probe returned inconclusive HTTP {anon_status}")
         succeeded = True
     finally:
         left = 0
@@ -364,13 +368,16 @@ def redeem_check(pin, site_url, user_id):
             except Exception:
                 drop_failed = True
         if session_armed and left != 0:
-            raise Refusal("the sessions this check made could not all be ended; end them in wp-admin under Users "
-                          "(their browser is " + AGENT + "...)")
+            raise Refusal("the sessions this check made could not all be ended; run "
+                          f"python3 scripts/open-dashboard.py --end-check-sessions {agent}")
         if sent:
             raise Refusal("the redemption got no answer, so whether it logged in is unknown (indeterminate); in a "
-                          "minute, end any session in wp-admin under Users whose browser is " + AGENT + "...")
-        if succeeded and drop_failed:
-            raise Refusal("the site did not confirm that it removed the ticket")
+                          f"minute, run python3 scripts/open-dashboard.py --end-check-sessions {agent}")
+        if drop_failed:
+            if succeeded:
+                raise Refusal("the site did not confirm that it removed the ticket")
+            raise Refusal("the check failed and the ticket could not be removed from the site; it expires within "
+                          f"{LIFETIME} seconds")
     return status
 
 
@@ -790,7 +797,7 @@ class _FixedParser(argparse.ArgumentParser):
     """ArgumentParser whose parse failures become a fixed Refusal without echoing caller-supplied arguments."""
 
     def error(self, message):
-        raise Refusal("invalid arguments; pass --check, --redeem-check or --help", 2)
+        raise Refusal("invalid arguments; pass --check, --redeem-check, --end-check-sessions or --help", 2)
 
 
 def main(argv=None, out=None, err=None):
@@ -803,11 +810,21 @@ def main(argv=None, out=None, err=None):
                       help="store a ticket on the site, remove it again and open nothing")
     mode.add_argument("--redeem-check", action="store_true",
                       help="redeem a fresh ticket over HTTPS, verify one session and 403 replay, then clean up; open nothing")
+    mode.add_argument("--end-check-sessions", metavar="AGENT",
+                      help="end pinned-user sessions matching a prior --redeem-check User-Agent; open nothing")
     try:
         args = parser.parse_args(argv)
+        if args.end_check_sessions is not None and not AGENT_RE.fullmatch(args.end_check_sessions):
+            raise Refusal("invalid arguments; --end-check-sessions expects conclave-redeem-check/<32 hex>", 2)
         if native_windows():
             raise Refusal(WINDOWS, 2)
         pin, user = _pin()
+        if args.end_check_sessions is not None:
+            left = check_sessions(pin, user, args.end_check_sessions, end=True)
+            if left != 0:
+                raise Refusal("the check sessions could not all be ended")
+            _say(out, "ended matching check sessions on the site (0 remaining; ordinary sessions untouched)")
+            return 0
         if args.redeem_check:
             status = redeem_check(pin, pin["url"], user)
             _say(out, f"redeemed a one-use ticket on {pin['url']} (HTTP {status} to wp-admin, cookies opened it as the "

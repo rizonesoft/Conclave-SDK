@@ -67,14 +67,15 @@ This feature requires SSH and a pinned WordPress user (`ticket-login` and `ticke
 From WSL or Linux:
 
 ```bash
-python3 scripts/ticket-login.py status           # read-only check: plugin is absent, current, or differs
-python3 scripts/ticket-login.py install --yes    # owner-approved: install or replace the MU-plugin
-python3 scripts/open-dashboard.py --check        # prove ticket store and removal; opens no browser
-python3 scripts/open-dashboard.py --redeem-check # redeem a fresh ticket over HTTPS, verify 1 session and 403 replay, then clean up
-python3 scripts/open-dashboard.py                # open the dashboard directly from WSL or Linux
+python3 scripts/ticket-login.py status                        # read-only check: plugin is absent, current, or differs
+python3 scripts/ticket-login.py install --yes                 # owner-approved: install or replace the MU-plugin
+python3 scripts/open-dashboard.py --check                     # prove ticket store and removal; opens no browser
+python3 scripts/open-dashboard.py --redeem-check              # redeem a fresh ticket over HTTPS, verify 1 session and 403 replay, then clean up
+python3 scripts/open-dashboard.py --end-check-sessions AGENT  # selective recovery for delayed sessions from an indeterminate --redeem-check
+python3 scripts/open-dashboard.py                             # open the dashboard directly from WSL or Linux
 ```
 
-`--redeem-check` exits `0` only when redemption redirects to the pinned site's `/wp-admin/` with a WordPress login cookie, creates exactly one session for the pinned user under a fresh per-run `conclave-redeem-check/...` User-Agent, opens the exact redirect target with HTTP `200` and the pinned user's ID, refuses a fresh-jar replay with HTTP `403` and no new session or auth cookie, confirms the check session count returns to `0` (leaving any ordinary user sessions intact), and removes the ticket. It exits `2` for invalid arguments, an invalid or incomplete site pin, or native Windows, and exits `1` for any failed redemption, unconfirmed session cleanup, or indeterminate network drop (when the redemption request was sent and no reply returned, check wp-admin under Users after a minute and end any `conclave-redeem-check/...` session that appeared after the cleanup sweep). Every diagnostic is a fixed line and never prints the ticket token, auth cookie, or raw exception text.
+`--redeem-check` exits `0` only when redemption returns HTTP `302` to the pinned site's exact `/wp-admin/` with a WordPress login cookie, creates exactly one session for the pinned user under a fresh per-run `conclave-redeem-check/<32 hex>` User-Agent, opens that exact redirect target with HTTP `200` and the pinned user's ID (no second redirect followed), refuses a fresh-jar replay with HTTP `403` and no new session or auth cookie, confirms an empty-jar anonymous probe returns a recognized unauthenticated status (`302`/`401`/`403`) without the user's ID, confirms the check session count returns to `0` (leaving any ordinary user sessions intact), and removes the ticket. It exits `2` for invalid arguments, an invalid or incomplete site pin, or native Windows, and exits `1` for any failed redemption, unconfirmed ticket or session cleanup, or indeterminate network drop (when the redemption request was sent and no reply returned, run the printed `python3 scripts/open-dashboard.py --end-check-sessions <agent>` command after a minute to remove any delayed check session without touching ordinary sessions). Every diagnostic is a fixed line and never prints the ticket token, auth cookie, or raw exception text.
 
 On Windows, after setting `title` and `icon` in `.conclave/launchers.json`, create the desktop shortcut from Windows PowerShell 7 (see `docs/launchers.md` for WSL checkout invocation with `\\wsl.localhost` or `-Distro` and `-Project`):
 
