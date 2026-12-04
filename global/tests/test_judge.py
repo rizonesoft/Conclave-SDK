@@ -1720,7 +1720,7 @@ class JudgeTest(unittest.TestCase):
         return make
 
     def test_providers_validation_exits_2_without_disk_read_or_echo(self):
-        from unittest import mock
+        import io
         bad_cases = {
             "not list": "openai",
             "empty list": [],
@@ -1738,32 +1738,45 @@ class JudgeTest(unittest.TestCase):
             "duplicate entry": [{"provider": "openai", "model": "gpt-5.4"},
                                 {"provider": "openai", "model": "gpt-5.4"}],
         }
+        # Observe all CPython PEP 578 filesystem/process audit events (catches builtins.open, io.open, os.open,
+        # Path.read_text/open, os.listdir/scandir, subprocess.Popen, etc.) rather than patching individual wrappers.
+        watched_events = {
+            "open", "os.listdir", "os.scandir", "os.mkdir", "os.remove", "os.rmdir", "os.rename",
+            "subprocess.Popen",
+        }
+        active = [False]
+        observed = []
 
-        import builtins
+        def audit_hook(event, args):
+            if active[0] and event in watched_events:
+                observed.append((event, args))
 
-        def fail_io(*_a, **_kw):
-            self.fail("unexpected filesystem access before providers validation")
+        sys.addaudithook(audit_hook)
+        # Positive control: verify the hook actually catches direct io.open() before testing judge.run.
+        probe_file = Path(self.tmp.name) / "audit_probe.txt"
+        probe_file.write_text("ok", encoding="utf-8")
+        active[0] = True
+        try:
+            with io.open(str(probe_file), "r", encoding="utf-8") as fh:
+                fh.read(1)
+        finally:
+            active[0] = False
+        self.assertTrue(any(ev == "open" for ev, _ in observed), "audit hook did not observe io.open")
+        observed.clear()
 
-        with mock.patch.object(builtins, "open", side_effect=fail_io), \
-                mock.patch.object(os, "open", side_effect=fail_io), \
-                mock.patch.object(os, "stat", side_effect=fail_io), \
-                mock.patch.object(os, "lstat", side_effect=fail_io), \
-                mock.patch.object(judge, "read_provider_key", side_effect=fail_io), \
-                mock.patch.object(judge, "_lstat_or_none", side_effect=fail_io), \
-                mock.patch.object(Path, "lstat", side_effect=fail_io), \
-                mock.patch.object(Path, "stat", side_effect=fail_io), \
-                mock.patch.object(Path, "exists", side_effect=fail_io), \
-                mock.patch.object(Path, "read_text", side_effect=fail_io), \
-                mock.patch.object(Path, "read_bytes", side_effect=fail_io), \
-                mock.patch.object(Path, "open", side_effect=fail_io):
-            for label, bad in bad_cases.items():
-                with self.subTest(label=label):
+        for label, bad in bad_cases.items():
+            with self.subTest(label=label):
+                active[0] = True
+                try:
                     code, out, err = judge.run("spiral-detector", request(providers=bad), home=self.home,
                                                environ=self.environ, cwd=self.tmp.name)
-                    self.assertEqual((code, out), (2, ""), label)
-                    self.assertIn("bad request", err[0], label)
-                    self.assertNotIn("evil-provider-secret", "\n".join(err))
-                    self.assertNotIn("BAD MODEL!", "\n".join(err))
+                finally:
+                    active[0] = False
+                self.assertEqual(observed, [], "filesystem/process audit events during %s: %r" % (label, observed))
+                self.assertEqual((code, out), (2, ""), label)
+                self.assertIn("bad request", err[0], label)
+                self.assertNotIn("evil-provider-secret", "\n".join(err))
+                self.assertNotIn("BAD MODEL!", "\n".join(err))
 
     def test_ordered_provider_fallback_across_missing_key_sdk_credit_http_and_refusal(self):
         oai_key = self._write_provider_key("openai")
