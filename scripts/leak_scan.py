@@ -21,6 +21,27 @@ import tempfile
 
 MINIMUM_GITLEAKS_MAJOR = 8
 
+_GIT_OCTAL_RE = re.compile(rb"\\([0-3][0-7]{2})")
+_GIT_SIMPLE_ESCAPES = {ord("n"): b"\n", ord("t"): b"\t", ord("\\"): b"\\", ord('"'): b'"'}
+
+
+def _git_unquote(name):
+    """Decode Git's C-style quoted filename to a str."""
+    def _replace_octal(m):
+        return bytes([int(m.group(1), 8)])
+    raw = name.encode("ascii", "surrogateescape")
+    raw = _GIT_OCTAL_RE.sub(_replace_octal, raw)
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        if raw[i] == ord("\\") and i + 1 < len(raw) and raw[i + 1] in _GIT_SIMPLE_ESCAPES:
+            out.extend(_GIT_SIMPLE_ESCAPES[raw[i + 1]])
+            i += 2
+        else:
+            out.append(raw[i])
+            i += 1
+    return out.decode("utf-8", "replace")
+
 
 def _find_git():
     """Locate git strictly from PATH, never from CWD."""
@@ -73,6 +94,10 @@ def scan_gitleaks(gitleaks_exe, root, range_spec, full_history=False):
     findings: list of (commit, file, rule) tuples.
     error: None on success, or a string describing the failure."""
     findings = []
+    real_root = os.path.realpath(root)
+    tmp_dir = tempfile.gettempdir()
+    if os.path.realpath(tmp_dir).startswith(real_root + os.sep) or os.path.realpath(tmp_dir) == real_root:
+        return [], "temp directory is inside the worktree; set TMPDIR outside it"
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
         report_path = tmp.name
     try:
@@ -145,7 +170,7 @@ def load_deny_list(path):
         finally:
             os.close(fd)
         text = raw.decode("utf-8")
-        for line in text.splitlines():
+        for line in text.split("\n"):
             line = line.strip()
             if line and not line.startswith("#"):
                 entries.append(line)
@@ -201,8 +226,10 @@ def scan_deny_list(git_exe, root, range_spec, entries):
             if line.startswith("diff --git "):
                 in_hunk = False
             elif not in_hunk and (line.startswith("+++ b/") or line.startswith('+++ "b/')):
-                raw = line[6:] if line.startswith("+++ b/") else line[7:].rstrip('"')
-                current_file = raw
+                if line.startswith("+++ b/"):
+                    current_file = line[6:]
+                else:
+                    current_file = _git_unquote(line[7:].rstrip('"'))
             elif not in_hunk and line.startswith("+++ /dev/null"):
                 current_file = None
             elif line.startswith("@@"):

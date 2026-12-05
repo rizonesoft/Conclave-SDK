@@ -326,6 +326,34 @@ class TestGitleaksDetection(unittest.TestCase):
             self.assertIn("secret:", findings[0][2])
 
 
+    def test_gitleaks_cli_exits_1_on_planted_secret(self):
+        """The CLI should exit 1 and print the finding when gitleaks detects a secret."""
+        gitleaks = shutil.which("gitleaks")
+        if gitleaks is None:
+            self.skipTest("gitleaks not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            secret_file = os.path.join(repo, "creds.txt")
+            with open(secret_file, "w") as f:
+                prefix = "sk-proj-"
+                suffix = "abcdef1234567890" * 3 + "ab"
+                f.write(f'api_key = "{prefix}{suffix}"\n')
+            _git(repo, "add", "creds.txt")
+            _git(repo, "commit", "-m", "add creds")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent}..{head}"],
+                capture_output=True,
+                cwd=repo,
+            )
+            self.assertEqual(result.returncode, 1, "CLI should exit 1 on a finding")
+            stdout_text = result.stdout.decode("utf-8", "replace")
+            self.assertIn("secret:", stdout_text)
+            self.assertNotIn(prefix + suffix, stdout_text, "secret value must be redacted")
+
+
 class TestGitleaksMissing(unittest.TestCase):
     def test_exits_1_when_gitleaks_missing(self):
         git_exe = leak_scan._find_git()
