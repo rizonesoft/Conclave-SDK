@@ -303,6 +303,27 @@ class TestOutputRedaction(unittest.TestCase):
                           "safe path should appear in output")
 
 
+class TestGitleaksDetection(unittest.TestCase):
+    def test_gitleaks_detects_planted_secret(self):
+        """Gitleaks should detect a planted AWS-style key in a committed file."""
+        gitleaks = leak_scan._find_gitleaks()
+        if gitleaks is None:
+            self.skipTest("gitleaks not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            secret_file = os.path.join(repo, "creds.txt")
+            with open(secret_file, "w") as f:
+                f.write('api_key = "sk-proj-abcdef1234567890abcdef1234567890abcdef1234567890ab"\n')
+            _git(repo, "add", "creds.txt")
+            _git(repo, "commit", "-m", "add creds")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            findings, error = leak_scan.scan_gitleaks(gitleaks, repo, f"{parent}..{head}")
+            self.assertIsNone(error)
+            self.assertTrue(len(findings) > 0, "gitleaks should detect the planted key")
+            self.assertIn("secret:", findings[0][2])
+
+
 class TestGitleaksMissing(unittest.TestCase):
     def test_exits_1_when_gitleaks_missing(self):
         git_exe = leak_scan._find_git()
@@ -373,21 +394,26 @@ class TestPrePushHook(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"python unavailable", result.stderr)
 
-    def test_hook_scans_nonempty_ref(self):
-        """A push with a non-empty ref should invoke leak_scan, not silently pass."""
+    def test_hook_allows_clean_push(self):
+        """A push with clean content should exit 0 (allow)."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
+            clean = os.path.join(repo, "safe.txt")
+            with open(clean, "w") as f:
+                f.write("nothing secret here\n")
+            _git(repo, "add", "safe.txt")
+            _git(repo, "commit", "-m", "clean content")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            zero = "0" * 40
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
             hook = SCRIPTS / "hooks" / "pre-push"
-            stdin_line = f"refs/heads/main {head} refs/heads/main {zero}\n".encode()
+            stdin_line = f"refs/heads/main {head} refs/heads/main {parent}\n".encode()
             result = subprocess.run(
                 ["sh", str(hook), "origin", "https://example.com/repo.git"],
                 capture_output=True, input=stdin_line, cwd=repo,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            self.assertIn(result.returncode, (0, 1),
-                          "hook should run the scanner, not silently pass")
+            self.assertEqual(result.returncode, 0,
+                             f"clean push should be allowed; stderr: {result.stderr.decode()}")
 
 
 class TestGitleaksVersion(unittest.TestCase):
