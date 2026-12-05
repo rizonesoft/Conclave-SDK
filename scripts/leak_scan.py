@@ -136,11 +136,19 @@ def load_deny_list(path):
         return [], f"deny list is not a regular file, refusing: {path}"
     entries = []
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    entries.append(line)
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags)
+        try:
+            raw = os.read(fd, st.st_size + 1)
+        finally:
+            os.close(fd)
+        text = raw.decode("utf-8")
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                entries.append(line)
     except (OSError, UnicodeDecodeError) as exc:
         return [], f"deny list unreadable: {exc}"
     return entries, None
@@ -189,11 +197,12 @@ def scan_deny_list(git_exe, root, range_spec, entries):
         diff_text = diff_result.stdout.decode("utf-8", "replace")
         current_file = None
         in_hunk = False
-        for line in diff_text.splitlines():
+        for line in diff_text.split("\n"):
             if line.startswith("diff --git "):
                 in_hunk = False
-            elif not in_hunk and line.startswith("+++ b/"):
-                current_file = line[6:]
+            elif not in_hunk and (line.startswith("+++ b/") or line.startswith('+++ "b/')):
+                raw = line[6:] if line.startswith("+++ b/") else line[7:].rstrip('"')
+                current_file = raw
             elif not in_hunk and line.startswith("+++ /dev/null"):
                 current_file = None
             elif line.startswith("@@"):

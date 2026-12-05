@@ -313,7 +313,9 @@ class TestGitleaksDetection(unittest.TestCase):
             repo = _make_repo(tmp)
             secret_file = os.path.join(repo, "creds.txt")
             with open(secret_file, "w") as f:
-                f.write('api_key = "sk-proj-abcdef1234567890abcdef1234567890abcdef1234567890ab"\n')
+                prefix = "sk-proj-"
+                suffix = "abcdef1234567890" * 3 + "ab"
+                f.write(f'api_key = "{prefix}{suffix}"\n')
             _git(repo, "add", "creds.txt")
             _git(repo, "commit", "-m", "add creds")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
