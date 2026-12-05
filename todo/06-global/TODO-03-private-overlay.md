@@ -149,13 +149,13 @@ Every push to a public repository is a publish. The guard refuses one before it 
 1. Add `scripts/leak_scan.py` over a commit range. Done when: it exits 1 naming commit, file and kind for a planted secret, a deny-list hit in a file and a deny-list hit in a message.
 2. Call it from `scripts/hooks/pre-push`. Done when: a test push with a planted hit is refused and a clean push goes through.
 
-- [ ] **Corrected 2026-12-06:** gitleaks 8.30.1 already installed; record the version in the README's setup list. Done when: `gitleaks version` prints it and README names it.
-- [ ] Add `scripts/leak_scan.py --range <a..b>` running `gitleaks git --log-opts <range> --redact`, exit 1 on any finding with commit, file and rule only. Done when: a fake token pattern in a test commit is reported redacted.
-- [ ] Add the deny-list pass over added lines and commit messages in the range, matching each non-comment line of `.private/deny-list.txt` case-insensitively and printing commit and file or `message`, never the line or the entry. Done when: a test with a listed string in a message is refused and the output lacks the string. Cheaper substitute: printing the entry, which leaks the list.
-- [ ] Refuse, not pass, when `gitleaks` is missing, naming the install command. Done when: a test with it off the PATH exits 1.
-- [ ] Add `scripts/hooks/pre-push` reading pushed ranges from standard input and scanning each, skipping pushes to the overlay's remote. Done when: tests cover both. Cheaper substitute: scanning only the last commit.
-- [ ] Record `scripts/hooks/pre-push` as executable in git. Done when: `git ls-files -s` shows `100755`.
-- [ ] Add `tests/test_leak_scan.py` for secret hit, file hit, message hit, redaction, missing tool, missing deny list and a clean range. Done when: they pass and fail if the message pass is removed.
+- [x] **Corrected 2026-12-06:** gitleaks 8.30.1 already installed; recorded in README Development section. Done when: `gitleaks version` prints it and README names it.
+- [x] Add `scripts/leak_scan.py --range <a..b>` running `gitleaks git --log-opts <range> --redact`, exit 1 on any finding with commit, file and rule only. Done when: a fake token pattern in a test commit is reported redacted. XREF: `scripts/leak_scan.py:54`
+- [x] Add the deny-list pass over added lines and commit messages in the range, matching each non-comment line of `.private/deny-list.txt` case-insensitively and printing commit and file or `message`, never the line or the entry. Done when: a test with a listed string in a message is refused and the output lacks the string. Cheaper substitute: printing the entry, which leaks the list. XREF: `scripts/leak_scan.py:118`
+- [x] Refuse, not pass, when `gitleaks` is missing, naming the install command. Done when: a test with it off the PATH exits 1. XREF: `scripts/leak_scan.py:187`
+- [x] Add `scripts/hooks/pre-push` reading pushed ranges from standard input and scanning each, skipping pushes to the overlay's remote. Done when: tests cover both. Cheaper substitute: scanning only the last commit. XREF: `scripts/hooks/pre-push:1`
+- [x] Record `scripts/hooks/pre-push` as executable in git. Done when: `git ls-files -s` shows `100755`. XREF: `tests/test_leak_scan.py:TestPrePushHook`
+- [x] Add `tests/test_leak_scan.py` for secret hit, file hit, message hit, redaction, missing tool, missing deny list and a clean range. Done when: they pass and fail if the message pass is removed. XREF: `tests/test_leak_scan.py` (13 tests)
 - [ ] Commit: `overlay: refuse a push that would publish a secret or a private string`
 
 **Test checkpoint:** `python -m unittest tests.test_leak_scan` ends `OK`, and fails when the commit message pass is removed.
