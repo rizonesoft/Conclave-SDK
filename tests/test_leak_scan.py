@@ -351,7 +351,11 @@ class TestGitleaksDetection(unittest.TestCase):
             self.assertEqual(result.returncode, 1, "CLI should exit 1 on a finding")
             stdout_text = result.stdout.decode("utf-8", "replace")
             self.assertIn("secret:", stdout_text)
+            self.assertIn(head[:12], stdout_text, "output must include commit hash")
+            self.assertIn("creds.txt", stdout_text, "output must include filename")
             self.assertNotIn(prefix + suffix, stdout_text, "secret value must be redacted")
+            stderr_text = result.stderr.decode("utf-8", "replace")
+            self.assertNotIn(prefix + suffix, stderr_text, "secret must not leak to stderr")
 
 
 class TestTmpdirGuard(unittest.TestCase):
