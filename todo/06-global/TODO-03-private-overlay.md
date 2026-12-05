@@ -141,13 +141,15 @@ Every push to a public repository is a publish. The guard refuses one before it 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Started:** 2026-12-06T22:20Z
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ with Git 2.30+ and gitleaks 8.x on PATH. Concurrent writers: another push running beside this one, or a hook editing the deny list while the scan reads it; the scan reads the list once at startup and the hook runs per push with no shared state. Hostile/special filesystem objects: a `.private/deny-list.txt` that is a symlink, a directory, or unreadable; the scan refuses each with a named error. Input origin: commit diffs and messages from the local repository (trusted as local data, though they may contain anything), deny-list entries from `.private/deny-list.txt` (owner-controlled, never printed).
 
 **Build order:**
 
 1. Add `scripts/leak_scan.py` over a commit range. Done when: it exits 1 naming commit, file and kind for a planted secret, a deny-list hit in a file and a deny-list hit in a message.
 2. Call it from `scripts/hooks/pre-push`. Done when: a test push with a planted hit is refused and a clean push goes through.
 
-- [ ] Install `gitleaks` per user (`winget install --id Gitleaks.Gitleaks -e`) and record the version in the README's setup list. Done when: `gitleaks version` prints it.
+- [ ] **Corrected 2026-12-06:** gitleaks 8.30.1 already installed; record the version in the README's setup list. Done when: `gitleaks version` prints it and README names it.
 - [ ] Add `scripts/leak_scan.py --range <a..b>` running `gitleaks git --log-opts <range> --redact`, exit 1 on any finding with commit, file and rule only. Done when: a fake token pattern in a test commit is reported redacted.
 - [ ] Add the deny-list pass over added lines and commit messages in the range, matching each non-comment line of `.private/deny-list.txt` case-insensitively and printing commit and file or `message`, never the line or the entry. Done when: a test with a listed string in a message is refused and the output lacks the string. Cheaper substitute: printing the entry, which leaks the list.
 - [ ] Refuse, not pass, when `gitleaks` is missing, naming the install command. Done when: a test with it off the PATH exits 1.
