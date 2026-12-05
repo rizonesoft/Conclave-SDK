@@ -5377,6 +5377,51 @@ class ThreePassStamp(Stamp):
             sha = self.chain(completion=("P3", True), notes="- Filed: D00 T01 §2 (gap 1, x) because out of scope for this section")
             self.stamp3_refuses(sha, "takes completion verdict complete or reconciled", verdict="filed")
 
+    BELOW = 'at_cap = "ship"\nblocking = ["P1"]'
+
+    def test_a_below_blocking_pass_whose_gaps_were_all_fixed_stamps_completed(self):
+        # The pin ships a below-blocking pass with its "findings fixed or filed as tracked work": every gap fixed after
+        # it stamps completed on the newest fix (2026-12-05: a consumer that fixed its P2 and P3 gaps had no verdict).
+        for reconciled in (False, True):
+            with self.subTest(reconciled=reconciled):
+                keys = f"pass_cap = {4 if reconciled else 3}\n" + self.BELOW
+                reviewed, fixed = self.capped_case(keys, reconciled=reconciled, tops=("P1", "P2") if reconciled else ("P2", "P2"))
+                data = self.stamp3(fixed, verdict="completed")
+                self.assertEqual((data["implementation_sha"], data["completion"]["candidate"], data["completion"]["verdict"],
+                                  data["completion"]["filed"]), (fixed, reviewed, "completed", []))
+
+    def test_completed_is_refused_where_every_gap_was_not_fixed_after_the_last_pass(self):
+        keys = "pass_cap = 3\n" + self.BELOW
+        with self.subTest("a blocking last pass"):
+            _, fixed = self.capped_case(keys, reconciled=False, tops=("P1", "P1"))
+            self.stamp3_refuses(fixed, "or filed or completed when the last pass's worst finding", verdict="completed")
+        with self.subTest("a gap filed"):
+            _, fixed = self.capped_case(keys, reconciled=False, notes="- Implemented: gap 1, x, in {fixed} at work.txt:1; pytest -> 1 passed\n"
+                                        "- Filed: D00 T01 §2 (gap 2, y) because out of scope for this section")
+            self.stamp3_refuses(fixed, "and only filed lists any", verdict="completed")
+        with self.subTest("nothing fixed"):
+            _, fixed = self.capped_case(keys, reconciled=False, notes="")
+            self.stamp3_refuses(fixed, "and none filed", verdict="completed")
+        with self.subTest("a fix that is the reviewed commit"):
+            _, fixed = self.capped_case(keys, reconciled=False, notes="- Implemented: gap 1, x, in {reviewed} at work.txt:1; pytest -> 1 passed")
+            self.stamp3_refuses(fixed, "is not a commit after the last reviewed one", verdict="completed")
+        with self.subTest("a later commit stamped on the fix"):
+            _, fixed = self.capped_case(keys, reconciled=False)
+            self.stamp3_refuses(self.build("unrelated later work"), "stamps the newest fix's commit", verdict="completed")
+        with self.subTest("the contract changed in the fix"):
+            _, fixed = self.capped_case(keys, reconciled=False)
+            todo = self.root / "todo/00-workspace/TODO-01-a.md"
+            todo.write_text(todo.read_text(encoding="utf-8").replace("- [x] Work.", "- [x] Work, but less of it.", 1), encoding="utf-8")
+            narrowed = self.commit("narrow")
+            with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                handle.write(f"- Implemented: gap 1, again, in {narrowed} at work.txt:1; pytest -> 1 passed\n")
+            self.stamp3_refuses(narrowed, "contract changed", verdict="completed")
+        with self.subTest("one of two reconciliation findings left unnamed"):
+            review = "\n".join(["1. P2 first gap.", "2. P3 second gap.", *[f"LENS {n}: findings" for n in self.LENSES["reconciliation"]],
+                                "HIGHEST: P2", "RECONCILIATION: gaps"])
+            _, fixed = self.capped_case("pass_cap = 4\n" + self.BELOW, tops=("P1", "P2"), review=review)
+            self.stamp3_refuses(fixed, "(missing: 2)", verdict="completed")
+
     def test_the_receipt_is_held_to_the_pin_at_the_plan_reviews_candidate(self):
         self.passed("plan", self.start)
         self.tick_work()
@@ -5666,7 +5711,7 @@ class ThreePassStamp(Stamp):
                              capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(cli.returncode, 0, cli.stderr)
         text = " ".join(cli.stdout.split()).replace("- ", "-")   # argparse may wrap after a hyphen
-        for needle in ("reconciled (three-pass pins)", "completed (rotation pins only)", "below the pin's blocking"):
+        for needle in ("reconciled (three-pass pins)", "after a last pass below the blocking levels, stamped on the newest fix", "below the pin's blocking"):
             self.assertIn(needle, text)
         self.tick_work()
         with self.assertRaises(tg.Refused) as ctx:

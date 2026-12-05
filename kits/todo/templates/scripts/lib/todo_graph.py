@@ -1690,15 +1690,17 @@ def three_pass_ok(root, data, ref, found):
         kept = section_contract(root, tail[-1]["candidate"], ref) == section_contract(root, completion["candidate"], ref)
         require(not below or not kept, f"the last pass's worst finding ({worst}) is below the pin's blocking levels, so the "
                            f"verdict is filed, not capped: {ref}")
-    require(verdict in ("complete", "reconciled", "capped") or (verdict == "filed" and below),
-            f"the three-pass policy takes completion verdict complete or reconciled, or filed when the last pass's "
-            f"worst finding ({worst}) is below the pin's blocking levels, not {verdict}: {ref}")
+    # Below the blocking levels a pass takes no further pass and ships with its findings fixed or filed (the pin's
+    # "findings fixed or filed as tracked work"): filed when any is filed, completed when every one was fixed after it.
+    require(verdict in ("complete", "reconciled", "capped") or (verdict in ("filed", "completed") and below),
+            f"the three-pass policy takes completion verdict complete or reconciled, or filed or completed when the "
+            f"last pass's worst finding ({worst}) is below the pin's blocking levels, not {verdict}: {ref}")
     # A last pass that ends complete while declaring a finding that holds the stamp contradicts itself: the severity
     # it declared decides, so a `complete` footer never overrides a blocking level.
     # A reply with no HIGHEST line counts as P1 under a pin that names blocking levels (the dispatcher that reads
     # such a pin records no reply without the line); a pin without the key predates the line and is not held to it.
     holds = dispatch.review_pin.blocks(schedule, worst) if worst is not None else "blocking" in schedule
-    require(verdict in ("filed", "capped") or worst == "none" or not holds,
+    require(verdict in ("filed", "completed", "capped") or worst == "none" or not holds,
             f"the last review ({chain[-1][0]}) ends complete but "
             f"{'declares HIGHEST: ' + worst if worst else 'declares no HIGHEST line, which counts as P1'}, which holds "
             f"the stamp under the section's pin: {ref}")
@@ -1706,25 +1708,44 @@ def three_pass_ok(root, data, ref, found):
         require(older["run"] <= newer["run"] and is_ancestor(root, older["candidate"], newer["candidate"]),
                 f"the {newer_name} must run after the {older_name}, on a candidate at or after it: {ref}")
     last = chain[-1][1]["candidate"]
-    if verdict == "capped":
+    if verdict in ("capped", "completed"):
         raw_text = (Path(root) / data["completion"]["report"]).read_bytes().decode("utf-8")
         doc_ref_defs = dispatch._collect_ref_defs(raw_text.splitlines())
+        fixes, notes = [], []
         for nonblank, raw in dispatch._writer_tails_after(found, chain[-1][1]):
             lines = nonblank if raw is None else raw
+            notes += [line for line in nonblank if FILED.match(line) or IMPLEMENTED.match(line)]
             for _first, body in dispatch._iter_implemented_items(lines):
                 shas = _capped_implemented_shas(dispatch, body, doc_ref_defs, root)
                 require(bool(shas) and all(
                     full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)
                     for full in shas
-                ), f"the capped section's fix ({_first!r}) is not a commit after the last reviewed one and at or "
+                ), f"the {verdict} section's fix ({_first!r}) is not a commit after the last reviewed one and at or "
                    f"before the stamped one: {ref}")
-    require(last == sha or (verdict == "capped" and is_ancestor(root, last, sha)),
+                fixes += shas
+        if verdict == "completed":
+            # Every gap was fixed after the last pass: no gap is filed, each numbered finding a reconciliation left open
+            # is named, the stamp is the newest fix itself (no later commit rides on it, none undoes it), and the
+            # section reads as the last pass and the completion reviewed it.
+            require(bool(fixes) and not any(FILED.match(line) for line in notes),
+                    f"completion verdict completed needs each gap of the last returned review fixed on an "
+                    f"'- Implemented: gap <N>, <what>, in <commit> at <file:line>; <check> -> <result>' line after it, "
+                    f"and none filed (that is verdict filed): {ref}")
+            owed = dict.fromkeys(m[2] or m[1] for m in map(OPEN_FINDING.match, chain[-1][1]["review"].splitlines())
+                                 if m) if passed else {}
+            silent = [n for n in owed if not any(re.search(rf"\b(?:gap|finding) {n}\b", line, re.I) for line in notes)]
+            require(not silent, f"completion verdict completed needs each finding of the last returned review named "
+                                f"as 'gap <N>' on an '- Implemented:' line (missing: {', '.join(silent)}): {ref}")
+            require(sha in fixes, f"completion verdict completed stamps the newest fix's commit, not {sha}: {ref}")
+            require(section_contract(root, sha, ref) == section_contract(root, last, ref),
+                    f"the section's contract changed after the last review: {ref} (restore the reviewed text)")
+    require(last == sha or (verdict in ("capped", "completed") and is_ancestor(root, last, sha)),
             f"the last review ({chain[-1][0]}) reviewed {chain[-1][1]['candidate']}, not the stamped commit {sha}: {ref}")
     # The promise the stamp holds is the stamped candidate's: it must be the one the failed completion reviewed. A
     # reconciliation whose candidate changed it returns gaps for that and a later one may restore it, so the
     # candidates in between are not held to it (D02 T02 §5, 2026-11-12).
     promised = section_contract(root, completion["candidate"], ref)
-    require((not passed and verdict != "capped") or section_contract(root, sha, ref) == promised,
+    require((not passed and verdict not in ("capped", "completed")) or section_contract(root, sha, ref) == promised,
             f"the section's contract changed between the failed completion and its reconciliation: {ref} (restore "
             f"the promised text, writing any correction as a dated ' **Corrected YYYY-MM-DD:** ...' note at the end "
             f"of the line it corrects, commit, and run another reconciliation, which the dispatcher then takes)")

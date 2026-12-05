@@ -94,8 +94,8 @@ def main():
                         "filed: gaps filed as new sections, each on a '- Filed:' line (under three-pass only when "
                         "the last pass's worst finding is below the pin's blocking levels). capped (three-pass pins, "
                         "unless at_cap is \"hold\"): a cap was reached with gaps open, and each is on an "
-                        "'- Implemented:' or '- Filed:' line. completed (rotation pins "
-                        "only): every gap was fixed in the section")
+                        "'- Implemented:' or '- Filed:' line. completed: every gap was fixed in the section (three-pass "
+                        "pins: after a last pass below the blocking levels, stamped on the newest fix)")
     ad = sub.add_parser("adopt-stamps", help="freeze, once, the stamps this project made before it took the kit "
                                              "(the adopted and adoption keys of the receipts folder's legacy file)")
     ad.add_argument("--phase-map", help="a JSON file from a section reference or TODO file path to its phase, for "
