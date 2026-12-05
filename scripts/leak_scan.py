@@ -141,7 +141,7 @@ def load_deny_list(path):
                 line = line.strip()
                 if line and not line.startswith("#"):
                     entries.append(line)
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return [], f"deny list unreadable: {exc}"
     return entries, None
 
@@ -167,12 +167,14 @@ def scan_deny_list(git_exe, root, range_spec, entries):
 
     for commit in commits:
         msg_result = _run([git_exe, "log", "-1", "--format=%B", commit], cwd=root)
-        if msg_result.returncode == 0:
-            msg = msg_result.stdout.decode("utf-8", "replace")
-            for pat in patterns:
-                if pat.search(msg):
-                    findings.append((commit[:12], "message", "deny-list"))
-                    break
+        if msg_result.returncode != 0:
+            findings.append((commit[:12], "message-error", "scan-incomplete"))
+            continue
+        msg = msg_result.stdout.decode("utf-8", "replace")
+        for pat in patterns:
+            if pat.search(msg):
+                findings.append((commit[:12], "message", "deny-list"))
+                break
 
         if _is_root_commit(git_exe, root, commit):
             diff_cmd = [git_exe, "diff-tree", "--root", "--diff-filter=AMCR",
@@ -188,12 +190,10 @@ def scan_deny_list(git_exe, root, range_spec, entries):
         current_file = None
         in_hunk = False
         for line in diff_text.splitlines():
-            if line.startswith("+++ b/"):
+            if not in_hunk and line.startswith("+++ b/"):
                 current_file = line[6:]
-                in_hunk = False
-            elif line.startswith("+++ /dev/null"):
+            elif not in_hunk and line.startswith("+++ /dev/null"):
                 current_file = None
-                in_hunk = False
             elif line.startswith("@@"):
                 in_hunk = True
             elif in_hunk and line.startswith("+"):
@@ -205,12 +205,23 @@ def scan_deny_list(git_exe, root, range_spec, entries):
 
     seen = set()
     deduped = []
+    incomplete = False
     for f in findings:
         key = (f[0], f[1], f[2])
         if key not in seen:
             seen.add(key)
-            deduped.append(f)
-    return deduped, None
+            if f[2] == "scan-incomplete":
+                incomplete = True
+            else:
+                deduped.append(f)
+    error = "some commits could not be fully scanned" if incomplete else None
+    return deduped, error
+
+
+def _path_contains_entry(path, entries):
+    """Check if a file path contains any deny-list entry (case-insensitive)."""
+    lower = path.lower()
+    return any(e.lower() in lower for e in entries)
 
 
 def main():
@@ -258,6 +269,7 @@ def main():
 
     errors = []
     all_findings = []
+    entries = []
 
     range_spec = args.range_spec or ""
     gl_findings, gl_error = scan_gitleaks(gitleaks_exe, root, range_spec, args.full_history)
@@ -284,7 +296,9 @@ def main():
         file_map = {}
         file_counter = [0]
         for commit, location, kind in all_findings:
-            if location not in ("message", "diff-error", "unknown"):
+            if location in ("message", "unknown"):
+                safe = location
+            elif _path_contains_entry(location, entries):
                 if location not in file_map:
                     file_map[location] = f"file#{file_counter[0]}"
                     file_counter[0] += 1

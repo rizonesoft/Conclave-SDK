@@ -46,12 +46,19 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     if [ "$remote_sha" = "$zero" ]; then
         # New ref: scan only commits not reachable from any existing remote ref,
         # so already-public history is not rescanned.
-        range=$(git rev-list "$local_sha" --not --remotes="$remote_name" 2>/dev/null | head -1)
+        new_commits=$(git rev-list "$local_sha" --not --remotes="$remote_name" 2>/dev/null)
+        rev_list_status=$?
+        if [ $rev_list_status -ne 0 ]; then
+            echo "pre-push: blocked (git rev-list failed for $local_ref)" >&2
+            failed=1
+            continue
+        fi
+        range=$(printf '%s\n' "$new_commits" | head -1)
         if [ -z "$range" ]; then
             continue  # all commits already public
         fi
         # Find the boundary: the oldest new commit's parent, or the tip alone
-        oldest=$(git rev-list "$local_sha" --not --remotes="$remote_name" 2>/dev/null | tail -1)
+        oldest=$(printf '%s\n' "$new_commits" | tail -1)
         # empty for a root commit, which has no parent
         parent=$(git rev-parse --verify "${oldest}^" 2>/dev/null || true)
         if [ -n "$parent" ]; then

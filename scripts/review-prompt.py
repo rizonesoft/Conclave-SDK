@@ -92,7 +92,7 @@ def resolve_section(ref: str, option: str) -> tuple[dict, int]:
         raise Refused(f"{option} is needed: {GRAPH.name} is not beside this script to look up {ref}")
     try:
         result = subprocess.run([sys.executable, "-B", str(GRAPH), "resolve", ref], capture_output=True, text=True,
-                                timeout=60, encoding="utf-8", errors="replace")  # the graph prints UTF-8
+                                timeout=120, encoding="utf-8", errors="replace")  # the graph prints UTF-8
         data = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         raise Refused(f"{option} is needed: looking up {ref} failed ({error})")
@@ -161,7 +161,7 @@ def _git_across_fs(env: dict[str, str], c_env: dict[str, str]) -> bool:
     try:
         done = subprocess.run(
             ["git", "-c", f"review.cross={val}", "config", "--type=bool", "review.cross"],
-            capture_output=True, text=True, timeout=60, env=bool_env,
+            capture_output=True, text=True, timeout=120, env=bool_env,
         )
     except (OSError, subprocess.SubprocessError):
         return True  # conservative: keep scanning if Git cannot parse the override
@@ -214,7 +214,7 @@ def _section_body_at_commit(root: Path, candidate: str, rel_path: str | None, re
     try:
         probe_repo = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-dir"],
-            capture_output=True, text=True, timeout=60, env=c_env,
+            capture_output=True, text=True, timeout=120, env=c_env,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise Refused(f"--fidelity is needed: checking git repository for candidate {candidate} failed ({error})")
@@ -235,7 +235,7 @@ def _section_body_at_commit(root: Path, candidate: str, rel_path: str | None, re
             try:
                 clean_probe = subprocess.run(
                     ["git", "-C", str(root), "rev-parse", "--git-dir"],
-                    capture_output=True, text=True, timeout=60, env=clean_env,
+                    capture_output=True, text=True, timeout=120, env=clean_env,
                 )
             except (OSError, subprocess.SubprocessError) as error:
                 raise Refused(
@@ -251,7 +251,7 @@ def _section_body_at_commit(root: Path, candidate: str, rel_path: str | None, re
     try:
         probe = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=120,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise Refused(f"--fidelity is needed: verifying candidate {candidate} in git failed ({error})")
@@ -313,7 +313,7 @@ def _pin_requires_threat_model(root: Path, candidate: str | None) -> bool:
         try:
             probe = subprocess.run(
                 ["git", "-C", str(root), "rev-parse", "--git-dir"],
-                capture_output=True, text=True, timeout=60, env=c_env,
+                capture_output=True, text=True, timeout=120, env=c_env,
             )
         except (OSError, subprocess.SubprocessError) as error:
             raise Refused(f"cannot check git repository to read .conclave/reviewers.toml at {candidate}: {error}") from None
@@ -322,7 +322,7 @@ def _pin_requires_threat_model(root: Path, candidate: str | None) -> bool:
             try:
                 shown = subprocess.run(
                     ["git", "-C", str(root), "show", f"{candidate}:.conclave/reviewers.toml"],
-                    capture_output=True, timeout=60, env=c_env,
+                    capture_output=True, timeout=120, env=c_env,
                 )
             except (OSError, subprocess.SubprocessError) as error:
                 raise Refused(f"cannot read .conclave/reviewers.toml at {candidate}: {error}") from None
@@ -580,7 +580,7 @@ def resolve_commit(name: str, value: str) -> str:
     root = Path(__file__).resolve().parent.parent
     try:
         done = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{value}^{{commit}}"],
-                              capture_output=True, text=True, timeout=60) if value and not value.startswith("-") else None
+                              capture_output=True, text=True, timeout=120) if value and not value.startswith("-") else None
     except (OSError, subprocess.SubprocessError) as error:
         raise Refused(f"--{name} {value!r} is not a full 40-character commit SHA, and git could not be asked to "
                       f"resolve it ({error})")
