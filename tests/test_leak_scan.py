@@ -354,6 +354,34 @@ class TestGitleaksDetection(unittest.TestCase):
             self.assertNotIn(prefix + suffix, stdout_text, "secret value must be redacted")
 
 
+class TestTmpdirGuard(unittest.TestCase):
+    def test_tmpdir_inside_worktree_refused(self):
+        """scan_gitleaks refuses when TMPDIR resolves inside the worktree."""
+        gitleaks = shutil.which("gitleaks")
+        if gitleaks is None:
+            self.skipTest("gitleaks not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            inner_tmp = os.path.join(repo, "tmp_inside")
+            os.makedirs(inner_tmp, exist_ok=True)
+            old_tmp = os.environ.get("TMPDIR"), os.environ.get("TEMP"), os.environ.get("TMP")
+            try:
+                os.environ["TMPDIR"] = inner_tmp
+                os.environ["TEMP"] = inner_tmp
+                os.environ["TMP"] = inner_tmp
+                tempfile.tempdir = None
+                findings, err = leak_scan.scan_gitleaks(gitleaks, repo, "HEAD~1..HEAD")
+                self.assertIsNotNone(err)
+                self.assertIn("temp directory", err)
+            finally:
+                for var, val in zip(("TMPDIR", "TEMP", "TMP"), old_tmp):
+                    if val is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = val
+                tempfile.tempdir = None
+
+
 class TestGitleaksMissing(unittest.TestCase):
     def test_exits_1_when_gitleaks_missing(self):
         git_exe = leak_scan._find_git()
