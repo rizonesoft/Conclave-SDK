@@ -764,6 +764,21 @@ def report_ok(root, raw_report, ref):
     return report_path
 
 
+
+def in_scope_gaps(review):
+    """The numbers of a completion review's in-scope gaps: its closing gap list (the last numbered list before its
+    HIGHEST line) entries marked `missing-in-scope` or `in-scope`, never `out-of-scope` or `missing-out-of-scope`."""
+    lines = [line.strip() for line in review.splitlines()]
+    end = next((i for i, line in enumerate(lines) if line.startswith("HIGHEST:")), len(lines))
+    block, i = [], end - 1
+    while i >= 0 and (not lines[i] or lines[i].startswith("LENS ")):
+        i -= 1
+    while i >= 0 and (re.match(r"\d+\.\s", lines[i]) or not lines[i]):
+        if lines[i]:
+            block.append(lines[i])
+        i -= 1
+    return [re.match(r"(\d+)\.", line)[1] for line in reversed(block) if "in-scope" in line]
+
 def capped_lines(dispatch, found, final):
     """The `- Implemented:` (assembled multiline items) and `- Filed:` lines the writer added after the last returned
     pass, under a heading of the writer's own or none, up to the next review the dispatcher recorded."""
@@ -1731,8 +1746,10 @@ def three_pass_ok(root, data, ref, found):
                     f"completion verdict completed needs each gap of the last returned review fixed on an "
                     f"'- Implemented: gap <N>, <what>, in <commit> at <file:line>; <check> -> <result>' line after it, "
                     f"and none filed (that is verdict filed): {ref}")
+            # A reconciliation's open findings, or a completion's in-scope gaps (its closing gap list): each is owed a
+            # fix (an out-of-scope gap is not the section's to fix).
             owed = dict.fromkeys(m[2] or m[1] for m in map(OPEN_FINDING.match, chain[-1][1]["review"].splitlines())
-                                 if m) if passed else {}
+                                 if m) if passed else dict.fromkeys(in_scope_gaps(chain[-1][1]["review"]))
             silent = [n for n in owed if not any(re.search(rf"\b(?:gap|finding) {n}\b", line, re.I) for line in notes)]
             require(not silent, f"completion verdict completed needs each finding of the last returned review named "
                                 f"as 'gap <N>' on an '- Implemented:' line (missing: {', '.join(silent)}): {ref}")

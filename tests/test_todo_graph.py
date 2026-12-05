@@ -5422,6 +5422,36 @@ class ThreePassStamp(Stamp):
             _, fixed = self.capped_case("pass_cap = 4\n" + self.BELOW, tops=("P1", "P2"), review=review)
             self.stamp3_refuses(fixed, "(missing: 2)", verdict="completed")
 
+    def test_completed_after_a_completion_owes_each_of_its_in_scope_gaps(self):
+        # The completion's closing gap list: each in-scope gap needs its own `gap <N>` fix; an out-of-scope one is not
+        # the section's (round 1 review of a consumer's D00 T03 §11, 2026-12-05).
+        review = "\n".join(["1. `present` A thing.", "2. `missing-in-scope` P2 Another.", "Gap list:",
+                             "1. `missing-in-scope` **P2** first.", "2. `in-scope` **P3** second.", "3. `out-of-scope` **P2** third.",
+                             *[f"LENS {n}: findings" for n in self.LENSES["completion"]], "HIGHEST: P2", "COMPLETION: gaps"])
+        self.assertEqual(tg.in_scope_gaps(review), ["1", "2"])
+        keys = "pass_cap = 3\n" + self.BELOW
+        one = "- Implemented: gap 1, x, in {fixed} at work.txt:1; pytest -> 1 passed"
+        for notes, refused in ((one, "(missing: 2)"), (one + "\n" + one.replace("gap 1", "gap 2"), None)):
+            with self.subTest(refused=refused):
+                self.tearDown()
+                type(self).PIN_TEXT = THREE_PASS_PIN.replace("pass_cap = 45", keys)
+                try:
+                    self.setUp()
+                    self.passed("plan", self.start)
+                    self.tick_work()
+                    built = self.build("build")
+                    self.passed("round", built)
+                    self.passed("completion", built, "P2", True, review=review)
+                    fixed = self.build("fixes")
+                    with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                        handle.write("\n" + notes.format(fixed=fixed) + "\n")
+                    if refused:
+                        self.stamp3_refuses(fixed, refused, verdict="completed")
+                    else:
+                        self.assertEqual(self.stamp3(fixed, verdict="completed")["completion"]["verdict"], "completed")
+                finally:
+                    type(self).PIN_TEXT = THREE_PASS_PIN
+
     def test_the_receipt_is_held_to_the_pin_at_the_plan_reviews_candidate(self):
         self.passed("plan", self.start)
         self.tick_work()
