@@ -218,6 +218,29 @@ class TestScanDenyList(unittest.TestCase):
             self.assertTrue(any(f[1] == "doc.txt" for f in findings),
                             "line after ++ b/ content should still be scanned")
 
+    def test_multi_file_findings_identify_correct_file(self):
+        """In a multi-file commit, each finding should identify its own file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            f1 = os.path.join(repo, "first.txt")
+            with open(f1, "w") as f:
+                f.write("clean content\n")
+            f2 = os.path.join(repo, "second.txt")
+            with open(f2, "w") as f:
+                f.write("MULTI_FILE_SECRET_XYZ\n")
+            _git(repo, "add", "first.txt", "second.txt")
+            _git(repo, "commit", "-m", "add two files")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            git_exe = leak_scan._find_git()
+            findings, error = leak_scan.scan_deny_list(
+                git_exe, repo, f"{parent}..{head}", ["MULTI_FILE_SECRET_XYZ"],
+            )
+            self.assertIsNone(error)
+            self.assertTrue(len(findings) > 0, "should find the secret in second file")
+            self.assertTrue(any(f[1] == "second.txt" for f in findings),
+                            "finding should identify second.txt, not first.txt")
+
 
 class TestOutputRedaction(unittest.TestCase):
     def test_output_redacts_path_containing_deny_entry(self):

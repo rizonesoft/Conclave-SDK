@@ -73,7 +73,7 @@ def scan_gitleaks(gitleaks_exe, root, range_spec, full_history=False):
     findings: list of (commit, file, rule) tuples.
     error: None on success, or a string describing the failure."""
     findings = []
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, dir=root) as tmp:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
         report_path = tmp.name
     try:
         cmd = [gitleaks_exe, "git", "--redact", "--report-format", "json",
@@ -190,7 +190,9 @@ def scan_deny_list(git_exe, root, range_spec, entries):
         current_file = None
         in_hunk = False
         for line in diff_text.splitlines():
-            if not in_hunk and line.startswith("+++ b/"):
+            if line.startswith("diff --git "):
+                in_hunk = False
+            elif not in_hunk and line.startswith("+++ b/"):
                 current_file = line[6:]
             elif not in_hunk and line.startswith("+++ /dev/null"):
                 current_file = None
@@ -271,6 +273,12 @@ def main():
     all_findings = []
     entries = []
 
+    if args.range_spec:
+        entries, dl_error = load_deny_list(deny_path)
+        if dl_error and dl_error != "absent":
+            print(f"leak_scan: {dl_error}", file=sys.stderr)
+            sys.exit(2)
+
     range_spec = args.range_spec or ""
     gl_findings, gl_error = scan_gitleaks(gitleaks_exe, root, range_spec, args.full_history)
     all_findings.extend(gl_findings)
@@ -278,10 +286,6 @@ def main():
         errors.append(f"gitleaks: {gl_error}")
 
     if args.range_spec:
-        entries, dl_error = load_deny_list(deny_path)
-        if dl_error and dl_error != "absent":
-            print(f"leak_scan: {dl_error}", file=sys.stderr)
-            sys.exit(2)
         dl_findings, dl_scan_error = scan_deny_list(git_exe, root, args.range_spec, entries)
         all_findings.extend(dl_findings)
         if dl_scan_error:
