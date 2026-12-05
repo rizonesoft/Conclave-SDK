@@ -1,4 +1,4 @@
 # Test fixtures: the gitleaks detection test planted a synthetic secret
 # in bd2f6952 at tests/test_leak_scan.py; 066b4d5d replaced it with
 # runtime assembly but the earlier commit remains in history.
-bd2f6952ab2fe838f9245e55bef3f33f53e92c37:tests/test_leak_scan.py:generic-api-key:1
+bd2f6952ab2fe838f9245e55bef3f33f53e92c37:tests/test_leak_scan.py:generic-api-key:316

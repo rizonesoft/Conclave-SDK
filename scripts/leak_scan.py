@@ -29,7 +29,7 @@ def _git_unquote(name):
     """Decode Git's C-style quoted filename to a str."""
     def _replace_octal(m):
         return bytes([int(m.group(1), 8)])
-    raw = name.encode("ascii", "surrogateescape")
+    raw = name.encode("utf-8")
     raw = _GIT_OCTAL_RE.sub(_replace_octal, raw)
     out = bytearray()
     i = 0
@@ -170,7 +170,7 @@ def load_deny_list(path):
         finally:
             os.close(fd)
         text = raw.decode("utf-8")
-        for line in text.split("\n"):
+        for line in re.split(r"\r\n|\n|\r", text):
             line = line.strip()
             if line and not line.startswith("#"):
                 entries.append(line)
@@ -345,6 +345,7 @@ def main():
                 safe = file_map[location]
             else:
                 safe = location
+            safe = safe.replace("\n", "?").replace("\r", "?").replace("\x1b", "?")
             print(f"  {commit}  {safe}  [{kind}]")
         sys.exit(1)
 
