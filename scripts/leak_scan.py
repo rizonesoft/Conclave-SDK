@@ -6,15 +6,20 @@ Usage:
     python scripts/leak_scan.py --full-history
 
 Exits 0 when clean, 1 when any finding is reported, 2 on a usage or tool error.
-Findings name the commit, file (or 'message') and kind, never the matched text.
+Findings name the commit, file index and kind, never the matched text or deny-list
+entry. File paths in output are replaced with a numeric index so a private string
+embedded in a path is never printed.
 """
 import argparse
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+
+MINIMUM_GITLEAKS_MAJOR = 8
 
 
 def _find_git():
@@ -38,6 +43,18 @@ def _find_gitleaks():
     return shutil.which("gitleaks")
 
 
+def _check_gitleaks_version(gitleaks_exe):
+    """Verify gitleaks is at least major version 8. Returns True if OK."""
+    result = _run([gitleaks_exe, "version"])
+    if result.returncode != 0:
+        return False
+    version_str = result.stdout.decode("utf-8", "replace").strip()
+    match = re.match(r"v?(\d+)", version_str)
+    if not match:
+        return False
+    return int(match.group(1)) >= MINIMUM_GITLEAKS_MAJOR
+
+
 def _run(cmd, cwd=None, timeout=300):
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
@@ -52,7 +69,9 @@ def _run(cmd, cwd=None, timeout=300):
 
 
 def scan_gitleaks(gitleaks_exe, root, range_spec, full_history=False):
-    """Run gitleaks over the range. Returns list of (commit, file, rule) tuples."""
+    """Run gitleaks over the range. Returns (findings, error).
+    findings: list of (commit, file, rule) tuples.
+    error: None on success, or a string describing the failure."""
     findings = []
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, dir=root) as tmp:
         report_path = tmp.name
@@ -66,42 +85,55 @@ def scan_gitleaks(gitleaks_exe, root, range_spec, full_history=False):
         if os.path.isfile(os.path.join(root, ".gitleaksignore")):
             cmd.extend(["--gitleaks-ignore-path", os.path.join(root, ".gitleaksignore")])
         result = _run(cmd, cwd=root, timeout=600)
+        if result.returncode == 124:
+            return [], "gitleaks timed out"
         if result.returncode == 0:
-            return []
+            return [], None
         import json
         try:
             with open(report_path, encoding="utf-8") as f:
                 data = json.load(f)
         except (json.JSONDecodeError, FileNotFoundError, OSError):
+            if result.returncode != 0:
+                return [], f"gitleaks exited {result.returncode} but report unreadable"
             data = []
-        for item in (data or []):
+        if not isinstance(data, list):
+            return [], "gitleaks report is not a JSON array"
+        for item in data:
             commit = item.get("Commit", "unknown")[:12]
             filepath = item.get("File", "unknown")
             rule = item.get("RuleID", "unknown")
             findings.append((commit, filepath, f"secret: {rule}"))
+        if not findings and result.returncode != 0:
+            return [], f"gitleaks exited {result.returncode} with no findings in report"
+        return findings, None
     finally:
         try:
             os.unlink(report_path)
         except OSError:
             pass  # best-effort: file may not exist if gitleaks failed before writing
-    return findings
 
 
 def load_deny_list(path):
-    """Load deny-list entries, skipping comments and blank lines."""
+    """Load deny-list entries, skipping comments and blank lines.
+    Returns (entries, error). error is None on success, 'absent' if the file
+    does not exist, or a string on refusal/failure."""
     if not path:
-        return []
+        return [], "absent"
     try:
         st = os.lstat(path)
-    except OSError:
-        return []
-    import stat
+    except FileNotFoundError:
+        return [], "absent"
+    except PermissionError:
+        return [], f"deny list unreadable (permission denied): {path}"
+    except OSError as exc:
+        return [], f"deny list inspection failed: {exc}"
     if stat.S_ISLNK(st.st_mode):
-        print(f"leak_scan: deny list is a symlink, refusing: {path}", file=sys.stderr)
-        sys.exit(2)
+        return [], f"deny list is a symlink, refusing: {path}"
     if stat.S_ISDIR(st.st_mode):
-        print(f"leak_scan: deny list is a directory, refusing: {path}", file=sys.stderr)
-        sys.exit(2)
+        return [], f"deny list is a directory, refusing: {path}"
+    if not stat.S_ISREG(st.st_mode):
+        return [], f"deny list is not a regular file, refusing: {path}"
     entries = []
     try:
         with open(path, encoding="utf-8") as f:
@@ -110,45 +142,63 @@ def load_deny_list(path):
                 if line and not line.startswith("#"):
                     entries.append(line)
     except OSError as exc:
-        print(f"leak_scan: deny list unreadable: {exc}", file=sys.stderr)
-        sys.exit(2)
-    return entries
+        return [], f"deny list unreadable: {exc}"
+    return entries, None
+
+
+def _is_root_commit(git_exe, root, commit):
+    """Check if a commit is a root (has no parent)."""
+    result = _run([git_exe, "rev-parse", "--verify", f"{commit}^"], cwd=root)
+    return result.returncode != 0
 
 
 def scan_deny_list(git_exe, root, range_spec, entries):
     """Scan added lines and commit messages for deny-list strings.
-    Returns list of (commit, location, kind) tuples. Never prints the match."""
+    Returns (findings, error). Never prints the match."""
     if not entries:
-        return []
+        return [], None
     findings = []
-    patterns = [(e, re.compile(re.escape(e), re.IGNORECASE)) for e in entries]
+    patterns = [re.compile(re.escape(e), re.IGNORECASE) for e in entries]
 
     result = _run([git_exe, "log", "--format=%H", range_spec], cwd=root)
     if result.returncode != 0:
-        return []
+        return [], f"git log failed (exit {result.returncode})"
     commits = [c.strip() for c in result.stdout.decode("utf-8", "replace").splitlines() if c.strip()]
 
     for commit in commits:
         msg_result = _run([git_exe, "log", "-1", "--format=%B", commit], cwd=root)
         if msg_result.returncode == 0:
             msg = msg_result.stdout.decode("utf-8", "replace")
-            for _, pat in patterns:
+            for pat in patterns:
                 if pat.search(msg):
                     findings.append((commit[:12], "message", "deny-list"))
                     break
 
-        diff_result = _run([git_exe, "diff", f"{commit}~..{commit}", "--diff-filter=AM",
-                           "--no-color", "-U0"], cwd=root)
+        if _is_root_commit(git_exe, root, commit):
+            diff_cmd = [git_exe, "diff-tree", "--root", "--diff-filter=AMCR",
+                        "--no-color", "-p", "-U0", commit]
+        else:
+            diff_cmd = [git_exe, "diff", f"{commit}~..{commit}", "--diff-filter=AMCR",
+                        "--no-color", "-U0"]
+        diff_result = _run(diff_cmd, cwd=root)
         if diff_result.returncode != 0:
+            findings.append((commit[:12], "diff-error", "scan-incomplete"))
             continue
         diff_text = diff_result.stdout.decode("utf-8", "replace")
         current_file = None
+        in_hunk = False
         for line in diff_text.splitlines():
             if line.startswith("+++ b/"):
                 current_file = line[6:]
-            elif line.startswith("+") and not line.startswith("+++"):
+                in_hunk = False
+            elif line.startswith("+++ /dev/null"):
+                current_file = None
+                in_hunk = False
+            elif line.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and line.startswith("+"):
                 added = line[1:]
-                for _, pat in patterns:
+                for pat in patterns:
                     if pat.search(added):
                         findings.append((commit[:12], current_file or "unknown", "deny-list"))
                         break
@@ -160,7 +210,7 @@ def scan_deny_list(git_exe, root, range_spec, entries):
         if key not in seen:
             seen.add(key)
             deduped.append(f)
-    return deduped
+    return deduped, None
 
 
 def main():
@@ -185,7 +235,13 @@ def main():
 
     gitleaks_exe = _find_gitleaks()
     if not gitleaks_exe:
-        print("leak_scan: gitleaks not found on PATH. Install: winget install --id Gitleaks.Gitleaks -e", file=sys.stderr)
+        print("leak_scan: gitleaks not found on PATH", file=sys.stderr)
+        print("  Install: winget install --id Gitleaks.Gitleaks -e (Windows)", file=sys.stderr)
+        print("  Install: brew install gitleaks (macOS/Linux)", file=sys.stderr)
+        sys.exit(1)
+
+    if not _check_gitleaks_version(gitleaks_exe):
+        print(f"leak_scan: gitleaks {MINIMUM_GITLEAKS_MAJOR}.x or later required", file=sys.stderr)
         sys.exit(1)
 
     root = args.root
@@ -200,20 +256,42 @@ def main():
     if deny_path is None:
         deny_path = os.path.join(root, ".private", "deny-list.txt")
 
+    errors = []
     all_findings = []
 
     range_spec = args.range_spec or ""
-    gl_findings = scan_gitleaks(gitleaks_exe, root, range_spec, args.full_history)
+    gl_findings, gl_error = scan_gitleaks(gitleaks_exe, root, range_spec, args.full_history)
     all_findings.extend(gl_findings)
+    if gl_error:
+        errors.append(f"gitleaks: {gl_error}")
 
     if args.range_spec:
-        entries = load_deny_list(deny_path)
-        dl_findings = scan_deny_list(git_exe, root, args.range_spec, entries)
+        entries, dl_error = load_deny_list(deny_path)
+        if dl_error and dl_error != "absent":
+            print(f"leak_scan: {dl_error}", file=sys.stderr)
+            sys.exit(2)
+        dl_findings, dl_scan_error = scan_deny_list(git_exe, root, args.range_spec, entries)
         all_findings.extend(dl_findings)
+        if dl_scan_error:
+            errors.append(f"deny-list scan: {dl_scan_error}")
+
+    if errors:
+        for e in errors:
+            print(f"leak_scan: scan incomplete: {e}", file=sys.stderr)
+        sys.exit(2)
 
     if all_findings:
+        file_map = {}
+        file_counter = [0]
         for commit, location, kind in all_findings:
-            print(f"  {commit}  {location}  [{kind}]")
+            if location not in ("message", "diff-error", "unknown"):
+                if location not in file_map:
+                    file_map[location] = f"file#{file_counter[0]}"
+                    file_counter[0] += 1
+                safe = file_map[location]
+            else:
+                safe = location
+            print(f"  {commit}  {safe}  [{kind}]")
         sys.exit(1)
 
     sys.exit(0)

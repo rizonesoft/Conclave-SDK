@@ -1470,16 +1470,18 @@ def setup_repo(
     target_root = Path(target_root).resolve()
     hook_state = "dry-run" if dry_run else _enable_pre_commit_hook(target_root)
     overlay = setup_overlay(target_root, env=env, dry_run=dry_run)
-    post_merge_note = None
+    hooks_note = None
     if hook_state.startswith("left:"):
-        post_merge_note = ("hooks: post-merge is inactive under your existing hooks setup; call scripts/hooks/post-merge "
-                           "from your own post-merge hook to pull .private automatically")
+        hooks_note = ("hooks: post-merge and pre-push are inactive under your existing hooks setup; "
+                      "call scripts/hooks/post-merge from your own post-merge hook to pull .private automatically, "
+                      "and call scripts/hooks/pre-push \"$@\" from your own pre-push hook (forwarding stdin) "
+                      "to scan pushes for secrets and private strings")
     return {
         "target": target_root.as_posix(),
         "dry_run": dry_run,
         "hooks": hook_state,
         "overlay": overlay,
-        "post_merge_note": post_merge_note,
+        "post_merge_note": hooks_note,
     }
 
 
