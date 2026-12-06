@@ -79,16 +79,19 @@ depends_on: ["private-overlay"]
 
 ## 2. Wire or report wordpress-phpcs-pre-push hook in doctor
 
-`kits/wordpress/templates/scripts/hooks/wordpress-phpcs-pre-push.sh` is installed by `forge.py` when provisioning the WordPress kit, but nothing wires it to git's `core.hooksPath` or `pre-push` hook and `forge.py doctor` does not report it as `setup_required`. Wire the hook safely where `core.hooksPath` is owned by the kit or report an explicit `setup_required` doctor row when unwired.
+> **Started:** 2026-12-06T18:22Z
+
+`kits/wordpress/templates/scripts/hooks/wordpress-phpcs-pre-push.sh` is installed by `forge.py` when provisioning the WordPress kit, but nothing wires it to git's `core.hooksPath` or `pre-push` hook and `forge.py doctor` does not report it as `setup_required`. Add read-only `wordpress-phpcs-hook` status detection and `setup_required` / `ok` / `missing` reporting in `forge.py` `_doctor_wordpress` across all git hook topologies (default `.git/hooks`, kit-owned `scripts/hooks`, custom `core.hooksPath`, empty `core.hooksPath`, nested repo, non-git folder, and POSIX executable bit).
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** Platforms: Windows 11 and Linux/WSL running Python 3.11+ (stdlib only) with Git 2.30+. Concurrent writers: `forge.py doctor` is strictly read-only and never mutates git config or hook files; only `forge.py` and `tests/test_forge.py` are modified in this section. Hostile/special filesystem objects: `_wordpress_phpcs_hook_check` checks `_unsafe_destination(target_root, WORDPRESS_PHPCS_HOOK)` before reading `scripts/hooks/wordpress-phpcs-pre-push.sh`, catches `OSError` when reading the active `pre-push` hook, and never executes any hook file (read-only inspection only). Input origin: git config (`core.hooksPath`, `--show-toplevel`, `--git-common-dir`) and the active `pre-push` file come from the inspected project repository and are treated as untrusted text (comment lines stripped, never `eval`'d or executed; `git` invoked with argument list and `CREATE_NO_WINDOW`).
 
 **Build order:**
 
-1. Inspect `forge.py` WordPress install and `doctor_repo` hook checks plus `kits/wordpress/templates/scripts/hooks/wordpress-phpcs-pre-push.sh`. Done when: the owning wiring and doctor check location are confirmed.
-2. Add hook wiring or `setup_required` reporting in `forge.py` and regression tests in `tests/test_forge.py` covering both wired and unwired WordPress checkouts. Done when: the Test checkpoint passes.
+1. Add `hooks_dir` to `_hook_setup` in `forge.py` (preserving all existing keys), add `WORDPRESS_PHPCS_HOOK` and `_wordpress_phpcs_hook_check(target_root)` (checking script existence/safety, git repo/nested state, active `hooks_dir / "pre-push"` existence, non-comment command invocation of `scripts/hooks/wordpress-phpcs-pre-push.sh`, and POSIX `+x` bit), and wire `add_check("wordpress-phpcs-hook", *_wordpress_phpcs_hook_check(target_root))` in `_doctor_wordpress`. Done when: `forge.py doctor <project> wordpress` reports `ok`, `setup_required`, or `missing` accurately for every hook state.
+2. Add regression tests in `tests/test_forge.py` (`test_wordpress_phpcs_hook_doctor_reports_unwired_and_wired_states`) covering unwired default `.git/hooks`, comment-only `pre-push`, wired `.git/hooks/pre-push`, custom `core.hooksPath`, empty `core.hooksPath`, missing script, and POSIX non-executable `pre-push`. Done when: the Test checkpoint passes.
 
 - [ ] Add `wordpress-phpcs-pre-push.sh` hook status detection and `setup_required` reporting (or kit-owned `core.hooksPath` wiring) in `forge.py` for projects with the `wordpress` kit installed. Done when: `forge.py doctor <project> wordpress` reports `ok` when wired and `setup_required` with remediation when installed but unwired. Cheaper substitute: printing a warning without a structured doctor row. Source: `todo/findings.md:17`.
 - [ ] Add regression tests in `tests/test_forge.py` verifying unwired `setup_required` and wired `ok` doctor output for `wordpress-phpcs-pre-push.sh`. Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only that the file exists. Source: `todo/findings.md:17`.
