@@ -33,7 +33,7 @@ depends_on: ["private-overlay"]
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Every open finding scheduled, fixed or closed | -- | [x] |
 | 2 | §2 | Wire or report wordpress-phpcs-pre-push hook in doctor | §1 | [x] |
-| 3 | §3 | General WordPress code deploy helper with read-back | §1 | [ ] |
+| 3 | §3 | General WordPress code deploy helper with read-back | §1 | [x] |
 | 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [ ] |
 | 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [ ] |
 | 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [ ] |
@@ -128,6 +128,9 @@ depends_on: ["private-overlay"]
 - [x] Commit: `wordpress: add deploy-code helper with read-back verification (D06 T04 §3)`
 
 **Test checkpoint:** `python -B -m unittest -v kits.wordpress.templates.scripts.tests.test_deploy_code`, `python -B -m unittest discover -s kits/wordpress/templates/scripts/tests -v`, and `python -B -m unittest tests.test_forge -k wordpress` all exit 0.
+
+> **Verified:** 2026-12-07 | §3 | a3fbfdb07cf3e6452c130900b50d707bb83e87a3
+> **Review:** `docs/reviews/d06-t04-s3.json`
 
 ## 4. Contain adopted receipt paths in todo_graph unstamp
 
