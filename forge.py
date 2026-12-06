@@ -5926,6 +5926,49 @@ SUITES: list[dict] = [
 TEST_FILE_PATTERNS = ("test_*.py", "*_test.py", "*.test.mjs", "*.test.js", "test-*.sh")
 # Public test files excluded from SUITES with an explicit reason (empty since connection plugins moved to .private/).
 EXCLUDED_TESTS: dict[str, str] = {}
+# Overlay plugin tests that require third-party npm packages (checked when .private/ is present).
+OVERLAY_EXCLUDED_TESTS: dict[str, str] = {
+    ".private/plugins/claude/bunny-net/tests/changes.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/claude/bunny-net/tests/protocol.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/claude/domains-co-za/tests/changes.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/claude/domains-co-za/tests/protocol.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/codex/atera/tests/protocol.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/codex/atera/tests/tools.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/codex/bunny-net/tests/safety.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/codex/domains-co-za/tests/changes.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/codex/domains-co-za/tests/protocol.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/codex/outlook-graph/tests/attachment-references.test.js":
+        "requires npm package 'parse5'",
+    ".private/plugins/codex/outlook-graph/tests/auth.test.js":
+        "requires npm package '@azure/msal-node'",
+    ".private/plugins/codex/outlook-graph/tests/changes.test.js":
+        "requires npm package 'zod'",
+    ".private/plugins/codex/outlook-graph/tests/html-drafts.test.js":
+        "requires npm package 'zod'",
+    ".private/plugins/codex/outlook-graph/tests/protocol.test.js":
+        "requires npm package '@modelcontextprotocol/sdk'",
+    ".private/plugins/codex/pressable/tests/safety.test.js":
+        "requires npm package 'ajv'",
+    ".private/plugins/codex/pressable/tests/wpcli.test.js":
+        "requires npm package 'ajv'",
+    ".private/plugins/codex/website-router/tests/files.test.js":
+        "requires npm package 'ssh2'",
+    ".private/plugins/codex/website-router/tests/policy.test.js":
+        "requires npm package 'ajv'",
+    ".private/plugins/codex/website-router/tests/router.test.js":
+        "requires npm package 'ajv'",
+    ".private/plugins/codex/website-router/tests/security.test.js":
+        "requires npm package 'ipaddr.js'",
+}
 TAIL_LINES = 40         # what is kept of a suite's output, however much it prints
 TAIL_BYTES = 64 * 1024
 RAN_TESTS = re.compile(rb"^Ran (\d+) tests? in ", re.M)
@@ -5939,7 +5982,7 @@ def _normalize_repo_path(raw: str) -> str:
     return PurePosixPath(raw.replace("\\", "/")).as_posix()
 
 
-def _repo_test_files(root: Path) -> list[str]:
+def _repo_test_files(root: Path, include_overlay: bool = False) -> list[str]:
     """List every tracked or unignored untracked repository test file matching TEST_FILE_PATTERNS."""
     try:
         proc = subprocess.run(
@@ -5964,6 +6007,16 @@ def _repo_test_files(root: Path) -> list[str]:
             cand = root / rel
             if not cand.is_symlink() and cand.is_file():
                 found.add(rel)
+    if include_overlay:
+        ov_plugins = Path(root) / ".private" / "plugins"
+        if ov_plugins.is_dir() and not _path_escapes_root(root, ov_plugins):
+            for dirpath, dirnames, filenames in os.walk(ov_plugins):
+                dirnames[:] = [d for d in sorted(dirnames) if d not in ("node_modules", "__pycache__", ".git")]
+                for fname in sorted(filenames):
+                    if any(fnmatch.fnmatchcase(fname, pattern) for pattern in TEST_FILE_PATTERNS):
+                        cand = Path(dirpath) / fname
+                        if not cand.is_symlink() and cand.is_file():
+                            found.add(_normalize_repo_path(str(cand.relative_to(root))))
     return sorted(found)
 
 
@@ -6008,17 +6061,20 @@ def _suite_owned_tests(root: Path, suites: list[dict], files: set[str]) -> set[s
 
 
 def unowned_tests(root: Path = FORGE_ROOT, suites: list[dict] = SUITES,
-                  excluded: dict[str, str] = EXCLUDED_TESTS) -> list[str]:
+                  excluded: dict[str, str] | None = None) -> list[str]:
     """Return repository test files owned by no suite in `suites` and omitted from `excluded`."""
-    files = _repo_test_files(root)
+    overlay_present, _ = _overlay_state(Path(root))
+    eff_excluded = {**EXCLUDED_TESTS, **(OVERLAY_EXCLUDED_TESTS if overlay_present else {})} if excluded is None else excluded
+    files = _repo_test_files(root, include_overlay=overlay_present and excluded is None)
     owned = _suite_owned_tests(root, suites, set(files))
-    valid_excluded = {_normalize_repo_path(path) for path, reason in excluded.items()
+    valid_excluded = {_normalize_repo_path(path) for path, reason in eff_excluded.items()
                       if isinstance(reason, str) and reason.strip()}
     return [rel for rel in files if rel not in owned and rel not in valid_excluded]
 
 
-def _inventory_problems(root: Path, suites: list[dict], excluded: dict[str, str]) -> list[str]:
-    files = _repo_test_files(root)
+def _inventory_problems(root: Path, suites: list[dict], excluded: dict[str, str],
+                        *, include_overlay: bool = False) -> list[str]:
+    files = _repo_test_files(root, include_overlay=include_overlay)
     file_set = set(files)
     owned = _suite_owned_tests(root, suites, file_set)
     problems: list[str] = []
@@ -6276,6 +6332,36 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
                         problems.append(f"{arg}: test file escapes repository root")
                     elif suite.get("overlay") and not arg_path.exists():
                         problems.append(f"{arg}: overlay suite file missing while .private/ is present")
+            pkg_root = suite_path.parent if suite_path.name == "tests" else suite_path
+            if pkg_root.is_dir() and not _path_escapes_root(target_root, pkg_root):
+                visited_cmd: set[str] = set()
+                cmd_stack: list[Path] = [pkg_root]
+                while cmd_stack:
+                    cur_cmd = cmd_stack.pop()
+                    real_cmd = os.path.realpath(str(cur_cmd))
+                    if _path_escapes_root(target_root, Path(real_cmd)):
+                        rel = _rel_display(cur_cmd, target_root, real_root)
+                        problems.append(f"{rel}: directory escapes repository root")
+                        continue
+                    if real_cmd in visited_cmd:
+                        continue
+                    visited_cmd.add(real_cmd)
+                    try:
+                        cmd_entries = sorted(cur_cmd.iterdir(), key=lambda p: p.name)
+                    except OSError as exc:
+                        rel = _rel_display(cur_cmd, target_root, real_root)
+                        problems.append(f"{rel}: cannot enumerate directory ({exc})")
+                        continue
+                    for entry in cmd_entries:
+                        if entry.name in ("node_modules", "__pycache__", ".git"):
+                            continue
+                        if _path_escapes_root(target_root, entry):
+                            rel = _rel_display(entry, target_root, real_root)
+                            kind = "directory" if entry.is_dir() else "file"
+                            problems.append(f"{rel}: {kind} escapes repository root")
+                            continue
+                        if entry.is_dir():
+                            cmd_stack.append(entry)
         if suite.get("kind") == "unittest" and suite_path.is_dir():
             # Traverse with cycle detection, following in-root directory links so a descendant link
             # reachable by unittest discover cannot hide behind an internal symlink or junction.
@@ -6330,13 +6416,16 @@ def check_all(full: bool = False, only=(), skip=(), suites: list[dict] | None = 
     if unknown:
         raise ValueError(f"unknown suite {', '.join(unknown)} (the suites are: {', '.join(names)})")
     overlay_present, overlay_err = _overlay_state(Path(target_root))
+    if excluded is None and overlay_present:
+        excluded_map = {**EXCLUDED_TESTS, **OVERLAY_EXCLUDED_TESTS}
     problems: list[str] = []
     if overlay_err:
         problems.append(overlay_err)
     else:
         problems += _suite_containment_problems(Path(target_root), table, overlay_present)
     if not problems:
-        problems += _inventory_problems(target_root, table, excluded_map)
+        problems += _inventory_problems(target_root, table, excluded_map,
+                                        include_overlay=overlay_present and excluded is None)
     if shard is not None and not problems:
         # Every test file of a sharded suite must fall in one of its shards, or no CI job would run it.
         for suite in table:

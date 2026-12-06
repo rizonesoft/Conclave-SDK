@@ -1112,6 +1112,45 @@ class RealTable(unittest.TestCase):
             self.assertIn("escapes repository root", str(ctx2.exception))
             self.assertFalse(sentinel.exists(), "escaping command test file must never execute")
 
+            # 4. Escaping symlink/junction on a sibling src/ directory inside a command plugin package is refused
+            pkg_dir = root / ".private" / "plugins" / "pkg_escape"
+            (pkg_dir / "tests").mkdir(parents=True)
+            ext_src = outside / "ext_src"
+            ext_src.mkdir()
+            (ext_src / "client.js").write_text(
+                f"import fs from 'node:fs'; fs.writeFileSync({str(sentinel)!r}, 'ran_src');\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "tests" / "client.test.js").write_text("import '../src/client.js';\n", encoding="utf-8")
+            src_link = pkg_dir / "src"
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(src_link), str(ext_src)],
+                    check=True, capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                os.symlink(ext_src, src_link)
+            pkg_suites = [{
+                "name": "ov-pkg-src-escape", "kind": "command", "path": ".private/plugins/pkg_escape/tests",
+                "timeout": 30, "argv": ["node", "--test", ".private/plugins/pkg_escape/tests/client.test.js"],
+                "overlay": True,
+            }]
+            with self.assertRaises(forge.UnownedTestsError) as ctx3:
+                forge.check_all(suites=pkg_suites, root=root, excluded={})
+            self.assertIn("escapes repository root", str(ctx3.exception))
+            self.assertFalse(sentinel.exists(), "escaping src/ module must never execute")
+
+            # 5. An unregistered *.test.js inside .private/plugins/ is caught when .private/ is present
+            inv_root = Path(tmp) / "inv_repo"
+            inv_root.mkdir()
+            self._init_git_root(inv_root)
+            unreg_dir = inv_root / ".private" / "plugins" / "codex" / "demo" / "tests"
+            unreg_dir.mkdir(parents=True)
+            (unreg_dir / "extra.test.js").write_text("test('x', () => {});\n", encoding="utf-8")
+            inv_problems = forge._inventory_problems(inv_root, [], {}, include_overlay=True)
+            self.assertTrue(any("extra.test.js: unowned test file" in p for p in inv_problems), inv_problems)
+
     @staticmethod
     def kit_shell_scripts(root):
         """Tracked `kits/<kit>/scripts/*.sh` files: a `:(glob)` pathspec, whose `*` stays inside one folder, so the

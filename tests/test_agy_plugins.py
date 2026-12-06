@@ -40,6 +40,8 @@ def setUpModule() -> None:
     _assert_contained(AGY_PLUGINS)
     if not AGY_PLUGINS.is_dir():
         raise AssertionError(f"incomplete private overlay: missing {AGY_PLUGINS}")
+    _assert_contained(POWERTOOLS_DIR)
+    _assert_contained(CRAFT_DIR)
     _assert_contained(HOOK_SCRIPT)
 
 ALLOWED_MANIFEST_KEYS = {
@@ -660,8 +662,10 @@ class PowertoolsHookBehaviorTests(unittest.TestCase):
 
 
 def _load_module(name: str, path: pathlib.Path, extra_sys_paths: list[pathlib.Path] | None = None):
+    _assert_contained(path)
     added: list[str] = []
     for p in extra_sys_paths or []:
+        _assert_contained(p)
         sp = str(p)
         if sp not in sys.path:
             sys.path.insert(0, sp)
@@ -682,6 +686,17 @@ class CraftScriptHardeningTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = pathlib.Path(self._tmp.name)
+
+    def test_load_module_refuses_escaping_path_before_exec(self):
+        sentinel = self.root / "ran.txt"
+        evil = self.root / "evil_craft.py"
+        evil.write_text(
+            f"import pathlib\npathlib.Path({str(sentinel)!r}).write_text('ran', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(AssertionError, "escapes repository root"):
+            _load_module("test_escaping_craft_mod", evil)
+        self.assertFalse(sentinel.exists(), "escaping module must never execute")
 
     def test_office_helpers_identical_and_safe_extract_bounded(self):
         for rel in (
