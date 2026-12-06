@@ -34,7 +34,7 @@ depends_on: ["private-overlay"]
 | 1 | §1 | Every open finding scheduled, fixed or closed | -- | [x] |
 | 2 | §2 | Wire or report wordpress-phpcs-pre-push hook in doctor | §1 | [x] |
 | 3 | §3 | General WordPress code deploy helper with read-back | §1 | [x] |
-| 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [ ] |
+| 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [x] |
 | 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [ ] |
 | 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [ ] |
 | 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [ ] |
@@ -154,6 +154,9 @@ depends_on: ["private-overlay"]
 - [x] Commit: `todo: contain adopted receipt paths in _unstamp_adopted (D06 T04 §4)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k unstamp -k adopt` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+> **Verified:** 2026-12-07 | §4 | 5722b7f710e34c1741ebaf0ae1983634f95b1961
+> **Review:** `docs/reviews/d06-t04-s4.json`
 
 ## 5. Strip attended and production from unattended CONCLAVE_HAVE
 

@@ -263,7 +263,7 @@ Sections: 46 | Checklist items: 219
 | [x]    | D06 T04 §1  | Every open finding scheduled, fixed or closed                        | none        | 5     |
 | [x]    | D06 T04 §2  | Wire or report wordpress-phpcs-pre-push hook in doctor               | none        | 3     |
 | [x]    | D06 T04 §3  | General WordPress code deploy helper with read-back                  | none        | 3     |
-| [ ]    | D06 T04 §4  | Contain adopted receipt paths in todo_graph unstamp                  | none        | 3     |
+| [x]    | D06 T04 §4  | Contain adopted receipt paths in todo_graph unstamp                  | none        | 3     |
 | [ ]    | D06 T04 §5  | Strip attended and production from unattended CONCLAVE_HAVE          | none        | 3     |
 | [ ]    | D06 T04 §6  | Strip CR from Python output in pre-commit under Git Bash             | none        | 3     |
 | [ ]    | D06 T04 §7  | Verify candidate contract parity in todo_graph stamp                 | none        | 3     |
@@ -300,6 +300,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 178/210 verified sections, 14 ready to run now.
+Progress: 179/210 verified sections, 13 ready to run now.
 
 Checklist: 1309/1457 items completed (includes Commit items).
