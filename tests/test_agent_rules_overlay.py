@@ -96,8 +96,14 @@ def check_agent_rules(root: Path) -> list[str]:
             errors.append(f"AGENTS.md: expected exactly 1 active '.private/AGENTS.md' pointer, found {len(hits)}")
         pointer_lines = [ln for ln in active_agents.splitlines() if _AGENTS_POINTER_RE.search(ln)]
         has_negation = any(_LINE_NEGATION_RE.search(ln) for ln in pointer_lines)
-        if not _AGENTS_POSITIVE_RE.search(active_agents) or has_negation:
-            errors.append("AGENTS.md: pointer must positively instruct agents to read '.private/AGENTS.md' when it exists")
+        has_both_agents = any(
+            re.search(r"\bcodex\b", ln, re.IGNORECASE) and re.search(r"\bantigravity\b", ln, re.IGNORECASE)
+            for ln in pointer_lines
+        )
+        if not _AGENTS_POSITIVE_RE.search(active_agents) or has_negation or not has_both_agents:
+            errors.append(
+                "AGENTS.md: pointer must positively instruct both Codex and Antigravity to read '.private/AGENTS.md' when it exists"
+            )
 
     for secondary in ("CODEX.md", "GEMINI.md"):
         if secondary in contents:
@@ -197,6 +203,36 @@ class TestAgentRulesOverlay(unittest.TestCase):
             _write_clean_fixture(root)
             (root / "CODEX.md").write_text("# CODEX.md\nSee `AGENTS.md` and `.private/AGENTS.md`.\n", encoding="utf-8")
             self.assertTrue(any("CODEX.md" in e for e in check_agent_rules(root)))
+
+        # Duplicate pointer in owning files (CLAUDE.md and AGENTS.md) must be rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            (root / "CLAUDE.md").write_text(
+                "# CLAUDE.md\n@.private/AGENTS.md\n@.private/AGENTS.md\n", encoding="utf-8",
+            )
+            self.assertTrue(any("CLAUDE.md" in e and "found 2" in e for e in check_agent_rules(root)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            (root / "AGENTS.md").write_text(
+                "# AGENTS.md\nWhen `.private/AGENTS.md` exists, Codex and Antigravity read it.\n"
+                "Also read `.private/AGENTS.md` again.\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(any("AGENTS.md" in e and "found 2" in e for e in check_agent_rules(root)))
+
+        # Dropping either Codex or Antigravity from the shared AGENTS.md pointer must be rejected
+        for single_agent_line in (
+            "When `.private/AGENTS.md` exists, Codex must read it.",
+            "When `.private/AGENTS.md` exists, Antigravity must read it.",
+        ):
+            with self.subTest(line=single_agent_line), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write_clean_fixture(root)
+                (root / "AGENTS.md").write_text(f"# AGENTS.md\n{single_agent_line}\n", encoding="utf-8")
+                self.assertTrue(any("both Codex and Antigravity" in e for e in check_agent_rules(root)))
 
     def test_rejects_symlinked_rule_file(self):
         with tempfile.TemporaryDirectory() as tmp:
