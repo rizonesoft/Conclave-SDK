@@ -39,7 +39,7 @@ title: "TODO-03 -- Public core and private overlay"
 | 2 | §2 | Overlay clone in setup and pull after merge | §1 | [x] |
 | 3 | §3 | One sync command for both repositories | §2 | [x] |
 | 4 | §4 | Pre-push leak guard over commits and messages | §1 | [x] |
-| 5 | §5 | Full-history secret scan in CI | §4 | [ ] |
+| 5 | §5 | Full-history secret scan in CI | §4 | [x] |
 | 6 | §6 | Machine-wide rules and skills moved into the overlay | §2 | [ ] |
 | 7 | §7 | Connection plugins moved into the overlay | §6 | [ ] |
 | 8 | §8 | Agent rules split into public and overlay halves | §1 | [x] |
@@ -194,9 +194,12 @@ The local guard covers pushes from the owner's machine; CI covers everything els
 - [x] Add commented `.gitleaksignore` entries for only the 9 proven historical false positives (3 synthetic hex tokens in `kits/wordpress/templates/scripts/tests/test_ticket_login.py`, 4 RFC 6238 SHA-1 test vectors in `plugins/claude/domains-co-za/tests/totp.test.js` and `plugins/codex/domains-co-za/tests/totp.test.js`, 1 synthetic UUID in `tests/test_forge.py`, and 1 bundled `ssh2` EdDSA probe key in `plugins/codex/website-router/dist/server.mjs`). Done when: `python scripts/leak_scan.py --full-history --no-deny-list --ignore-file <external-trusted-ignore>` exits 0 locally and `full-history secret scan` is green on `main`. Cheaper substitute: ignoring whole files or rules instead of exact commit fingerprints. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Add behavioral and policy regression tests in `tests/test_leak_scan.py` proving: (a) `leak_scan.py --full-history --no-deny-list --root <target> --ignore-file <trusted>` rejects a secret even if `<target>/.gitleaksignore` adds its fingerprint or `<target>/.private/deny-list.txt` is a hostile symlink; (b) full-history mode catches a secret in a commit message and a secret deleted before HEAD; (c) `.gitleaksignore` has a `#` comment before every active entry and matches the exact approved fingerprint set; (d) `.github/workflows/tests.yml` `secrets` job uses `fetch-depth: 0`, trusted policy checkout, pinned SHA-256 verification before `tar`, and `trusted-policy/scripts/leak_scan.py --full-history --no-deny-list`. Done when: `CONCLAVE_REQUIRE_GITLEAKS=1 python -m unittest tests.test_leak_scan` passes with 0 skipped. Cheaper substitute: text-only checks without exercising `leak_scan.py`. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Prove `full-history secret scan` detects historical secrets via a 2-commit throwaway branch created through GitHub Git Data API (`gh api`, keeping the local `pre-push` hook active): commit 1 (`d333aab858fb8f0b762f14c9d360d6a72cc338b6`) added an inert fake token, commit 2 (`c722b238a7ec9e5ebc1c2c9fe84c808903cf40ef`) removed it, dispatched `tests.yml` at the clean tip (`https://github.com/rizonesoft/Conclave-SDK/actions/runs/47605936361`, job `145944424302`: `Install pinned gitleaks` succeeded, `Run leak_scan behavioral tests with pinned gitleaks` succeeded, `Scan full public history` exited 1 with redacted finding `d333aab858fb  file#0  [secret: generic-api-key]`), then deleted `refs/heads/ci-secrets-proof-d06-t03-s5` via `gh api -X DELETE` (`git ls-remote --heads origin ci-secrets-proof-d06-t03-s5` returned 0 refs). Done when: that run is red on `Scan full public history` and `git ls-remote --heads origin <branch>` prints nothing. Cheaper substitute: leaving the fake token in the branch tip or bypassing the local `pre-push` hook. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
-- [ ] Commit: `ci: scan full public history for secrets on main pushes, PRs, and dispatches`
+- [x] Commit: `ci: scan full public history for secrets on main pushes, PRs, and dispatches`
 
 **Test checkpoint:** `gh run view <id> --json headSha,jobs` confirms `full-history secret scan` succeeded on HEAD, `CONCLAVE_REQUIRE_GITLEAKS=1 python -m unittest tests.test_leak_scan` passes with 0 skipped, and the recorded run of the 2-commit throwaway branch is red on `Scan full public history`.
+
+> **Verified:** 2026-12-06 | §5 | 4c8b508032597991225a3e4b2e044b84b43e11bb
+> **Review:** `docs/reviews/d06-t03-s5.json`
 
 ## 6. Machine-wide rules and skills moved into the overlay
 
