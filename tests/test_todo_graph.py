@@ -6632,6 +6632,204 @@ class Adoption(Tree):
         self.assertEqual(stat.S_IMODE(after_stat.st_mode), stat.S_IMODE(before_stat.st_mode))
         self.assertEqual((after_stat.st_uid, after_stat.st_gid), (before_stat.st_uid, before_stat.st_gid))
 
+    def test_adopted_unstamp_contains_receipt_paths_symlinks_junctions_errors_and_revoked_collisions(self):
+        # D06 T04 §4: _unstamp_adopted refuses traversal, absolute, non-string, empty/NUL, self-target,
+        # non-regular, symlink/junction escapes, and inspection errors before mutating any file; preserves
+        # dangling symlinks at revoked destinations; and handles directory-swap TOCTOU without touching external files.
+        self.build()
+        tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
+        outside = self.root.parent / f"outside-sentinel-{os.getpid()}.txt"
+        outside.write_text("KEEP ME\n", encoding="utf-8")
+        self.addCleanup(lambda: outside.unlink() if outside.exists() else None)
+        reg_path = self.root / self.REGISTRY
+        todo_path = self.root / "todo/00-workspace/TODO-01-a.md"
+        plan_path = self.root / "todo/implementation-plan.md"
+
+        def _set_review(val):
+            data = json.loads(reg_path.read_text(encoding="utf-8"))
+            data["adopted"]["D00 T01 §1"]["review"] = val
+            reg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+        def _assert_refused_untouched(bad_review):
+            _set_review(bad_review)
+            before_reg = reg_path.read_bytes()
+            before_todo = todo_path.read_bytes()
+            before_plan = plan_path.read_bytes() if plan_path.is_file() else None
+            with self.assertRaises(tg.Refused):
+                tg.unstamp(self.root, "D00 T01 §1", "regressed", "2026-11-14")
+            self.assertEqual(reg_path.read_bytes(), before_reg)
+            self.assertEqual(todo_path.read_bytes(), before_todo)
+            self.assertEqual(plan_path.read_bytes() if plan_path.is_file() else None, before_plan)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP ME\n")
+
+        # 1. Traversal, absolute, empty, NUL, non-string, legacy-receipts self-target, non-regular directory
+        (self.root / "docs/reviews/subdir").mkdir(parents=True, exist_ok=True)
+        for bad in (
+            f"../{outside.name}",
+            f"docs/reviews/../../../{outside.name}",
+            str(outside),
+            "",
+            "docs/reviews/bad\x00.md",
+            123,
+            ["docs/reviews/rf/d00-t01-s1.md"],
+            "docs/reviews/legacy-receipts.json",
+            "docs/reviews/subdir",
+        ):
+            with self.subTest(bad=bad):
+                _assert_refused_untouched(bad)
+
+        # 2. Symlinks (final external, final internal, intermediate directory, dangling) where supported
+        can_symlink = True
+        ext_link = self.root / "docs/reviews/ext-link.md"
+        try:
+            ext_link.symlink_to(outside)
+        except OSError:
+            can_symlink = False
+        if can_symlink:
+            int_link = self.root / "docs/reviews/int-link.md"
+            int_link.symlink_to(self.root / "docs/reviews/rf/d00-t01-s1.md")
+            dir_link = self.root / "docs/reviews/dir-link"
+            dir_link.symlink_to(outside.parent, target_is_directory=True)
+            dangling = self.root / "docs/reviews/dangling.md"
+            dangling.symlink_to(self.root.parent / "nonexistent-outside.txt")
+            for bad in (
+                "docs/reviews/ext-link.md",
+                "docs/reviews/int-link.md",
+                f"docs/reviews/dir-link/{outside.name}",
+                "docs/reviews/dangling.md",
+            ):
+                with self.subTest(symlink=bad):
+                    _assert_refused_untouched(bad)
+            ext_link.unlink()
+            int_link.unlink()
+            dir_link.unlink()
+            dangling.unlink()
+
+        # 3. Real Windows NTFS directory junction via mklink /J
+        if os.name == "nt":
+            junction = self.root / "docs/reviews/junc-dir"
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(outside.parent)],
+                capture_output=True, text=True, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0:
+                self.addCleanup(lambda: os.rmdir(junction) if junction.exists() else None)
+                _assert_refused_untouched(f"docs/reviews/junc-dir/{outside.name}")
+                os.rmdir(junction)
+
+        # 4. Inspection PermissionError refuses before mutation (distinct from missing leaf)
+        import errno
+        _set_review("docs/reviews/rf/d00-t01-s1.md")
+        before_reg = reg_path.read_bytes()
+        before_todo = todo_path.read_bytes()
+        real_lstat = os.lstat
+
+        def _deny_receipt(p, *args, **kwargs):
+            if str(p).replace("\\", "/").endswith("docs/reviews/rf/d00-t01-s1.md"):
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_lstat(p, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", side_effect=_deny_receipt), self.assertRaises(tg.Refused):
+            tg.unstamp(self.root, "D00 T01 §1", "regressed", "2026-11-14")
+        self.assertEqual(reg_path.read_bytes(), before_reg)
+        self.assertEqual(todo_path.read_bytes(), before_todo)
+        self.assertTrue((self.root / "docs/reviews/rf/d00-t01-s1.md").is_file())
+
+        # 5. Directory-swap TOCTOU: swapping nested parent with link to outside.parent before rename leaves external sentinel untouched
+        if can_symlink:
+            rf_dir = self.root / "docs/reviews/rf"
+            backup_rf = self.root / "docs/reviews/rf-real"
+            real_atomic = tg.atomic
+            swapped = {"done": False}
+
+            def _swap_before_replace(target, *args, **kwargs):
+                res = real_atomic(target, *args, **kwargs)
+                if not swapped["done"] and pathlib.Path(target) == todo_path:
+                    swapped["done"] = True
+                    rf_dir.rename(backup_rf)
+                    rf_dir.symlink_to(outside.parent, target_is_directory=True)
+                return res
+
+            try:
+                with mock.patch.object(tg, "atomic", side_effect=_swap_before_replace):
+                    if tg._SUPPORTS_DIR_FD:
+                        tg.unstamp(self.root, "D00 T01 §1", "toctou", "2026-11-14")
+                        self.assertTrue((backup_rf / "d00-t01-s1.revoked-2026-11-14.md").is_file())
+                    else:
+                        with self.assertRaises(tg.Refused):
+                            tg.unstamp(self.root, "D00 T01 §1", "toctou", "2026-11-14")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP ME\n")
+            finally:
+                if rf_dir.is_symlink():
+                    rf_dir.unlink()
+                if backup_rf.exists() and not rf_dir.exists():
+                    backup_rf.rename(rf_dir)
+
+        # 6. Dangling symlink at revoked filename is treated as occupied and skipped to -2
+        if can_symlink:
+            self.tearDown()
+            self.setUp()
+            self.build()
+            tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
+            dangling_rev = self.root / "docs/reviews/rf/d00-t01-s1.revoked-2026-11-14.md"
+            dangling_rev.symlink_to(self.root.parent / "nonexistent-target.md")
+            out_rel = tg.unstamp(self.root, "D00 T01 §1", "dangling collision", "2026-11-14")
+            self.assertEqual(out_rel, "docs/reviews/rf/d00-t01-s1.revoked-2026-11-14-2.md")
+            self.assertTrue(dangling_rev.is_symlink())
+            self.assertTrue((self.root / out_rel).is_file())
+
+    def test_adopt_stamps_and_graph_enforce_receipt_containment_and_positive_controls(self):
+        # D06 T04 §4: adopt_stamps refuses unsafe Review: lines before writing legacy-receipts.json;
+        # graph/adopted_unchanged faults on unsafe persisted review without reading external target;
+        # valid nested receipts under configured layout.receipts and genuine null review pass.
+        self.build()
+        outside = self.root.parent / f"outside-adopt-{os.getpid()}.txt"
+        outside.write_text("SECRET OUTSIDE\n", encoding="utf-8")
+        self.addCleanup(lambda: outside.unlink() if outside.exists() else None)
+
+        # 1. adopt_stamps refuses unsafe Review: path BEFORE creating legacy-receipts.json
+        todo_a = self.root / "todo/00-workspace/TODO-01-a.md"
+        orig_a = todo_a.read_text(encoding="utf-8")
+        for bad_rev in (f"../{outside.name}", str(outside), "docs/reviews/legacy-receipts.json"):
+            with self.subTest(adopt_bad=bad_rev):
+                todo_a.write_text(orig_a.replace("docs/reviews/rf/d00-t01-s1.md", bad_rev), encoding="utf-8")
+                with self.assertRaises(tg.Refused) as ctx:
+                    tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
+                self.assertIn("adoption refused", str(ctx.exception))
+                self.assertFalse((self.root / self.REGISTRY).exists())
+        todo_a.write_text(orig_a, encoding="utf-8")
+
+        # 2. Positive controls: configured layout.receipts nested path + genuine null review (no Review: line)
+        plan_cfg = self.root / "todo/plan.json"
+        cfg = json.loads(plan_cfg.read_text(encoding="utf-8")) if plan_cfg.is_file() else {}
+        cfg.setdefault("layout", {})["receipts"] = "custom/receipts"
+        plan_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        nested = self.root / "custom/receipts/sub/d00-t01-s1.md"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_text("nested receipt\n", encoding="utf-8")
+        todo_a.write_text(orig_a.replace("docs/reviews/rf/d00-t01-s1.md", "custom/receipts/sub/d00-t01-s1.md"), encoding="utf-8")
+        todo_b = self.root / "todo/00-workspace/TODO-02-b.md"
+        # Ensure TODO-02-b §1 has no Review: line (genuine null review)
+        self.assertNotIn("> **Review:**", todo_b.read_text(encoding="utf-8"))
+        adopted = tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
+        self.assertTrue(any(ref == "D00 T01 §1" for ref, _ in adopted))
+        reg = json.loads((self.root / "custom/receipts/legacy-receipts.json").read_text(encoding="utf-8"))
+        self.assertEqual(reg["adopted"]["D00 T01 §1"]["review"], "custom/receipts/sub/d00-t01-s1.md")
+        self.assertIsNone(reg["adopted"]["D00 T02 §1"]["review"])
+        self.assertIsNone(reg["adopted"]["D00 T02 §1"]["receipt"])
+        faults = []
+        tg.graph(self.root, faults)
+        self.assertEqual(faults, [])
+
+        # 3. graph / adopted_unchanged faults on unsafe persisted review WITHOUT reading the external target
+        reg["adopted"]["D00 T01 §1"]["review"] = f"../{outside.name}"
+        reg["adopted"]["D00 T01 §1"]["receipt"] = tg._digest(outside.read_bytes())
+        (self.root / "custom/receipts/legacy-receipts.json").write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+        faults = []
+        tg.graph(self.root, faults)
+        self.assertTrue(any(ref == "D00 T01 §1" for ref, _ in faults), faults)
+
 
 class Repository(unittest.TestCase):
     def test_the_authoring_template_copy_is_identical(self):
