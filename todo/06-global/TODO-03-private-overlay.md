@@ -234,20 +234,24 @@ The local guard covers pushes from the owner's machine; CI covers everything els
 
 ## 8. Agent rules split into public and overlay halves
 
+> **Started:** 2026-12-06T02:36Z
+
 Agents need the owner's rules on the owner's machine and nowhere else. The public files keep every rule a contributor needs and load the overlay's rules when present.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** Platforms: Windows 11 and Linux/WSL running Python 3.11+ (stdlib only) with Claude Code (`claude 2.1.337`), Codex, and Antigravity. Concurrent writers: none on runtime behavior because the change is static tracked Markdown (`CLAUDE.md`, `AGENTS.md`) plus a read-only unit test suite (`tests/test_agent_rules_overlay.py`) with no shared mutable state or external writes. Hostile/special filesystem objects: `tests/test_agent_rules_overlay.py` reads repository-root tracked files directly via `Path.read_text(encoding="utf-8")` and refuses symlinked rule files (`os.lstat` / `is_symlink`), while `.private/AGENTS.md` remains gitignored and optional. Input origin: tracked agent rule files (`CLAUDE.md`, `AGENTS.md`, `CODEX.md`, `GEMINI.md`) are repository-controlled public files that must never contain `op://` references, named private vaults, or owner machine paths, while `.private/AGENTS.md` is owner-controlled and never committed.
 
 **Build order:**
 
-1. Prove how Claude Code handles a missing `@` import and wire the import or a fallback. Done when: the owner's session loads `.private/AGENTS.md` and a checkout without it starts cleanly.
+1. Prove how Claude Code handles a missing `@` import and wire the import into `CLAUDE.md` and the pointer line into `AGENTS.md`. Done when: `claude --version` finding is recorded under §8, `CLAUDE.md` carries `@.private/AGENTS.md` once, and `AGENTS.md` carries the overlay pointer once without repeating it in `CODEX.md` or `GEMINI.md`.
+2. Add `tests/test_agent_rules_overlay.py` verifying pointers, non-duplication, symlink refusal, and absence of `op://`, named vaults, or owner machine paths (allowing the documented neutral `C:\work` example). Done when: `python -m unittest tests.test_agent_rules_overlay` passes and fails when an `op://` line is added to `AGENTS.md`.
 
-- [ ] Test `@.private/AGENTS.md` in `CLAUDE.md` in a scratch checkout with and without the file, and record whether a missing import is silent with `claude --version`. Done when: the finding is recorded under this section.
-- [ ] Add the import to `CLAUDE.md` if silent; otherwise have setup write an ignored `CLAUDE.local.md` holding it. Done when: the owner's session lists the overlay rules. Cheaper substitute: copying the owner's rules into `CLAUDE.md`.
-- [ ] Add one line to `AGENTS.md` telling Codex and Antigravity to read `.private/AGENTS.md` when it exists. Done when: the line is present once and not repeated in `CODEX.md` or `GEMINI.md`.
-- [ ] Add `tests/test_agent_rules_overlay.py` asserting `CLAUDE.md` and `AGENTS.md` carry the pointer and no `op://`, vault name or machine path. Done when: it passes and fails when an `op://` line is added to `AGENTS.md`.
+- [ ] Test `@.private/AGENTS.md` in `CLAUDE.md` in a scratch checkout with and without the file, and record whether a missing import is silent with `claude --version`. Done when: the finding is recorded under this section (`claude --version` = `2.1.337 (Claude Code)`: missing `@.private/AGENTS.md` exits 0 silently with no error; present `.private/AGENTS.md` loads into the session). Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
+- [ ] Add `@.private/AGENTS.md` to `CLAUDE.md` since missing `@` imports are silent in Claude Code. Done when: `CLAUDE.md` contains `@.private/AGENTS.md` exactly once and `claude -p` in a scratch copy without `.private/` exits 0 silently. Cheaper substitute: copying owner rules into `CLAUDE.md` or adding a duplicate `CLAUDE.local.md` when `@` is already silent. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
+- [ ] Add one line to `AGENTS.md` telling Codex and Antigravity to read `.private/AGENTS.md` when it exists. Done when: the pointer to `.private/AGENTS.md` appears once in `AGENTS.md` and zero times in `CODEX.md` and `GEMINI.md`, and Markdown table/prose rules pass. Cheaper substitute: repeating the pointer in `CODEX.md` or `GEMINI.md`. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
+- [ ] Add `tests/test_agent_rules_overlay.py` with a reusable checker (`check_agent_rules(root)`) asserting `CLAUDE.md` carries `@.private/AGENTS.md` once, `AGENTS.md` carries the `.private/AGENTS.md` pointer once, `CODEX.md` and `GEMINI.md` carry it zero times, none of the four files is a symlink, and none contains `op://`, named private vaults, or owner machine paths (`C:\Users\`, `D:\GitHub\`, `/home/`, `/mnt/[a-z]/Users/`) while allowing neutral examples like `C:\work`. Done when: `python -m unittest tests.test_agent_rules_overlay` passes on the real repo and fixture tests prove failure on an `op://` line, a machine path, a missing pointer, a duplicate pointer in `CODEX.md`/`GEMINI.md`, or a symlinked rule file. Cheaper substitute: regex check that only passes on the repo without failing on planted violations. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [ ] Commit: `overlay: agent rules load the overlay's half when present`
 
 **Test checkpoint:** `python -m unittest tests.test_agent_rules_overlay` ends `OK`, and fails when an `op://` line is added to `AGENTS.md`.
