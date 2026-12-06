@@ -94,7 +94,9 @@ Follow this reversible cleanup after `python forge.py update <project> base`:
 import os, pathlib, subprocess, tempfile, zipfile
 
 def git_path(*args: str) -> pathlib.Path:
-    raw = subprocess.check_output(["git", *args]).rstrip(b"\r\n")
+    raw = subprocess.check_output(["git", *args]).removesuffix(b"\n")
+    if os.name == "nt":
+        raw = raw.removesuffix(b"\r")
     return pathlib.Path(raw.decode("utf-8") if os.name == "nt" else os.fsdecode(raw))
 top = git_path("rev-parse", "--show-toplevel")
 dst = git_path("rev-parse", "--git-path", "pre-orchestrator-migration.zip")
@@ -145,7 +147,9 @@ import json, os, pathlib, subprocess, tempfile, zipfile
 
 ref = os.environ.get("RECOVERY_REF", "pre-orchestrator-migration")
 def git_path(*args: str) -> pathlib.Path:
-    raw = subprocess.check_output(["git", *args]).rstrip(b"\r\n")
+    raw = subprocess.check_output(["git", *args]).removesuffix(b"\n")
+    if os.name == "nt":
+        raw = raw.removesuffix(b"\r")
     return pathlib.Path(raw.decode("utf-8") if os.name == "nt" else os.fsdecode(raw))
 top = git_path("rev-parse", "--show-toplevel")
 src = git_path("rev-parse", "--git-path", "pre-orchestrator-migration.zip")

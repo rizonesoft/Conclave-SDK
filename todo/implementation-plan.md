@@ -238,7 +238,7 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 32 | Checklist items: 177
+Sections: 43 | Checklist items: 210
 
 | Status | Reference   | Deliverable                                                          | Needs       | Items |
 | ------ | ----------- | -------------------------------------------------------------------- | ----------- | ----- |
@@ -261,6 +261,17 @@ Sections: 32 | Checklist items: 177
 | [x]    | D06 T03 §12 | Deny-list atomic snapshot                                            | none        | 2     |
 | [x]    | D06 T03 §13 | Pre-push hook outcome tests                                          | none        | 2     |
 | [ ]    | D06 T04 §1  | Every open finding scheduled, fixed or closed                        | none        | 5     |
+| [ ]    | D06 T04 §2  | Wire or report wordpress-phpcs-pre-push hook in doctor               | none        | 3     |
+| [ ]    | D06 T04 §3  | General WordPress code deploy helper with read-back                  | none        | 3     |
+| [ ]    | D06 T04 §4  | Contain adopted receipt paths in todo_graph unstamp                  | none        | 3     |
+| [ ]    | D06 T04 §5  | Strip attended and production from unattended CONCLAVE_HAVE          | none        | 3     |
+| [ ]    | D06 T04 §6  | Strip CR from Python output in pre-commit under Git Bash             | none        | 3     |
+| [ ]    | D06 T04 §7  | Verify candidate contract parity in todo_graph stamp                 | none        | 3     |
+| [ ]    | D06 T04 §8  | Support adopted receipts in todo_graph query rounds                  | none        | 3     |
+| [ ]    | D06 T04 §9  | Scope unattended-run stop to this checkout's tmux session            | none        | 3     |
+| [ ]    | D06 T04 §10 | Bound test_review_dispatch linger wait and timeout tree              | none        | 3     |
+| [ ]    | D06 T04 §11 | Pinned review of f630393 mark and campaign shortcuts                 | none        | 3     |
+| [ ]    | D06 T04 §12 | Triage open findings lines 28 to 35 in todo/findings.md              | none        | 3     |
 | [ ]    | D06 T05 §1  | Optional mechanics kit with the shared report-only caller            | third-party | 9     |
 | [ ]    | D06 T05 §7  | Call and spend budget in the shared caller                           | third-party | 8     |
 | [ ]    | D06 T05 §2  | Spiral detector in the reviewer kit's dispatcher                     | third-party | 7     |
@@ -286,6 +297,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 175/196 verified sections, 3 ready to run now.
+Progress: 175/207 verified sections, 3 ready to run now.
 
-Checklist: 1295/1415 items completed (includes Commit items).
+Checklist: 1300/1448 items completed (includes Commit items).

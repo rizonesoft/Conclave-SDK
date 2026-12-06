@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import pathlib
 from pathlib import Path
 import re
 import shutil
@@ -1536,6 +1537,7 @@ class OrchestratorContractTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "chore: pre-cleanup"], cwd=str(cafe_project), check=True)
             subprocess.run(["git", "branch", "pre-orchestrator-migration"], cwd=str(cafe_project), check=True)
             no_utf8_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONUTF8"}
+            no_utf8_env["RECOVERY_REF"] = "pre-orchestrator-migration"
             subprocess.run(
                 [sys.executable, "-X", "utf8=0", "-c", archive_script],
                 cwd=str(cafe_project),
@@ -1552,6 +1554,70 @@ class OrchestratorContractTests(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(cafe_wrapper.read_bytes(), cafe_bytes)
+
+            # Both documented git_path snippets must use removesuffix(b"\n") (stripping \r only on Windows)
+            # so POSIX checkout paths ending in CR or LF are never truncated (D06 T04 §1 / finding line 25).
+            for snippet_label, snippet in (("archive", archive_script), ("restore", restore_script)):
+                self.assertIn('removesuffix(b"\\n")', snippet, f"{snippet_label} snippet must use removesuffix")
+                self.assertNotIn('rstrip(b"\\r\\n")', snippet, f"{snippet_label} snippet must not use rstrip")
+                # Execute the snippet's git_path helper directly with mocked POSIX and Windows outputs.
+                fn_lines = []
+                capturing = False
+                for sline in snippet.splitlines():
+                    if sline.startswith("def git_path("):
+                        capturing = True
+                    elif capturing and sline and not sline.startswith(" "):
+                        break
+                    if capturing:
+                        fn_lines.append(sline)
+                self.assertTrue(fn_lines, f"git_path not found in {snippet_label} snippet")
+                ns_posix = {
+                    "os": type("FakePosixOS", (), {"name": "posix", "fsdecode": staticmethod(lambda b: b.decode("utf-8"))})(),
+                    "pathlib": pathlib,
+                    "subprocess": type("FakeSub", (), {"check_output": staticmethod(lambda _cmd: b"/tmp/repo\r\n")})(),
+                }
+                exec("\n".join(fn_lines), ns_posix)
+                self.assertEqual(str(ns_posix["git_path"]("rev-parse", "--show-toplevel")), str(pathlib.Path("/tmp/repo\r")))
+                ns_posix["subprocess"] = type("FakeSub", (), {"check_output": staticmethod(lambda _cmd: b"/tmp/repo\n\n")})()
+                self.assertEqual(str(ns_posix["git_path"]("rev-parse", "--show-toplevel")), str(pathlib.Path("/tmp/repo\n")))
+                ns_nt = {
+                    "os": type("FakeNtOS", (), {"name": "nt"})(),
+                    "pathlib": pathlib,
+                    "subprocess": type("FakeSub", (), {"check_output": staticmethod(lambda _cmd: b"C:\\work\\repo\r\n")})(),
+                }
+                exec("\n".join(fn_lines), ns_nt)
+                self.assertEqual(str(ns_nt["git_path"]("rev-parse", "--show-toplevel")), str(pathlib.Path("C:\\work\\repo")))
+
+            if os.name != "nt":
+                for suffix, tag in (("\r", "cr"), ("\n", "lf")):
+                    special_project = Path(tmp) / f"repo-trailing-{tag}{suffix}"
+                    special_project.mkdir()
+                    subprocess.run(["git", "init", "-q"], cwd=str(special_project), check=True)
+                    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(special_project), check=True)
+                    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(special_project), check=True)
+                    special_wrapper = special_project / ".agents/agents/code-explorer.md"
+                    special_wrapper.parent.mkdir(parents=True)
+                    special_bytes = f"# trailing-{tag} wrapper\n".encode("utf-8")
+                    special_wrapper.write_bytes(special_bytes)
+                    subprocess.run(["git", "add", "-A"], cwd=str(special_project), check=True)
+                    subprocess.run(["git", "commit", "-q", "-m", "chore: pre-cleanup"], cwd=str(special_project), check=True)
+                    subprocess.run(["git", "branch", "pre-orchestrator-migration"], cwd=str(special_project), check=True)
+                    subprocess.run(
+                        [sys.executable, "-c", archive_script],
+                        cwd=str(special_project),
+                        env=no_utf8_env,
+                        check=True,
+                    )
+                    special_wrapper.unlink()
+                    subprocess.run(["git", "add", "-A"], cwd=str(special_project), check=True)
+                    subprocess.run(["git", "commit", "-q", "-m", "chore: cleanup"], cwd=str(special_project), check=True)
+                    subprocess.run(
+                        [sys.executable, "-c", restore_script],
+                        cwd=str(special_project),
+                        env=no_utf8_env,
+                        check=True,
+                    )
+                    self.assertEqual(special_wrapper.read_bytes(), special_bytes)
 
             # Junction (Windows) / symlink (POSIX) parent-directory refusal before backup or rollback mutation.
             shared_dir = Path(tmp) / "shared-agents"

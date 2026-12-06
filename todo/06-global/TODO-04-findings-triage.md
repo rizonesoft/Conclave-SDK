@@ -32,32 +32,254 @@ depends_on: ["private-overlay"]
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Every open finding scheduled, fixed or closed | -- | [ ] |
+| 2 | §2 | Wire or report wordpress-phpcs-pre-push hook in doctor | §1 | [ ] |
+| 3 | §3 | General WordPress code deploy helper with read-back | §1 | [ ] |
+| 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [ ] |
+| 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [ ] |
+| 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [ ] |
+| 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [ ] |
+| 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [ ] |
+| 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [ ] |
+| 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [ ] |
+| 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [ ] |
+| 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [ ] |
 
 ## 1. Every open finding scheduled, fixed or closed
 
 > **Started:** 2026-12-06T16:36Z
 
-`todo/findings.md` holds defects and suggestions noticed while building other sections. Unscheduled, they block nothing and are never built, so the plan is not complete while any stays open. This section settles the open findings on lines 7 to 27 (including `D00 T03 §15` finding #4 on line 24, `D00 T04 §1`..`§2` P3s on lines 25 to 26, and `D06 T03 §1` Reconciliation 9 P3 on line 27).
+`todo/findings.md` holds defects and suggestions noticed while building other sections. Unscheduled, they block nothing and are never built, so the plan is not complete while any stays open. This section settles the open findings on lines 7 to 27 as of `6d872a79` (lines 7 to 23 originate from `3435bbf9` with lines 10 and 11 already closed; lines 24 to 27 were added before `6d872a79`), and schedules lines 28 to 35 into `D06 T04 §12` so the whole-file Outcome is fully owned.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
-**Threat model:** Platforms: Windows 11 and Linux/WSL running Python 3.11+ (stdlib only) with Git 2.30+. Concurrent writers: `todo/findings.md`, `todo/06-global/TODO-04-findings-triage.md`, `kits/base/README.md`, and `tests/test_agy_agents.py` are tracked files edited in a single-writer session; `todo-graph.py plan --sync` writes `todo/implementation-plan.md` atomically. Hostile/special filesystem objects: all edited files are regular tracked files inside the repository with no external writes or symlink creation; the `git_path` snippet in `kits/base/README.md` uses `removesuffix(b"\n")` (stripping trailing `\r` only on `os.name == "nt"`) so POSIX checkout paths ending in CR/LF are not silently truncated. Input origin: findings on lines 7 to 27 of `todo/findings.md` (as of `3435bbf9`) are repository-internal defect notes verified against current tracked code and git history; later findings added on lines 28 to 35 are outside §1's stated line range and remain untouched for their own triage.
+**Threat model:** Platforms: Windows 11 and Linux/WSL running Python 3.11+ (stdlib only) with Git 2.30+. Concurrent writers: `todo/findings.md`, `todo/06-global/TODO-04-findings-triage.md`, `kits/base/README.md`, and `tests/test_agy_agents.py` are tracked files edited in a single-writer session, and `todo-graph.py plan --sync` writes `todo/implementation-plan.md` atomically; distinct from that, `forge.py` `_append_gitignore_rule` (line 27) can run concurrently across two installer processes where `fstat` and `ftruncate` are separate operations, and we record an explicit risk acceptance rather than claiming `st_size` closes the TOCTOU window. Hostile/special filesystem objects: all edited files are regular tracked files inside the repository with no external writes or symlink creation; the `git_path` snippet in `kits/base/README.md` uses `removesuffix(b"\n")` (stripping trailing `\r` only on `os.name == "nt"`) so POSIX checkout paths ending in CR/LF are not silently truncated. Input origin: findings on lines 7 to 27 of `todo/findings.md` (baseline `6d872a79`) are verified against current tracked code and git history; later open findings on lines 28, 29, 31, 33, and 35 are preserved verbatim and assigned to `D06 T04 §12`.
 
-**Corrected 2026-12-06:** fact-checked every finding on lines 7 to 27 against today's repository: (a) already fixed in git: line 18 (`e636d968`, `c955f479` `_pgid_for_cleanup`), line 20a (`98af1c88` `_section_body_at_commit`), line 22 (`9d6cc5f4` `--url=` before `eval`), line 23 (`4b2d2ae8` `D07 T02 §3` `scripts/ticket-login.py`); (b) superseded by shipped/planned work: lines 7 (`D07 T01`, `D00 T04 §1`, `D00 T06 §2`), 8-9 (owner decision 2026-11-16 + `D00 T05 §8`, `D00 T06 §14`), 15 (`AGENTS.md` red-first repair rule); (c) declined with rationale: lines 12 (phase-only runs are attended), 13 (bare `doctor` stays non-spawning), 14 (upstream Codex Windows bug, plugin moved to `.private/` in `D06 T03 §7`), 24 (downstream repo grooming), 26 (historical process note on stamped `D00 T04 §2`), 27 (low-probability disk-full + concurrent-append race already guarded by `st_size` check); (d) fixed directly in §1 with regression test: line 25 (`kits/base/README.md:96,147` `removesuffix(b"\n")` and `tests/test_agy_agents.py:1537` pinned `RECOVERY_REF`); (e) scheduled as new single-responsibility Phase 10 sections in this file (`D06 T04 §2`..`§7`): line 17 (`§2` WordPress PHPCS hook doctor row), line 16 (`§3` WordPress code deploy helper), line 19 (`§4` `_unstamp_adopted` containment + unattended `CONCLAVE_HAVE` guard), line 20b/c (`§5` `pre-commit` CR strip + `stamp` contract check), line 21a (`§6` `query rounds` adopted receipts), line 21b/c (`§7` checkout-scoped `unattended-run.py stop` + bounded `test_review_dispatch.py` linger). Updated checkpoint to also run `tests.test_agy_agents` (for line 25's fix) and `tests.test_forge -k markdown_table`.
+**Corrected 2026-12-06:** fact-checked every finding on lines 7 to 27 against today's repository: (a) already fixed in git: line 18 (`e636d968`, `c955f479` `_pgid_for_cleanup`), line 20a (`98af1c88` `_section_body_at_commit`), line 22 (`9d6cc5f4` `--url=` before `eval`), line 23 (`4b2d2ae8` `D07 T02 §3` `scripts/ticket-login.py`); (b) superseded by shipped/planned work: lines 8-9 (owner decision 2026-11-16 + `D00 T05 §8`, `D00 T06 §14`), 15 (`AGENTS.md` red-first repair rule); (c) declined with rationale: lines 12 (phase-only runs are attended), 13 (bare `doctor` stays non-spawning), 14 (upstream Codex Windows bug, plugin moved to `.private/` in `D06 T03 §7`), 24 (downstream repo grooming), 26 (historical process note on stamped `D00 T04 §2`), 27 (risk accepted: `fstat` and `ftruncate` are separate operations so the TOCTOU window remains, but the `ENOSPC` plus concurrent-installer race on a ~10-byte `O_APPEND` write is accepted rather than adding cross-process file locking to `forge.py`); (d) fixed directly in §1 with regression test: line 25 (`kits/base/README.md:96,147` `removesuffix(b"\n")` and `tests/test_agy_agents.py:1539` pinned `RECOVERY_REF` plus POSIX CR/LF verification); (e) scheduled as single-responsibility Phase 10 sections in this file (`D06 T04 §2`..`§12`): line 17 (`§2`), line 16 (`§3`), line 19 part 1 (`§4`), line 19 part 2 (`§5`), line 20 part 3 (`§6`), line 20 part 2 (`§7`), line 21 part 1 (`§8`), line 21 part 2 (`§9`), line 21 part 3 (`§10`, covering both bounded linger wait and outer-timeout process-tree cleanup), line 7 (`§11` pinned review of `f630393`), and lines 28, 29, 31, 33, 35 (`§12`).
+
+**Corrected 2026-12-06 (plan review 6d872a79):** folded all 7 Astra plan-review findings into §1: (1) assigned open findings on lines 28, 29, 31, 33, and 35 to `D06 T04 §12` so whole-file Outcome is owned; (2) replaced non-matching `-k orchestrator_migration` with the exact test ID `tests.test_agy_agents.OrchestratorContractTests.test_migration_preserves_custom_agents_and_removes_retired_wrappers` exercising both `git_path` snippets on POSIX CR/LF paths and pinning `RECOVERY_REF`; (3) upgraded the triage checkpoint to compare working `todo/findings.md` line-for-line against `6d872a79:todo/findings.md` so no bullet can be dropped, lines 10-11 and 28-35 stay verbatim, and every scheduled defect maps to its destination section; (4) scheduled `f630393`'s pinned review in `D06 T04 §11`; (5) corrected line 27's threat model and disposition to an accurate risk acceptance without claiming `st_size` closes the race; (6) split compound findings 19, 20, and 21 into separate single-responsibility sections `§4`..`§10`; (7) pinned `6d872a79` as the baseline for lines 7 to 27 and explicitly preserved lines 10 and 11 unchanged.
 
 **Build order:**
 
-1. Classify every finding on lines 7 to 27 of `todo/findings.md` against the current codebase and git history. Done when: each line 7 to 27 is verified as already-fixed (with commit SHA), superseded, declined (with rationale), fixed in §1 (line 25), or scheduled into a new resolving section (`D06 T04 §2`..`§7`).
-2. Add the six single-responsibility follow-up sections (`D06 T04 §2`..`§7`) to `todo/06-global/TODO-04-findings-triage.md`, fix line 25 in `kits/base/README.md` and `tests/test_agy_agents.py`, strike lines 7 to 27 in `todo/findings.md` with their exact resolutions, and sync `todo/implementation-plan.md`. Done when: the Test checkpoint passes.
+1. Classify every open finding on lines 7 to 27 of `todo/findings.md` (baseline `6d872a79`, leaving already-closed lines 10 and 11 unchanged) against the current codebase and git history. Done when: each open line in 7 to 27 is verified as already-fixed (with commit SHA), superseded, declined (with accurate rationale), fixed in §1 (line 25), or scheduled into a dedicated single-responsibility section (`D06 T04 §2`..`§11`), and lines 28 to 35 are owned by `D06 T04 §12`.
+2. Add the eleven single-responsibility follow-up sections (`D06 T04 §2`..`§12`) to `todo/06-global/TODO-04-findings-triage.md`, fix line 25 in `kits/base/README.md` and `tests/test_agy_agents.py`, strike only the open lines in 7 to 27 of `todo/findings.md` preserving their original text verbatim inside `~~...~~`, and sync `todo/implementation-plan.md`. Done when: the Test checkpoint passes.
 
-- [ ] Triage the open findings on lines 7 to 12 of `todo/findings.md` (as of `3435bbf9`): check each against the code, then schedule it through `add-todo` into a new or existing open section, fix it in this section with a test when it is a small defect, or strike it with its reason (the commit that already fixed it, the section that superseded it, or a declined suggestion with why). Done when: no finding on those lines is left unstruck, and each struck one names a `DNN TNN §N`, a commit or a reason. Cheaper substitute: striking a finding as declined without checking the code. Source: `todo/findings.md` lines 7-12.
-- [ ] Triage the open findings on lines 13 to 17 of `todo/findings.md` (as of `3435bbf9`): check each against the code, then schedule lines 17 and 16 as `D06 T04 §2` and `D06 T04 §3` in `todo/06-global/TODO-04-findings-triage.md` (complete five-part sections with `Depends On` and `Test checkpoint`), and strike lines 13 to 15 with their verified reasons. Done when: no finding on lines 13 to 17 is left unstruck, `D06 T04 §2` and `§3` resolve via `todo-graph.py resolve`, and each struck line names a `DNN TNN §N`, a commit or a reason. Cheaper substitute: striking real defects as declined without scheduling them. Source: `todo/findings.md` lines 13-17.
-- [ ] Triage the open findings on lines 18 to 22 of `todo/findings.md` (as of `3435bbf9`): strike lines 18 (`e636d968`, `c955f479`) and 22 (`9d6cc5f4`) citing the fixing commits, and schedule lines 19, 20b/c (noting 20a fixed in `98af1c88`), and 21 as `D06 T04 §4`, `§5`, `§6`, and `§7` in `todo/06-global/TODO-04-findings-triage.md`. Done when: no finding on lines 18 to 22 is left unstruck, `D06 T04 §4`..`§7` resolve via `todo-graph.py resolve`, and each struck line names a `DNN TNN §N` or verified commit SHA. Cheaper substitute: leaving open kit defects unscheduled. Source: `todo/findings.md` lines 18-22.
-- [ ] Triage the open findings on lines 23 to 27 of `todo/findings.md`: strike line 23 (`4b2d2ae8`, `D07 T02 §3`), strike lines 24, 26, and 27 with verified reasons, and fix line 25 directly in `kits/base/README.md:96,147` (`removesuffix(b"\n")`, stripping `\r` on Windows only) and `tests/test_agy_agents.py:1537` (pin `RECOVERY_REF="pre-orchestrator-migration"` in the non-ASCII checkout test env plus a POSIX-CR preservation assertion). Done when: no finding on lines 23 to 27 is left unstruck, `python -B -m unittest -v tests.test_agy_agents -k orchestrator_migration` passes, and `todo/findings.md` lines 7 to 27 have zero unstruck items. Cheaper substitute: striking line 25 without fixing `kits/base/README.md` and `tests/test_agy_agents.py`. Source: `todo/findings.md` lines 23-27.
-- [ ] Commit: `todo: settle findings lines 7 to 27 (D06 T04 §1)`
+- [x] Triage the open findings on lines 7 to 12 of `todo/findings.md` (baseline `6d872a79`, leaving already-closed lines 10 and 11 unchanged): schedule line 7 (`f630393` review) as `D06 T04 §11`, close lines 8 and 9 citing the 2026-11-16 owner decision and `D00 T05 §8`/`D00 T06 §14`, and decline line 12 with rationale. Done when: lines 10 and 11 are verbatim from `6d872a79`, no open finding remains on lines 7 to 12, and `D06 T04 §11` resolves via `todo-graph.py resolve`. Cheaper substitute: striking line 7 as superseded without scheduling its review. Source: `todo/findings.md` lines 7-12.
+- [x] Triage the open findings on lines 13 to 17 of `todo/findings.md` (baseline `6d872a79`): schedule lines 17 and 16 as `D06 T04 §2` and `D06 T04 §3` in `todo/06-global/TODO-04-findings-triage.md` (complete five-part sections with `Depends On` and `Test checkpoint`), and strike lines 13 to 15 with their verified reasons. Done when: no open finding remains on lines 13 to 17, `D06 T04 §2` and `§3` resolve via `todo-graph.py resolve`, and each struck line preserves its original text verbatim with its disposition. Cheaper substitute: striking real defects as declined without scheduling them. Source: `todo/findings.md` lines 13-17.
+- [x] Triage the open findings on lines 18 to 22 of `todo/findings.md` (baseline `6d872a79`): strike lines 18 (`e636d968`, `c955f479`) and 22 (`9d6cc5f4`) citing the fixing commits, and split lines 19, 20 (noting part 1 fixed in `98af1c88`), and 21 into single-responsibility sections `D06 T04 §4` through `§10` in `todo/06-global/TODO-04-findings-triage.md`. Done when: no open finding remains on lines 18 to 22, `D06 T04 §4`..`§10` resolve via `todo-graph.py resolve`, and every distinct defect (including both linger wait and outer-timeout process-tree cleanup in `§10`) is owned. Cheaper substitute: bundling unrelated fixes into one section or dropping a sub-item from a compound finding. Source: `todo/findings.md` lines 18-22.
+- [x] Triage the open findings on lines 23 to 27 of `todo/findings.md` (baseline `6d872a79`) and assign lines 28 to 35 to `D06 T04 §12`: strike line 23 (`4b2d2ae8`, `D07 T02 §3`), strike lines 24, 26, and 27 (accurate risk acceptance on line 27 without claiming `st_size` closes the race), keep lines 28 to 35 verbatim for `D06 T04 §12`, and fix line 25 directly in `kits/base/README.md:96,147` (`removesuffix(b"\n")`, stripping `\r` on Windows only) and `tests/test_agy_agents.py:1539` (pin `RECOVERY_REF="pre-orchestrator-migration"` and verify both `git_path` snippets on POSIX CR/LF paths). Done when: no open finding remains on lines 23 to 27, `D06 T04 §12` resolves via `todo-graph.py resolve`, and `tests.test_agy_agents.OrchestratorContractTests.test_migration_preserves_custom_agents_and_removes_retired_wrappers` passes. Cheaper substitute: striking line 25 without fixing `kits/base/README.md` and `tests/test_agy_agents.py`, or leaving lines 28 to 35 unowned. Source: `todo/findings.md` lines 23-35.
+- [x] Commit: `todo: settle findings lines 7 to 27 (D06 T04 §1)`
 
-**Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -B -m unittest -v tests.test_agy_agents -k orchestrator_migration` all exit 0, and `python -c "import pathlib; lines=pathlib.Path('todo/findings.md').read_text(encoding='utf-8').splitlines()[6:27]; bad=[i+7 for i,l in enumerate(lines) if l.startswith('- ') and not l.startswith('- ~~')]; assert not bad, bad; print('OK 0 unstruck in 7..27')"` prints `OK 0 unstruck in 7..27`.
+**Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -B -m unittest -v tests.test_agy_agents.OrchestratorContractTests.test_migration_preserves_custom_agents_and_removes_retired_wrappers` all exit 0, and a content-preserving Python check comparing `6d872a79:todo/findings.md` against working `todo/findings.md` confirms lines 1 to 6, 10, 11, and 28 to 35 are verbatim, every open bullet in lines 7 to 27 is preserved verbatim inside `- ~~<orig>~~ <disposition>` with a non-empty disposition, and `D06 T04 §2` through `D06 T04 §12` appear in `todo/implementation-plan.md`.
+
+## 2. Wire or report wordpress-phpcs-pre-push hook in doctor
+
+`kits/wordpress/templates/scripts/hooks/wordpress-phpcs-pre-push.sh` is installed by `forge.py` when provisioning the WordPress kit, but nothing wires it to git's `core.hooksPath` or `pre-push` hook and `forge.py doctor` does not report it as `setup_required`. Wire the hook safely where `core.hooksPath` is owned by the kit or report an explicit `setup_required` doctor row when unwired.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `forge.py` WordPress install and `doctor_repo` hook checks plus `kits/wordpress/templates/scripts/hooks/wordpress-phpcs-pre-push.sh`. Done when: the owning wiring and doctor check location are confirmed.
+2. Add hook wiring or `setup_required` reporting in `forge.py` and regression tests in `tests/test_forge.py` covering both wired and unwired WordPress checkouts. Done when: the Test checkpoint passes.
+
+- [ ] Add `wordpress-phpcs-pre-push.sh` hook status detection and `setup_required` reporting (or kit-owned `core.hooksPath` wiring) in `forge.py` for projects with the `wordpress` kit installed. Done when: `forge.py doctor <project> wordpress` reports `ok` when wired and `setup_required` with remediation when installed but unwired. Cheaper substitute: printing a warning without a structured doctor row. Source: `todo/findings.md:17`.
+- [ ] Add regression tests in `tests/test_forge.py` verifying unwired `setup_required` and wired `ok` doctor output for `wordpress-phpcs-pre-push.sh`. Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only that the file exists. Source: `todo/findings.md:17`.
+- [ ] Commit: `wordpress: report or wire wordpress-phpcs-pre-push hook in doctor (D06 T04 §2)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_forge -k wordpress_phpcs` exits 0 and `python scripts/todo-graph.py validate` exits 0.
+
+## 3. General WordPress code deploy helper with read-back
+
+`kits/wordpress` ships `scripts/ticket-login.py` for the ticket login plugin only, leaving no stdlib helper to deploy a project's own theme, plugin, or must-use plugin with a post-upload read-back check. Add a general `kits/wordpress/templates/scripts/deploy-code.py` helper with dry-run, explicit target allowlist, and read-back verification, plus documentation in `kits/wordpress/README.md` and unit tests.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Review `kits/wordpress/templates/scripts/ticket-login.py`, `kits/wordpress/templates/scripts/open-dashboard.py`, and `kits/wordpress/README.md` to reuse existing site-pin and SFTP/SSH patterns. Done when: the transport and site-pin contract are confirmed.
+2. Implement `kits/wordpress/templates/scripts/deploy-code.py`, register it in `kits/wordpress/manifest.json` (if applicable) and `kits/wordpress/README.md`, and add stdlib unit tests in `kits/wordpress/templates/scripts/tests/test_deploy_code.py`. Done when: the Test checkpoint passes.
+
+- [ ] Implement `kits/wordpress/templates/scripts/deploy-code.py` supporting theme, plugin, and mu-plugin upload via the kit's configured transport with `--dry-run`, path containment, and post-upload read-back hash verification. Done when: `deploy-code.py` refuses unsafe paths, prints planned transfers under `--dry-run`, and verifies uploaded bytes on read-back. Cheaper substitute: copying files without read-back verification or dry-run support. Source: `todo/findings.md:16`.
+- [ ] Document `scripts/deploy-code.py` in `kits/wordpress/README.md` and add unit tests in `kits/wordpress/templates/scripts/tests/test_deploy_code.py` covering dry-run, path traversal refusal, upload plus read-back success, and read-back mismatch failure. Done when: the WordPress kit test suite runs the new tests and passes. Cheaper substitute: documenting a manual SFTP command instead of shipping a tested helper. Source: `todo/findings.md:16`.
+- [ ] Commit: `wordpress: add deploy-code helper with read-back verification (D06 T04 §3)`
+
+**Test checkpoint:** `python -B -m unittest discover -s kits/wordpress/templates/scripts/tests -v` exits 0 and `python -B -m unittest tests.test_forge -k wordpress` exits 0.
+
+## 4. Contain adopted receipt paths in todo_graph unstamp
+
+`kits/todo/templates/scripts/lib/todo_graph.py` `_unstamp_adopted` trusts the receipt path recorded in `legacy-receipts.json`, so a relative path containing `..` or a symlink escaping `layout.receipts` could copy or unlink a file outside the receipts folder. Resolve the candidate path and refuse any target outside `layout.receipts`, then sync the SDK copy via `forge.py self-sync`.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `_unstamp_adopted` in `kits/todo/templates/scripts/lib/todo_graph.py` and existing unstamp tests in `kits/todo/templates/scripts/tests/test_todo_graph.py`. Done when: the vulnerable path join and unlink call are located.
+2. Enforce `layout.receipts` containment in `_unstamp_adopted`, run `python forge.py self-sync`, and add regression tests for `..` traversal and symlink escape. Done when: the Test checkpoint passes.
+
+- [ ] Update `_unstamp_adopted` in `kits/todo/templates/scripts/lib/todo_graph.py` to resolve `layout.receipts` and the receipt path (`strict=False` plus `is_relative_to`) and refuse any path escaping `layout.receipts` before copying or unlinking, then run `python forge.py self-sync`. Done when: traversal and symlink-escape receipt paths raise a clear refusal without touching external files. Cheaper substitute: checking `".." in path` with string matching instead of resolved containment. Source: `todo/findings.md:19`.
+- [ ] Add regression tests in `kits/todo/templates/scripts/tests/test_todo_graph.py` verifying `_unstamp_adopted` refuses `../` paths and external files remain intact. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only normal receipt paths. Source: `todo/findings.md:19`.
+- [ ] Commit: `todo: contain adopted receipt paths in _unstamp_adopted (D06 T04 §4)`
+
+**Test checkpoint:** `python -B -m unittest -v kits.todo.templates.scripts.tests.test_todo_graph -k unstamp` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 5. Strip attended and production from unattended CONCLAVE_HAVE
+
+In `kits/todo/templates/scripts/lib/todo_graph.py` and `kits/unattended/templates/scripts/unattended-run.py`, an inherited `CONCLAVE_HAVE` environment variable can include `attended` or `production` during an unattended run, causing `query ready --have auto` to select rows that require a human or production gate. Strip `attended` and `production` from `CONCLAVE_HAVE` in unattended runs and cover it with a regression test.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `CONCLAVE_HAVE` handling in `kits/unattended/templates/scripts/unattended-run.py` and `kits/todo/templates/scripts/lib/todo_graph.py`. Done when: the unattended runner environment builder is confirmed as the owning layer.
+2. Strip `attended` and `production` tokens from `CONCLAVE_HAVE` when launching unattended sessions in `kits/unattended/templates/scripts/unattended-run.py`, and add a regression test in `kits/unattended/templates/scripts/tests/test_run.py`. Done when: the Test checkpoint passes.
+
+- [ ] Sanitize `CONCLAVE_HAVE` in `kits/unattended/templates/scripts/unattended-run.py` so `attended` and `production` capabilities are always stripped from the child environment while preserving non-restricted capabilities (such as `network` or `windows-host`). Done when: an unattended launch started with `CONCLAVE_HAVE=network,attended,production` passes only `network` to the runner. Cheaper substitute: clearing `CONCLAVE_HAVE` completely and dropping valid host capabilities. Source: `todo/findings.md:19`.
+- [ ] Add a regression test in `kits/unattended/templates/scripts/tests/test_run.py` verifying `attended` and `production` are stripped from `CONCLAVE_HAVE` while other capabilities survive. Done when: the test fails before the fix and passes after it. Cheaper substitute: documenting that operators should unset `CONCLAVE_HAVE`. Source: `todo/findings.md:19`.
+- [ ] Commit: `unattended: strip attended and production from CONCLAVE_HAVE (D06 T04 §5)`
+
+**Test checkpoint:** `python -B -m unittest -v kits.unattended.templates.scripts.tests.test_run -k conclave_have` exits 0 and `python scripts/todo-graph.py validate` exits 0.
+
+## 6. Strip CR from Python output in pre-commit under Git Bash
+
+In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native Windows Python can carry trailing `\r` characters under Git Bash, causing a receipt-only commit to miss the `docs/reviews/` pathspec check and skip validation. Strip `\r` from Python stdout in the hook, sync via `forge.py self-sync`, and add a regression test.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `kits/todo/templates/scripts/hooks/pre-commit` where Python output is captured into shell variables or path checks. Done when: every Python stdout capture in `pre-commit` is identified.
+2. Strip `\r` (`tr -d '\r'` or shell `${var%$'\r'}`) on Python output in `kits/todo/templates/scripts/hooks/pre-commit`, run `python forge.py self-sync`, and add a regression test in `kits/todo/templates/scripts/tests/test_hooks.py` (or `test_todo_graph.py`). Done when: the Test checkpoint passes.
+
+- [ ] Strip carriage returns (`\r`) from Python stdout reads in `kits/todo/templates/scripts/hooks/pre-commit`, then run `python forge.py self-sync` so `scripts/hooks/pre-commit` matches. Done when: a simulated CRLF path output from Python matches the `docs/reviews/` pathspec under POSIX `sh`/Git Bash. Cheaper substitute: ignoring CRLF because Linux Python prints LF only. Source: `todo/findings.md:20`.
+- [ ] Add a regression test exercising `pre-commit` with CRLF-terminated Python stdout on a receipt-only commit so validation still runs and refuses an invalid receipt. Done when: the test fails before the fix and passes after it. Cheaper substitute: asserting only on text grep of the hook file. Source: `todo/findings.md:20`.
+- [ ] Commit: `todo: strip CR from Python output in pre-commit hook (D06 T04 §6)`
+
+**Test checkpoint:** `python -B -m unittest discover -s kits/todo/templates/scripts/tests -k pre_commit -v` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 7. Verify candidate contract parity in todo_graph stamp
+
+`kits/todo/templates/scripts/lib/todo_graph.py` `stamp` writes a receipt for the current section body without comparing its contract (`Phase`, `Needs`, `Surface`, checklist, `Test checkpoint`) against the reviewed `--sha` candidate commit, allowing post-review contract edits to slip into a stamp. Verify candidate contract parity in `stamp`, sync via `forge.py self-sync`, and add a regression test.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `cmd_stamp` and section-contract helpers in `kits/todo/templates/scripts/lib/todo_graph.py`. Done when: the stamp validation point and section-at-commit reader are located.
+2. Compare the working-tree section contract (allowing only checkbox `[ ]`->`[x]` and stamp/Verified transitions) against the `--sha` commit in `stamp`, run `python forge.py self-sync`, and add regression tests. Done when: the Test checkpoint passes.
+
+- [ ] Add candidate contract parity verification in `kits/todo/templates/scripts/lib/todo_graph.py` `stamp` so modifying a section's `Needs`, `Surface`, `Phase`, checklist text, or `Test checkpoint` after the reviewed `--sha` commit causes `stamp` to refuse, then run `python forge.py self-sync`. Done when: `stamp` accepts checkbox-only updates and refuses altered contract lines. Cheaper substitute: checking only that the section heading exists at `--sha`. Source: `todo/findings.md:20`.
+- [ ] Add regression tests in `kits/todo/templates/scripts/tests/test_todo_graph.py` covering both accepted checkbox-only updates and refused post-review contract drift. Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only the happy path. Source: `todo/findings.md:20`.
+- [ ] Commit: `todo: verify candidate contract parity on stamp (D06 T04 §7)`
+
+**Test checkpoint:** `python -B -m unittest -v kits.todo.templates.scripts.tests.test_todo_graph -k stamp_contract` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 8. Support adopted receipts in todo_graph query rounds
+
+`kits/todo/templates/scripts/lib/todo_graph.py` `query rounds` raises `KeyError: 'reviews'` on a repository whose adopted receipts use a legacy schema (such as `astra` instead of `reviews`). Handle adopted/legacy receipt formats cleanly in `query rounds`, sync via `forge.py self-sync`, and add a regression test on an adopted tree.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `query rounds` and legacy receipt loading in `kits/todo/templates/scripts/lib/todo_graph.py`. Done when: the `KeyError: 'reviews'` site and adopted receipt schema are confirmed.
+2. Teach `query rounds` to read adopted receipts without crashing, run `python forge.py self-sync`, and add a regression test in `kits/todo/templates/scripts/tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
+
+- [ ] Update `query rounds` in `kits/todo/templates/scripts/lib/todo_graph.py` to handle adopted receipts (including legacy `astra`-style receipts without a `reviews` key) and report their round counts cleanly, then run `python forge.py self-sync`. Done when: `query rounds` exits 0 on a tree mixing standard and adopted receipts. Cheaper substitute: silently skipping adopted receipts with `try/except KeyError`. Source: `todo/findings.md:21`.
+- [ ] Add a regression test in `kits/todo/templates/scripts/tests/test_todo_graph.py` running `query rounds` on an adopted tree whose receipts use the legacy `astra` format. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only current-schema receipts. Source: `todo/findings.md:21`.
+- [ ] Commit: `todo: support adopted receipts in query rounds (D06 T04 §8)`
+
+**Test checkpoint:** `python -B -m unittest -v kits.todo.templates.scripts.tests.test_todo_graph -k query_rounds` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 9. Scope unattended-run stop to this checkout's tmux session
+
+`kits/unattended/templates/scripts/unattended-run.py` `stop` kills tmux sessions matching only the profile name when no run marker is present, so a second checkout of the same project can accidentally kill the first checkout's live run. Record the resolved checkout path on the tmux session at start and require it to match before `stop` kills an unmarked session.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect session creation and `stop` in `kits/unattended/templates/scripts/unattended-run.py`. Done when: the tmux start options and fallback session-kill path are located.
+2. Tag each started tmux session with this checkout's resolved path (via tmux session option or env), verify the tag in `stop` before killing unmarked sessions, and add a regression test in `kits/unattended/templates/scripts/tests/test_run.py`. Done when: the Test checkpoint passes.
+
+- [ ] Record the resolved checkout path on every tmux session started by `kits/unattended/templates/scripts/unattended-run.py` and make `stop` refuse to kill an unmarked session whose recorded checkout differs from the current repo root. Done when: `stop` kills this checkout's session and leaves another checkout's same-profile session running. Cheaper substitute: refusing `stop` whenever no marker exists even for the same checkout. Source: `todo/findings.md:21`.
+- [ ] Add a regression test in `kits/unattended/templates/scripts/tests/test_run.py` simulating two checkouts sharing a profile name and verifying `stop` from checkout B leaves checkout A's tmux session untouched. Done when: the test fails before the fix and passes after it. Cheaper substitute: checking only string formatting of the session name. Source: `todo/findings.md:21`.
+- [ ] Commit: `unattended: scope stop to this checkout tmux session (D06 T04 §9)`
+
+**Test checkpoint:** `python -B -m unittest -v kits.unattended.templates.scripts.tests.test_run -k stop_checkout` exits 0 and `python scripts/todo-graph.py validate` exits 0.
+
+## 10. Bound test_review_dispatch linger wait and timeout tree
+
+In `kits/reviewer/templates/scripts/tests/test_review_dispatch.py`, the outer test timeout kills only the dispatcher process and not the fake reviewer's own session/process tree, and the `linger` fixture waits without a bound for its helper's ready signal. Bound the `linger` ready wait with a hard deadline and tear down the entire process tree on timeout/cleanup, then sync via `forge.py self-sync`.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `kits/reviewer/templates/scripts/tests/test_review_dispatch.py` around the `linger` fixture and outer subprocess timeout helper. Done when: both the unbounded ready wait and single-process timeout kill are located.
+2. Add a bounded timeout to the `linger` ready wait and whole-process-tree teardown (Windows `taskkill /T` / job object, POSIX process group `killpg`) on timeout and fixture teardown, run `python forge.py self-sync`, and verify with unit tests. Done when: the Test checkpoint passes.
+
+- [ ] Bound the `linger` fixture ready-signal wait in `kits/reviewer/templates/scripts/tests/test_review_dispatch.py` with an explicit deadline so a dead helper fails promptly instead of hanging indefinitely. Done when: the helper exits with a clear timeout failure if the ready signal never arrives. Cheaper substitute: raising a longer sleep without a deadline check. Source: `todo/findings.md:21`.
+- [ ] Update the outer timeout and teardown path in `kits/reviewer/templates/scripts/tests/test_review_dispatch.py` to terminate the entire child process tree (both dispatcher and fake reviewer children) on timeout and teardown, then run `python forge.py self-sync`. Done when: no fake reviewer child process survives after timeout or test teardown, and a regression test proves both bounded wait and tree cleanup. Cheaper substitute: calling `proc.kill()` on the direct child only. Source: `todo/findings.md:21`.
+- [ ] Commit: `reviewer: bound test_review_dispatch linger wait and tree teardown (D06 T04 §10)`
+
+**Test checkpoint:** `python -B -m unittest -v kits.reviewer.templates.scripts.tests.test_review_dispatch -k linger` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 11. Pinned review of f630393 mark and campaign shortcuts
+
+Commit `f630393` (green Conclave mark, `campaign-icon.py`, and the two campaign shortcuts) landed without a pinned cross-family review (`todo/findings.md:7`). Run the requested pinned review with `--base f630393~1 --candidate f630393`, verify every finding against today's repository, fix any still-live in-scope defect with a regression test, and record the outcome.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `git show --stat f630393` and run the pinned cross-family review on `--base f630393~1 --candidate f630393` into `docs/reviews/06-global/D06-T04-s11-f630393.md`. Done when: the pinned review findings for `f630393` are recorded.
+2. Verify every P1/P2 finding from that review against current `HEAD`, fix any still-live defect at its owning layer with a regression test, and close out `D06 T04 §11` through standard review and stamp. Done when: the Test checkpoint passes.
+
+- [ ] Dispatch the pinned cross-family review for `f630393` (`--base f630393~1 --candidate f630393`) and record it in `docs/reviews/06-global/D06-T04-s11-f630393.md`. Done when: the review artifact records the reviewer verdict and findings for `f630393`. Cheaper substitute: reading the diff without dispatching the pinned reviewer. Source: `todo/findings.md:7`.
+- [ ] Verify every finding from `docs/reviews/06-global/D06-T04-s11-f630393.md` against current `HEAD`, fix any still-live defect in `campaign-icon.py` or the campaign shortcuts with a regression test, or note the fixing commit SHA if already superseded. Done when: zero unaddressed live P1/P2 findings remain from `f630393` and all affected tests pass. Cheaper substitute: recording findings without checking whether they are still live on `HEAD`. Source: `todo/findings.md:7`.
+- [ ] Commit: `todo: complete pinned review of f630393 (D06 T04 §11)`
+
+**Test checkpoint:** `docs/reviews/06-global/D06-T04-s11-f630393.md` exists with a recorded pinned-reviewer verdict for `f630393`, every live finding is fixed with passing tests, and `python scripts/todo-graph.py validate` exits 0.
+
+## 12. Triage open findings lines 28 to 35 in todo/findings.md
+
+Five open entries were added to `todo/findings.md` after `3435bbf9` (lines 28, 29, 31, 33, and 35), including `design_watch.py` trust caching, smart-mechanics follow-up review, `--effort` cleanup in hand-written launchers, `D00 T05 §3` capped P1 items, and `todo_graph.py` `three_pass_ok` P1/P2 items. Triage every one of those five entries so `todo/findings.md` reaches zero open entries and `TODO-04-findings-triage.md` meets its whole-file Outcome.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Fact-check lines 28, 29, 31, 33, and 35 of `todo/findings.md` against current `HEAD` and `.private/` (without printing secrets or private deny-list values). Done when: each entry is classified as already fixed (with SHA), fixed directly with a regression test, declined with rationale, or scheduled into a new single-responsibility section.
+2. Add any needed single-responsibility sections to `todo/06-global/TODO-04-findings-triage.md`, strike lines 28, 29, 31, 33, and 35 verbatim inside `- ~~...~~` with their dispositions, and sync `todo/implementation-plan.md`. Done when: the Test checkpoint passes and `grep -cE '^- [^~]' todo/findings.md` prints 0.
+
+- [ ] Triage `todo/findings.md` lines 28, 29, and 31 (`design_watch.py` trust caching, smart-mechanics `--base fa89d842` round, and `--effort` removal from `scripts/start-run.ps1` / hand-written launchers): verify each against `HEAD`, fix small repo-local defects or schedule dedicated sections, and strike each line verbatim with its disposition. Done when: lines 28, 29, and 31 are struck with verified SHAs, section IDs, or rationales. Cheaper substitute: striking live repo defects without fixing or scheduling them. Source: `todo/findings.md` lines 28-31.
+- [ ] Triage `todo/findings.md` lines 33 and 35 (`D00 T05 §3` three remaining P1 items in `review-dispatch.py` and `three_pass_ok` P1/P2 items in `todo_graph.py`): verify against `HEAD`, schedule each still-live P1/P2 defect in its own single-responsibility section in `todo/06-global/TODO-04-findings-triage.md`, and strike lines 33 and 35 verbatim with their section IDs. Done when: lines 33 and 35 are struck, every scheduled section resolves via `todo-graph.py resolve`, and `todo/findings.md` has 0 unstruck `- ` lines. Cheaper substitute: declining P1 review/stamp defects without scheduling them. Source: `todo/findings.md` lines 33-35.
+- [ ] Commit: `todo: triage findings lines 28 to 35 (D06 T04 §12)`
+
+**Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -c "import pathlib; lines=pathlib.Path('todo/findings.md').read_text(encoding='utf-8').splitlines(); bad=[i+1 for i,l in enumerate(lines) if l.startswith('- ') and not l.startswith('- ~~')]; assert not bad, bad; print('OK 0 unstruck in whole file')"` all exit 0.
 
 ## Verification
 
