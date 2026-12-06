@@ -777,6 +777,173 @@ class ForgeProvisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             forge.apply_kit(site, "wordpress")
 
+    def test_wordpress_phpcs_hook_doctor_reports_unwired_and_wired_states(self):
+        """WordPress doctor checks scripts/hooks/wordpress-phpcs-pre-push.sh across every git hook topology."""
+        def _hook_row(project_dir: Path) -> dict:
+            checks = {c["name"]: c for c in forge.doctor_repo(project_dir, "wordpress")["checks"]}
+            self.assertIn("wordpress-phpcs-hook", checks)
+            return checks["wordpress-phpcs-hook"]
+
+        def _write_hook(path: Path, content: str, executable: bool = True) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            if os.name != "nt":
+                path.chmod(0o755 if executable else 0o644)
+
+        def _git_run(project_dir: Path, *args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["git", *args],
+                cwd=str(project_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+        # 1. Non-git folder: ok ("not a git repository: no push to check")
+        non_git = self.target / "wp-non-git"
+        non_git.mkdir()
+        forge.apply_kit(non_git, "wordpress", host="wpcom")
+        row = _hook_row(non_git)
+        self.assertEqual(row["status"], "ok")
+        self.assertIn("not a git repository", row["detail"])
+
+        # 2. Git repository with WordPress kit installed
+        site = self.target / "wp-phpcs-git"
+        site.mkdir()
+        _git_run(site, "init", "-q")
+        _git_run(site, "config", "user.email", "t@example.com")
+        _git_run(site, "config", "user.name", "Test")
+        forge.apply_kit(site, "wordpress", host="wpcom")
+        _git_run(site, "add", "-A")
+        _git_run(site, "commit", "-q", "-m", "init")
+
+        # 2a. Missing wordpress-phpcs-pre-push.sh -> missing
+        phpcs_script = site / "scripts/hooks/wordpress-phpcs-pre-push.sh"
+        saved_script = phpcs_script.read_bytes()
+        phpcs_script.unlink()
+        row = _hook_row(site)
+        self.assertEqual(row["status"], "missing")
+        phpcs_script.write_bytes(saved_script)
+
+        # 2b. Default .git/hooks with no pre-push -> setup_required
+        row = _hook_row(site)
+        self.assertEqual(row["status"], "setup_required")
+        self.assertIn("pre-push", row["detail"])
+        self.assertIn("bash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1", row["detail"])
+
+        default_pre_push = site / ".git/hooks/pre-push"
+        wired_cmd = "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n"
+
+        # 2c. Comment-only pre-push -> setup_required
+        _write_hook(default_pre_push, "#!/usr/bin/env bash\n# bash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+
+        # 2d. Sourced snippet -> setup_required ("never sourced")
+        for sourced in (
+            "#!/usr/bin/env bash\nsource scripts/hooks/wordpress-phpcs-pre-push.sh\n",
+            "#!/usr/bin/env bash\n. scripts/hooks/wordpress-phpcs-pre-push.sh\n",
+        ):
+            _write_hook(default_pre_push, sourced)
+            row = _hook_row(site)
+            self.assertEqual(row["status"], "setup_required")
+            self.assertIn("never sourced", row["detail"])
+
+        # 2e. Invocation after terminal exec -> setup_required ("unreachable")
+        _write_hook(
+            default_pre_push,
+            "#!/usr/bin/env bash\nexec python3 scripts/leak_scan.py\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n",
+        )
+        row = _hook_row(site)
+        self.assertEqual(row["status"], "setup_required")
+        self.assertIn("unreachable", row["detail"])
+
+        # 2f. Swallowed failure (|| true) and bare call followed by exit 0 without set -e -> setup_required
+        _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || true\n")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh\nexit 0\n")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+
+        # 2g. Wired default .git/hooks/pre-push -> ok (and POSIX 0o644 -> setup_required chmod +x)
+        if os.name != "nt":
+            _write_hook(default_pre_push, wired_cmd, executable=False)
+            row = _hook_row(site)
+            self.assertEqual(row["status"], "setup_required")
+            self.assertIn("chmod +x", row["detail"])
+        _write_hook(default_pre_push, wired_cmd, executable=True)
+        self.assertEqual(_hook_row(site)["status"], "ok")
+
+        # 2h. Kit-owned core.hooksPath = scripts/hooks (decoy wired hook stays in inactive .git/hooks/pre-push!)
+        _git_run(site, "config", "core.hooksPath", "scripts/hooks")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(site / "scripts/hooks/pre-push", wired_cmd)
+        self.assertEqual(_hook_row(site)["status"], "ok")
+
+        # 2i. SDK conclave-hooks directory (.git/conclave-hooks)
+        _git_run(site, "config", "core.hooksPath", ".git/conclave-hooks")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(site / ".git/conclave-hooks/pre-push", wired_cmd)
+        self.assertEqual(_hook_row(site)["status"], "ok")
+
+        # 2j. Custom core.hooksPath (with trailing space on POSIX) + read-only verification on unwired custom hook
+        custom_rel = ".githooks " if os.name != "nt" else ".githooks"
+        _git_run(site, "config", "core.hooksPath", custom_rel)
+        custom_pre_push = site / custom_rel / "pre-push"
+        unwired_custom = "#!/usr/bin/env bash\nexec echo custom-hook\n"
+        _write_hook(custom_pre_push, unwired_custom)
+        before_bytes = custom_pre_push.read_bytes()
+        row = _hook_row(site)
+        self.assertEqual(row["status"], "setup_required")
+        self.assertIn("pre-push", row["detail"])
+        self.assertIn("before any terminal exec", row["detail"])
+        self.assertEqual(custom_pre_push.read_bytes(), before_bytes)
+        self.assertEqual(_git_run(site, "config", "--get", "core.hooksPath").stdout.rstrip("\r\n"), custom_rel)
+        _write_hook(custom_pre_push, wired_cmd + "exec echo custom-hook\n")
+        self.assertEqual(_hook_row(site)["status"], "ok")
+
+        # 2k. Empty core.hooksPath = "" -> setup_required even though decoy .git/hooks/pre-push is wired
+        _git_run(site, "config", "core.hooksPath", "")
+        row = _hook_row(site)
+        self.assertEqual(row["status"], "setup_required")
+        self.assertIn("empty", row["detail"])
+        _git_run(site, "config", "--unset", "core.hooksPath")
+
+        # 2l. Linked worktree reads common git dir's hooks/pre-push
+        wt_dir = self.target / "wp-phpcs-worktree"
+        _git_run(site, "worktree", "add", "--detach", str(wt_dir), "HEAD")
+        try:
+            self.assertEqual(_hook_row(wt_dir)["status"], "ok")
+            default_pre_push.unlink()
+            self.assertEqual(_hook_row(wt_dir)["status"], "setup_required")
+        finally:
+            _git_run(site, "worktree", "remove", "--force", str(wt_dir))
+
+        # 2m. Non-regular pre-push (directory on all OSes, FIFO on POSIX) returns setup_required promptly
+        default_pre_push.mkdir()
+        row = _hook_row(site)
+        self.assertEqual(row["status"], "setup_required")
+        default_pre_push.rmdir()
+        if os.name != "nt" and hasattr(os, "mkfifo"):
+            os.mkfifo(default_pre_push)
+            try:
+                row = _hook_row(site)
+                self.assertEqual(row["status"], "setup_required")
+            finally:
+                default_pre_push.unlink()
+
+        # 2n. Nested project (subfolder of a git repo) -> setup_required
+        nested = site / "sub-wp"
+        nested.mkdir()
+        forge.apply_kit(nested, "wordpress", host="wpcom")
+        row = _hook_row(nested)
+        self.assertEqual(row["status"], "setup_required")
+        self.assertIn("subfolder", row["detail"])
+
+        # 2o. Git lookup failure -> setup_required
+        with unittest.mock.patch.object(forge, "_git_bytes_answer", return_value=None):
+            row = _hook_row(site)
+            self.assertEqual(row["status"], "setup_required")
+
     def test_wordpress_doctor_checks_pressable_identity_and_mcp_registration(self):
         site = self.target / "pressable"
         site.mkdir()

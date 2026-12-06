@@ -1038,6 +1038,195 @@ def _fill_lsp_table(target_root: Path, dry_run: bool, installing: str | None = N
 # installed in. The install sets that where nothing else owns the repository's hooks, and the doctor says what is left.
 HOOKS_PATH = "scripts/hooks"
 PRE_COMMIT_HOOK = f"{HOOKS_PATH}/pre-commit"
+WORDPRESS_PHPCS_HOOK = f"{HOOKS_PATH}/wordpress-phpcs-pre-push.sh"
+_HOOK_READ_LIMIT = 65536
+
+
+def _git_bytes_answer(folder: Path, *args: str) -> tuple[int, bytes, bytes] | None:
+    """`git <args>` run in `folder` returning raw bytes with only the trailing output terminator removed."""
+    try:
+        proc = subprocess.run(["git", *args], cwd=folder, capture_output=True, timeout=15,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    def _strip_terminator(data: bytes) -> bytes:
+        data = data.removesuffix(b"\n")
+        if os.name == "nt":
+            data = data.removesuffix(b"\r")
+        return data
+
+    return proc.returncode, _strip_terminator(proc.stdout), _strip_terminator(proc.stderr)
+
+
+def _read_regular_file_bounded(path: Path, max_bytes: int = _HOOK_READ_LIMIT) -> tuple[str | None, str | None]:
+    """Read a verified regular file without blocking on FIFOs or risking stat-then-open TOCTOU.
+    Returns (text, None) on success or (None, reason) on refusal/error."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        return None, f"unreadable ({exc.strerror or type(exc).__name__})"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "not a regular file"
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(8192, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return None, f"exceeds {max_bytes}-byte inspection limit"
+        return b"".join(chunks).decode("utf-8", errors="replace"), None
+    except OSError as exc:
+        return None, f"unreadable ({exc.strerror or type(exc).__name__})"
+    finally:
+        os.close(fd)
+
+
+def _strip_shell_comment(line: str) -> str:
+    """Remove a `#` shell comment outside single or double quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
+def _pre_push_invokes_wordpress_phpcs(text: str) -> tuple[bool, str]:
+    """Verify a pre-push hook contains a reachable, non-sourced, failure-propagating invocation of
+    `scripts/hooks/wordpress-phpcs-pre-push.sh`."""
+    active_lines: list[str] = []
+    for raw in text.replace("\r\n", "\n").splitlines():
+        cleaned = _strip_shell_comment(raw).strip()
+        if cleaned:
+            active_lines.append(cleaned)
+
+    errexit = False
+    terminated = False
+    saw_ref_reason: str | None = None
+    hook_pat = re.escape(WORDPRESS_PHPCS_HOOK)
+
+    for idx, cmd in enumerate(active_lines):
+        if WORDPRESS_PHPCS_HOOK in cmd:
+            if terminated:
+                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is unreachable after terminal exec/exit"
+                continue
+            if re.match(r"^(?:source|\.)\s+", cmd) or re.search(
+                rf"(?:&&|\|\||;)\s*(?:source|\.)\s+[^\n]*{hook_pat}", cmd
+            ):
+                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} must be run as its own command, never sourced"
+                continue
+            if re.match(r"^(?:if|elif|while|until|!)\s+", cmd):
+                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} runs inside a conditional whose exit status is not guaranteed to fail the push"
+                continue
+            after_hook = cmd.split(WORDPRESS_PHPCS_HOOK, 1)[1]
+            if re.search(r"\|\|\s*(?:true|:|echo\b|printf\b)", after_hook):
+                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is swallowed instead of failing the push"
+                continue
+            explicit_fail = bool(re.search(r"\|\|\s*exit(?:\s+\S+)?\b", after_hook))
+            is_exec = bool(re.match(r"^exec\s+(?!\d*[<>])", cmd))
+            is_last = idx == len(active_lines) - 1
+            has_trailing_cmd = bool(re.search(r";\s*\S+", after_hook))
+            if explicit_fail or is_exec or (errexit and not has_trailing_cmd) or (is_last and not has_trailing_cmd):
+                return True, "ok"
+            saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is not propagated when followed by later commands"
+            continue
+
+        if re.match(r"^set\s+", cmd):
+            if re.search(r"(?:^|\s)-[a-zA-Z]*e[a-zA-Z]*(?:\s|$)|-o\s+errexit\b", cmd):
+                errexit = True
+            if re.search(r"(?:^|\s)\+[a-zA-Z]*e[a-zA-Z]*(?:\s|$)|\+o\s+errexit\b", cmd):
+                errexit = False
+        if re.match(r"^(?:exec\s+(?!\d*[<>])|exit(?:\s|$))", cmd):
+            terminated = True
+
+    return False, saw_ref_reason or f"does not invoke {WORDPRESS_PHPCS_HOOK}"
+
+
+def _wordpress_phpcs_hook_check(target_root: Path) -> tuple[str, str]:
+    """Read-only `wordpress-phpcs-hook` check for `_doctor_wordpress`: (status, detail)."""
+    target_root = Path(target_root)
+    if _unsafe_destination(target_root, WORDPRESS_PHPCS_HOOK):
+        return "setup_required", f"{WORDPRESS_PHPCS_HOOK} is a symlink or unsafe path"
+    if not (target_root / WORDPRESS_PHPCS_HOOK).is_file():
+        return "missing", f"{WORDPRESS_PHPCS_HOOK} is not installed: run python forge.py kit <project> wordpress"
+
+    top = _git_bytes_answer(target_root, "rev-parse", "--show-toplevel")
+    if top is None:
+        return "setup_required", f"git is not on PATH or did not answer, so {WORDPRESS_PHPCS_HOOK} cannot be checked"
+    if top[0] != 0:
+        err = top[2].decode("utf-8", errors="replace")
+        if "not a git repository" in err.lower():
+            return "ok", "not a git repository: no push to check"
+        why = (err.splitlines() or ["git rev-parse failed"])[0]
+        return "setup_required", f"git cannot be run here ({why}), so {WORDPRESS_PHPCS_HOOK} cannot be checked"
+
+    top_path = Path(os.fsdecode(top[1]))
+    if not _same_folder(top_path, target_root):
+        return (
+            "setup_required",
+            f"not enabled: the project is a subfolder of the repository at {top_path.as_posix()}, and "
+            f"{WORDPRESS_PHPCS_HOOK} resolves tools/phpcs from the repository's top level",
+        )
+
+    configured = _git_bytes_answer(target_root, "config", "--get", "core.hooksPath")
+    if configured is None or configured[0] not in (0, 1):
+        err = configured[2].decode("utf-8", errors="replace") if configured else "git did not answer"
+        why = (err.splitlines() or ["git config failed"])[0]
+        return "setup_required", f"git cannot read core.hooksPath ({why}), so {WORDPRESS_PHPCS_HOOK} cannot be checked"
+    if configured[0] == 0 and configured[1] == b"":
+        return (
+            "setup_required",
+            f"core.hooksPath is set to an empty value so git runs no hooks: configure a pre-push hook and call "
+            f"`bash {WORDPRESS_PHPCS_HOOK} || exit 1` before any terminal exec",
+        )
+
+    hook_ans = _git_bytes_answer(target_root, "rev-parse", "--git-path", "hooks/pre-push")
+    if hook_ans is None or hook_ans[0] != 0 or not hook_ans[1]:
+        err = hook_ans[2].decode("utf-8", errors="replace") if hook_ans else "git did not answer"
+        why = (err.splitlines() or ["git rev-parse --git-path failed"])[0]
+        return "setup_required", f"git could not resolve hooks/pre-push ({why})"
+
+    raw_hook = Path(os.fsdecode(hook_ans[1]))
+    pre_push = raw_hook if raw_hook.is_absolute() else target_root / raw_hook
+    text, read_err = _read_regular_file_bounded(pre_push)
+    if read_err == "missing":
+        return (
+            "setup_required",
+            f"{pre_push.as_posix()} does not exist: create it (chmod +x on POSIX) and call "
+            f"`bash {WORDPRESS_PHPCS_HOOK} || exit 1` before any terminal exec",
+        )
+    if read_err is not None or text is None:
+        return "setup_required", f"{pre_push.as_posix()} is {read_err}: cannot verify {WORDPRESS_PHPCS_HOOK}"
+
+    wired, reason = _pre_push_invokes_wordpress_phpcs(text)
+    if not wired:
+        return (
+            "setup_required",
+            f"{pre_push.as_posix()}: {reason}; add `bash {WORDPRESS_PHPCS_HOOK} || exit 1` before any terminal exec",
+        )
+    if os.name != "nt" and not os.access(pre_push, os.X_OK):
+        return "setup_required", f"chmod +x {pre_push.as_posix()}: git runs only an executable hook"
+    return "ok", f"{pre_push.as_posix()} invokes {WORDPRESS_PHPCS_HOOK} (read, not run)"
 
 
 def _git_answer(folder: Path, *args: str) -> tuple[int, str, str] | None:
@@ -4128,6 +4317,7 @@ def _doctor_wordpress(target_root: Path, add_check) -> None:
     add_check("phpcs.xml.dist", "ok" if phpcs_xml.is_file() else "missing", phpcs_xml.as_posix())
     phpcs_comp = target_root / "tools/phpcs/composer.json"
     add_check("phpcs-toolchain", "ok" if phpcs_comp.is_file() else "missing", phpcs_comp.as_posix())
+    add_check("wordpress-phpcs-hook", *_wordpress_phpcs_hook_check(target_root))
     if ssh_enabled:
         sshpass = shutil.which("sshpass")
         add_check("sshpass", "ok" if sshpass else "setup_required", sshpass or "operator global: apt install sshpass")
