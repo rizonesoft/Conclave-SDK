@@ -674,7 +674,7 @@ def _contain_adopted_receipt(root, review_rel):
     registry_resolved = (receipts_dir / LEGACY_RECEIPTS).resolve(strict=False)
     require(resolved != registry_resolved, f"adopted receipt path must not name {LEGACY_RECEIPTS}: {review_rel!r}")
     rel_under_receipts = resolved.relative_to(receipts_dir).parts
-    return cur, exists, receipts_dir, rel_under_receipts
+    return cur, exists, root_real, tuple(receipts_parts) + rel_under_receipts
 
 
 def _open_dir_chain_nofollow(base_dir, parent_parts):
@@ -694,18 +694,18 @@ def _open_dir_chain_nofollow(base_dir, parent_parts):
 
 def _read_contained_receipt_bytes(root, review_rel):
     """Read an adopted receipt strictly inside `receipts_folder(root)` without following links. Returns `None` only when genuinely absent."""
-    candidate, exists, receipts_dir, rel_under = _contain_adopted_receipt(root, review_rel)
+    candidate, exists, root_real, rel_from_root = _contain_adopted_receipt(root, review_rel)
     if not exists:
         return None
     if _SUPPORTS_DIR_FD:
         try:
-            parent_fd = _open_dir_chain_nofollow(receipts_dir, rel_under[:-1])
+            parent_fd = _open_dir_chain_nofollow(root_real, rel_from_root[:-1])
         except FileNotFoundError:
             return None
         try:
             leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
             try:
-                leaf_fd = os.open(rel_under[-1], leaf_flags, dir_fd=parent_fd)
+                leaf_fd = os.open(rel_from_root[-1], leaf_flags, dir_fd=parent_fd)
             except FileNotFoundError:
                 return None
             except OSError as exc:
@@ -4367,12 +4367,12 @@ def _unstamp_adopted(root, ref, reason, date):
             leaf_name = None
             revoked_name = None
             if entry["review"] is not None:
-                candidate, exists, receipts_dir, rel_under = _contain_adopted_receipt(root_real, entry["review"])
+                candidate, exists, anchor_root, rel_from_root = _contain_adopted_receipt(root_real, entry["review"])
                 if exists:
                     receipt_path = candidate
-                    leaf_name = rel_under[-1]
+                    leaf_name = rel_from_root[-1]
                     if _SUPPORTS_DIR_FD:
-                        parent_fd = _open_dir_chain_nofollow(receipts_dir, rel_under[:-1])
+                        parent_fd = _open_dir_chain_nofollow(anchor_root, rel_from_root[:-1])
                     revoked_name = f"{receipt_path.stem}.revoked-{date}{receipt_path.suffix}"
                     revoked_path = receipt_path.with_name(revoked_name)
                     n = 2

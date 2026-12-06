@@ -6835,6 +6835,37 @@ class Adoption(Tree):
                 if reviews_bak.exists() and not reviews_dir.exists():
                     reviews_bak.rename(reviews_dir)
 
+        # 5e. Replacing an ancestor of receipts_folder (`docs`) between validation and _open_dir_chain_nofollow is refused
+        if can_symlink and tg._SUPPORTS_DIR_FD:
+            self.tearDown()
+            self.setUp()
+            self.build()
+            tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
+            ext_tree = self.root.parent / f"ext-docs-{os.getpid()}"
+            (ext_tree / "reviews/rf").mkdir(parents=True, exist_ok=True)
+            ext_leaf = ext_tree / "reviews/rf/d00-t01-s1.md"
+            ext_leaf.write_text("EXTERNAL LEAF\n", encoding="utf-8")
+            self.addCleanup(lambda: shutil.rmtree(ext_tree, ignore_errors=True))
+            docs_dir = self.root / "docs"
+            docs_bak = self.root / "docs-bak"
+            real_open_chain = tg._open_dir_chain_nofollow
+
+            def _swap_docs_ancestor(base_dir, parent_parts):
+                docs_dir.rename(docs_bak)
+                docs_dir.symlink_to(ext_tree, target_is_directory=True)
+                return real_open_chain(base_dir, parent_parts)
+
+            try:
+                with mock.patch.object(tg, "_open_dir_chain_nofollow", side_effect=_swap_docs_ancestor), \
+                        self.assertRaises(tg.Refused):
+                    tg._read_contained_receipt_bytes(self.root, "docs/reviews/rf/d00-t01-s1.md")
+                self.assertEqual(ext_leaf.read_text(encoding="utf-8"), "EXTERNAL LEAF\n")
+            finally:
+                if docs_dir.is_symlink():
+                    docs_dir.unlink()
+                if docs_bak.exists() and not docs_dir.exists():
+                    docs_bak.rename(docs_dir)
+
         # 6. Dangling symlink at revoked filename is treated as occupied and skipped to -2
         if can_symlink:
             self.tearDown()
