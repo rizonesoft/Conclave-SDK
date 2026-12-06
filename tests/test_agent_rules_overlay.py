@@ -12,16 +12,38 @@ RULE_FILES = ("CLAUDE.md", "AGENTS.md", "CODEX.md", "GEMINI.md")
 _OP_URI_RE = re.compile(r"op://", re.IGNORECASE)
 _MACHINE_PATH_RE = re.compile(
     r"(?:"
-    r"[A-Za-z]:[/\\](?:Users|GitHub)[/\\]"
-    r"|/(?:home|Users)/[A-Za-z0-9._-]+/"
-    r"|/mnt/[a-z]/(?:Users|GitHub)/"
+    r"[A-Za-z]:[/\\](?:Users|GitHub)(?:[/\\]|\b)"
+    r"|/(?:home|Users)/[A-Za-z0-9._-]+(?:/|\b)"
+    r"|/mnt/[a-z]/(?:Users|GitHub)(?:/|\b)"
     r")",
     re.IGNORECASE,
 )
 _CLAUDE_IMPORT_RE = re.compile(r"(?m)^@\.private/AGENTS\.md[ \t]*$")
 _AGENTS_POINTER_RE = re.compile(r"\.private/AGENTS\.md")
-_AGENTS_POSITIVE_RE = re.compile(r"(?i)when\s+`?\.private/AGENTS\.md`?\s+exists.*read", re.IGNORECASE)
-_AGENTS_NEGATION_RE = re.compile(r"(?i)\b(?:ignore|skip|do not read|never read)\b[^\n]*\.private/AGENTS\.md")
+_AGENTS_POSITIVE_RE = re.compile(r"(?i)when\s+`?\.private/AGENTS\.md`?\s+exists[^\n]*\bread\b")
+_LINE_NEGATION_RE = re.compile(r"(?i)\b(?:ignore|skip|never|not|avoid|refuse|forbid)\b")
+_SECONDARY_REF_RE = re.compile(r"(?i)(?:see|live\s+in|shared\s+working\s+rules)[^\n]*`?AGENTS\.md`?")
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    """Remove Markdown fenced code blocks (``` or ~~~) so examples cannot satisfy active directives."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not fence_char:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            out.append(line)
+        else:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped):
+                fence_char = ""
+                fence_len = 0
+    return "\n".join(out)
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -62,25 +84,30 @@ def check_agent_rules(root: Path) -> list[str]:
             errors.append(f"{name}: forbidden owner machine path")
 
     if "CLAUDE.md" in contents:
-        hits = _CLAUDE_IMPORT_RE.findall(contents["CLAUDE.md"])
+        active_claude = _strip_fenced_blocks(contents["CLAUDE.md"])
+        hits = _CLAUDE_IMPORT_RE.findall(active_claude)
         if len(hits) != 1:
-            errors.append(f"CLAUDE.md: expected exactly 1 '@.private/AGENTS.md' import line, found {len(hits)}")
+            errors.append(f"CLAUDE.md: expected exactly 1 active '@.private/AGENTS.md' import line, found {len(hits)}")
 
     if "AGENTS.md" in contents:
-        text = contents["AGENTS.md"]
-        hits = _AGENTS_POINTER_RE.findall(text)
+        active_agents = _strip_fenced_blocks(contents["AGENTS.md"])
+        hits = _AGENTS_POINTER_RE.findall(active_agents)
         if len(hits) != 1:
-            errors.append(f"AGENTS.md: expected exactly 1 '.private/AGENTS.md' pointer, found {len(hits)}")
-        if not _AGENTS_POSITIVE_RE.search(text) or _AGENTS_NEGATION_RE.search(text):
-            errors.append("AGENTS.md: pointer must instruct agents to read '.private/AGENTS.md' when it exists")
+            errors.append(f"AGENTS.md: expected exactly 1 active '.private/AGENTS.md' pointer, found {len(hits)}")
+        pointer_lines = [ln for ln in active_agents.splitlines() if _AGENTS_POINTER_RE.search(ln)]
+        has_negation = any(_LINE_NEGATION_RE.search(ln) for ln in pointer_lines)
+        if not _AGENTS_POSITIVE_RE.search(active_agents) or has_negation:
+            errors.append("AGENTS.md: pointer must positively instruct agents to read '.private/AGENTS.md' when it exists")
 
     for secondary in ("CODEX.md", "GEMINI.md"):
         if secondary in contents:
-            hits = _AGENTS_POINTER_RE.findall(contents[secondary])
+            active_sec = _strip_fenced_blocks(contents[secondary])
+            hits = _AGENTS_POINTER_RE.findall(active_sec)
             if hits:
                 errors.append(f"{secondary}: must not repeat '.private/AGENTS.md' pointer (found {len(hits)})")
-            if "AGENTS.md" not in contents[secondary]:
-                errors.append(f"{secondary}: must reference AGENTS.md")
+            non_heading_lines = [ln for ln in active_sec.splitlines() if not ln.lstrip().startswith("#")]
+            if not any(_SECONDARY_REF_RE.search(ln) for ln in non_heading_lines):
+                errors.append(f"{secondary}: must actively direct readers to AGENTS.md")
 
     return errors
 
@@ -122,6 +149,7 @@ class TestAgentRulesOverlay(unittest.TestCase):
             r"C:\Users\example\project",
             "C:/Users/example/project",
             "d:/github/private-repo",
+            "/home/example",
             "/home/example/www",
             "/mnt/c/Users/example",
         ):
@@ -146,8 +174,23 @@ class TestAgentRulesOverlay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_clean_fixture(root)
-            (root / "AGENTS.md").write_text("# AGENTS.md\nIgnore `.private/AGENTS.md`.\n", encoding="utf-8")
+            (root / "CLAUDE.md").write_text("# CLAUDE.md\n~~~text\n@.private/AGENTS.md\n~~~\n", encoding="utf-8")
+            self.assertTrue(any("CLAUDE.md" in e for e in check_agent_rules(root)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            (root / "AGENTS.md").write_text(
+                "# AGENTS.md\nWhen `.private/AGENTS.md` exists, agents must never read it.\n",
+                encoding="utf-8",
+            )
             self.assertTrue(any("AGENTS.md" in e for e in check_agent_rules(root)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            (root / "CODEX.md").write_text("# AGENTS.md\n", encoding="utf-8")
+            self.assertTrue(any("CODEX.md" in e for e in check_agent_rules(root)))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -164,9 +207,11 @@ class TestAgentRulesOverlay(unittest.TestCase):
             (root / "AGENTS.md").unlink()
             try:
                 os.symlink(real, root / "AGENTS.md")
-            except OSError:
-                # WORKAROUND: Windows needs SeCreateSymbolicLinkPrivilege for file symlinks
-                self.skipTest("symlink creation not permitted on this host")
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    # WORKAROUND: Windows needs SeCreateSymbolicLinkPrivilege (ERROR_PRIVILEGE_NOT_HELD) for file symlinks
+                    self.skipTest("symlink creation not permitted on this host")
+                raise
             self.assertTrue(any("symlink" in e for e in check_agent_rules(root)))
 
 
