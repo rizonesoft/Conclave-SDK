@@ -261,7 +261,7 @@ Sections: 45 | Checklist items: 216
 | [x]    | D06 T03 §12 | Deny-list atomic snapshot                                            | none        | 2     |
 | [x]    | D06 T03 §13 | Pre-push hook outcome tests                                          | none        | 2     |
 | [x]    | D06 T04 §1  | Every open finding scheduled, fixed or closed                        | none        | 5     |
-| [ ]    | D06 T04 §2  | Wire or report wordpress-phpcs-pre-push hook in doctor               | none        | 3     |
+| [x]    | D06 T04 §2  | Wire or report wordpress-phpcs-pre-push hook in doctor               | none        | 3     |
 | [ ]    | D06 T04 §3  | General WordPress code deploy helper with read-back                  | none        | 3     |
 | [ ]    | D06 T04 §4  | Contain adopted receipt paths in todo_graph unstamp                  | none        | 3     |
 | [ ]    | D06 T04 §5  | Strip attended and production from unattended CONCLAVE_HAVE          | none        | 3     |
@@ -299,6 +299,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 176/209 verified sections, 15 ready to run now.
+Progress: 177/209 verified sections, 14 ready to run now.
 
 Checklist: 1303/1454 items completed (includes Commit items).

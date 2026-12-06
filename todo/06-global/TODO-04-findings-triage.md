@@ -32,7 +32,7 @@ depends_on: ["private-overlay"]
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Every open finding scheduled, fixed or closed | -- | [x] |
-| 2 | §2 | Wire or report wordpress-phpcs-pre-push hook in doctor | §1 | [ ] |
+| 2 | §2 | Wire or report wordpress-phpcs-pre-push hook in doctor | §1 | [x] |
 | 3 | §3 | General WordPress code deploy helper with read-back | §1 | [ ] |
 | 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [ ] |
 | 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [ ] |
@@ -100,6 +100,9 @@ depends_on: ["private-overlay"]
 - [x] Commit: `wordpress: report wordpress-phpcs-pre-push hook status in doctor (D06 T04 §2)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_forge.ForgeProvisionTests.test_wordpress_phpcs_hook_doctor_reports_unwired_and_wired_states` exits 0 and `python scripts/todo-graph.py validate` exits 0.
+
+> **Verified:** 2026-12-06 | §2 | e2816094363601208ec168141fa64aece79d5dad
+> **Review:** `docs/reviews/d06-t04-s2.json`
 
 ## 3. General WordPress code deploy helper with read-back
 

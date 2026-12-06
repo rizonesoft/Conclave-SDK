@@ -1,0 +1,116 @@
+{
+  "ref": "D06 T04 \u00a72",
+  "title": "Wire or report wordpress-phpcs-pre-push hook in doctor",
+  "implementation_sha": "e2816094363601208ec168141fa64aece79d5dad",
+  "date": "2026-12-06",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T04-s2.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "CI tests.yml green at e2816094 https://github.com/rizonesoft/Conclave-SDK/actions/runs/47693354281"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T04-s2.md",
+    "verdict": "capped",
+    "candidate": "8a86d46fa6b8072684272e8a417df997adb91211",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T04-s2.md",
+    "candidate": "810207a5f439f5671ec11a8a854cc0263cfcb892",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "810207a5f439f5671ec11a8a854cc0263cfcb892",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 6,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-06T18:54:04Z",
+      "candidate": "e5f983a185e54bcc7698f588b68eccd22e4018ed",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-06T19:01:49Z",
+      "candidate": "074f6b27e1c4f12e6ee0931a94ecfb176c89a7fa",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-06T19:11:15Z",
+      "candidate": "8a86d46fa6b8072684272e8a417df997adb91211",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}
