@@ -300,13 +300,22 @@ class LocalSettingsReaderTests(unittest.TestCase):
             self.assertIn(b".private/\n", conc_ig.read_bytes())
             self.assertIn(extra, conc_ig.read_bytes())
 
-    def test_working_file_symlink_override_is_accepted(self):
+    def test_working_file_symlink_override_and_overlay_are_refused(self):
         target = _write(self.root, "external.toml", '[vault]\ncli = "custom-op"\n')
-        link = self.root / ".conclave" / "local.toml"
-        if not _try_symlink(link, target):
+        link_local = self.root / ".conclave" / "local.toml"
+        link_local.parent.mkdir(parents=True, exist_ok=True)
+        if not _try_symlink(link_local, target):
             self.skipTest("symlinks require privilege on this host")
-        data = self.ls.read_local_settings(self.root)
-        self.assertEqual(data["vault"]["cli"], "custom-op")
+        with self.assertRaisesRegex(self.ls.LocalSettingsError, r"\.conclave/local\.toml.*symlink"):
+            self.ls.read_local_settings(self.root)
+        link_local.unlink()
+
+        link_overlay = self.root / ".private" / "local.toml"
+        link_overlay.parent.mkdir(parents=True, exist_ok=True)
+        if not _try_symlink(link_overlay, target):
+            self.skipTest("symlinks require privilege on this host")
+        with self.assertRaisesRegex(self.ls.LocalSettingsError, r"\.private/local\.toml.*symlink"):
+            self.ls.read_local_settings(self.root)
 
     def test_removing_overlay_reverts_cleanly_to_override_only(self):
         overlay = _write(self.root, ".private/local.toml", '[alert]\nsender = "ov@example.com"\nto = "ov@example.com"\n')

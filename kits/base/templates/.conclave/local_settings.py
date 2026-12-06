@@ -2,8 +2,8 @@
 
 Installed by the Conclave-SDK base kit (and shared with kits that read local settings). Every settings reader
 calls `read_local_settings(root)` or `load_local_settings(root)`: `.private/local.toml` supplies the owner's
-defaults and `.conclave/local.toml` overrides it per key for this machine. A missing file is skipped; a broken
-symlink, directory, unreadable file, or invalid TOML is always refused naming the file and reason.
+defaults and `.conclave/local.toml` overrides it per key for this machine. A missing file is skipped; any
+symlink or junction (working or broken), directory, unreadable file, or invalid TOML is always refused naming the file and reason.
 """
 
 from __future__ import annotations
@@ -38,19 +38,23 @@ def _is_link(path: Path) -> bool:
 
 def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
     """Read and parse one UTF-8 TOML file. Raises FileNotFoundError only when the path is genuinely absent
-    (not a broken symlink or junction); raises LocalSettingsError for a broken symlink/junction, directory, FIFO,
-    I/O error, or bad TOML. Follows working symlinks/junctions to regular files while using O_NONBLOCK + fstat so
-    a FIFO never hangs."""
+    (not a symlink or junction); raises LocalSettingsError for any symlink/junction (working or broken),
+    directory, FIFO, I/O error, or bad TOML. Uses O_NOFOLLOW (when available) + O_NONBLOCK + fstat so a
+    symlink race never loads an external file and a FIFO never hangs."""
     target = Path(path)
     shown = label if label is not None else str(target)
     try:
-        if (_is_link(target) and not target.exists()) or (_is_link(target.parent) and not target.parent.exists()):
-            raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (broken symlink)")
+        if _is_link(target):
+            reason = "symlink" if target.exists() else "broken symlink"
+            raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML ({reason})")
+        if _is_link(target.parent):
+            reason = "symlinked parent" if target.parent.exists() else "broken symlink"
+            raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML ({reason})")
     except LocalSettingsError:
         raise
     except OSError as exc:
         raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML ({exc})") from None
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(target, flags)
     except FileNotFoundError:
