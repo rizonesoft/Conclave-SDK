@@ -870,12 +870,22 @@ class ForgeProvisionTests(unittest.TestCase):
         self.assertEqual(_hook_row(site)["status"], "setup_required")
         _write_hook(default_pre_push, "#!/usr/bin/env bash\ncd ../other\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n")
         self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(
+            default_pre_push,
+            "#!/usr/bin/env bash\nif test -d ../other; then\n  cd ../other\nfi\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n",
+        )
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(
+            default_pre_push,
+            "#!/usr/bin/env bash\nset -e\nif [ -n \"$CI\" ]; then\n  set +e\nfi\nbash scripts/hooks/wordpress-phpcs-pre-push.sh\nexit 0\n",
+        )
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
         other_script = (self.target / "other-checkout" / "scripts/hooks/wordpress-phpcs-pre-push.sh").as_posix()
         _write_hook(default_pre_push, f"#!/usr/bin/env bash\nbash {other_script} || exit 1\n")
         self.assertEqual(_hook_row(site)["status"], "setup_required")
         _write_hook(
             default_pre_push,
-            "#!/usr/bin/env bash\nrun_phpcs() {\n  bash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n}\n",
+            "#!/usr/bin/env bash\nrun_phpcs() {\n  echo '}'\n  bash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n}\n",
         )
         self.assertEqual(_hook_row(site)["status"], "setup_required")
         _write_hook(
@@ -883,13 +893,20 @@ class ForgeProvisionTests(unittest.TestCase):
             "#!/usr/bin/env bash\nlint() (\n  bash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n)\n",
         )
         self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(
+            default_pre_push,
+            "#!/usr/bin/env bash\ncat <<'EOF'\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\nEOF\n",
+        )
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
         _write_hook(default_pre_push, "#!/usr/bin/env bash\necho scripts/hooks/wordpress-phpcs-pre-push.sh\n")
         self.assertEqual(_hook_row(site)["status"], "setup_required")
         _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh\nexit 0\n")
         self.assertEqual(_hook_row(site)["status"], "setup_required")
 
-        # 2f2. Valid redirections (>&2 || exit 1), quoted absolute path with spaces, and multiline if-guard -> ok
+        # 2f2. Valid redirections (spaced and attached >&2 || exit 1), quoted absolute path with spaces, and multiline if-guard -> ok
         _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh >&2 || exit 1\n")
+        self.assertEqual(_hook_row(site)["status"], "ok")
+        _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh>&2 || exit 1\n")
         self.assertEqual(_hook_row(site)["status"], "ok")
         spaced_site = self.target / "My Site"
         spaced_site.mkdir()
