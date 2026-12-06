@@ -993,10 +993,20 @@ class RealTable(unittest.TestCase):
                 return real_realpath(path_str)
 
             ov_suites = [{**forge._unittest_suite("ov-race", ".private/global/race_suite", 60), "overlay": True}]
-            with mock.patch.object(os.path, "realpath", side_effect=racing_realpath):
+            enumerated: list[Path] = []
+            real_iterdir = Path.iterdir
+
+            def tracking_iterdir(self_path):
+                enumerated.append(self_path)
+                return real_iterdir(self_path)
+
+            with mock.patch.object(os.path, "realpath", side_effect=racing_realpath), \
+                 mock.patch.object(Path, "iterdir", tracking_iterdir):
                 with self.assertRaises(forge.UnownedTestsError) as ctx:
                     forge.check_all(suites=ov_suites, root=root, excluded={})
             self.assertIn("escapes repository root", str(ctx.exception))
+            self.assertNotIn(pkg_dir, enumerated)
+            self.assertNotIn(outside, enumerated)
 
     def test_containment_handles_windows_short_path_root_alias(self):
         """Reproduces Windows CI RUNNER~1 vs runneradmin realpath alias during recursive suite containment."""
