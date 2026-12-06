@@ -1472,12 +1472,16 @@ class ConsumerIntegrationTests(unittest.TestCase):
             ]),
             re.IGNORECASE,
         )
-        allowed_overlay_slug = (
-            ("forge.py", 'DEFAULT_OVERLAY_REPO = "rizone' + 'tech/Conclave-SDK-private"'),
-            ("AGENTS.md", "(from `rizone" + "tech/Conclave-SDK-private`)"),
-        )
+        allowed_overlay_slugs = {
+            "forge.py": ('DEFAULT_OVERLAY_REPO = "rizone' + 'tech/Conclave-SDK-private"',),
+            "AGENTS.md": ("(from `rizone" + "tech/Conclave-SDK-private`)",),
+        }
         res = subprocess.run(
-            ["git", "ls-files", "kits", "forge.py", "scripts", "tests", ".claude", ".codex", ".agents", "AGENTS.md"],
+            [
+                "git", "ls-files",
+                "kits", "forge.py", "scripts", "tests", ".claude", ".codex", ".agents",
+                "AGENTS.md", ".conclave/local.example.toml",
+            ],
             cwd=str(REPO),
             capture_output=True,
             text=True,
@@ -1494,11 +1498,18 @@ class ConsumerIntegrationTests(unittest.TestCase):
             except UnicodeDecodeError:
                 continue
             for lineno, line in enumerate(text.splitlines(), 1):
-                if forbidden.search(line):
-                    if any(rel == f and marker in line for f, marker in allowed_overlay_slug):
-                        continue
+                candidate = line
+                for allowed in allowed_overlay_slugs.get(rel, ()):
+                    candidate = candidate.replace(allowed, "")
+                if forbidden.search(candidate):
                     hits.append(f"{rel}:{lineno}")
         self.assertEqual(hits, [], f"unexpected owner/client literals in public core: {hits}")
+
+        # Fixture-specific neutrality guards (documented Conclave default stays valid in kit runtime/templates)
+        todo_graph_text = (REPO / "tests" / "test_todo_graph.py").read_text(encoding="utf-8")
+        self.assertNotIn("nova" + "mira", todo_graph_text.lower())
+        ls_test_text = (REPO / "tests" / "test_local_settings.py").read_text(encoding="utf-8")
+        self.assertNotIn('name = "Con' + 'clave"', ls_test_text)
 
 
 if __name__ == "__main__":

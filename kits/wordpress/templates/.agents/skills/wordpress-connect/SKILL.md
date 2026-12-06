@@ -18,7 +18,7 @@ Run `python3 forge.py doctor <repo> wordpress` after each step; it lists what is
 
 ## 2. SSH/SFTP
 
-Look for an existing vault item first (`<vault.cli> item list --vault <vault.name>`, using `[vault]` from `.conclave/local.toml` or `.private/local.toml`, defaults `conclave-op` and `Conclave`; titles only). Reuse a working one instead of resetting.
+Look for an existing vault item first (`<vault.cli> item list --vault <vault.name>`, resolving `[vault]` per key by merging `.private/local.toml` with `.conclave/local.toml` winning via `.conclave/local_settings.py` / `wp_site.vault_settings()`, defaults `conclave-op` and `Conclave`; titles only). Reuse a working one instead of resetting.
 
 - **Pressable:** with the owner's approval, `python3 scripts/sftp-item.py --title "<Site> Production SSH SFTP"` resets the owner FTP account's password through the Pressable MCP and pipes it straight into a new vault item. It needs the Pressable MCP connection from step 3 pinned first. Put the printed `item_id` and `username` into `ssh.item` and `ssh.username`.
 - **WordPress.com (Atomic):** the connector cannot create SFTP credentials, so this is the owner's step: Hosting Dashboard, the site, Settings, SFTP/SSH, Create credentials, then Enable SSH access. Ask the owner to create a Conclave Login item (never paste the password in chat) with fields labelled `username`, `password`, `hostname` (the SFTP URL shown there), `ssh_hostname` (`ssh.wp.com`), `port`, `site_id`, `site_url` and `environment`, matching the pin exactly. Both hosts are checked, so an edited pin can never send the password elsewhere. Copy the SFTP URL and username into `ssh.sftp_host` and `ssh.username`, and the item's id into `ssh.item`.
