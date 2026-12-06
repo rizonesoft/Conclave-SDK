@@ -1108,7 +1108,7 @@ def _tokenize_shell_statements(text: str) -> list[list[tuple[str, str, bool]]]:
     has_quote = False
     in_single = False
     in_double = False
-    pending_heredocs: list[tuple[str, bool]] = []  # (delimiter, strip_tabs)
+    pending_heredocs: list[tuple[str, bool, bool]] = []  # (delimiter, strip_tabs, delim_quoted)
     expect_heredoc_delim: bool | None = None  # None, or strip_tabs bool
 
     def _record_word_or_heredoc() -> None:
@@ -1116,7 +1116,7 @@ def _tokenize_shell_statements(text: str) -> list[list[tuple[str, str, bool]]]:
         if buf or has_quote:
             val = "".join(buf)
             if expect_heredoc_delim is not None:
-                pending_heredocs.append((val, expect_heredoc_delim))
+                pending_heredocs.append((val, expect_heredoc_delim, has_quote))
                 expect_heredoc_delim = None
                 tokens.append(("redir", val, has_quote))
             else:
@@ -1183,14 +1183,21 @@ def _tokenize_shell_statements(text: str) -> list[list[tuple[str, str, bool]]]:
             i += 1
             # Consume any queued here-document bodies starting on the next physical line.
             while pending_heredocs and i < n:
-                delim, strip_tabs = pending_heredocs.pop(0)
+                delim, strip_tabs, delim_quoted = pending_heredocs.pop(0)
+                continued = False
                 while i < n:
                     nl = src.find("\n", i)
                     line = src[i:] if nl == -1 else src[i:nl]
                     i = n if nl == -1 else nl + 1
                     candidate = line.lstrip("\t") if strip_tabs else line
-                    if candidate == delim:
+                    if not continued and candidate == delim:
                         break
+                    if not delim_quoted:
+                        # An unquoted heredoc joins backslash-newline continuations (odd trailing backslashes).
+                        trailing_bs = len(line) - len(line.rstrip("\\"))
+                        continued = (trailing_bs % 2) == 1
+                    else:
+                        continued = False
             continue
 
         # Here-document operator (`<<-` or `<<`, but not `<<<` here-string).
@@ -1217,7 +1224,7 @@ def _tokenize_shell_statements(text: str) -> list[list[tuple[str, str, bool]]]:
             else:
                 _record_word_or_heredoc()
                 fd_prefix = ""
-            redir_m = re.match(r"(?:>&(?:\d+|-)?|<&(?:\d+|-)?|<<<|>>|<>|&>>|&>|[<>])", src[i:])
+            redir_m = re.match(r"(?:>&(?:\d+|-)?|<&(?:\d+|-)?|<<<|>>|<>|>\||&>>|&>|[<>])", src[i:])
             if redir_m:
                 tokens.append(("redir", fd_prefix + redir_m.group(0), False))
                 i += redir_m.end()
@@ -1285,7 +1292,7 @@ def _pre_push_invokes_wordpress_phpcs(text: str, target_root: Path | None = None
             if kind == "redir":
                 # File-descriptor duplications (`>&2`, `2>&1`, `>&-`) and heredoc operators (`<<`, `<<-`,
                 # whose delimiter was already emitted as a `redir` token) do not consume the next `word`.
-                if not re.search(r"[<>]&(?:\d+|-)$", val) and not val.endswith(("<<", "<<-")) and val in (">", ">>", "<", "<>", "<<<", "&>", "&>>", ">&", "<&") or re.fullmatch(r"\d+(?:>|>>|<|<>|<<<|>&|<&)", val):
+                if not re.search(r"[<>]&(?:\d+|-)$", val) and not val.endswith(("<<", "<<-")) and val in (">", ">>", ">|", "<", "<>", "<<<", "&>", "&>>", ">&", "<&") or re.fullmatch(r"\d+(?:>|>>|>\||<|<>|<<<|>&|<&)", val):
                     skip_next = True
                 continue
             out.append((kind, val, quoted))
@@ -1336,23 +1343,55 @@ def _pre_push_invokes_wordpress_phpcs(text: str, target_root: Path | None = None
             or (len(stmt) >= 3 and stmt[0][0] == "word" and stmt[1][:2] == ("op", "(") and stmt[2][:2] == ("op", ")"))
         )
 
-        # Conservative sound dataflow: any `cd`/`pushd`/`popd` or `set +e`/`set +o errexit` at ANY depth
-        # invalidates relative-path cwd identity or `errexit` guarantees for subsequent statements.
-        stmt_words = [v for k, v, _ in stmt if k == "word"]
-        if stmt_words and not is_func_def:
-            if any(w in ("cd", "pushd", "popd") for w in stmt_words[:2]):
-                # Check if cd/pushd/popd is the command head (including after `then`/`do`/`else`).
-                cmd_heads = [stmt_words[0]] + ([stmt_words[1]] if stmt_words[0] in ("then", "do", "else") and len(stmt_words) > 1 else [])
-                if any(h in ("cd", "pushd", "popd") for h in cmd_heads):
+        # Split statement into simple-command word lists at command-separator operators (`&&`, `||`, `|`, `|&`, `&`)
+        # and leading compound keywords (`then`, `do`, `else`, `elif`, `{`) so we inspect ONLY true command heads.
+        simple_cmds: list[list[str]] = []
+        cur_cmd: list[str] = []
+        for k, v, q in stmt:
+            if k == "op" and v in ("&&", "||", "|", "|&", "&", "(", ")"):
+                if cur_cmd:
+                    simple_cmds.append(cur_cmd)
+                    cur_cmd = []
+            elif k == "word":
+                if not cur_cmd and not q and v in ("then", "do", "else", "elif", "{", "}", "fi", "esac", "done"):
+                    continue
+                cur_cmd.append(v)
+        if cur_cmd:
+            simple_cmds.append(cur_cmd)
+
+        def _parse_set_errexit(args: list[str]) -> bool | None:
+            """Parse `set` options up to `--` or `-`; return True/False if `-e`/`+e` was set, else None."""
+            result: bool | None = None
+            ai = 0
+            while ai < len(args):
+                arg = args[ai]
+                if arg in ("--", "-"):
+                    break
+                if arg == "-o" and ai + 1 < len(args):
+                    if args[ai + 1] == "errexit":
+                        result = True
+                    ai += 2
+                    continue
+                if arg == "+o" and ai + 1 < len(args):
+                    if args[ai + 1] == "errexit":
+                        result = False
+                    ai += 2
+                    continue
+                if re.fullmatch(r"-[a-zA-Z]+", arg) and "e" in arg[1:]:
+                    result = True
+                elif re.fullmatch(r"\+[a-zA-Z]+", arg) and "e" in arg[1:]:
+                    result = False
+                ai += 1
+            return result
+
+        # Conservative sound dataflow: any `cd`/`pushd`/`popd` or `set +e`/`set +o errexit` in command position
+        # at ANY depth invalidates relative-path cwd identity or `errexit` guarantees for subsequent statements.
+        if not is_func_def:
+            for sc in simple_cmds:
+                if sc[0] in ("cd", "pushd", "popd"):
                     cwd_changed = True
-            for w_i, w in enumerate(stmt_words):
-                if w == "set":
-                    for arg in stmt_words[w_i + 1:]:
-                        if re.fullmatch(r"\+[a-zA-Z]*e[a-zA-Z]*", arg):
-                            errexit = False
-                    for j in range(w_i + 1, len(stmt_words) - 1):
-                        if stmt_words[j] == "+o" and stmt_words[j + 1] == "errexit":
-                            errexit = False
+                elif sc[0] == "set" and _parse_set_errexit(sc[1:]) is False:
+                    errexit = False
 
         if mentions_hook:
             if terminated:
@@ -1405,40 +1444,49 @@ def _pre_push_invokes_wordpress_phpcs(text: str, target_root: Path | None = None
                             return True, "ok"
                         saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is not propagated when followed by later commands"
         elif effective_depth == 0 and not is_func_def:
-            if stmt_words:
-                head = stmt_words[0]
-                if head == "set":
-                    for arg in stmt_words[1:]:
-                        if re.fullmatch(r"-[a-zA-Z]*e[a-zA-Z]*", arg):
-                            errexit = True
-                        elif re.fullmatch(r"\+[a-zA-Z]*e[a-zA-Z]*", arg):
-                            errexit = False
-                    for j in range(1, len(stmt_words) - 1):
-                        if stmt_words[j] == "-o" and stmt_words[j + 1] == "errexit":
-                            errexit = True
-                        elif stmt_words[j] == "+o" and stmt_words[j + 1] == "errexit":
-                            errexit = False
-                elif head == "exit":
+            if simple_cmds:
+                head_cmd = simple_cmds[0]
+                if head_cmd[0] == "set":
+                    parsed_e = _parse_set_errexit(head_cmd[1:])
+                    if parsed_e is not None:
+                        errexit = parsed_e
+                elif head_cmd[0] == "exit" and len(simple_cmds) == 1:
                     terminated = True
-                elif head == "exec" and len(stmt_words) > 1:
+                elif head_cmd[0] == "exec" and len(head_cmd) > 1 and len(simple_cmds) == 1:
                     terminated = True
 
-        # Update compound block depths across the statement (unquoted reserved keywords and operators only).
+        # Update compound block depths across the statement: ONLY unquoted reserved words in command position
+        # (start of statement or after `;`/`&&`/`||`/`|`/`&`/`(`/compound keyword) change keyword or brace depth.
+        at_cmd_pos = True
         for tok_i, (k, v, q) in enumerate(stmt):
-            if k == "word" and not q:
-                if v in ("if", "case", "for", "while", "until"):
-                    kw_depth += 1
-                elif v in ("fi", "esac", "done"):
-                    kw_depth = max(0, kw_depth - 1)
-                elif v == "{":
+            if k == "word":
+                if not q and at_cmd_pos:
+                    if v in ("if", "case", "for", "while", "until"):
+                        kw_depth += 1
+                    elif v in ("fi", "esac", "done"):
+                        kw_depth = max(0, kw_depth - 1)
+                    elif v == "{":
+                        brace_depth += 1
+                    elif v == "}":
+                        brace_depth = max(0, brace_depth - 1)
+                    elif v in ("then", "do", "else", "elif", "function"):
+                        pass
+                    else:
+                        at_cmd_pos = False
+                elif not q and v == "{" and is_func_def:
                     brace_depth += 1
-                elif v == "}":
-                    brace_depth = max(0, brace_depth - 1)
+                    at_cmd_pos = True
+                else:
+                    at_cmd_pos = False
             elif k == "op":
                 if v == "(" and not (tok_i >= 1 and stmt[tok_i - 1][0] == "word" and tok_i + 1 < len(stmt) and stmt[tok_i + 1][:2] == ("op", ")")):
                     paren_depth += 1
+                    at_cmd_pos = True
                 elif v == ")" and not (tok_i >= 2 and stmt[tok_i - 2][0] == "word" and stmt[tok_i - 1][:2] == ("op", "(")):
                     paren_depth = max(0, paren_depth - 1)
+                    at_cmd_pos = True
+                elif v in ("&&", "||", "|", "|&", "&", ";", "\n"):
+                    at_cmd_pos = True
 
     return False, saw_ref_reason or f"does not invoke {WORDPRESS_PHPCS_HOOK}"
 
