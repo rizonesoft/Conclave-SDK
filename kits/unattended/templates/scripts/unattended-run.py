@@ -556,7 +556,7 @@ def _launch(root: Path, run_session: str, argv: list[str], session: str, writer_
 
 # Set once a start has brought the project's kits up to date, so the start it re-runs on the new code does not again.
 KITS_CHECKED = "CONCLAVE_KITS_CHECKED"
-# Where the SDK's global/deploy.py records its checkout on this machine (read with SDK_POINTER_ENV, for tests).
+# Where the SDK's .private/global/deploy.py records its checkout on this machine (read with SDK_POINTER_ENV, for tests).
 SDK_POINTER = Path.home() / ".conclave" / "config" / "sdk.json"
 SDK_POINTER_ENV = "CONCLAVE_SDK_POINTER"
 

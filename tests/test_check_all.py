@@ -856,6 +856,37 @@ class RealTable(unittest.TestCase):
             self.assertIn("escapes repository root", str(ctx.exception))
             self.assertFalse(sentinel.exists(), "external module must never be imported")
 
+    def test_nested_escaping_package_link_refused_without_importing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            outside = Path(tmp) / "outside_pkg"
+            sentinel = Path(tmp) / "nested_sentinel.txt"
+            root.mkdir()
+            outside.mkdir()
+            self._init_git_root(root)
+            (outside / "__init__.py").write_text("", encoding="utf-8")
+            (outside / "test_nested.py").write_text(
+                f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('RAN', encoding='utf-8')\n"
+                "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n",
+                encoding="utf-8",
+            )
+            suite_dir = root / ".private" / "global" / "nested_suite"
+            pkg_dir = suite_dir / "pkg"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            link_path = pkg_dir / "ext_pkg"
+            if os.name == "nt":
+                no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(outside)],
+                               check=True, capture_output=True, creationflags=no_window)
+            else:
+                os.symlink(outside, link_path)
+            ov_suites = [{**forge._unittest_suite("ov-nested", ".private/global/nested_suite", 60), "overlay": True}]
+            with self.assertRaises(forge.UnownedTestsError) as ctx:
+                forge.check_all(suites=ov_suites, root=root, excluded={})
+            self.assertIn("escapes repository root", str(ctx.exception))
+            self.assertFalse(sentinel.exists(), "nested external module must never be imported")
+
     def test_every_repository_test_file_is_owned_or_explicitly_excluded(self):
         self.assertEqual(forge.unowned_tests(), [])
         self.assertEqual(forge._inventory_problems(ROOT, forge.SUITES, forge.EXCLUDED_TESTS), [])

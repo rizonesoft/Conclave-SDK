@@ -719,7 +719,11 @@ def replay(transcript: Path, repo: Path, judge: str, since: str = "", until: str
 
 
 def default_judge() -> str:
-    return str(HERE.parents[3] / "global" / "mechanics" / "judge.py")
+    sdk = HERE.parents[3]
+    priv = sdk / ".private" / "global" / "mechanics" / "judge.py"
+    if priv.is_file():
+        return str(priv)
+    return str(sdk / "global" / "mechanics" / "judge.py")
 
 
 def main(argv=None) -> int:

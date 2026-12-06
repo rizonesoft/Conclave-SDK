@@ -19,6 +19,6 @@ Document and presentation helpers use local tools when invoked (`openpyxl`, `pan
 ## Installation
 
 ```powershell
-python global/deploy.py --agent agy
+python .private/global/deploy.py --agent agy
 agy plugin validate plugins/agy/craft --strict
 ```

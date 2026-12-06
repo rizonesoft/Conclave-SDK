@@ -36,7 +36,7 @@ python3 plugins/agy/powertools/hooks/design_watch.py --replay <brain>/<conversat
 Deploy on Windows and WSL from this checkout without manually editing `~/.gemini/config/config.json`:
 
 ```powershell
-python global/deploy.py --agent agy
+python .private/global/deploy.py --agent agy
 ```
 
 Validate with Antigravity:

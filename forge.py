@@ -6002,8 +6002,10 @@ def _repo_test_files(root: Path) -> list[str]:
             continue
         rel = _normalize_repo_path(raw.decode("utf-8", errors="replace"))
         name = PurePosixPath(rel).name
-        if any(fnmatch.fnmatchcase(name, pattern) for pattern in TEST_FILE_PATTERNS) and (root / rel).is_file():
-            found.add(rel)
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in TEST_FILE_PATTERNS):
+            cand = root / rel
+            if not cand.is_symlink() and cand.is_file():
+                found.add(rel)
     return sorted(found)
 
 
@@ -6283,7 +6285,7 @@ def _overlay_state(target_root: Path) -> tuple[bool, str | None]:
 
 
 def _suite_containment_problems(target_root: Path, table: list[dict], overlay_present: bool) -> list[str]:
-    """Validate that every active suite folder and discovered test file stays inside target_root,
+    """Validate recursively that every active suite folder, nested package, and test file stays inside target_root,
     and that a present overlay provides every declared overlay suite."""
     problems: list[str] = []
     for suite in table:
@@ -6297,9 +6299,24 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
             problems.append(f"{suite['path']}: overlay suite missing while .private/ is present")
             continue
         if suite.get("kind") == "unittest" and suite_path.is_dir():
-            for f in sorted(suite_path.glob("test*.py")):
-                if _path_escapes_root(target_root, f):
-                    problems.append(f"{suite['path']}/{f.name}: test file escapes repository root")
+            for cur_dir, dirnames, filenames in os.walk(suite_path, followlinks=False):
+                cur_path = Path(cur_dir)
+                keep_dirs = []
+                for dname in sorted(dirnames):
+                    sub = cur_path / dname
+                    if _path_escapes_root(target_root, sub):
+                        rel = sub.relative_to(target_root).as_posix()
+                        problems.append(f"{rel}: directory escapes repository root")
+                    else:
+                        keep_dirs.append(dname)
+                dirnames[:] = keep_dirs
+                for fname in sorted(filenames):
+                    if not fname.endswith(".py"):
+                        continue
+                    fpath = cur_path / fname
+                    if _path_escapes_root(target_root, fpath):
+                        rel = fpath.relative_to(target_root).as_posix()
+                        problems.append(f"{rel}: test file escapes repository root")
     return problems
 
 
@@ -6321,11 +6338,13 @@ def check_all(full: bool = False, only=(), skip=(), suites: list[dict] | None = 
     if unknown:
         raise ValueError(f"unknown suite {', '.join(unknown)} (the suites are: {', '.join(names)})")
     overlay_present, overlay_err = _overlay_state(Path(target_root))
-    problems = _inventory_problems(target_root, table, excluded_map)
+    problems: list[str] = []
     if overlay_err:
         problems.append(overlay_err)
     else:
         problems += _suite_containment_problems(Path(target_root), table, overlay_present)
+    if not problems:
+        problems += _inventory_problems(target_root, table, excluded_map)
     if shard is not None and not problems:
         # Every test file of a sharded suite must fall in one of its shards, or no CI job would run it.
         for suite in table:

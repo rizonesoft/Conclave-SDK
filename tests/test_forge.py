@@ -1465,9 +1465,10 @@ class BosunPageTests(unittest.TestCase):
             self.assertNotIn(chr(0x2013), line)
 
     def test_the_global_readme_links_the_page(self):
+        if not (FORGE_ROOT / ".private").is_dir():
+            self.skipTest("private overlay not present (.private/)")
         readme = FORGE_ROOT / ".private/global/README.md"
-        if not readme.is_file():
-            self.skipTest("private overlay not present (.private/global/README.md)")
+        self.assertTrue(readme.is_file(), ".private/global/README.md missing while .private/ is present")
         links = re.findall(r"\]\(([^)]*bosun\.md)\)", readme.read_text(encoding="utf-8"))
         self.assertEqual(len(links), 1)
         self.assertEqual((readme.parent / links[0]).resolve(), self.PAGE.resolve())
