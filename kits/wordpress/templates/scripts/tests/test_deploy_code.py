@@ -80,6 +80,8 @@ class StatefulFakeRemote:
         self.uppercase_live_readback = False
         self.timeout_live_readback = False
         self.fail_publish = False
+        self.drop_ack_after_publish = False
+        self.fail_recovery_probe = False
         self.fail_lock_release = False
         self.fail_backup_cleanup = False
         self.stage_symlink = False
@@ -158,7 +160,7 @@ class StatefulFakeRemote:
                 return subprocess.CompletedProcess(arguments, 0, "ERR:parent\n", "")
             if live_p.is_symlink():
                 return subprocess.CompletedProcess(arguments, 0, "ERR:symlink\n", "")
-            return subprocess.CompletedProcess(arguments, 0, "OK\n", "")
+            return subprocess.CompletedProcess(arguments, 0, "OK:EXISTS\n" if live_p.exists() else "OK:NEW\n", "")
 
         # 6. Upload single file or tar stream in ONE SSH call
         if "echo UPLOADED" in cmd:
@@ -226,33 +228,35 @@ class StatefulFakeRemote:
             lines.append("DONE")
             return subprocess.CompletedProcess(arguments, 0, "\n".join(lines) + "\n", "")
 
-        # 9. Publish swap (single-file cp+mv -f OR directory mv+mv)
-        if "echo BACKED_UP" in cmd and "echo PUBLISHED" in cmd:
-            m_mv = re.search(r"(?:mv|cp -p) (\S+) (\S+) && echo BACKED_UP.*?if mv (?:-f )?(\S+) (\S+);", cmd)
-            assert m_mv, cmd
-            live_v = shlex.split(m_mv.group(1))[0]
-            backup_v = shlex.split(m_mv.group(2))[0]
-            stage_v = shlex.split(m_mv.group(3))[0]
+        # 9. Publish swap (same-FS rename / renameat2 RENAME_EXCHANGE, cross-mount safe)
+        if "d_stage=$(stat -c %d" in cmd and "echo PUBLISHED" in cmd:
+            m_stage = re.search(r"swap_src=([^\s;]+);", cmd)
+            m_live = re.search(r"if \[ -e ([^\s;]+) \]; then", cmd)
+            m_bk = re.search(r"(?:cp -p [^\s;]+|mv \"\$swap_src\") ([^\s;]+)", cmd)
+            assert m_stage and m_live and m_bk, cmd
+            stage_v = shlex.split(m_stage.group(1))[0]
+            live_v = shlex.split(m_live.group(1))[0]
+            backup_v = shlex.split(m_bk.group(1))[0]
             live_p = self._map(live_v)
             backup_p = self._map(backup_v)
             stage_p = self._map(stage_v)
-            is_cp = "cp -p " in cmd
+            is_cp = "mv -f \"$swap_src\"" in cmd
             out_lines = []
+            if self.fail_publish:
+                return subprocess.CompletedProcess(arguments, 1, "ERR:publish\n", "")
             if live_p.exists():
                 if is_cp:
                     shutil.copy2(str(live_p), str(backup_p))
+                    live_p.unlink()
+                    shutil.move(str(stage_p), str(live_p))
                 else:
                     shutil.move(str(live_p), str(backup_p))
+                    shutil.move(str(stage_p), str(live_p))
                 out_lines.append("BACKED_UP")
-            if self.fail_publish:
-                if not is_cp and backup_p.exists():
-                    shutil.move(str(backup_p), str(live_p))
-                    out_lines.append("RESTORED")
-                out_lines.append("ERR:publish")
-                return subprocess.CompletedProcess(arguments, 1, "\n".join(out_lines) + "\n", "")
-            if is_cp and live_p.exists():
-                live_p.unlink()
-            shutil.move(str(stage_p), str(live_p))
+            else:
+                shutil.move(str(stage_p), str(live_p))
+            if self.drop_ack_after_publish:
+                raise subprocess.TimeoutExpired(cmd, timeout)
             out_lines.append("PUBLISHED")
             for rel, bad_bytes in self.corrupt_live_after_publish.items():
                 if live_p.is_file():
@@ -265,28 +269,49 @@ class StatefulFakeRemote:
                     p.unlink()
             return subprocess.CompletedProcess(arguments, 0, "\n".join(out_lines) + "\n", "")
 
-        # 10. Rollback
+        # 9b. Ambiguous publish state probe
+        if "echo HAS_BACKUP" in cmd and "echo HAS_LIVE" in cmd:
+            if self.fail_recovery_probe:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            matches = re.findall(r"if \[ -e (\S+) \]; then echo HAS_", cmd)
+            assert len(matches) == 3, cmd
+            bk_p = self._map(shlex.split(matches[0])[0])
+            lv_p = self._map(shlex.split(matches[1])[0])
+            st_p = self._map(shlex.split(matches[2])[0])
+            out_lines = [
+                "HAS_BACKUP" if bk_p.exists() else "NO_BACKUP",
+                "HAS_LIVE" if lv_p.exists() else "NO_LIVE",
+                "HAS_STAGE" if st_p.exists() else "NO_STAGE",
+            ]
+            return subprocess.CompletedProcess(arguments, 0, "\n".join(out_lines) + "\n", "")
+
+        # 10. Rollback (atomic restore or remove new install)
         if "echo ROLLED_BACK" in cmd:
-            m_rb = re.search(r"mv (\S+) (\S+); fi && mv (\S+) (\S+) && rm -rf (\S+)", cmd)
-            if m_rb:
-                live_p = self._map(shlex.split(m_rb.group(1))[0])
-                failed_p = self._map(shlex.split(m_rb.group(2))[0])
-                backup_p = self._map(shlex.split(m_rb.group(3))[0])
-                if live_p.exists():
-                    shutil.move(str(live_p), str(failed_p))
-                shutil.move(str(backup_p), str(live_p))
-                if failed_p.is_dir():
-                    shutil.rmtree(failed_p)
-                elif failed_p.exists():
-                    failed_p.unlink()
+            m_rm = re.search(r"rm -rf (\S+) && \[ ! -e \S+ \] && echo ROLLED_BACK", cmd)
+            if m_rm:
+                live_p = self._map(shlex.split(m_rm.group(1))[0])
+                if live_p.is_dir():
+                    shutil.rmtree(live_p)
+                elif live_p.exists():
+                    live_p.unlink()
                 return subprocess.CompletedProcess(arguments, 0, "ROLLED_BACK\n", "")
-            m_rm = re.search(r"rm -rf (\S+) && echo ROLLED_BACK", cmd)
-            assert m_rm, cmd
-            live_p = self._map(shlex.split(m_rm.group(1))[0])
+            m_file = re.search(r"mv -f (\S+) (\S+) && echo ROLLED_BACK", cmd)
+            if m_file:
+                backup_p = self._map(shlex.split(m_file.group(1))[0])
+                live_p = self._map(shlex.split(m_file.group(2))[0])
+                if live_p.exists():
+                    live_p.unlink()
+                shutil.move(str(backup_p), str(live_p))
+                return subprocess.CompletedProcess(arguments, 0, "ROLLED_BACK\n", "")
+            m_dir = re.search(r"rb_src=(\S+);.*?mv (\S+) (\S+) && echo ROLLED_BACK", cmd)
+            assert m_dir, cmd
+            backup_p = self._map(shlex.split(m_dir.group(2))[0])
+            live_p = self._map(shlex.split(m_dir.group(3))[0])
             if live_p.is_dir():
                 shutil.rmtree(live_p)
             elif live_p.exists():
                 live_p.unlink()
+            shutil.move(str(backup_p), str(live_p))
             return subprocess.CompletedProcess(arguments, 0, "ROLLED_BACK\n", "")
 
         # 11. Backup cleanup with CLEANED check
@@ -301,14 +326,14 @@ class StatefulFakeRemote:
                 p.unlink()
             return subprocess.CompletedProcess(arguments, 0, "CLEANED\n", "")
 
-        # 12. Staging cleanup rm -rf
-        m_rmrf = re.fullmatch(r"rm -rf (\S+)", cmd)
-        if m_rmrf:
-            p = self._map(shlex.split(m_rmrf.group(1))[0])
-            if p.is_dir():
-                shutil.rmtree(p)
-            elif p.exists():
-                p.unlink()
+        # 12. Staging cleanup rm -rf (one or more paths)
+        if cmd.startswith("rm -rf "):
+            for token in shlex.split(cmd)[2:]:
+                p = self._map(token)
+                if p.is_dir():
+                    shutil.rmtree(p)
+                elif p.exists():
+                    p.unlink()
             return subprocess.CompletedProcess(arguments, 0, "", "")
 
         raise AssertionError(f"unhandled fake ssh command: {cmd}")
@@ -550,6 +575,34 @@ class DeployCodeTests(unittest.TestCase):
                 # Rolled back to v2 even on transport TimeoutExpired!
                 self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
 
+                # 3b. Ambiguous publish outcome: SSH drops AFTER remote swap succeeded -> probes & rolls back to v2!
+                fake.drop_ack_after_publish = True
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                fake.drop_ack_after_publish = False
+                self.assertEqual(rc, 1)
+                self.assertIn("rolled back to previous release", err.getvalue())
+                self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
+
+                # 3c. Ambiguous publish outcome when SSH stays down during recovery -> reports uncertain (never lies!)
+                fake.drop_ack_after_publish = True
+                fake.fail_recovery_probe = True
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                fake.drop_ack_after_publish = False
+                fake.fail_recovery_probe = False
+                self.assertEqual(rc, 1)
+                self.assertIn("publish outcome uncertain", err.getvalue())
+                self.assertNotIn("previous release preserved", err.getvalue())
+                # Reset live back to v2 for subsequent checks
+                (live_dir / "my-plugin.php").write_bytes(b"<?php // v2\n")
+
                 # 4. Relocated WP_CONTENT_DIR refused even when WP_PLUGIN_DIR matches
                 fake.relocated["wp_content"] = "/srv/custom-content"
                 out, err = io.StringIO(), io.StringIO()
@@ -667,6 +720,75 @@ class DeployCodeTests(unittest.TestCase):
                 # Verify private 0700 mode on staging root and no leftover lock/staging/backup
                 stage_root = remote_home / ".conclave-deploy"
                 self.assertEqual(stat.S_IMODE(stage_root.stat().st_mode), 0o700)
+                self.assertEqual(list(stage_root.iterdir()), [])
+
+                # Same-FS plugin update v1 -> v2 via real Linux renameat2(RENAME_EXCHANGE)
+                self._make_plugin(root, {"my-plugin.php": b"<?php // real bash v2\n", "sub/b.css": b"a{}\n"})
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // real bash v2\n")
+                self.assertFalse((live_dir / "sub" / "a.css").exists())
+                self.assertEqual(stat.S_IMODE((live_dir / "sub" / "b.css").stat().st_mode), 0o644)
+                self.assertEqual(list(stage_root.iterdir()), [])
+
+                # Cross-mount simulation: fake `stat` wrapper returning different device IDs for rhome vs rwp
+                fake_bin = base / "fake-bin"
+                fake_bin.mkdir()
+                real_stat = shutil.which("stat")
+                assert real_stat is not None
+                stat_wrapper = fake_bin / "stat"
+                stat_wrapper.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"if [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%d\" ]; then\n"
+                    f"  case \"$3\" in\n"
+                    f"    {shlex.quote(remote_home.as_posix())}*) echo 100; exit 0 ;;\n"
+                    f"    {shlex.quote(remote_wp.as_posix())}*) echo 200; exit 0 ;;\n"
+                    f"  esac\n"
+                    f"fi\n"
+                    f"exec {shlex.quote(real_stat)} \"$@\"\n",
+                    encoding="utf-8",
+                )
+                stat_wrapper.chmod(0o755)
+                env["PATH"] = f"{fake_bin.as_posix()}:{env.get('PATH', '')}"
+
+                # Cross-mount plugin directory update v2 -> v3 (stages .conclave-swap on rwp, renameat2 exchanges)
+                self._make_plugin(root, {"my-plugin.php": b"<?php // cross-fs v3\n"})
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // cross-fs v3\n")
+                self.assertEqual(stat.S_IMODE(live_dir.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((live_dir / "my-plugin.php").stat().st_mode), 0o644)
+                self.assertEqual([p.name for p in (remote_wp / "wp-content" / "plugins").iterdir()], ["my-plugin"])
+                self.assertEqual(list(stage_root.iterdir()), [])
+
+                # Cross-mount MU-plugin first install + update (same-FS mv -f via .conclave-swap-*.tmp)
+                mu_src = root / "mu-helper.php"
+                mu_src.write_bytes(b"<?php // mu v1\n")
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "mu-plugin", "--slug", "mu-helper.php", "--source", "mu-helper.php", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                self.assertEqual(rc, 0, err.getvalue())
+                mu_src.write_bytes(b"<?php // mu v2 cross-fs\n")
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "mu-plugin", "--slug", "mu-helper.php", "--source", "mu-helper.php", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                self.assertEqual(rc, 0, err.getvalue())
+                mu_live = remote_wp / "wp-content" / "mu-plugins" / "mu-helper.php"
+                self.assertEqual(mu_live.read_bytes(), b"<?php // mu v2 cross-fs\n")
+                self.assertEqual(stat.S_IMODE(mu_live.stat().st_mode), 0o644)
+                self.assertEqual([p.name for p in mu_live.parent.iterdir()], ["mu-helper.php"])
                 self.assertEqual(list(stage_root.iterdir()), [])
 
 

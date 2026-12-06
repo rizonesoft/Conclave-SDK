@@ -22,6 +22,7 @@ import re
 import secrets
 import shlex
 import stat
+import subprocess
 import sys
 import tarfile
 
@@ -54,7 +55,19 @@ _REMOTE_ERRORS = {
     "directory": "remote target is a directory",
     "no-sha256": "remote host lacks sha256sum and shasum",
     "stage-symlink": "remote staging root is a symbolic link",
+    "exchange": "remote host does not support atomic directory exchange (renameat2)",
 }
+
+_RENAME_EXCHANGE_PY = (
+    "import ctypes, os, platform, sys; "
+    "a, b = os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]); "
+    "libc = ctypes.CDLL('libc.so.6', use_errno=True); "
+    "fn = getattr(libc, 'renameat2', None); "
+    "m = platform.machine().lower(); "
+    "nr = {'x86_64': 316, 'amd64': 316, 'aarch64': 276, 'arm64': 276}.get(m); "
+    "rc = fn(-100, a, -100, b, 2) if fn is not None else (libc.syscall(nr, -100, a, -100, b, 2) if nr else -1); "
+    "sys.exit(0 if rc == 0 else 1)"
+)
 
 WP_LAYOUT_PROBE = (
     "$wc_raw = defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : ''; "
@@ -479,6 +492,201 @@ def _upload_manifest(pin: dict, stage_path: str, is_single_file: bool, manifest:
         raise Refusal("failed to upload staged release", 1)
 
 
+def _build_publish_command(
+    stage_root: str,
+    parent_dir: str,
+    stage_path: str,
+    xfs_stage: str,
+    live_path: str,
+    backup_path: str,
+    is_single_file: bool,
+) -> str:
+    """Build a remote publish command that guarantees same-filesystem atomic replacement.
+
+    When `$HOME/.conclave-deploy` and `parent_dir` share a filesystem, `stage_path` is swapped directly.
+    When they are on separate mounts, `stage_path` is copied to a private mode-0600/0700 temp path on the
+    live filesystem (`xfs_stage`), promoted to 0644/0755 once complete, then atomically moved or exchanged
+    via Linux `renameat2(RENAME_EXCHANGE)` so readers never see a missing slug or partially written file.
+    """
+    qstage_root = shlex.quote(stage_root)
+    qparent = shlex.quote(parent_dir)
+    qstage = shlex.quote(stage_path)
+    qxfs = shlex.quote(xfs_stage)
+    qlive = shlex.quote(live_path)
+    qbackup = shlex.quote(backup_path)
+    qexchange = shlex.quote(_RENAME_EXCHANGE_PY)
+
+    if is_single_file:
+        xfs_prep = (
+            f"umask 077 && cp -p {qstage} {qxfs} && chmod 0644 {qxfs} || "
+            f"{{ rm -f {qxfs}; echo ERR:publish; exit 1; }}"
+        )
+        swap_body = (
+            f"if [ -e {qlive} ]; then "
+            f"  cp -p {qlive} {qbackup} && echo BACKED_UP || {{ rm -f {qxfs}; echo ERR:backup; exit 1; }}; "
+            f"fi; "
+            f"if mv -f \"$swap_src\" {qlive}; then "
+            f"  echo PUBLISHED; "
+            f"else "
+            f"  rm -f {qxfs}; echo ERR:publish; exit 1; "
+            f"fi"
+        )
+    else:
+        xfs_prep = (
+            f"umask 077 && mkdir -m 0700 {qxfs} && "
+            f"(cd {qstage} && tar -cf - .) | (cd {qxfs} && umask 022 && tar -xf -) && chmod 0755 {qxfs} || "
+            f"{{ rm -rf {qxfs}; echo ERR:publish; exit 1; }}"
+        )
+        swap_body = (
+            f"if [ -e {qlive} ]; then "
+            f"  if python3 -c {qexchange} \"$swap_src\" {qlive}; then "
+            f"    if [ \"$swap_src\" = {qxfs} ]; then chmod 0700 \"$swap_src\"; fi; "
+            f"    if mv \"$swap_src\" {qbackup}; then "
+            f"      echo BACKED_UP; echo PUBLISHED; "
+            f"    else "
+            f"      if [ \"$swap_src\" = {qxfs} ]; then chmod 0755 \"$swap_src\"; fi; "
+            f"      if python3 -c {qexchange} \"$swap_src\" {qlive}; then rm -rf {qxfs}; echo RESTORED; "
+            f"      else echo ERR:restore; fi; "
+            f"      echo ERR:backup; exit 1; "
+            f"    fi; "
+            f"  else "
+            f"    rm -rf {qxfs}; echo ERR:exchange; exit 1; "
+            f"  fi; "
+            f"else "
+            f"  if mv \"$swap_src\" {qlive}; then "
+            f"    echo PUBLISHED; "
+            f"  else "
+            f"    rm -rf {qxfs}; echo ERR:publish; exit 1; "
+            f"  fi; "
+            f"fi"
+        )
+
+    return (
+        f"d_stage=$(stat -c %d {qstage_root} 2>/dev/null || df -P {qstage_root} | awk 'NR==2{{print $1}}'); "
+        f"d_parent=$(stat -c %d {qparent} 2>/dev/null || df -P {qparent} | awk 'NR==2{{print $1}}'); "
+        f"if [ -n \"$d_stage\" ] && [ \"$d_stage\" = \"$d_parent\" ]; then "
+        f"  swap_src={qstage}; "
+        f"else "
+        f"  {xfs_prep}; "
+        f"  swap_src={qxfs}; "
+        f"fi; "
+        f"{swap_body}"
+    )
+
+
+def _rollback_live(
+    pin: dict,
+    stage_root: str,
+    parent_dir: str,
+    live_path: str,
+    backup_path: str,
+    xfs_rb: str,
+    is_single_file: bool,
+    had_backup: bool,
+) -> bool:
+    """Atomically restore `backup_path` onto `live_path` (or remove new `live_path` when `had_backup` is False)."""
+    qlive = shlex.quote(live_path)
+    qbackup = shlex.quote(backup_path)
+    if not had_backup:
+        rb_cmd = f"rm -rf {qlive} && [ ! -e {qlive} ] && echo ROLLED_BACK"
+    else:
+        qstage_root = shlex.quote(stage_root)
+        qparent = shlex.quote(parent_dir)
+        qxfs = shlex.quote(xfs_rb)
+        qexchange = shlex.quote(_RENAME_EXCHANGE_PY)
+        if is_single_file:
+            rb_cmd = (
+                f"d_stage=$(stat -c %d {qstage_root} 2>/dev/null || df -P {qstage_root} | awk 'NR==2{{print $1}}'); "
+                f"d_parent=$(stat -c %d {qparent} 2>/dev/null || df -P {qparent} | awk 'NR==2{{print $1}}'); "
+                f"if [ -n \"$d_stage\" ] && [ \"$d_stage\" = \"$d_parent\" ]; then "
+                f"  mv -f {qbackup} {qlive} && echo ROLLED_BACK; "
+                f"else "
+                f"  umask 077 && cp -p {qbackup} {qxfs} && chmod 0644 {qxfs} && "
+                f"  mv -f {qxfs} {qlive} && rm -f {qbackup} && echo ROLLED_BACK; "
+                f"fi"
+            )
+        else:
+            rb_cmd = (
+                f"d_stage=$(stat -c %d {qstage_root} 2>/dev/null || df -P {qstage_root} | awk 'NR==2{{print $1}}'); "
+                f"d_parent=$(stat -c %d {qparent} 2>/dev/null || df -P {qparent} | awk 'NR==2{{print $1}}'); "
+                f"if [ -e {qlive} ]; then "
+                f"  if [ -n \"$d_stage\" ] && [ \"$d_stage\" = \"$d_parent\" ]; then "
+                f"    rb_src={qbackup}; "
+                f"  else "
+                f"    umask 077 && mkdir -m 0700 {qxfs} && "
+                f"    (cd {qbackup} && tar -cf - .) | (cd {qxfs} && umask 022 && tar -xf -) && chmod 0755 {qxfs} && "
+                f"    rb_src={qxfs}; "
+                f"  fi; "
+                f"  python3 -c {qexchange} \"$rb_src\" {qlive} && rm -rf \"$rb_src\" {qbackup} && echo ROLLED_BACK; "
+                f"else "
+                f"  mv {qbackup} {qlive} && echo ROLLED_BACK; "
+                f"fi"
+            )
+    try:
+        rb = site_ssh.run("ssh", [rb_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
+        return rb.returncode == 0 and _last_line(rb.stdout) == "ROLLED_BACK"
+    except Exception:
+        return False
+
+
+def _recover_ambiguous_publish(
+    pin: dict,
+    stage_root: str,
+    parent_dir: str,
+    stage_path: str,
+    xfs_stage: str,
+    xfs_rb: str,
+    live_path: str,
+    backup_path: str,
+    is_single_file: bool,
+    pre_existed: bool,
+    expected_hashes: dict[str, str],
+    slug: str,
+    swap_lines: list[str],
+) -> str:
+    """Determine actual remote state after an incomplete or failed publish and recover before reporting."""
+    if "ERR:exchange" in swap_lines and "BACKED_UP" not in swap_lines:
+        return _fixed_remote_error("exchange", "atomic directory exchange failed")
+    qbackup = shlex.quote(backup_path)
+    qlive = shlex.quote(live_path)
+    qstage = shlex.quote(stage_path)
+    probe_cmd = (
+        f"if [ -e {qbackup} ]; then echo HAS_BACKUP; else echo NO_BACKUP; fi; "
+        f"if [ -e {qlive} ]; then echo HAS_LIVE; else echo NO_LIVE; fi; "
+        f"if [ -e {qstage} ]; then echo HAS_STAGE; else echo NO_STAGE; fi"
+    )
+    try:
+        probe = site_ssh.run("ssh", [probe_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
+    except Exception:
+        return f"publish outcome uncertain (could not verify live state at {live_path})"
+    probe_lines = {line.strip() for line in (probe.stdout or "").splitlines() if line.strip()}
+    if probe.returncode != 0 or not ({"HAS_BACKUP", "NO_BACKUP"} & probe_lines):
+        return f"publish outcome uncertain (could not verify live state at {live_path})"
+
+    if "HAS_BACKUP" in probe_lines:
+        if _rollback_live(pin, stage_root, parent_dir, live_path, backup_path, xfs_rb, is_single_file, True):
+            return "publish failed or acknowledgement lost; rolled back to previous release"
+        return f"publish failed and rollback could not be verified (backup at {backup_path})"
+
+    if not pre_existed:
+        if "HAS_LIVE" in probe_lines:
+            if _rollback_live(pin, stage_root, parent_dir, live_path, backup_path, xfs_rb, is_single_file, False):
+                return "failed to publish new release (unverified live path removed)"
+            return f"publish outcome uncertain; could not remove unverified live path at {live_path}"
+        return "failed to publish new release (live path absent)"
+
+    if "HAS_STAGE" in probe_lines and "HAS_LIVE" in probe_lines:
+        try:
+            staged_now = _hash_remote_tree(pin, stage_path, is_single_file)
+            if is_single_file:
+                staged_now = {slug: next(iter(staged_now.values()))}
+            if staged_now == expected_hashes:
+                return "failed to publish staged release (previous release verified untouched)"
+        except (Refusal, OSError, subprocess.SubprocessError):
+            return f"publish outcome uncertain; verify live release at {live_path}"
+    return f"publish outcome uncertain; verify live release at {live_path}"
+
+
 def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes, str]], out) -> int:
     """Stage under private `$HOME/.conclave-deploy`, verify staged hashes, swap into live, and verify live read-back."""
     if native_windows():
@@ -494,7 +702,8 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
     token = secrets.token_hex(8)
     stage_path = f"{stage_root}/stage-{slug}-{token}"
     backup_path = f"{stage_root}/backup-{slug}-{token}"
-    failed_path = f"{stage_root}/failed-{slug}-{token}"
+    xfs_stage = f"{parent_dir}/.conclave-swap-{token}.tmp" if is_single_file else f"{parent_dir}/.conclave-swap-{token}"
+    xfs_rb = f"{parent_dir}/.conclave-rb-{token}.tmp" if is_single_file else f"{parent_dir}/.conclave-rb-{token}"
     expected_hashes = {rel: sha for rel, (_, sha) in manifest.items()}
 
     lock_dir = _acquire_lock(pin, stage_root, kind, slug)
@@ -518,13 +727,14 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
             f"if [ -L {qparent} ] || [ ! -d {qparent} ]; then echo ERR:parent; exit 0; fi; "
             f"if [ -L {qlive} ]; then echo ERR:symlink; exit 0; fi; "
             f"if [ -e {qlive} ] && ! {type_guard}; then echo ERR:type; exit 0; fi; "
-            f"echo OK"
+            f"if [ -e {qlive} ]; then echo OK:EXISTS; else echo OK:NEW; fi"
         )
         done = site_ssh.run("ssh", [precheck], timeout=REMOTE_TIMEOUT, pin=pin)
         last = _last_line(done.stdout)
-        if done.returncode != 0 or last != "OK":
+        if done.returncode != 0 or last not in ("OK:EXISTS", "OK:NEW"):
             tag = last[4:] if last.startswith("ERR:") else ""
             raise Refusal(_fixed_remote_error(tag, "remote destination check failed"), 1)
+        pre_existed = last == "OK:EXISTS"
 
         # 2. Upload the full release in ONE SSH call into private staging outside web-served directories.
         _upload_manifest(pin, stage_path, is_single_file, manifest)
@@ -535,43 +745,26 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
             staged_hashes = {slug: next(iter(staged_hashes.values()))}
         _verify_hashes(expected_hashes, staged_hashes, "staged")
 
-        # 4. Publish into live while preserving any existing release in private backup until read-back passes.
-        # For single-file MU-plugins, copy live to backup first then `mv -f` atomically (zero missing-file window).
-        # For directories, stage on the live filesystem if cross-device, then swap cleanly with immediate restore on error.
-        qstage = shlex.quote(stage_path)
-        qbackup = shlex.quote(backup_path)
-        if is_single_file:
-            swap_cmd = (
-                f"if [ -e {qlive} ]; then "
-                f"  cp -p {qlive} {qbackup} && echo BACKED_UP || {{ echo ERR:backup; exit 1; }}; "
-                f"fi; "
-                f"if mv -f {qstage} {qlive}; then "
-                f"  echo PUBLISHED; "
-                f"else "
-                f"  echo ERR:publish; exit 1; "
-                f"fi"
+        # 4. Atomically publish into live (same-FS rename / Linux renameat2 RENAME_EXCHANGE, cross-mount safe).
+        swap_cmd = _build_publish_command(
+            stage_root, parent_dir, stage_path, xfs_stage, live_path, backup_path, is_single_file
+        )
+        try:
+            swap = site_ssh.run("ssh", [swap_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
+        except BaseException:
+            msg = _recover_ambiguous_publish(
+                pin, stage_root, parent_dir, stage_path, xfs_stage, xfs_rb,
+                live_path, backup_path, is_single_file, pre_existed, expected_hashes, slug, [],
             )
-        else:
-            swap_cmd = (
-                f"if [ -e {qlive} ]; then "
-                f"  mv {qlive} {qbackup} && echo BACKED_UP || {{ echo ERR:backup; exit 1; }}; "
-                f"fi; "
-                f"if mv {qstage} {qlive}; then "
-                f"  echo PUBLISHED; "
-                f"else "
-                f"  if [ -e {qbackup} ]; then "
-                f"    if mv {qbackup} {qlive}; then echo RESTORED; else echo ERR:restore; fi; "
-                f"  fi; "
-                f"  echo ERR:publish; exit 1; "
-                f"fi"
-            )
-        swap = site_ssh.run("ssh", [swap_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
+            raise Refusal(msg, 1) from None
         swap_lines = [line.strip() for line in (swap.stdout or "").splitlines() if line.strip()]
         had_backup = "BACKED_UP" in swap_lines
         if swap.returncode != 0 or "PUBLISHED" not in swap_lines:
-            if "ERR:restore" in swap_lines:
-                raise Refusal(f"failed to publish staged release and could not restore backup at {backup_path}", 1)
-            raise Refusal("failed to publish staged release to live path (previous release preserved)", 1)
+            msg = _recover_ambiguous_publish(
+                pin, stage_root, parent_dir, stage_path, xfs_stage, xfs_rb,
+                live_path, backup_path, is_single_file, pre_existed, expected_hashes, slug, swap_lines,
+            )
+            raise Refusal(msg, 1)
         published = True
 
         # 5. Independent read-back verification on the final live path; ANY exception triggers rollback.
@@ -579,20 +772,9 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
             live_hashes = _hash_remote_tree(pin, live_path, is_single_file)
             _verify_hashes(expected_hashes, live_hashes, "read-back")
         except BaseException as verify_err:
-            qfailed = shlex.quote(failed_path)
-            if had_backup:
-                rb_cmd = (
-                    f"if [ -e {qlive} ]; then mv {qlive} {qfailed}; fi && "
-                    f"mv {qbackup} {qlive} && rm -rf {qfailed} && echo ROLLED_BACK"
-                )
-            else:
-                rb_cmd = f"rm -rf {qlive} && echo ROLLED_BACK"
-            rb_ok = False
-            try:
-                rb = site_ssh.run("ssh", [rb_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
-                rb_ok = rb.returncode == 0 and _last_line(rb.stdout) == "ROLLED_BACK"
-            except Exception:
-                rb_ok = False
+            rb_ok = _rollback_live(
+                pin, stage_root, parent_dir, live_path, backup_path, xfs_rb, is_single_file, had_backup
+            )
             if isinstance(verify_err, Refusal):
                 if not rb_ok:
                     raise Refusal(f"{verify_err}; rollback also failed (backup at {backup_path})", 1) from None
@@ -602,6 +784,7 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
             raise
 
         # 6. Verified: remove private backup now that live read-back matched byte for byte.
+        qbackup = shlex.quote(backup_path)
         if had_backup:
             rm_bk = site_ssh.run("ssh", [f"rm -rf {qbackup} && [ ! -e {qbackup} ] && echo CLEANED"],
                                  timeout=REMOTE_TIMEOUT, pin=pin)
@@ -614,14 +797,23 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
         primary_failed = True
         raise
     finally:
-        if not published:
-            try:
-                site_ssh.run("ssh", [f"rm -rf {shlex.quote(stage_path)}"], timeout=REMOTE_TIMEOUT, pin=pin)
-            except Exception:
-                pass
+        cleanup_ok = False
+        try:
+            cleanup_done = site_ssh.run(
+                "ssh",
+                [f"rm -rf {shlex.quote(stage_path)} {shlex.quote(xfs_stage)} {shlex.quote(xfs_rb)}"],
+                timeout=REMOTE_TIMEOUT,
+                pin=pin,
+            )
+            cleanup_ok = cleanup_done.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            cleanup_ok = False
         lock_released = _release_lock(pin, lock_dir)
-        if not lock_released and not primary_failed:
-            raise Refusal(f"deployed release verified, but failed to release deploy lock at {lock_dir}", 1)
+        if not primary_failed:
+            if not cleanup_ok:
+                raise Refusal(f"deployed release verified, but failed to clean staging path {stage_path}", 1)
+            if not lock_released:
+                raise Refusal(f"deployed release verified, but failed to release deploy lock at {lock_dir}", 1)
 
 
 def build_parser() -> argparse.ArgumentParser:
