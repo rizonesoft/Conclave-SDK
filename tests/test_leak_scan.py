@@ -1318,8 +1318,8 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             self.assertEqual(res_empty.returncode, 0, res_empty.stderr.decode("utf-8", "replace"))
-            self.assertEqual(res_empty.stdout.strip(), b"")
-            self.assertEqual(res_empty.stderr.strip(), b"")
+            self.assertEqual(res_empty.stdout, b"")
+            self.assertEqual(res_empty.stderr, b"")
 
             # Positive control: same checkout with the actual ref update exits 1 with redacted deny-list finding
             ref_line = f"refs/heads/main {bad_sha} refs/heads/main {base_sha}\n".encode("utf-8")
