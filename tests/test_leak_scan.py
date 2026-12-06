@@ -1343,7 +1343,8 @@ class CISecretsScanTests(unittest.TestCase):
         self.assertIn("--ignore-file trusted-policy/.gitleaksignore", job)
         if require_behavioral_tests:
             self.assertIn("CONCLAVE_REQUIRE_GITLEAKS: \"1\"", job)
-            self.assertIn("test_leak_scan.py", job)
+            self.assertIn("working-directory: trusted-policy", job)
+            self.assertIn("tests.test_leak_scan", job)
 
     def test_ci_workflow_secrets_job_policy(self):
         """Both tests.yml and secrets-pr.yml must pin gitleaks by exact SHA-256 and run active trusted-policy scans."""

@@ -136,11 +136,12 @@ jobs:
           printf '%s\n' "${tmp_dir}" >> "${GITHUB_PATH}"
       - name: Run leak_scan behavioral tests with pinned gitleaks
         shell: bash
+        working-directory: trusted-policy
         env:
           CONCLAVE_REQUIRE_GITLEAKS: "1"
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s trusted-policy/tests -p test_leak_scan.py -t trusted-policy
+          python3 -m unittest tests.test_leak_scan
       - name: Scan full public history
         shell: bash
         run: |
