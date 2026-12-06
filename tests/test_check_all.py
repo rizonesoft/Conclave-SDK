@@ -972,6 +972,32 @@ class RealTable(unittest.TestCase):
                     forge.check_all(suites=ov_suites, root=root, excluded={})
             self.assertIn("cannot enumerate directory", str(ctx.exception))
 
+    def test_retargeted_queued_directory_caught_before_enumeration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            outside = Path(tmp) / "outside_empty"
+            root.mkdir()
+            outside.mkdir()
+            self._init_git_root(root)
+            suite_dir = root / ".private" / "global" / "race_suite"
+            pkg_dir = suite_dir / "pkg"
+            pkg_dir.mkdir(parents=True)
+            real_realpath = os.path.realpath
+            calls = {"n": 0}
+
+            def racing_realpath(path_str):
+                if os.path.normcase(path_str) == os.path.normcase(str(pkg_dir)):
+                    calls["n"] += 1
+                    if calls["n"] >= 2:
+                        return real_realpath(str(outside))
+                return real_realpath(path_str)
+
+            ov_suites = [{**forge._unittest_suite("ov-race", ".private/global/race_suite", 60), "overlay": True}]
+            with mock.patch.object(os.path, "realpath", side_effect=racing_realpath):
+                with self.assertRaises(forge.UnownedTestsError) as ctx:
+                    forge.check_all(suites=ov_suites, root=root, excluded={})
+            self.assertIn("escapes repository root", str(ctx.exception))
+
     def test_every_repository_test_file_is_owned_or_explicitly_excluded(self):
         self.assertEqual(forge.unowned_tests(), [])
         self.assertEqual(forge._inventory_problems(ROOT, forge.SUITES, forge.EXCLUDED_TESTS), [])

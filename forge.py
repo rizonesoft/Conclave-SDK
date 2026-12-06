@@ -6306,11 +6306,15 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
             while stack:
                 cur_path = stack.pop()
                 real_cur = os.path.realpath(str(cur_path))
+                if _path_escapes_root(target_root, Path(real_cur)):
+                    rel = cur_path.relative_to(target_root).as_posix()
+                    problems.append(f"{rel}: directory escapes repository root")
+                    continue
                 if real_cur in visited_real:
                     continue
                 visited_real.add(real_cur)
                 try:
-                    entries = sorted(cur_path.iterdir(), key=lambda p: p.name)
+                    entries = sorted(Path(real_cur).iterdir(), key=lambda p: p.name)
                 except OSError as exc:
                     rel = cur_path.relative_to(target_root).as_posix()
                     problems.append(f"{rel}: cannot enumerate directory ({exc})")
