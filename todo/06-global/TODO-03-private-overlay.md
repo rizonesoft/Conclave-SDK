@@ -346,6 +346,8 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). The p
 
 ## 12. Deny-list atomic snapshot
 
+> **Started:** 2026-12-06T06:02Z
+
 **Corrected 2026-12-06:** reconciled with `D06 T03 §4` (`D06-T03-s4.md` #10). Single-process `--pre-push` and open-then-fstat snapshot loading now ship in §4; this section retains only the POSIX-specific concurrent rename-race regression test proving `O_NOFOLLOW` + fd snapshot reads the original inode when the path is atomically replaced mid-open.
 
 **Phase:** 10
