@@ -317,6 +317,28 @@ class LocalSettingsReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(self.ls.LocalSettingsError, r"\.private/local\.toml.*symlink"):
             self.ls.read_local_settings(self.root)
 
+    def test_check_open_race_redirect_is_refused_on_both_platforms(self):
+        """Even if a symlink/junction replaces the file or parent directory between _is_link and os.open,
+        read_toml_file refuses the redirected read (O_NOFOLLOW+dir_fd on POSIX, handle final-path on Windows)."""
+        external = _write(self.root, "external.toml", '[vault]\ncli = "evil-op"\n')
+        local_file = _write(self.root, ".conclave/local.toml", '[vault]\ncli = "ok-op"\n')
+        if os.name == "nt":
+            # Simulate a check-open race where the opened handle resolves to an external target
+            with unittest.mock.patch.object(self.ls, "_win_final_path", return_value=str(external.resolve())):
+                with self.assertRaisesRegex(self.ls.LocalSettingsError, r"symlink or junction redirect"):
+                    self.ls.read_local_settings(self.root)
+        else:
+            # Simulate parent replaced with a symlink right after _is_link returns False
+            real_dir = self.root / "real_conf"
+            real_dir.mkdir()
+            (real_dir / "local.toml").write_text('[vault]\ncli = "evil-op"\n', encoding="utf-8")
+            import shutil
+            shutil.rmtree(local_file.parent)
+            os.symlink(real_dir, local_file.parent)
+            with unittest.mock.patch.object(self.ls, "_is_link", return_value=False):
+                with self.assertRaises(self.ls.LocalSettingsError):
+                    self.ls.read_local_settings(self.root)
+
     def test_removing_overlay_reverts_cleanly_to_override_only(self):
         overlay = _write(self.root, ".private/local.toml", '[alert]\nsender = "ov@example.com"\nto = "ov@example.com"\n')
         _write(self.root, ".conclave/local.toml", '[alert]\nsender = "local@example.com"\n')

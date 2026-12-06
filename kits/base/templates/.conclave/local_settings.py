@@ -36,11 +36,38 @@ def _is_link(path: Path) -> bool:
     return False
 
 
+def _win_final_path(fd: int) -> str | None:
+    """Return the kernel-resolved final path for an open file descriptor on Windows, or None on non-Windows."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+
+    handle = msvcrt.get_osfhandle(fd)
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+    size = kernel32.GetFinalPathNameByHandleW(handle, None, 0, 0)
+    if size == 0:
+        raise OSError(ctypes.get_last_error() or "GetFinalPathNameByHandleW failed")
+    buf = ctypes.create_unicode_buffer(size)
+    written = kernel32.GetFinalPathNameByHandleW(handle, buf, size, 0)
+    if written == 0 or written >= size:
+        raise OSError("GetFinalPathNameByHandleW returned invalid length")
+    raw = buf.value
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
 def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
     """Read and parse one UTF-8 TOML file. Raises FileNotFoundError only when the path is genuinely absent
     (not a symlink or junction); raises LocalSettingsError for any symlink/junction (working or broken),
-    directory, FIFO, I/O error, or bad TOML. Uses O_NOFOLLOW (when available) + O_NONBLOCK + fstat so a
-    symlink race never loads an external file and a FIFO never hangs."""
+    directory, FIFO, I/O error, or bad TOML. On POSIX opens parent and leaf with O_NOFOLLOW + dir_fd; on
+    Windows verifies the opened handle's final path via GetFinalPathNameByHandleW so a check-open link
+    replacement on either parent or leaf cannot redirect the read."""
     target = Path(path)
     shown = label if label is not None else str(target)
     try:
@@ -55,8 +82,14 @@ def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
     except OSError as exc:
         raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML ({exc})") from None
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parent_fd: int | None = None
     try:
-        fd = os.open(target, flags)
+        if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+            pflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+            parent_fd = os.open(target.parent, pflags)
+            fd = os.open(target.name, flags, dir_fd=parent_fd)
+        else:
+            fd = os.open(target, flags)
     except FileNotFoundError:
         try:
             if _is_link(target) or (_is_link(target.parent) and not target.parent.exists()):
@@ -70,9 +103,18 @@ def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
         raise
     except OSError as exc:
         raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML ({exc})") from None
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (not a regular file)")
+        if os.name == "nt":
+            final_path = _win_final_path(fd)
+            anchor = os.path.realpath(str(target.parent.parent))
+            expected = os.path.join(anchor, target.parent.name, target.name)
+            if final_path is None or os.path.normcase(final_path) != os.path.normcase(expected):
+                raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (symlink or junction redirect)")
         chunks: list[bytes] = []
         while True:
             chunk = os.read(fd, 65536)
