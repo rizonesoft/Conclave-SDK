@@ -326,23 +326,25 @@ The last private details sit in live documents and open plan sections. Live text
 
 ## 11. Outgoing-ref coverage for repointed remotes
 
-Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). The pre-push hook uses `--not --remotes=<name>` to exclude already-public commits. When a user repoints a named remote's push destination to an empty repository while local tracking refs still describe the old destination, the subtraction can exclude the entire branch from scanning.
+> **Started:** 2026-12-06T06:18Z
+
+Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). `_resolve_push_ranges` in `scripts/leak_scan.py` uses `--not --remotes=<name>` to exclude already-public commits for new refs (`remote_sha == ZERO_SHA`). When a user repoints a named remote's push destination (`git remote set-url --push` or `git remote set-url`) to an empty repository while local tracking refs still describe the old destination, the subtraction can exclude outgoing commits from scanning.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
-**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ with Git 2.30+ and gitleaks 8.x on PATH, concurrent writers, hostile filesystem objects, input from the git hook protocol.
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ with Git 2.30+ and gitleaks 8.19.0+ on PATH, concurrent writers, ordinary OS/disk I/O failures (refused fail-closed with exit 2), hostile filesystem objects, input from the git hook protocol (remote name, remote URL, and ref-update lines on stdin).
 
 **Build order:**
 
-1. Detect the repointed-remote case. Done when: `scripts/hooks/pre-push` compares the actual remote URL against the tracking refs' remote and falls back to scanning all reachable commits when they disagree.
-2. Test the detection. Done when: a test creates a repo, pushes, repoints the remote, and verifies the hook still scans.
+1. Detect repointed remotes in `_resolve_push_ranges` (`scripts/leak_scan.py`). Done when: `_resolve_push_ranges` takes `remote_url`, compares it against `git remote get-url <remote_name>` (and checks for stale local tracking ref / empty `--not --remotes=<remote_name>` on `remote_sha == ZERO_SHA`), and falls back to scanning `local_sha` (all reachable commits) whenever the push destination disagrees with local tracking refs.
+2. Test both repointing modes (`git remote set-url --push` and `git remote set-url`) end to end. Done when: `TestPrePushHookAndEndToEndPush.test_repointed_remote_still_scanned` in `tests/test_leak_scan.py` proves a planted historical commit already pushed to an old bare remote is refused when pushing to a newly repointed empty bare remote.
 
-- [ ] In `scripts/hooks/pre-push`, when `git rev-list --not --remotes` returns empty for a new ref, compare the remote URL against `git remote get-url <name>` cached at hook start. Done when: a URL mismatch triggers a full scan of the branch tip.
-- [ ] Add `test_repointed_remote_still_scanned` to `tests/test_leak_scan.py`. Done when: the test repoints a remote and verifies the hook scans the tip.
+- [ ] Update `_resolve_push_ranges` in `scripts/leak_scan.py` (and its caller in `main()`) to pass `remote_url`, fall back to scanning `local_sha` (full reachable history of the pushed ref) when `remote_sha == ZERO_SHA` and either (a) `remote_url` disagrees with `git remote get-url <remote_name>` (push URL repointed), (b) the local tracking ref for `remote_ref` exists under `refs/remotes/<remote_name>/` despite `remote_sha == ZERO_SHA` (remote repointed via `git remote set-url`), or (c) `git rev-list local_sha --not --remotes=<remote_name>` returns empty. Done when: unit and end-to-end tests prove both `set-url --push` and `set-url` repointing trigger a full scan of `local_sha` while normal incremental pushes to an unchanged remote still scan only new commits. Cheaper substitute: checking only `git remote set-url --push` or ignoring stale tracking refs. Source: `D06 T03 §4` and `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
+- [ ] Add `test_repointed_remote_still_scanned` to `TestPrePushHookAndEndToEndPush` in `tests/test_leak_scan.py` creating a bare remote, pushing a branch containing a deny-list marker (seeded after initial push to simulate an existing public/old repo), repointing `origin` via both `git remote set-url --push` and `git remote set-url` to a fresh empty bare remote, and verifying the installed `pre-push` hook refuses both pushes with exit 1 and a redacted finding naming the historical commit. Done when: `python -B -m unittest -v tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_repointed_remote_still_scanned` passes with 0 skips. Cheaper substitute: unit-testing only `_resolve_push_ranges` without real `git push`. Source: `D06 T03 §4` and `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [ ] Commit: `overlay: scan repointed-remote pushes in pre-push hook`
 
-**Test checkpoint:** `python -I -B -m unittest tests.test_leak_scan -k test_repointed_remote_still_scanned` passes.
+**Test checkpoint:** `python -B -m unittest -v tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_repointed_remote_still_scanned` runs and passes with 0 skips.
 
 ## 12. Deny-list atomic snapshot
 
