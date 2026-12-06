@@ -45,6 +45,9 @@ title: "TODO-03 -- Public core and private overlay"
 | 8 | §8 | Agent rules split into public and overlay halves | §1 | [ ] |
 | 9 | §9 | Owner values in the core moved into overlay settings | §1, §8 | [ ] |
 | 10 | §10 | Live documents and plans scrubbed, deny list seeded | §4, §7, §9 | [ ] |
+| 11 | §11 | Outgoing-ref coverage for repointed remotes | -- | [ ] |
+| 12 | §12 | Deny-list atomic snapshot | -- | [ ] |
+| 13 | §13 | Pre-push hook outcome tests | -- | [ ] |
 
 ## 1. Overlay folder and the settings reader that falls back to it
 
@@ -287,6 +290,67 @@ The last private details sit in live documents and open plan sections. Live text
 - [ ] Commit: `overlay: scrub live documents and plans, seed the deny list`
 
 **Test checkpoint:** `python scripts/leak_scan.py --range <root>..HEAD` exits 0 on the owner's checkout with the overlay present.
+
+## 11. Outgoing-ref coverage for repointed remotes
+
+Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). The pre-push hook uses `--not --remotes=<name>` to exclude already-public commits. When a user repoints a named remote's push destination to an empty repository while local tracking refs still describe the old destination, the subtraction can exclude the entire branch from scanning.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ with Git 2.30+ and gitleaks 8.x on PATH, concurrent writers, hostile filesystem objects, input from the git hook protocol.
+
+**Build order:**
+
+1. Detect the repointed-remote case. Done when: `scripts/hooks/pre-push` compares the actual remote URL against the tracking refs' remote and falls back to scanning all reachable commits when they disagree.
+2. Test the detection. Done when: a test creates a repo, pushes, repoints the remote, and verifies the hook still scans.
+
+- [ ] In `scripts/hooks/pre-push`, when `git rev-list --not --remotes` returns empty for a new ref, compare the remote URL against `git remote get-url <name>` cached at hook start. Done when: a URL mismatch triggers a full scan of the branch tip.
+- [ ] Add `test_repointed_remote_still_scanned` to `tests/test_leak_scan.py`. Done when: the test repoints a remote and verifies the hook scans the tip.
+- [ ] Commit: `overlay: scan repointed-remote pushes in pre-push hook`
+
+**Test checkpoint:** `python -I -B -m unittest tests.test_leak_scan -k test_repointed_remote_still_scanned` passes.
+
+## 12. Deny-list atomic snapshot
+
+Filed from D06 T03 §4 reconciliation 3 gap 3 (deny-list-snapshot, P2). The deny-list loader performs an lstat, then opens the path: a concurrent writer can replace the file between the two calls. Additionally, the hook launches a fresh scanner per ref, so the list can change between refs of one push.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ with Git 2.30+ and gitleaks 8.x on PATH, concurrent writers replacing the deny list during a push, hostile filesystem objects, input from the git hook protocol.
+
+**Build order:**
+
+1. Single-open loader. Done when: `load_deny_list` opens the file once (lstat the fd, not the path) and reads from the same fd.
+2. Per-push snapshot. Done when: the hook loads the deny list once and passes it to each ref's scan.
+
+- [ ] In `scripts/leak_scan.py`, replace lstat-then-open with open-then-fstat on the fd so the type check and the read use the same inode. Done when: a TOCTOU replacement between the two calls is not possible.
+- [ ] In `scripts/hooks/pre-push`, load the deny list once before the ref loop and pass its path or content to each `leak_scan.py` invocation via a new `--deny-entries` flag or environment variable. Done when: a list change between two refs of one push does not affect scanning.
+- [ ] Add a test that replaces the file between lstat and open (on POSIX) and verifies the loader reads the original. Done when: the test passes on Linux.
+- [ ] Commit: `overlay: atomic deny-list snapshot in leak scanner`
+
+**Test checkpoint:** `python -I -B -m unittest tests.test_leak_scan -k test_deny_list_atomic` passes.
+
+## 13. Pre-push hook outcome tests
+
+Filed from D06 T03 §4 reconciliation 3 gap 5 (pre-push-outcome-proof, P2). The hook-level tests cover clean acceptance and missing-Python refusal but do not cover planted-hit refusal through the hook or overlay exemption with a nonempty ref piped to stdin.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+**Threat model:** Windows and Linux/WSL hosts running Python 3.11+ with Git 2.30+ and gitleaks 8.x on PATH, concurrent writers, hostile filesystem objects, input from the git hook protocol.
+
+**Build order:**
+
+1. Planted-hit hook refusal test. Done when: a test pipes a ref with a planted secret through the hook and verifies exit 1.
+2. Overlay exemption test. Done when: a test sets up `.private` with a matching origin URL and verifies the hook exits 0 without scanning.
+
+- [ ] Add `test_hook_refuses_planted_hit` to `tests/test_leak_scan.py`. Done when: the test creates a repo with a deny-list hit, pipes a ref through the hook, and asserts exit 1.
+- [ ] Add `test_hook_skips_overlay_remote` to `tests/test_leak_scan.py`. Done when: the test creates `.private` with a matching remote URL and asserts the hook exits 0 for that remote.
+- [ ] Commit: `overlay: add planted-hit and overlay-exemption hook tests`
+
+**Test checkpoint:** `python -I -B -m unittest tests.test_leak_scan -k test_hook_refuses -k test_hook_skips` passes.
 
 ## Verification
 

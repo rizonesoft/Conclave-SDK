@@ -238,7 +238,7 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 29 | Checklist items: 169
+Sections: 32 | Checklist items: 179
 
 | Status | Reference   | Deliverable                                                          | Needs       | Items |
 | ------ | ----------- | -------------------------------------------------------------------- | ----------- | ----- |
@@ -257,6 +257,9 @@ Sections: 29 | Checklist items: 169
 | [ ]    | D06 T03 §8  | Agent rules split into public and overlay halves                     | none        | 5     |
 | [ ]    | D06 T03 §9  | Owner values in the core moved into overlay settings                 | none        | 6     |
 | [ ]    | D06 T03 §10 | Live documents and plans scrubbed, deny list seeded                  | none        | 6     |
+| [ ]    | D06 T03 §11 | Outgoing-ref coverage for repointed remotes                          | none        | 3     |
+| [ ]    | D06 T03 §12 | Deny-list atomic snapshot                                            | none        | 4     |
+| [ ]    | D06 T03 §13 | Pre-push hook outcome tests                                          | none        | 3     |
 | [ ]    | D06 T04 §1  | Every open finding scheduled, fixed or closed                        | none        | 5     |
 | [ ]    | D06 T05 §1  | Optional mechanics kit with the shared report-only caller            | third-party | 9     |
 | [ ]    | D06 T05 §7  | Call and spend budget in the shared caller                           | third-party | 8     |
@@ -283,6 +286,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 165/193 verified sections, 5 ready to run now.
+Progress: 165/196 verified sections, 8 ready to run now.
 
-Checklist: 1252/1407 items completed (includes Commit items).
+Checklist: 1252/1417 items completed (includes Commit items).
