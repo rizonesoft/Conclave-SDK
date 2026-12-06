@@ -1452,11 +1452,15 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertNotIn(marker, out_c)
             self.assertEqual(_git(new_bare, "for-each-ref").stdout.strip(), b"")
 
-            # (e) Malformed stdin (option-shaped SHA and extra 5th field) -> hook exits 2 with redacted diagnostic
+            # (e) Malformed stdin (option-shaped SHA, extra 5th field, standalone/leading/interior blank records) -> exit 2
             zero = "0" * 40
-            for bad_input, needle in (
-                (f"refs/heads/main --all refs/heads/main {zero}\n".encode("utf-8"), "--all"),
-                (f"refs/heads/main {marked_sha} refs/heads/main {zero} EXTRA_SECRET\n".encode("utf-8"), "EXTRA_SECRET"),
+            valid_rec = f"refs/heads/main {marked_sha} refs/heads/main {zero}"
+            for bad_input, expected_ref, needle in (
+                (f"refs/heads/main --all refs/heads/main {zero}\n".encode("utf-8"), "ref#0", "--all"),
+                (f"refs/heads/main {marked_sha} refs/heads/main {zero} EXTRA_SECRET\n".encode("utf-8"), "ref#0", "EXTRA_SECRET"),
+                (b"\n", "ref#0", None),
+                (f"\n{valid_rec}\n".encode("utf-8"), "ref#0", None),
+                (f"{valid_rec}\n\n{valid_rec}\n".encode("utf-8"), "ref#1", None),
             ):
                 res_bad = subprocess.run(
                     [sh_exe, hook_path, "origin", new_bare],
@@ -1465,8 +1469,9 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
                 )
                 self.assertEqual(res_bad.returncode, 2, res_bad.stderr.decode("utf-8", "replace"))
                 err_txt = (res_bad.stdout + res_bad.stderr).decode("utf-8", "replace")
-                self.assertIn("malformed pre-push input at ref#0", err_txt)
-                self.assertNotIn(needle, err_txt)
+                self.assertIn(f"malformed pre-push input at {expected_ref}", err_txt)
+                if needle is not None:
+                    self.assertNotIn(needle, err_txt)
 
             # (f) Local refs/replace graft hiding marked ancestor does not bypass pre-push scan
             tip_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()

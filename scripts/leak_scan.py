@@ -1283,15 +1283,14 @@ def _resolve_push_ranges(git_exe, root, stdin_text):
     sha_len, fmt_err = _repo_sha_len(git_exe, root, env)
     if fmt_err:
         return [], [fmt_err]
+    if not stdin_text:
+        return [], []
     zero_sha = "0" * sha_len
     hex_re = re.compile(rf"^[0-9a-f]{{{sha_len}}}$")
-    ref_idx = 0
-    for raw_line in stdin_text.split("\n"):
+    body = stdin_text[:-1] if stdin_text.endswith("\n") else stdin_text
+    for ref_idx, raw_line in enumerate(body.split("\n")):
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-        if not line:
-            continue
         ref_label = f"ref#{ref_idx}"
-        ref_idx += 1
         parts = line.split(" ")
         if len(parts) != 4 or not parts[0] or not parts[2]:
             errors.append(f"malformed pre-push input at {ref_label}")
