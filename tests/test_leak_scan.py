@@ -1276,11 +1276,21 @@ class CISecretsScanTests(unittest.TestCase):
             self.assertNotIn(secret, out)
 
     def test_gitleaksignore_entries_commented_and_exact_approved_set(self):
-        """Every active .gitleaksignore entry must have an explanatory comment and match the approved set."""
-        import re
+        """Every active .gitleaksignore entry must have its own preceding explanatory comment and match the approved set."""
         ignore_path = ROOT / ".gitleaksignore"
         self.assertTrue(ignore_path.is_file(), ".gitleaksignore missing")
-        lines = ignore_path.read_text(encoding="utf-8").splitlines()
+        active = self._validate_gitleaksignore_text(ignore_path.read_text(encoding="utf-8"))
+        self.assertEqual(active, self.APPROVED_GITLEAKS_IGNORES)
+
+        # Mutation proof (Round 1 #6): two adjacent fingerprints under one comment must fail
+        sample_a, sample_b = sorted(self.APPROVED_GITLEAKS_IGNORES)[:2]
+        bad_text = f"# One shared comment for two lines\n{sample_a}\n{sample_b}\n"
+        with self.assertRaises(AssertionError):
+            self._validate_gitleaksignore_text(bad_text)
+
+    def _validate_gitleaksignore_text(self, text):
+        import re
+        lines = text.splitlines()
         fp_re = re.compile(r"^[0-9a-f]{40}:[^:\s]+:[a-z0-9-]+:[1-9][0-9]*$")
         active = set()
         saw_comment = False
@@ -1297,25 +1307,31 @@ class CISecretsScanTests(unittest.TestCase):
             self.assertRegex(stripped, fp_re, f".gitleaksignore:{idx} invalid fingerprint format: {stripped}")
             self.assertNotIn(stripped, active, f".gitleaksignore:{idx} duplicate entry: {stripped}")
             active.add(stripped)
-        self.assertEqual(active, self.APPROVED_GITLEAKS_IGNORES)
+            saw_comment = False
+        return active
 
-    def test_ci_workflow_secrets_job_policy(self):
-        """The tests.yml secrets job must pin gitleaks by SHA-256 and run trusted policy over full history."""
+    def _validate_secrets_workflow(self, text, require_pr_target=False, require_behavioral_tests=False):
         import re
-        wf_path = ROOT / ".github" / "workflows" / "tests.yml"
-        text = wf_path.read_text(encoding="utf-8")
+        expected_version = 'GITLEAKS_VERSION="8.30.1"'
+        expected_sha = 'GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"'
+        if require_pr_target:
+            self.assertIn("pull_request_target:", text)
         m = re.search(r"(?ms)^  secrets:\n(.*?)(?:^\S|\Z)", text)
-        self.assertIsNotNone(m, "secrets job missing from .github/workflows/tests.yml")
+        self.assertIsNotNone(m, "secrets job missing")
         job = m.group(1)
-        self.assertIn("name: full-history secret scan", job)
         self.assertIn("runs-on: ubuntu-latest", job)
         self.assertIn("fetch-depth: 0", job)
         self.assertIn("path: target", job)
         self.assertIn("path: trusted-policy", job)
         self.assertIn("github.event.pull_request.base.sha", job)
-        self.assertIn("name: Install pinned gitleaks", job)
-        self.assertIn("name: Scan full public history", job)
-        self.assertRegex(job, r'GITLEAKS_SHA256="[0-9a-f]{64}"')
+        self.assertIn(expected_version, job)
+        self.assertIn(expected_sha, job)
+        self.assertNotRegex(job, r"(?m)^\s+if:\s*(false|\$\{\{\s*false\s*\}\})\s*$")
+        # Verify Install pinned gitleaks and Scan full public history steps exist and have no conditional skip
+        for step_name in ("Install pinned gitleaks", "Scan full public history"):
+            sm = re.search(rf"(?ms)- name: {re.escape(step_name)}\n(.*?)(?:\n      - |\Z)", job)
+            self.assertIsNotNone(sm, f"step {step_name!r} missing")
+            self.assertNotRegex(sm.group(1), r"(?m)^\s+if:", f"step {step_name!r} must not be conditional")
         sha_pos = job.find("sha256sum -c -")
         tar_pos = job.find("tar -xzf")
         self.assertGreater(sha_pos, 0, "sha256sum verification missing")
@@ -1325,6 +1341,72 @@ class CISecretsScanTests(unittest.TestCase):
         self.assertIn("--no-deny-list", job)
         self.assertIn("--root target", job)
         self.assertIn("--ignore-file trusted-policy/.gitleaksignore", job)
+        if require_behavioral_tests:
+            self.assertIn("CONCLAVE_REQUIRE_GITLEAKS: \"1\"", job)
+            self.assertIn("test_leak_scan.py", job)
+
+    def test_ci_workflow_secrets_job_policy(self):
+        """Both tests.yml and secrets-pr.yml must pin gitleaks by exact SHA-256 and run active trusted-policy scans."""
+        tests_wf = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        pr_wf = (ROOT / ".github" / "workflows" / "secrets-pr.yml").read_text(encoding="utf-8")
+        self._validate_secrets_workflow(tests_wf, require_pr_target=False, require_behavioral_tests=True)
+        self._validate_secrets_workflow(pr_wf, require_pr_target=True, require_behavioral_tests=False)
+
+        # Mutation proofs (Round 1 #7): disabling the scan step or altering SHA-256 must fail validation
+        disabled = tests_wf.replace(
+            "- name: Scan full public history\n",
+            "- name: Scan full public history\n        if: false\n",
+        )
+        with self.assertRaises(AssertionError):
+            self._validate_secrets_workflow(disabled, require_behavioral_tests=True)
+        bad_sha = tests_wf.replace(
+            "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+            "0" * 64,
+        )
+        with self.assertRaises(AssertionError):
+            self._validate_secrets_workflow(bad_sha, require_behavioral_tests=True)
+
+    def test_no_deny_list_refused_outside_full_history(self):
+        """--no-deny-list must be rejected with --range and --pre-push so local policy cannot be disabled."""
+        for extra_args in (["--range", "HEAD~1..HEAD"], ["--pre-push", "origin", "https://example.com/repo.git"]):
+            res = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"), "--no-deny-list", *extra_args],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("--no-deny-list is only permitted with --full-history", res.stderr.decode("utf-8", "replace"))
+
+    def test_opaque_filename_with_internal_period_still_detected(self):
+        """An empty file named after an opaque mixed-alphanumeric token containing an internal period is caught."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            trusted_ignore = os.path.join(tmp, "trusted.gitleaksignore")
+            with open(trusted_ignore, "w", encoding="utf-8") as f:
+                f.write("# Empty trusted ignore policy\n")
+            fname = "".join(("AbCd", "1234", "EfGh", "5678", ".", "IjKl", "9012", "MnOp", "3456", ".txt"))
+            with open(os.path.join(repo, fname), "w", encoding="utf-8") as f:
+                f.write("")
+            _git(repo, "add", fname)
+            _git(repo, "commit", "-m", "add empty file with opaque period token name")
+            res = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--full-history", "--no-deny-list", "--root", repo,
+                 "--ignore-file", trusted_ignore],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res.returncode, 1, res.stderr.decode("utf-8", "replace"))
+
+    def test_iter_bounded_slices_bounds_oversized_line_with_overlap(self):
+        """Oversized lines are split into <= max_bytes slices with overlap so boundary secrets survive."""
+        big = ("A" * 5000) + "BOUNDARY_MARKER" + ("B" * 5000)
+        slices = list(leak_scan._iter_bounded_slices(big, max_bytes=4096, overlap=128))
+        self.assertGreater(len(slices), 1)
+        for s in slices:
+            self.assertLessEqual(len(s.encode("utf-8")), 4096)
+        self.assertTrue(any("BOUNDARY_MARKER" in s for s in slices))
 
 
 if __name__ == "__main__":

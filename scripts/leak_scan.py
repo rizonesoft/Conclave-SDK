@@ -385,15 +385,6 @@ def _enumerate_commits(git_exe, root, range_spec):
     return commits, None
 
 
-def _commit_is_merge(git_exe, root, commit):
-    """Return (is_merge, error) for a commit."""
-    res = _run([git_exe, "rev-list", "--parents", "-n", "1", commit], cwd=root, env=_clean_git_env())
-    if res.returncode != 0:
-        return False, "parent lookup failed"
-    parts = res.stdout.decode("utf-8", "replace").strip().split()
-    return len(parts) > 2, None
-
-
 def _commit_dest_files(git_exe, root, commit):
     """Return ([(status, path), ...], error) for outgoing AMCRT files of commit."""
     res = _run(
@@ -430,44 +421,6 @@ def _commit_dest_files(git_exe, root, commit):
             else:
                 break
     return out, None
-
-
-def _files_git_marks_binary(git_exe, root, commit):
-    """Return set of paths Git classifies as binary in commit (whether by NUL bytes or attributes)."""
-    res = _run(
-        [git_exe, "diff-tree", "-m", "--root", "-r", "--no-commit-id",
-         "--numstat", "-z", "--diff-filter=AMCRT", commit],
-        cwd=root, env=_clean_git_env(),
-    )
-    if res.returncode != 0:
-        return None
-    binary = set()
-    parts = res.stdout.split(b"\x00")
-    i = 0
-    while i < len(parts):
-        entry = parts[i]
-        if not entry:
-            i += 1
-            continue
-        # Normal entry: "added\tdeleted\tpath"
-        # Rename entry with -z: "added\tdeleted\t" followed by old_path, new_path
-        fields = entry.split(b"\t", 2)
-        if len(fields) == 3:
-            added, deleted, rest = fields
-            if rest:
-                if added == b"-" and deleted == b"-":
-                    binary.add(rest.decode("utf-8", "replace"))
-                i += 1
-            else:
-                if i + 2 < len(parts):
-                    if added == b"-" and deleted == b"-":
-                        binary.add(parts[i + 2].decode("utf-8", "replace"))
-                    i += 3
-                else:
-                    i += 1
-        else:
-            i += 1
-    return binary
 
 
 def _files_with_nondefault_diff(git_exe, root, paths):
@@ -536,7 +489,7 @@ def _looks_high_entropy_token(value):
     """True when value has the length, mixed character classes, and Shannon entropy of an opaque token."""
     if len(value) < 24:
         return False
-    if any(ch in value for ch in (".", "/", "\\", " ", "\t")):
+    if any(ch in value for ch in ("/", "\\", " ", "\t")):
         return False
     if not (any(c.isdigit() for c in value) and any(c.isalpha() for c in value)):
         return False
@@ -553,39 +506,77 @@ def _looks_high_entropy_token(value):
 _COMMIT_MARKER = "\x1e__CONCLAVE_COMMIT__"
 _COMMIT_HEADER_RE = re.compile(r"^\n?" + re.escape(_COMMIT_MARKER) + r"([0-9a-f]{40})$")
 _STDIN_BATCH_MAX_BYTES = 512 * 1024
+_STDIN_OVERLAP_CHARS = 256
+
+
+def _iter_bounded_slices(text, max_bytes=_STDIN_BATCH_MAX_BYTES, overlap=_STDIN_OVERLAP_CHARS):
+    """Yield slices of text whose UTF-8 encoding is at most max_bytes, preserving overlap across splits."""
+    if len(text.encode("utf-8", "replace")) <= max_bytes:
+        yield text
+        return
+    # Conservative character stride (UTF-8 is at most 4 bytes/char, ASCII is 1 byte/char)
+    max_chars = max(overlap + 1, max_bytes // 4)
+    start = 0
+    n = len(text)
+    while start < n:
+        end = min(n, start + max_chars)
+        yield text[start:end]
+        if end >= n:
+            break
+        start = end - overlap
+
+
+def _flush_stdin_batch(gitleaks_exe, cfg_path, ign_path, report_path, chunk_lines, chunk_meta, tmp_dir):
+    """Run _run_gitleaks_stdin on a single bounded batch, returning ([(meta_item, rule), ...], error)."""
+    if not chunk_lines:
+        return [], None
+    payload = ("\n".join(chunk_lines) + "\n").encode("utf-8", "replace")
+    items, err = _run_gitleaks_stdin(
+        gitleaks_exe, cfg_path, ign_path, report_path, payload, tmp_dir,
+    )
+    if err:
+        return [], err
+    out = []
+    for item in items:
+        rule = item.get("RuleID", "unknown")
+        line_no = item.get("StartLine", 1)
+        pos = max(0, min(len(chunk_meta) - 1, int(line_no) - 1))
+        out.append((chunk_meta[pos], rule))
+    return out, None
 
 
 def _run_gitleaks_stdin_batched(gitleaks_exe, cfg_path, ign_path, report_path, lines, meta, tmp_dir):
-    """Run _run_gitleaks_stdin in bounded byte chunks, returning ([(meta_item, rule), ...], errors)."""
+    """Run _run_gitleaks_stdin in strictly bounded byte chunks, returning ([(meta_item, rule), ...], errors)."""
     results = []
     errors = []
-    idx = 0
-    total = len(lines)
-    while idx < total:
-        chunk_lines = []
-        chunk_meta = []
-        chunk_bytes = 0
-        while idx < total:
-            line = lines[idx]
-            line_len = len(line.encode("utf-8", "replace")) + 1
-            if chunk_lines and chunk_bytes + line_len > _STDIN_BATCH_MAX_BYTES:
-                break
-            chunk_lines.append(line)
-            chunk_meta.append(meta[idx])
-            chunk_bytes += line_len
-            idx += 1
-        payload = ("\n".join(chunk_lines) + "\n").encode("utf-8", "replace")
-        items, err = _run_gitleaks_stdin(
-            gitleaks_exe, cfg_path, ign_path, report_path, payload, tmp_dir,
+    chunk_lines = []
+    chunk_meta = []
+    chunk_bytes = 0
+    for line, meta_item in zip(lines, meta):
+        for piece in _iter_bounded_slices(line, max_bytes=_STDIN_BATCH_MAX_BYTES):
+            piece_len = len(piece.encode("utf-8", "replace")) + 1
+            if chunk_lines and chunk_bytes + piece_len > _STDIN_BATCH_MAX_BYTES:
+                hits, err = _flush_stdin_batch(
+                    gitleaks_exe, cfg_path, ign_path, report_path, chunk_lines, chunk_meta, tmp_dir,
+                )
+                if err:
+                    errors.append(err)
+                else:
+                    results.extend(hits)
+                chunk_lines.clear()
+                chunk_meta.clear()
+                chunk_bytes = 0
+            chunk_lines.append(piece)
+            chunk_meta.append(meta_item)
+            chunk_bytes += piece_len
+    if chunk_lines:
+        hits, err = _flush_stdin_batch(
+            gitleaks_exe, cfg_path, ign_path, report_path, chunk_lines, chunk_meta, tmp_dir,
         )
         if err:
             errors.append(err)
         else:
-            for item in items:
-                rule = item.get("RuleID", "unknown")
-                line_no = item.get("StartLine", 1)
-                pos = max(0, min(len(chunk_meta) - 1, int(line_no) - 1))
-                results.append((chunk_meta[pos], rule))
+            results.extend(hits)
     return results, errors
 
 
@@ -792,22 +783,23 @@ def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=No
                 unique_paths = list(dict.fromkeys(p for _, p in file_entries))
                 all_unique_paths.update(unique_paths)
                 for p in unique_paths:
-                    cands = [p]
+                    cands = [(p, False)]
                     for seg in re.split(r"[/\\]", p):
                         if not seg:
                             continue
-                        stem, _ext = os.path.splitext(seg)
-                        for piece in (seg, stem):
-                            if piece and piece not in cands:
-                                cands.append(piece)
+                        stem, ext = os.path.splitext(seg)
+                        has_alpha_ext = bool(re.fullmatch(r"\.[A-Za-z]{1,5}", ext))
+                        for piece, wrap_ok in ((seg, not has_alpha_ext), (stem, True)):
+                            if piece and not any(c == piece for c, _ in cands):
+                                cands.append((piece, wrap_ok))
                             for m in re.finditer(r"[-_]", piece):
                                 tail = piece[m.end():]
-                                if len(tail) >= 16 and tail not in cands:
-                                    cands.append(tail)
-                    for c in cands:
+                                if len(tail) >= 16 and not any(c == tail for c, _ in cands):
+                                    cands.append((tail, wrap_ok))
+                    for c, wrap_ok in cands:
                         path_lines.append(c)
                         path_meta.append((short, p))
-                        if _looks_high_entropy_token(c):
+                        if wrap_ok and _looks_high_entropy_token(c):
                             path_lines.append(f'api_key = "{c}"')
                             path_meta.append((short, p))
             if path_lines:
@@ -825,8 +817,26 @@ def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=No
             else:
                 nondefault_diff_all = _files_with_nondefault_diff(git_exe, root, sorted(all_unique_paths))
                 binary_by_commit, _b_err = _bulk_binary_files(git_exe, root, range_spec, env)
-                extra_lines = []
-                extra_meta = []
+                batch_lines = []
+                batch_meta = []
+                batch_bytes = 0
+
+                def _flush_extra():
+                    nonlocal batch_bytes
+                    if not batch_lines:
+                        return
+                    hits, err = _flush_stdin_batch(
+                        gitleaks_exe, cfg_path, ign_path, report_path, batch_lines, batch_meta, tmp_dir,
+                    )
+                    if err:
+                        errors.append(err)
+                    else:
+                        for (sh, fp), rule in hits:
+                            findings.append((sh, fp, f"secret: {rule}"))
+                    batch_lines.clear()
+                    batch_meta.clear()
+                    batch_bytes = 0
+
                 for commit in commits:
                     short = commit[:12]
                     file_entries = dest_by_commit.get(commit, [])
@@ -852,19 +862,19 @@ def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=No
                         for fpath, lines in by_file.items():
                             if not lines:
                                 continue
-                            # Replace NUL bytes with newlines so binary blobs do not truncate gitleaks stdin scanning
+                            # Replace NUL bytes with newlines and stream bounded chunks so peak memory stays O(512 KiB)
                             for ln in lines:
                                 for piece in ln.split("\x00"):
-                                    if piece:
-                                        extra_lines.append(piece)
-                                        extra_meta.append((short, fpath))
-                if extra_lines:
-                    hits, b_errs = _run_gitleaks_stdin_batched(
-                        gitleaks_exe, cfg_path, ign_path, report_path, extra_lines, extra_meta, tmp_dir,
-                    )
-                    errors.extend(b_errs)
-                    for (short, fpath), rule in hits:
-                        findings.append((short, fpath, f"secret: {rule}"))
+                                    if not piece:
+                                        continue
+                                    for bounded in _iter_bounded_slices(piece, max_bytes=_STDIN_BATCH_MAX_BYTES):
+                                        b_len = len(bounded.encode("utf-8", "replace")) + 1
+                                        if batch_lines and batch_bytes + b_len > _STDIN_BATCH_MAX_BYTES:
+                                            _flush_extra()
+                                        batch_lines.append(bounded)
+                                        batch_meta.append((short, fpath))
+                                        batch_bytes += b_len
+                _flush_extra()
     finally:
         cleanup_err = _cleanup_temp_dir(tmp_dir)
         if cleanup_err:
@@ -1313,6 +1323,8 @@ def main():
 
     if not any((args.range_spec, args.full_history, args.pre_push, args.install_hook)):
         parser.error("one of --range, --full-history, --pre-push, or --install-hook is required")
+    if args.no_deny_list and not args.full_history:
+        parser.error("--no-deny-list is only permitted with --full-history")
 
     git_exe = _find_git()
     if not git_exe:
