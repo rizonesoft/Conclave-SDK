@@ -144,7 +144,9 @@ Every push to a public repository is a publish. The guard refuses one before it 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
-**Started:** 2026-12-06T22:20Z
+> **Started:** 2026-12-06T00:22Z
+
+**Corrected 2026-12-06:** re-planned with `todo-graph.py replan`; the build first began at 26-12-06T22:20Z; its review chain is kept as `docs/reviews/06-global/D06-T03-s4-chain1.md`.
 **Threat model:** Windows and Linux/WSL hosts running Python 3.11+ with Git 2.30+ and gitleaks 8.x on PATH. Concurrent writers: another push running beside this one, or a hook editing the deny list while the scan reads it; the scan reads the list once at startup and the hook runs per push with no shared state. Hostile/special filesystem objects: a `.private/deny-list.txt` that is a symlink, a directory, or unreadable; the scan refuses each with a named error. Input origin: commit diffs and messages from the local repository (trusted as local data, though they may contain anything), deny-list entries from `.private/deny-list.txt` (owner-controlled, never printed).
 
 **Build order:**
