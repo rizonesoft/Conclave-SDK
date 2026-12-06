@@ -6118,6 +6118,47 @@ class HostNeeds(Tree):
                                        "gpu": [sys.executable, "-c", "raise SystemExit(1)"]})
         self.assertEqual(tg.session_needs(self.root) & {"ffmpeg-jxl", "gpu"}, {"ffmpeg-jxl"})
 
+    def test_conclave_have_and_probe_strip_attended_and_production_in_unattended_run(self):
+        # D06 T04 §5: under CONCLAVE_UNATTENDED_RUN=1, both CONCLAVE_HAVE and project probes cannot grant
+        # attended or production, while non-restricted capabilities (network) survive; in attended mode they remain available.
+        needs = ["windows-host", "arm64-host", "owner-decision", "attended", "production", "network"]
+        self.plan(needs=needs, probes={"production": [sys.executable, "-c", "raise SystemExit(0)"]})
+        self.write(
+            todo_file([
+                (1, "Eligible", 0, "network", "--"),
+                (2, "ProdGated", 0, "production", "--"),
+                (3, "AttendedGated", 0, "attended", "--"),
+            ], ident="gated"),
+            name="TODO-04-gated.md",
+        )
+
+        # 1. Unattended run: production probe succeeds AND CONCLAVE_HAVE declares attended + PRODUCTION + network -> only network survives
+        unattended_env = {
+            "CONCLAVE_UNATTENDED_RUN": "1",
+            "CONCLAVE_HAVE": " attended , network , PRODUCTION ",
+        }
+        with mock.patch.dict(os.environ, unattended_env, clear=False):
+            have = tg.session_needs(self.root)
+            self.assertIn("network", have)
+            self.assertNotIn("attended", have)
+            self.assertNotIn("production", have)
+        code, ready_rows = self.cli("query", "ready", "--have", "auto", env=unattended_env)
+        self.assertEqual(code, 0, ready_rows)
+        refs = {row["ref"] for row in ready_rows}
+        self.assertIn("D00 T04 §1", refs)
+        self.assertNotIn("D00 T04 §2", refs)
+        self.assertNotIn("D00 T04 §3", refs)
+
+        # 2. Attended control (CONCLAVE_UNATTENDED_RUN unset): attended and production remain available
+        attended_env = {
+            "CONCLAVE_UNATTENDED_RUN": "",
+            "CONCLAVE_HAVE": "attended,network,production",
+        }
+        code, ready_rows = self.cli("query", "ready", "--have", "auto", env=attended_env)
+        self.assertEqual(code, 0, ready_rows)
+        refs = {row["ref"] for row in ready_rows}
+        self.assertTrue({"D00 T04 §1", "D00 T04 §2", "D00 T04 §3"} <= refs, refs)
+
     def plan(self, **keys):
         (self.root / "todo/plan.json").write_text(json.dumps(keys), encoding="utf-8")
 

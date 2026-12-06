@@ -3310,5 +3310,157 @@ class WriterModelLaunchAndResumeTest(unittest.TestCase):
                 self.assertEqual(run.stop(root, out=io.StringIO()), 0)
 
 
+class ConclaveHaveSanitizationTest(unittest.TestCase):
+    """D06 T04 §5: unattended launch boundaries strip attended and production from CONCLAVE_HAVE."""
+
+    def test_conclave_have_sanitize_precedence_and_all_launch_boundaries(self):
+        import io
+        run = load_run_module()
+        # 1. Pure sanitization: mixed case, whitespace, empty fields, restricted-only, and None/empty
+        self.assertEqual(run.sanitize_conclave_have("network,attended,production"), "network")
+        self.assertEqual(run.sanitize_conclave_have(" attended , windows-host , PRODUCTION , , network "), "windows-host,network")
+        self.assertEqual(run.sanitize_conclave_have("attended,production"), "")
+        self.assertEqual(run.sanitize_conclave_have("ATTENDED, Production "), "")
+        self.assertEqual(run.sanitize_conclave_have(""), "")
+        self.assertEqual(run.sanitize_conclave_have(None), "")
+
+        # 2. Precedence: shell value wins when present (including explicit ""), else fallback to tmux global env
+        with unittest.mock.patch.object(run, "_tmux_global_env", return_value="network,production"):
+            self.assertEqual(run.effective_conclave_have({}), "network")
+            self.assertEqual(run.effective_conclave_have({"CONCLAVE_HAVE": ""}), "")
+            self.assertEqual(run.effective_conclave_have({"CONCLAVE_HAVE": "windows-host,attended"}), "windows-host")
+            self.assertEqual(run.effective_conclave_have({"CONCLAVE_HAVE": "attended,production"}), "")
+
+        # 3. All three launch boundaries (_launch, run_preflight, _launch_heartbeat) pass CONCLAVE_UNATTENDED_RUN=1
+        #    and sanitized CONCLAVE_HAVE (including explicit empty "" override when restricted-only) without mutating os.environ.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for raw_env, expected_have in (
+                (" attended , network , PRODUCTION , , windows-host ", "network,windows-host"),
+                ("attended,production", ""),
+            ):
+                with self.subTest(raw_env=raw_env):
+                    tmux_calls: list[tuple[str, ...]] = []
+
+                    def fake_tmux(*args, check=False):
+                        tmux_calls.append(args)
+                        if args and args[0] == "display-message" and "#{pane_pid}" in args:
+                            return subprocess.CompletedProcess(args, 0, "4321\n", "")
+                        if args and args[0] == "display-message" and "#{pane_dead}" in args:
+                            return subprocess.CompletedProcess(args, 0, "0 0\n", "")
+                        if args and args[0] == "list-keys":
+                            return subprocess.CompletedProcess(args, 0, "", "")
+                        return subprocess.CompletedProcess(args, 0, "", "")
+
+                    captured_popen_env: list[dict[str, str]] = []
+
+                    class FakeProc:
+                        returncode = 0
+                        def __init__(self, args, **kwargs):
+                            captured_popen_env.append(dict(kwargs["env"]))
+                            r_fd, w_fd = os.pipe()
+                            os.close(w_fd)
+                            self.stdout = os.fdopen(r_fd, "rb")
+                        def wait(self, timeout=None):
+                            return 0
+                        def poll(self):
+                            return 0
+
+                    with (
+                        unittest.mock.patch.dict(os.environ, {"CONCLAVE_HAVE": raw_env}, clear=False),
+                        unittest.mock.patch.object(run, "tmux", side_effect=fake_tmux),
+                        unittest.mock.patch.object(run, "STARTUP_SECONDS", 0.0),
+                        unittest.mock.patch.object(run, "_alive", return_value=False),
+                        unittest.mock.patch.object(subprocess, "Popen", side_effect=FakeProc),
+                        unittest.mock.patch.object(run.select, "select", side_effect=lambda r, w, x, t=None: (r, [], [])),
+                    ):
+                        # (a) _launch
+                        run._launch(root, "demo-run", ["true"], "sess-1", writer_model="claude-opus-5-5")
+                        new_sess = [c for c in tmux_calls if c and c[0] == "new-session"][0]
+                        self.assertIn(f"CONCLAVE_HAVE={expected_have}", new_sess)
+                        self.assertIn("CONCLAVE_UNATTENDED_RUN=1", new_sess)
+                        set_envs = [c for c in tmux_calls if c and c[0] == "set-environment"]
+                        self.assertIn(("set-environment", "-t", "=demo-run", "CONCLAVE_HAVE", expected_have), set_envs)
+                        self.assertIn(("set-environment", "-t", "=demo-run", "CONCLAVE_UNATTENDED_RUN", "1"), set_envs)
+                        respawn = [c for c in tmux_calls if c and c[0] == "respawn-pane"][0]
+                        self.assertIn(f"CONCLAVE_HAVE={expected_have}", respawn)
+                        self.assertIn("CONCLAVE_UNATTENDED_RUN=1", respawn)
+
+                        # (b) run_preflight
+                        profile = {**PROFILE, "preflight": []}
+                        run.run_preflight(root, None, profile, io.StringIO())
+                        self.assertEqual(captured_popen_env[-1]["CONCLAVE_HAVE"], expected_have)
+                        self.assertEqual(captured_popen_env[-1]["CONCLAVE_UNATTENDED_RUN"], "1")
+
+                        # (c) _launch_heartbeat
+                        tmux_calls.clear()
+                        run._launch_heartbeat(root, "demo-heartbeat", io.StringIO())
+                        hb_new = [c for c in tmux_calls if c and c[0] == "new-session"][0]
+                        self.assertIn(f"CONCLAVE_HAVE={expected_have}", hb_new)
+                        self.assertIn("CONCLAVE_UNATTENDED_RUN=1", hb_new)
+                        hb_sets = [c for c in tmux_calls if c and c[0] == "set-environment"]
+                        self.assertIn(("set-environment", "-t", "=demo-heartbeat", "CONCLAVE_HAVE", expected_have), hb_sets)
+                        self.assertIn(("set-environment", "-t", "=demo-heartbeat", "CONCLAVE_UNATTENDED_RUN", "1"), hb_sets)
+
+                        # Caller's own os.environ was not mutated (operator can still stop from launching shell)
+                        self.assertEqual(os.environ.get("CONCLAVE_HAVE"), raw_env)
+                        self.assertNotEqual(os.environ.get("CONCLAVE_UNATTENDED_RUN"), "1")
+
+    @needs_tmux
+    def test_conclave_have_stripped_in_real_tmux_writer_fresh_window_and_preflight(self):
+        """Real Linux/WSL tmux test: server global CONCLAVE_HAVE=network,production with unset shell var
+        yields CONCLAVE_HAVE=network and CONCLAVE_UNATTENDED_RUN=1 in both writer pane and a fresh second window."""
+        import io
+        import shlex
+        run = load_run_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            tmux_dir = Path(tmp) / "tmux"
+            tmux_dir.mkdir(mode=0o700)
+            writer_out = Path(tmp) / "writer-env.json"
+            win2_out = Path(tmp) / "win2-env.json"
+            dump_py = (
+                "import json, os, sys, time; "
+                "t = sys.argv[1] + '.tmp'; "
+                "open(t, 'w').write(json.dumps({'have': os.environ.get('CONCLAVE_HAVE'), "
+                "'inside': os.environ.get('CONCLAVE_UNATTENDED_RUN')})); "
+                "os.replace(t, sys.argv[1]); "
+                "time.sleep(30)"
+            )
+            env_patch = {"TMUX_TMPDIR": str(tmux_dir)}
+            with (
+                unittest.mock.patch.dict(os.environ, env_patch, clear=False),
+                unittest.mock.patch.object(run, "STARTUP_SECONDS", 0.4),
+            ):
+                os.environ.pop("CONCLAVE_HAVE", None)
+                try:
+                    # Boot isolated tmux server and plant global CONCLAVE_HAVE=network,production
+                    run.tmux("new-session", "-d", "-s", "seed-srv", "sleep 30", check=True)
+                    run.tmux("set-environment", "-g", "CONCLAVE_HAVE", "network,production", check=True)
+
+                    run._launch(root, "demo-run", [sys.executable, "-c", dump_py, str(writer_out)], "sess-tmux")
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not writer_out.is_file():
+                        time.sleep(0.05)
+                    self.assertTrue(writer_out.is_file(), "writer pane must dump its env")
+                    w_env = json.loads(writer_out.read_text(encoding="utf-8"))
+                    self.assertEqual(w_env["have"], "network")
+                    self.assertEqual(w_env["inside"], "1")
+
+                    # A fresh second window in demo-run must also inherit the sanitized session env, NOT server global!
+                    run.tmux("new-window", "-d", "-t", "=demo-run:", "-n", "extra",
+                             "exec " + shlex.join([sys.executable, "-c", dump_py, str(win2_out)]), check=True)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not win2_out.is_file():
+                        time.sleep(0.05)
+                    self.assertTrue(win2_out.is_file(), "second window must dump its env")
+                    w2_env = json.loads(win2_out.read_text(encoding="utf-8"))
+                    self.assertEqual(w2_env["have"], "network")
+                    self.assertEqual(w2_env["inside"], "1")
+                finally:
+                    run.tmux("kill-server")
+
+
 if __name__ == "__main__":
     unittest.main()

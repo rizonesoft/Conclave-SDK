@@ -2973,6 +2973,8 @@ def session_needs(root=ROOT):
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
     have |= {v.strip() for v in os.environ.get("CONCLAVE_HAVE", "").split(",") if v.strip()}
+    if os.environ.get("CONCLAVE_UNATTENDED_RUN") == "1":
+        have = {v for v in have if v.lower() not in {"attended", "production"}}
     return have
 
 

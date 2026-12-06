@@ -86,6 +86,42 @@ HISTORY_LIMIT = 50000
 ATTENDED_SECONDS = 15 * 60
 INSIDE = "CONCLAVE_UNATTENDED_RUN"  # set inside the run, so a run cannot stop itself
 AUTOMATION = "CONCLAVE_AUTOMATION"  # set by the automations kit for a scheduled task: no run starts under it
+HAVE_ENV = "CONCLAVE_HAVE"
+UNATTENDED_STRIPPED_NEEDS = frozenset({"attended", "production"})
+
+
+def sanitize_conclave_have(raw: str | None) -> str:
+    """Strip attended and production capabilities from a comma-separated CONCLAVE_HAVE value while preserving all others."""
+    if not raw:
+        return ""
+    kept = [
+        token.strip()
+        for token in raw.split(",")
+        if token.strip() and token.strip().lower() not in UNATTENDED_STRIPPED_NEEDS
+    ]
+    return ",".join(kept)
+
+
+def _tmux_global_env(var: str) -> str | None:
+    """Read `var` from the tmux server's global environment when a server is running, else None."""
+    if os.name == "nt":
+        return None
+    shown = tmux("show-environment", "-g", var)
+    if shown.returncode != 0:
+        return None
+    line = shown.stdout.strip()
+    if not line or line.startswith("-") or "=" not in line:
+        return None
+    return line.partition("=")[2]
+
+
+def effective_conclave_have(env: dict[str, str] | None = None) -> str:
+    """Compute the sanitized CONCLAVE_HAVE for an unattended child: shell value wins when present (including ''),
+    otherwise fall back to sanitizing the tmux server's global CONCLAVE_HAVE so valid server capabilities survive."""
+    source = os.environ if env is None else env
+    if HAVE_ENV in source:
+        return sanitize_conclave_have(source[HAVE_ENV])
+    return sanitize_conclave_have(_tmux_global_env(HAVE_ENV))
 # Every process of a run carries this in its environment (inherited even by one that starts its own session, such as
 # a reviewer the dispatcher detaches), so a stop or a resume finds and ends the whole run, not only its group.
 TAG = "CONCLAVE_UNATTENDED_TAG"
@@ -284,11 +320,14 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
     # Its profile checks run in sessions of their own, outside its group: the tag reaches them all.
     tag = f"preflight-{uuid.uuid4()}"
     hung = []  # the launcher's window closed: the checks run in sessions its hangup does not reach, so they are ended here
-    previous = signal.getsignal(signal.SIGHUP)
+    previous = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
     if previous == signal.SIG_DFL:
         signal.signal(signal.SIGHUP, lambda *_: hung.append(True))
+    sanitized_have = effective_conclave_have()
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            start_new_session=True, env={**os.environ, TAG: tag}, creationflags=lib.windowless())
+                            start_new_session=True,
+                            env={**os.environ, INSIDE: "1", TAG: tag, HAVE_ENV: sanitized_have},
+                            creationflags=lib.windowless())
     deadline = time.monotonic() + limit
     spoken = locale.getpreferredencoding(False)  # the preflight's own output encoding
     pending, overran = b"", False
@@ -320,7 +359,7 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
         _end_preflight(proc, tag)
         raise
     finally:
-        if previous == signal.SIG_DFL:
+        if previous == signal.SIG_DFL and hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, previous)
     if overran or hung:
         _end_preflight(proc, tag)
@@ -512,9 +551,16 @@ def _launch(root: Path, run_session: str, argv: list[str], session: str, writer_
     applies history-limit to new windows only, so a placeholder window is replaced), inside the repository and with
     the inside-the-run variable set, and see that it stays up for the startup check. Returns the agent's pid, which
     leads its own process group. On any failure the session and the group are ended and RunError says why."""
-    tmux("new-session", "-d", "-s", run_session, "-n", "boot", "-c", str(root), "sleep 30", check=True)
+    sanitized_have = effective_conclave_have()
+    tmux("new-session", "-d", "-s", run_session, "-n", "boot",
+         "-e", f"{INSIDE}=1", "-e", f"{HAVE_ENV}={sanitized_have}",
+         "-c", str(root), "sleep 30", check=True)
     pid = None
     try:
+        # Pin session-level environment so any subsequent window created in run_session also inherits the sanitized
+        # CONCLAVE_HAVE and CONCLAVE_UNATTENDED_RUN=1 rather than the tmux server's global environment.
+        tmux("set-environment", "-t", f"={run_session}", INSIDE, "1", check=True)
+        tmux("set-environment", "-t", f"={run_session}", HAVE_ENV, sanitized_have, check=True)
         # A session target ending in ":" (the exact name, then its current window): set-option and new-window
         # resolve -t through a pane, and a bare "=name" names no pane in tmux 3.6.
         tmux("set-option", "-t", f"={run_session}:", "history-limit", str(HISTORY_LIMIT), check=True)
@@ -526,7 +572,7 @@ def _launch(root: Path, run_session: str, argv: list[str], session: str, writer_
         tmux("new-window", "-d", "-t", f"={run_session}:", "-n", "agent", "-c", str(root), "sleep 30", check=True)
         target = f"={run_session}:agent"
         tmux("set-option", "-w", "-t", target, "remain-on-exit", "on", check=True)  # for the startup check only
-        env_args = ["-e", f"{INSIDE}=1", "-e", f"{TAG}={session}"]
+        env_args = ["-e", f"{INSIDE}=1", "-e", f"{TAG}={session}", "-e", f"{HAVE_ENV}={sanitized_have}"]
         if writer_model:
             env_args += ["-e", f"{WRITER_MODEL_ENV}={writer_model}"]
         tmux("respawn-pane", "-k", "-t", target, "-c", str(root), *env_args,
@@ -829,13 +875,18 @@ def _launch_heartbeat(root: Path, heartbeat: str, out, stopped: str | None = Non
         if stopped and stopped_model:
             tmux("set-environment", "-t", f"={heartbeat}", STOPPED_MODEL, stopped_model)
         return
+    sanitized_have = effective_conclave_have()
     command = shlex.join([sys.executable, str(HERE / "unattended-run.py"), "--root", str(root), "heartbeat"])
-    extra = ["-e", f"{STOPPED}={stopped}"] if stopped else []
+    extra = ["-e", f"{INSIDE}=1", "-e", f"{HAVE_ENV}={sanitized_have}"]
+    if stopped:
+        extra += ["-e", f"{STOPPED}={stopped}"]
     if stopped and stopped_writer:
         extra += ["-e", f"{STOPPED_WRITER}={stopped_writer}"]
     if stopped and stopped_model:
         extra += ["-e", f"{STOPPED_MODEL}={stopped_model}"]
     tmux("new-session", "-d", "-s", heartbeat, *extra, "-c", str(root), "exec " + command, check=True)
+    tmux("set-environment", "-t", f"={heartbeat}", INSIDE, "1")
+    tmux("set-environment", "-t", f"={heartbeat}", HAVE_ENV, sanitized_have)
     print(f"{'stop' if stopped else 'start'}: heartbeat running in tmux session {heartbeat}", file=out)
 
 
