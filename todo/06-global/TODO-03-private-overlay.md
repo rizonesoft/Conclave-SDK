@@ -173,22 +173,27 @@ Every push to a public repository is a publish. The guard refuses one before it 
 
 ## 5. Full-history secret scan in CI
 
+> **Started:** 2026-12-06T03:13Z
+
 The local guard covers pushes from the owner's machine; CI covers everything else, including history from before the guard. It never sees the overlay, so it scans for secrets only.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** Platforms: GitHub Actions `ubuntu-latest` runner executing `gitleaks` v8.30.1 Linux x64 binary, plus Windows 11 and Linux/WSL local Python 3.11+ hosts running `tests/test_leak_scan.py`. Concurrent writers: GitHub Actions workflow concurrency group `tests-${{ github.ref }}` (`cancel-in-progress: false` on `main`, `true` on non-main refs), with each job running in an isolated ephemeral runner workspace and private `mktemp -d` download directory. Hostile/special filesystem objects: the downloaded release tarball is verified against its pinned 64-hex SHA-256 (`551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`) via `sha256sum -c -` before extraction, only the `gitleaks` executable is extracted (`tar -xzf ... gitleaks`), and the scan runs with `--redact --ignore-gitleaks-allow --gitleaks-ignore-path .gitleaksignore` so inline allow comments cannot suppress leaks and secrets are never printed in CI logs. Input origin: `.github/workflows/tests.yml` and `.gitleaksignore` are repository-tracked files; `pull_request` / `push` / `workflow_dispatch` commits are untrusted scan targets whose full history (`fetch-depth: 0`) is scanned, and `.gitleaksignore` only holds commented, proven false-positive fingerprints.
 
 **Build order:**
 
-1. Add a `secrets` job to `.github/workflows/tests.yml`. Done when: it is green on `main` and red on a throwaway branch holding a planted fake token.
+1. Add a `secrets` job to `.github/workflows/tests.yml`, record only the 9 proven historical false positives in `.gitleaksignore` with per-entry comments, and add static regression checks in `tests/test_leak_scan.py`. Done when: `gitleaks git --redact --no-banner --ignore-gitleaks-allow --gitleaks-ignore-path .gitleaksignore` exits 0 locally and `python -m unittest tests.test_leak_scan` passes.
+2. Push to `main` and prove the `secrets` job is green on `main` and red on a throwaway branch holding a planted fake token (triggered via `workflow_dispatch` or PR, then deleted). Done when: `python scripts/ci_status.py` reports `secrets` green on `main`, the throwaway branch's run is red on `secrets`, and `git ls-remote --heads origin <branch>` is empty.
 
-- [ ] Add the job on `ubuntu-latest` with `fetch-depth: 0`, running a `gitleaks` release pinned by version and SHA-256 over the whole history with `--redact`. Done when: it runs on the next push. Cheaper substitute: an unpinned download or a scan of the pushed commit only.
-- [ ] Add `.gitleaksignore` entries only for proven false positives, each with a comment (the bundled ssh2 probe key in `plugins/codex/website-router/dist/server.mjs` history is the known one). Done when: the job is green on `main`.
-- [ ] Prove the job fails with a throwaway branch holding a planted fake token, then delete the branch. Done when: that run is red on `secrets` and `git ls-remote` no longer lists the branch.
+- [ ] Add the `secrets` job (`name: full-history secret scan`, `runs-on: ubuntu-latest`, `timeout-minutes: 15`) to `.github/workflows/tests.yml` with `actions/checkout@v4` (`fetch-depth: 0`), downloading `gitleaks_8.30.1_linux_x64.tar.gz` over HTTPS (`curl -fsSL --proto '=https' --tlsv1.2`), verifying SHA-256 `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb` with `sha256sum -c -` before extracting only `gitleaks` into a `mktemp -d` directory, and running `gitleaks git --redact --no-banner --exit-code 1 --ignore-gitleaks-allow --gitleaks-ignore-path .gitleaksignore .`. Done when: `.github/workflows/tests.yml` parses cleanly and runs `secrets` on push/PR/dispatch. Cheaper substitute: an unpinned download or a scan of the pushed commit only. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
+- [ ] Add commented `.gitleaksignore` entries for the 9 proven historical false positives (3 synthetic hex tokens in `kits/wordpress/templates/scripts/tests/test_ticket_login.py`, 4 RFC 6238 SHA-1 test vectors in `plugins/claude/domains-co-za/tests/totp.test.js` and `plugins/codex/domains-co-za/tests/totp.test.js`, 1 synthetic UUID in `tests/test_forge.py`, and 1 bundled `ssh2` EdDSA probe key in `plugins/codex/website-router/dist/server.mjs`). Done when: `gitleaks git --redact --no-banner --ignore-gitleaks-allow --gitleaks-ignore-path .gitleaksignore` exits 0 locally and `secrets` is green on `main`. Cheaper substitute: ignoring whole files or rules instead of exact commit fingerprints. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
+- [ ] Add static regression tests in `tests/test_leak_scan.py` asserting `.github/workflows/tests.yml` defines the `secrets` job with `ubuntu-latest`, `fetch-depth: 0`, pinned `gitleaks` version + 64-hex SHA-256 verification before `tar`, `--redact`, and `--ignore-gitleaks-allow`, and asserting every active line in `.gitleaksignore` has a 4-part fingerprint (`<40-hex>:<path>:<rule>:<line>`) preceded by an explanatory `#` comment. Done when: `python -m unittest tests.test_leak_scan` passes and fails if `--redact`, `fetch-depth: 0`, SHA-256 check, or an ignore comment is removed. Cheaper substitute: no local regression test for workflow/ignore drift. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
+- [ ] Prove the `secrets` job fails on a throwaway branch holding a planted fake token (`workflow_dispatch` on that branch), record the red run URL under this section, then delete the remote and local throwaway branch. Done when: that run is red on `secrets` and `git ls-remote --heads origin <branch>` prints nothing. Cheaper substitute: only testing locally without running GitHub Actions. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [ ] Commit: `ci: scan the full public history for secrets on every push`
 
-**Test checkpoint:** `python scripts/ci_status.py` reports the `secrets` job green on HEAD, and the recorded run of the planted-token branch is red.
+**Test checkpoint:** `python scripts/ci_status.py` reports the `secrets` job green on HEAD, `python -m unittest tests.test_leak_scan` passes, and the recorded run of the planted-token branch is red.
 
 ## 6. Machine-wide rules and skills moved into the overlay
 
