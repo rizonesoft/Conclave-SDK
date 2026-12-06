@@ -31,7 +31,7 @@ depends_on: ["private-overlay"]
 
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
-| 1 | §1 | Every open finding scheduled, fixed or closed | -- | [ ] |
+| 1 | §1 | Every open finding scheduled, fixed or closed | -- | [x] |
 | 2 | §2 | Wire or report wordpress-phpcs-pre-push hook in doctor | §1 | [ ] |
 | 3 | §3 | General WordPress code deploy helper with read-back | §1 | [ ] |
 | 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [ ] |
@@ -73,6 +73,9 @@ depends_on: ["private-overlay"]
 - [x] Commit: `todo: settle findings lines 7 to 27 (D06 T04 §1)`
 
 **Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -B -m unittest -v tests.test_agy_agents.OrchestratorContractTests.test_migration_preserves_custom_agents_and_removes_retired_wrappers` all exit 0 (including with an unrelated `RECOVERY_REF` set in the caller environment), and a content-preserving Python check comparing `6d872a79:todo/findings.md` against working `todo/findings.md` confirms lines 1 to 6, 10, 11, and 28 to 35 are verbatim, every open bullet in lines 7 to 27 is preserved verbatim inside `- ~~<orig>~~ <disposition>` with a non-empty disposition, and `D06 T04 §2` through `D06 T04 §13` appear in `todo/implementation-plan.md`. **Corrected 2026-12-06 (completion e5c9d8fb):** confirms `D06 T04 §2` through `D06 T04 §14` appear in `todo/implementation-plan.md`.
+
+> **Verified:** 2026-12-06 | §1 | 24e3fa54c527aff3d0591d2d242ecb06375f7069
+> **Review:** `docs/reviews/d06-t04-s1.json`
 
 ## 2. Wire or report wordpress-phpcs-pre-push hook in doctor
 
