@@ -176,6 +176,10 @@ def _read_baseline_ignore(git_exe, root, ignore_file=None):
     if ignore_file is not None:
         if _has_redirected_ancestor(ignore_file):
             return None, "ignore file or ancestor is a link, refusing"
+        real_root = os.path.realpath(root)
+        real_ign = os.path.realpath(ignore_file)
+        if real_ign == real_root or real_ign.startswith(real_root + os.sep):
+            return None, "explicit ignore file inside checkout, refusing"
         try:
             st = os.lstat(ignore_file)
         except FileNotFoundError:
@@ -1010,8 +1014,17 @@ def install_trusted_hook(git_exe, root):
                 data = f.read()
             tmp_fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".tmp-")
             try:
-                os.write(tmp_fd, data)
-                os.close(tmp_fd)
+                view = memoryview(data)
+                written = 0
+                try:
+                    while written < len(view):
+                        n = os.write(tmp_fd, view[written:])
+                        if n <= 0:
+                            raise OSError("short write")
+                        written += n
+                    os.fsync(tmp_fd)
+                finally:
+                    os.close(tmp_fd)
                 if is_exec and os.name != "nt":
                     os.chmod(tmp_path, 0o755)
                 os.replace(tmp_path, dst)
@@ -1144,7 +1157,7 @@ def main():
     all_findings = []
     entries = []
 
-    if args.range_spec or args.pre_push:
+    if args.range_spec or args.pre_push or args.full_history:
         entries, dl_error = load_deny_list(deny_path, root=root if args.deny_list is None else None)
         if dl_error and dl_error != "absent":
             print(f"leak_scan: {dl_error}", file=sys.stderr)
@@ -1157,6 +1170,18 @@ def main():
         all_findings.extend(gl_findings)
         if gl_error:
             errors.append(f"gitleaks: {gl_error}")
+
+        ex_findings, ex_error = scan_gitleaks_extras(
+            gitleaks_exe, git_exe, root, "--all", ignore_file=ignore_file,
+        )
+        all_findings.extend(ex_findings)
+        if ex_error:
+            errors.append(f"gitleaks-extras: {ex_error}")
+
+        dl_findings, dl_scan_error = scan_deny_list(git_exe, root, "--all", entries)
+        all_findings.extend(dl_findings)
+        if dl_scan_error:
+            errors.append(f"deny-list scan: {dl_scan_error}")
     else:
         if args.pre_push:
             remote_name, _remote_url = args.pre_push

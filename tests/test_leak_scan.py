@@ -650,6 +650,45 @@ class TestGitleaksDetection(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 0, f"unexpected finding: {r.stdout.decode()} {r.stderr.decode()}")
 
+    def test_full_history_scans_deny_list_and_commit_messages(self):
+        """--full-history must run supplemental message secret scanning and deny-list scanning."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            secret = _fake_secret()
+            with open(os.path.join(repo, "ok.txt"), "w", encoding="utf-8") as f:
+                f.write("body\n")
+            _git(repo, "add", "ok.txt")
+            _git(repo, "commit", "-m", f'msg api_key = "{secret}"')
+
+            r1 = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--full-history", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(r1.returncode, 1)
+            self.assertIn("message", r1.stdout.decode("utf-8", "replace"))
+            self.assertNotIn(secret, r1.stdout.decode("utf-8", "replace") + r1.stderr.decode("utf-8", "replace"))
+
+            repo2 = _make_repo(tmp, "repo2")
+            with open(os.path.join(repo2, "notes.txt"), "w", encoding="utf-8") as f:
+                f.write("owner = FULL_HIST_PRIVATE_ID\n")
+            _git(repo2, "add", "notes.txt")
+            _git(repo2, "commit", "-m", "add notes")
+            deny_file = os.path.join(tmp, "deny-fh.txt")
+            with open(deny_file, "w", encoding="utf-8") as f:
+                f.write("FULL_HIST_PRIVATE_ID\n")
+            r2 = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--full-history", "--deny-list", deny_file, "--root", repo2],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(r2.returncode, 1)
+            self.assertIn("deny-list", r2.stdout.decode("utf-8", "replace"))
+            self.assertNotIn("FULL_HIST_PRIVATE_ID", r2.stdout.decode("utf-8", "replace") + r2.stderr.decode("utf-8", "replace"))
+
     def test_incoming_gitleaks_policy_cannot_suppress_finding(self):
         """A pushed commit adding .gitleaks.toml or .gitleaksignore must not suppress a planted secret."""
         _require_or_skip_gitleaks(self)
@@ -770,6 +809,35 @@ class TestBaselineAndTempErrors(unittest.TestCase):
                 text2, err2 = leak_scan._read_baseline_ignore(git_exe, repo)
             self.assertIsNone(text2)
             self.assertIn("read failed", err2)
+
+    def test_explicit_ignore_file_inside_checkout_refused(self):
+        """--ignore-file and CONCLAVE_TRUSTED_GITLEAKS_IGNORE pointing inside the checkout must exit 2."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            in_repo_ign = os.path.join(repo, ".gitleaksignore")
+            with open(in_repo_ign, "w", encoding="utf-8") as f:
+                f.write("# untrusted checkout ignore\n")
+
+            r1 = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", "HEAD", "--ignore-file", in_repo_ign, "--root", repo],
+                capture_output=True,
+                env=_env_with_gitleaks(tmp),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(r1.returncode, 2)
+            self.assertIn("inside checkout", r1.stderr.decode("utf-8", "replace"))
+
+            env2 = _env_with_gitleaks(tmp)
+            env2["CONCLAVE_TRUSTED_GITLEAKS_IGNORE"] = in_repo_ign
+            r2 = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", "HEAD", "--root", repo],
+                capture_output=True, env=env2,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(r2.returncode, 2)
+            self.assertIn("inside checkout", r2.stderr.decode("utf-8", "replace"))
 
     def test_tmpdir_inside_worktree_refused_without_writing_into_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1071,8 +1139,11 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bare, clone = _make_bare_and_clone(tmp)
             # Minimal pre-commit & todo-graph stubs so _enable_pre_commit_hook enables hooks
-            with open(os.path.join(clone, "scripts", "hooks", "pre-commit"), "w", encoding="utf-8") as f:
+            pre_commit = os.path.join(clone, "scripts", "hooks", "pre-commit")
+            with open(pre_commit, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\nexit 0\n")
+            if os.name != "nt":
+                os.chmod(pre_commit, 0o755)
             with open(os.path.join(clone, "scripts", "todo-graph.py"), "w", encoding="utf-8") as f:
                 f.write("# stub\n")
             report = forge_mod.setup_repo(Path(clone), env={"PATH": os.path.join(tmp, "no-gh")})
@@ -1081,6 +1152,30 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertTrue(hooks_path.endswith("conclave-hooks"), f"expected conclave-hooks, got {hooks_path}")
             self.assertTrue(os.path.isfile(os.path.join(hooks_path, "pre-push")))
             self.assertTrue(os.path.isfile(os.path.join(hooks_path, "leak_scan.py")))
+
+    def test_install_hook_handles_short_write_and_preserves_existing_on_failure(self):
+        """install_trusted_hook loops on short os.write and preserves previous hook on write failure."""
+        git_exe = leak_scan._find_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            _bare, clone = _make_bare_and_clone(tmp)
+            # 1. Partial writes (32 bytes at a time) still produce complete installed files
+            real_write = os.write
+
+            def chunked_write(fd, data):
+                return real_write(fd, data[:32])
+
+            with mock.patch.object(os, "write", side_effect=chunked_write):
+                target_dir, err = leak_scan.install_trusted_hook(git_exe, clone)
+            self.assertIsNone(err)
+            orig_hook = Path(target_dir, "pre-push").read_bytes()
+            self.assertEqual(orig_hook, Path(clone, "scripts", "hooks", "pre-push").read_bytes())
+
+            # 2. Zero-byte short write fails cleanly and leaves previously installed pre-push intact
+            with mock.patch.object(os, "write", return_value=0):
+                target_dir2, err2 = leak_scan.install_trusted_hook(git_exe, clone)
+            self.assertIsNone(target_dir2)
+            self.assertIn("failed copying", err2)
+            self.assertEqual(Path(target_dir, "pre-push").read_bytes(), orig_hook)
 
 
 if __name__ == "__main__":
