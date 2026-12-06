@@ -4,7 +4,7 @@ The global rules for Claude Code and Codex (section 11, "Heavy jobs queue") say 
 
 ## What is Bosun?
 
-Bosun is a separate tool beside Conclave, kept in its own repository (`D:\Bosun` on Windows, `/mnt/d/Bosun` from WSL). Heavy jobs take turns across Windows and WSL through one queue, and a logger records what each repo really uses. No repository depends on Bosun and Bosun writes into no other repository, so nothing here requires it.
+Bosun is a separate tool beside Conclave, kept in its own repository beside this checkout. Heavy jobs take turns across Windows and WSL through one queue, and a logger records what each repo really uses. No repository depends on Bosun and Bosun writes into no other repository, so nothing here requires it.
 
 ## Which commands do I wrap?
 

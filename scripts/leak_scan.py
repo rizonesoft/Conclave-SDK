@@ -959,6 +959,46 @@ def load_deny_list(path, root=None):
     return entries, None
 
 
+def load_overlay_deny_list(root, explicit_path=None):
+    """Load the effective deny list for a repository checkout.
+
+    When explicit_path is provided (--deny-list), load that path directly (absent is
+    permitted). When explicit_path is None, inspect .private/ under root:
+    - If .private is absent (public clone), return ([], None).
+    - If .private is present, it must be an ordinary non-redirected directory holding a
+      valid, non-empty regular UTF-8 deny-list.txt; missing, empty, comments-only,
+      symlinked/junctioned, or unreadable overlay deny lists fail closed with a redacted
+      configuration error.
+    """
+    if explicit_path is not None:
+        entries, err = load_deny_list(explicit_path, root=None)
+        if err and err != "absent":
+            return [], err
+        return entries, None
+
+    overlay_dir = os.path.join(root, ".private")
+    if _has_redirected_ancestor(overlay_dir, stop_at=root):
+        return [], "overlay directory or ancestor is a symlink/reparse point, refusing"
+    try:
+        st = os.lstat(overlay_dir)
+    except FileNotFoundError:
+        return [], None
+    except OSError:
+        return [], "overlay directory unreadable, refusing"
+    if not stat.S_ISDIR(st.st_mode):
+        return [], "overlay path is not a directory, refusing"
+
+    deny_path = os.path.join(overlay_dir, "deny-list.txt")
+    entries, err = load_deny_list(deny_path, root=root)
+    if err == "absent":
+        return [], "overlay present but deny list is missing, refusing"
+    if err:
+        return [], err
+    if not entries:
+        return [], "overlay deny list has no active entries, refusing"
+    return entries, None
+
+
 def _dedupe_findings(findings):
     """Deduplicate (commit, location, kind) tuples preserving order."""
     seen = set()
@@ -1383,15 +1423,14 @@ def main():
         print("  Install: brew install gitleaks (macOS/Linux)", file=sys.stderr)
         sys.exit(1)
 
-    deny_path = args.deny_list if args.deny_list is not None else os.path.join(root, ".private", "deny-list.txt")
     ignore_file = args.ignore_file or os.environ.get("CONCLAVE_TRUSTED_GITLEAKS_IGNORE") or None
     errors = []
     all_findings = []
     entries = []
 
     if not args.no_deny_list and (args.range_spec or args.pre_push or args.full_history):
-        entries, dl_error = load_deny_list(deny_path, root=root if args.deny_list is None else None)
-        if dl_error and dl_error != "absent":
+        entries, dl_error = load_overlay_deny_list(root, explicit_path=args.deny_list)
+        if dl_error:
             print(f"leak_scan: {dl_error}", file=sys.stderr)
             sys.exit(2)
 

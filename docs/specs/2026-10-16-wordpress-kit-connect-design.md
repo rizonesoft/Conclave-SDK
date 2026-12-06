@@ -4,7 +4,7 @@ Date: 2026-10-16. Owner decision the same day: ship generic, pin-driven helpers 
 
 ## Goal
 
-`kits/wordpress` sets up a WordPress project's connections to its one live site, the way `rizonetech-com` (the reference site) and `jmrgroup-coza` do today: SSH/SFTP through a pinned Conclave credential, the WordPress MCP, and, on Pressable only, a pull-only local DDEV mirror. The host is Pressable or WordPress.com, and the setup is driven through the Pressable MCP or the WordPress.com connector.
+`kits/wordpress` sets up a WordPress project's connections to its one live site, the way the reference Pressable sites do today: SSH/SFTP through a pinned Conclave credential, the WordPress MCP, and, on Pressable only, a pull-only local DDEV mirror. The host is Pressable or WordPress.com, and the setup is driven through the Pressable MCP or the WordPress.com connector.
 
 ## Host model
 
@@ -25,7 +25,7 @@ Common (both hosts): `scripts/lib/wp_site.py`, `scripts/lib/site_ssh.py` (SSH, S
 
 Pressable only: `scripts/mcp-headers.py`, `scripts/lib/mcp_http.py`, `scripts/check-mcp.py`, `scripts/sftp-item.py`, `scripts/create-application-password.py`, `bin/ddev`, `bin/wp`, `.ddev/providers/production.yaml` (push refused) and `mcp.wordpress.example.json`.
 
-The DDEV pull itself (`scripts/production-sync.py`) stays per site, because which tables and uploads hold personal data differs per site. The skill ports it from `jmrgroup-coza`, and the doctor reports it as `setup_required` until it exists.
+The DDEV pull itself (`scripts/production-sync.py`) stays per site, because which tables and uploads hold personal data differs per site. The skill ports it from the configured `[wordpress]` port source, and the doctor reports it as `setup_required` until it exists.
 
 ## Installer and doctor
 
@@ -33,7 +33,7 @@ The DDEV pull itself (`scripts/production-sync.py`) stays per site, because whic
 
 ## Safety
 
-Every write to the live site or the provider (`reset_ftp_password`, `toggle_site_wordpress_mcp`, an Application Password) needs the owner's approval. No helper prints a secret; credentials move only on stdin or a pipe. Novamira is never installed.
+Every write to the live site or the provider (`reset_ftp_password`, `toggle_site_wordpress_mcp`, an Application Password) needs the owner's approval. No helper prints a secret; credentials move only on stdin or a pipe. Unapproved third-party plugins are never installed.
 
 ## Reversal cost
 

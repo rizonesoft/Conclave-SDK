@@ -2,6 +2,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1748,6 +1749,266 @@ class CISecretsScanTests(unittest.TestCase):
         for s in slices:
             self.assertLessEqual(len(s.encode("utf-8")), 4096)
         self.assertTrue(any("BOUNDARY_MARKER" in s for s in slices))
+
+
+class LiveDocsScrubTests(unittest.TestCase):
+    """D06 T03 §10: overlay deny-list enforcement, path-limited overlay commits, and live-doc scrub."""
+
+    _PATH_PATTERNS = (
+        ("win_path", re.compile(r"[A-Za-z]:[/\\](?:Users|GitHub|Bin|Bosun)", re.IGNORECASE)),
+        ("posix_path", re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/mnt/[a-z]/(?:Users|Bosun|GitHub)|~/www/[A-Za-z0-9_.-]+)")),
+        ("op_uri", re.compile(r"op://(?!Vault/)[^\s`'\"]+")),
+    )
+
+    @classmethod
+    def _iter_live_doc_lines(cls, root):
+        """Yield (rel_posix, lineno, line) for every live public doc, subtracting frozen history."""
+        root_path = Path(root)
+        fixed_files = [root_path / "README.md"]
+        docs_dir = root_path / "docs"
+        if docs_dir.is_dir():
+            fixed_files.extend(sorted(docs_dir.glob("*.md")))
+            for sub in ("plans", "specs"):
+                sub_dir = docs_dir / sub
+                if sub_dir.is_dir():
+                    fixed_files.extend(sorted(sub_dir.glob("*.md")))
+        for p in fixed_files:
+            if p.is_file():
+                for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                    yield p.relative_to(root_path).as_posix(), i, line
+
+        todo_dir = root_path / "todo"
+        if not todo_dir.is_dir():
+            return
+        for p in sorted(todo_dir.rglob("*.md")):
+            rel = p.relative_to(root_path).as_posix()
+            text = p.read_text(encoding="utf-8")
+            if p.name == "implementation-plan.md":
+                for i, line in enumerate(text.splitlines(), 1):
+                    # Stamped rows in the generated plan mirror historical done deliverables.
+                    if re.match(r"^\|\s*\[x\]\s*\|", line):
+                        continue
+                    yield rel, i, line
+                continue
+            if re.search(r"(?m)^status:\s*done\s*$", text):
+                continue
+            parts = re.split(r"(?m)^(?=## \d+\. )", text)
+            line_offset = 1
+            for part in parts:
+                is_stamped = bool(re.search(r"(?m)^> \*\*Verified:\*\*", part))
+                part_lines = part.splitlines()
+                if not is_stamped:
+                    for idx, line in enumerate(part_lines, line_offset):
+                        yield rel, idx, line
+                line_offset += len(part_lines)
+
+    @classmethod
+    def _scan_paths_and_op(cls, root):
+        hits = []
+        for rel, lineno, line in cls._iter_live_doc_lines(root):
+            for name, rx in cls._PATH_PATTERNS:
+                if rx.search(line):
+                    hits.append(f"{rel}:{lineno} [{name}]")
+        return hits
+
+    @classmethod
+    def _scan_deny_entries(cls, root, entries):
+        pats = [re.compile(re.escape(e), re.IGNORECASE) for e in entries]
+        hits = []
+        for rel, lineno, line in cls._iter_live_doc_lines(root):
+            if any(pat.search(line) for pat in pats):
+                hits.append(f"{rel}:{lineno} [deny-list]")
+        return hits
+
+    def test_overlay_present_missing_empty_or_comments_deny_list_refuses_push(self):
+        """With .private/ present, missing/empty/comments-only deny-list.txt must fail closed on push; absent .private/ passes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bare, clone = _make_bare_and_clone(tmp)
+            env = _env_with_gitleaks(tmp)
+            inst = subprocess.run(
+                [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
+                 "--install-hook", "--root", clone],
+                capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(inst.returncode, 0, inst.stderr.decode("utf-8", "replace"))
+
+            # 1. Public-clone control (no .private/) succeeds
+            with open(os.path.join(clone, "pub.txt"), "w", encoding="utf-8") as f:
+                f.write("public clone commit\n")
+            _git(clone, "add", "pub.txt")
+            _git(clone, "commit", "-m", "public clone control")
+            pub_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            p_pub = _git(clone, "push", "origin", "main", env=env)
+            self.assertEqual(p_pub.returncode, 0, p_pub.stderr.decode("utf-8", "replace"))
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/main").stdout.decode().strip(), pub_sha)
+
+            # Prepare one clean outgoing commit for the three invalid-overlay cases
+            with open(os.path.join(clone, "next.txt"), "w", encoding="utf-8") as f:
+                f.write("next clean commit\n")
+            _git(clone, "add", "next.txt")
+            _git(clone, "commit", "-m", "commit blocked by incomplete overlay")
+
+            priv_dir = os.path.join(clone, ".private")
+            os.makedirs(priv_dir, exist_ok=True)
+            deny_path = os.path.join(priv_dir, "deny-list.txt")
+
+            # 2. .private/ present without deny-list.txt -> refused
+            p_miss = _git(clone, "push", "origin", "main", env=env)
+            self.assertNotEqual(p_miss.returncode, 0)
+            self.assertIn("deny list is missing", p_miss.stderr.decode("utf-8", "replace"))
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/main").stdout.decode().strip(), pub_sha)
+
+            # 3. Empty deny-list.txt -> refused
+            with open(deny_path, "w", encoding="utf-8") as f:
+                f.write("")
+            p_empty = _git(clone, "push", "origin", "main", env=env)
+            self.assertNotEqual(p_empty.returncode, 0)
+            self.assertIn("no active entries", p_empty.stderr.decode("utf-8", "replace"))
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/main").stdout.decode().strip(), pub_sha)
+
+            # 4. Comments-only deny-list.txt -> refused
+            with open(deny_path, "w", encoding="utf-8") as f:
+                f.write("# comment only\n   \n# another comment\n")
+            p_comments = _git(clone, "push", "origin", "main", env=env)
+            self.assertNotEqual(p_comments.returncode, 0)
+            self.assertIn("no active entries", p_comments.stderr.decode("utf-8", "replace"))
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/main").stdout.decode().strip(), pub_sha)
+
+    def test_pre_push_hook_clean_control_then_planted_deny_list_refusal(self):
+        """A clean control push advances the remote ref; a planted deny-list push is refused with redacted diagnostic."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bare, clone = _make_bare_and_clone(tmp)
+            env = _env_with_gitleaks(tmp)
+            inst = subprocess.run(
+                [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
+                 "--install-hook", "--root", clone],
+                capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(inst.returncode, 0, inst.stderr.decode("utf-8", "replace"))
+
+            marker = "SYNTHETIC_PRIVATE_CLIENT_9911"
+            priv_dir = os.path.join(clone, ".private")
+            os.makedirs(priv_dir, exist_ok=True)
+            with open(os.path.join(priv_dir, "deny-list.txt"), "w", encoding="utf-8") as f:
+                f.write(f"# Seed\n{marker}\n")
+
+            # Clean control push
+            with open(os.path.join(clone, "clean.txt"), "w", encoding="utf-8") as f:
+                f.write("neutral text\n")
+            _git(clone, "add", "clean.txt")
+            _git(clone, "commit", "-m", "neutral control")
+            clean_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            p_ok = _git(clone, "push", "origin", "main", env=env)
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr.decode("utf-8", "replace"))
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/main").stdout.decode().strip(), clean_sha)
+
+            # Planted deny-list hit push
+            with open(os.path.join(clone, "leak.txt"), "w", encoding="utf-8") as f:
+                f.write(f"client = {marker}\n")
+            _git(clone, "add", "leak.txt")
+            _git(clone, "commit", "-m", "planted hit")
+            bad_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            p_bad = _git(clone, "push", "origin", "main", env=env)
+            self.assertNotEqual(p_bad.returncode, 0)
+            combined = (p_bad.stdout + p_bad.stderr).decode("utf-8", "replace")
+            self.assertIn("[deny-list]", combined)
+            self.assertIn(bad_sha[:12], combined)
+            self.assertNotIn(marker, combined)
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/main").stdout.decode().strip(), clean_sha)
+
+    def test_overlay_path_limited_commit_preserves_unrelated_staged_file(self):
+        """A path-limited commit (--only -- deny-list.txt AGENTS.md) leaves unrelated staged and worktree edits untouched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            with open(os.path.join(repo, "other.txt"), "w", encoding="utf-8") as f:
+                f.write("v0\n")
+            _git(repo, "add", "other.txt")
+            _git(repo, "commit", "-m", "base other")
+
+            # Unrelated session stages v1 of other.txt and has v2 in worktree
+            with open(os.path.join(repo, "other.txt"), "w", encoding="utf-8") as f:
+                f.write("v1-staged\n")
+            _git(repo, "add", "other.txt")
+            with open(os.path.join(repo, "other.txt"), "w", encoding="utf-8") as f:
+                f.write("v2-worktree\n")
+
+            with open(os.path.join(repo, "deny-list.txt"), "w", encoding="utf-8") as f:
+                f.write("SAMPLE_MARKER\n")
+            with open(os.path.join(repo, "AGENTS.md"), "w", encoding="utf-8") as f:
+                f.write("neutral commit rule\n")
+            _git(repo, "add", "deny-list.txt", "AGENTS.md")
+            _git(repo, "commit", "--only", "-m", "overlay seed", "--", "deny-list.txt", "AGENTS.md")
+
+            committed = _git(repo, "show", "--name-only", "--format=", "HEAD").stdout.decode().splitlines()
+            self.assertEqual(sorted(committed), ["AGENTS.md", "deny-list.txt"])
+            self.assertEqual(_git(repo, "show", ":other.txt").stdout.decode(), "v1-staged\n")
+            self.assertEqual(Path(repo, "other.txt").read_text(encoding="utf-8"), "v2-worktree\n")
+
+    def test_selector_catches_index_preamble_open_and_ignores_stamped(self):
+        """Live-doc selector catches hits in indexes, active preambles, and open sections while ignoring stamped history."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "todo" / "00-demo").mkdir(parents=True)
+            (t / "docs" / "reviews").mkdir(parents=True)
+            (t / "docs" / "phase-runs").mkdir(parents=True)
+            marker = "PRIVATE_SELECTOR_MARKER"
+            (t / "todo" / "00-demo" / "INDEX.md").write_text(f"# Index\n{marker}\n", encoding="utf-8")
+            (t / "todo" / "00-demo" / "TODO-01-active.md").write_text(
+                f"---\nstatus: active\n---\n> **Goal:** {marker}\n\n"
+                f"## 1. Stamped\n\n{marker}\n\n> **Verified:** 2026-12-06 | §1 | {'a' * 40}\n\n"
+                f"## 2. Open\n\n{marker}\n",
+                encoding="utf-8",
+            )
+            (t / "todo" / "00-demo" / "TODO-02-done.md").write_text(
+                f"---\nstatus: done\n---\n> **Goal:** {marker}\n",
+                encoding="utf-8",
+            )
+            (t / "docs" / "reviews" / "frozen.md").write_text(f"{marker}\n", encoding="utf-8")
+            (t / "docs" / "phase-runs" / "run.md").write_text(f"{marker}\n", encoding="utf-8")
+
+            hits = self._scan_deny_entries(t, [marker])
+            files_hit = [h.split(":", 1)[0] for h in hits]
+            self.assertEqual(files_hit.count("todo/00-demo/INDEX.md"), 1)
+            self.assertEqual(files_hit.count("todo/00-demo/TODO-01-active.md"), 2)  # preamble + open §2, NOT stamped §1
+            self.assertNotIn("todo/00-demo/TODO-02-done.md", files_hit)
+            self.assertNotIn("docs/reviews/frozen.md", files_hit)
+            self.assertNotIn("docs/phase-runs/run.md", files_hit)
+
+    def test_live_docs_have_no_machine_paths_or_private_op_uris(self):
+        """Live public docs carry zero owner machine paths or non-neutral op:// URIs (with planted-hit negative proof)."""
+        self.assertEqual(self._scan_paths_and_op(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            planted = "D:\\" + "GitHub\\sample"
+            (t / "README.md").write_text(f"path: {planted}\n", encoding="utf-8")
+            hits = self._scan_paths_and_op(t)
+            self.assertEqual(hits, ["README.md:1 [win_path]"])
+
+    def test_live_docs_have_no_overlay_deny_list_hits(self):
+        """When .private/ is present, live public docs carry zero deny-list hits and never print matched entries."""
+        if not (ROOT / ".private").exists():
+            entries, err = leak_scan.load_overlay_deny_list(str(ROOT))
+            self.assertIsNone(err)
+            self.assertEqual(entries, [])
+            self.skipTest("private overlay not present (.private/)")
+
+        entries, err = leak_scan.load_overlay_deny_list(str(ROOT))
+        self.assertIsNone(err, f"overlay deny list invalid: {err}")
+        self.assertGreater(len(entries), 0, "overlay deny list must be non-empty")
+        hits = self._scan_deny_entries(ROOT, entries)
+        self.assertEqual(hits, [], f"live docs contain deny-list hits at: {hits}")
+
+        # Negative fixture: planted hit is caught without echoing the matched value
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sample = "SYNTHETIC_NEG_DENY_ENTRY"
+            (t / "README.md").write_text(f"value: {sample}\n", encoding="utf-8")
+            neg_hits = self._scan_deny_entries(t, [sample])
+            self.assertEqual(neg_hits, ["README.md:1 [deny-list]"])
+            self.assertNotIn(sample, " ".join(neg_hits))
 
 
 if __name__ == "__main__":

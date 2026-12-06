@@ -16,7 +16,7 @@ Decisions:
 ## How does it sit on the machine?
 
 ```
-D:\GitHub\Conclave-SDK\        clone of rizonesoft/Conclave-SDK (public)
+<checkout>\Conclave-SDK\       clone of rizonesoft/Conclave-SDK (public)
   .gitignore                   ignores .private/
   .conclave\local.toml         optional per-machine override, ignored (as today)
   .private\                    clone of rizonetech/Conclave-SDK-private

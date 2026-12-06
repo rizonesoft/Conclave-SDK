@@ -205,7 +205,7 @@ python forge.py record ..\ExistingRepo --merged .claude/skills/process-plan/SKIL
 
 ```powershell
 python forge.py fleet-update ..\ExistingRepo
-python forge.py fleet-update --kit unattended --scan D:\GitHub --jobs 2
+python forge.py fleet-update --kit unattended --scan C:\work --jobs 2
 ```
 
 ### `drift`: which projects need an update

@@ -8,4 +8,4 @@ Spec: `docs/specs/2026-10-16-wordpress-kit-connect-design.md`.
 4. `wordpress-connect` skill for `.agents/`, `.claude/` and `.codex/` (plus `agents/openai.yaml`); update `docs/wordpress-agent-tooling.md` and the site-safety skill.
 5. Host-aware `install.sh`, `doctor.sh`, `forge.py` (`apply_kit`, `doctor_repo`, CLI `--host`), with `test-install.sh` and `tests/test_forge.py` covering both hosts.
 6. READMEs (`kits/wordpress/README.md`, `kits/README.md`).
-7. Apply to `~/www/uptime247-coza` with `--host wpcom`, fill the pin for site `257780254`, update its `docs/connections.md`, run the doctor.
+7. Apply to a connected WordPress.com site checkout with `--host wpcom`, fill its pin, update its `docs/connections.md`, run the doctor.
