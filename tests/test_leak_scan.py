@@ -1508,14 +1508,23 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             _git(sha256_repo, "commit", "-m", f"root commit\n\napi_key = {secret_msg}")
             sha256_head = _git(sha256_repo, "rev-parse", "HEAD").stdout.decode().strip()
             self.assertEqual(len(sha256_head), 64)
-            ex_findings, ex_err = leak_scan.scan_gitleaks_extras(
-                shutil.which("gitleaks"), shutil.which("git"), sha256_repo, sha256_head,
+            git_exe = shutil.which("git")
+            msgs, msg_err = leak_scan._bulk_commit_messages(
+                git_exe, sha256_repo, sha256_head, leak_scan._clean_git_env(),
             )
-            self.assertIsNone(ex_err)
-            self.assertTrue(
-                any(c == sha256_head[:12] and loc == "message" for c, loc, _ in ex_findings),
-                f"expected SHA-256 commit-message finding, got: {ex_findings}",
-            )
+            self.assertIsNone(msg_err)
+            self.assertIn(sha256_head, msgs)
+            self.assertIn(secret_msg, msgs[sha256_head])
+            gitleaks_exe = shutil.which("gitleaks")
+            if gitleaks_exe is not None:
+                ex_findings, ex_err = leak_scan.scan_gitleaks_extras(
+                    gitleaks_exe, git_exe, sha256_repo, sha256_head,
+                )
+                self.assertIsNone(ex_err)
+                self.assertTrue(
+                    any(c == sha256_head[:12] and loc == "message" for c, loc, _ in ex_findings),
+                    f"expected SHA-256 commit-message finding, got: {ex_findings}",
+                )
 
 
 class CISecretsScanTests(unittest.TestCase):

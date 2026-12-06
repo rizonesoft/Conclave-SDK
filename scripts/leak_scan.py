@@ -1302,6 +1302,10 @@ def _resolve_push_ranges(git_exe, root, stdin_text):
         if local_sha == zero_sha:
             continue
         spec = local_sha if remote_sha == zero_sha else f"{remote_sha}..{local_sha}"
+        check = _run([git_exe, "rev-list", "-n", "1", spec], cwd=root, env=env)
+        if check.returncode != 0:
+            errors.append(f"git rev-list failed for {ref_label} (exit {check.returncode})")
+            continue
         if spec not in seen_ranges:
             seen_ranges.add(spec)
             ranges.append(spec)
