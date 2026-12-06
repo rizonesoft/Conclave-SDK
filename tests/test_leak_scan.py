@@ -269,6 +269,40 @@ class TestLoadDenyList(unittest.TestCase):
                 self.assertEqual(entries, [])
                 self.assertIn("not a regular file", error)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX unlinked-inode snapshot semantics required")
+    def test_deny_list_atomic_replace_posix(self):
+        """Atomic os.replace between os.open and fd read still yields exact original inode entries."""
+        with tempfile.TemporaryDirectory() as tmp:
+            deny_path = os.path.join(tmp, "deny-list.txt")
+            v2_tmp = os.path.join(tmp, "deny-list.txt.new")
+            with open(deny_path, "w", encoding="utf-8") as f:
+                f.write("ALPHA_V1\nBETA_V1\n")
+            with open(v2_tmp, "w", encoding="utf-8") as f:
+                f.write("GAMMA_V2\nDELTA_V2\n")
+
+            real_open = os.open
+            replaced = {"done": False}
+
+            def open_then_replace(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if not replaced["done"] and os.path.abspath(str(path)) == os.path.abspath(deny_path):
+                    os.replace(v2_tmp, deny_path)
+                    replaced["done"] = True
+                return fd
+
+            with mock.patch.object(os, "open", side_effect=open_then_replace):
+                entries, error = leak_scan.load_deny_list(deny_path)
+
+            self.assertTrue(replaced["done"], "atomic os.replace must fire between open and read")
+            self.assertIsNone(error)
+            self.assertEqual(entries, ["ALPHA_V1", "BETA_V1"])
+            self.assertEqual(Path(deny_path).read_text(encoding="utf-8"), "GAMMA_V2\nDELTA_V2\n")
+
+            # Subsequent read sees the new inode cleanly
+            entries2, error2 = leak_scan.load_deny_list(deny_path)
+            self.assertIsNone(error2)
+            self.assertEqual(entries2, ["GAMMA_V2", "DELTA_V2"])
+
 
 class TestScanDenyList(unittest.TestCase):
     def test_empty_entries_returns_empty(self):

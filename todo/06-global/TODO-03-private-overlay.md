@@ -348,7 +348,7 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). The p
 
 > **Started:** 2026-12-06T06:02Z
 
-**Corrected 2026-12-06:** reconciled with `D06 T03 §4` (`D06-T03-s4.md` #10). Single-process `--pre-push` and open-then-fstat snapshot loading now ship in §4; this section retains only the POSIX-specific concurrent rename-race regression test proving `O_NOFOLLOW` + fd snapshot reads the original inode when the path is atomically replaced mid-open.
+**Corrected 2026-12-06:** reconciled with `D06 T03 §4` (`D06-T03-s4.md` #10) and folded in all 4 plan-review findings from `D06-T03-s12.md`: (1) `test_deny_list_atomic_replace_posix` in `TestLoadDenyList` wraps `os.open` to perform a real `os.replace` immediately after the first open (before `_read_fd_all` reads), asserting the replacement occurred, the pathname now holds v2, and `load_deny_list` returns exact original v1 entries with `error is None` (followed by a second read returning v2); (2) updated checkpoint to invoke the fully qualified ID with `python -B -m unittest -v` and verified real POSIX execution on WSL/Linux (Windows skips cleanly); (3) ordinary I/O failures (scanner open/read `OSError` refusing the push with exit 2; failed Windows replacement leaving the prior list effective) are covered by `D06 T03 §4` (`TestLoadDenyList`) while the frozen `**Threat model:**` line stays verbatim from `e657cb5e`; (4) scoped this test strictly to descriptor snapshot stability (symlink refusal via `O_NOFOLLOW` is covered in `D06 T03 §4`).
 
 **Phase:** 10
 **Needs:** none
@@ -357,12 +357,12 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). The p
 
 **Build order:**
 
-1. POSIX atomic-replace race test. Done when: a Linux/WSL test verifies `load_deny_list` reads the original inode across an atomic replacement without error or partial mix.
+1. POSIX atomic-replace race test. Done when: `TestLoadDenyList.test_deny_list_atomic_replace_posix` verifies `load_deny_list` reads the original inode across an atomic `os.replace` between open and read without error or partial mix on Linux/WSL and skips cleanly on Windows.
 
-- [ ] Add `test_deny_list_atomic_replace_posix` to `tests/test_leak_scan.py` exercising a concurrent `os.replace` on POSIX against `load_deny_list` and verifying the returned entries match one complete version without mixing. Done when: the test passes on Linux and skips cleanly on non-POSIX. Cheaper substitute: only testing sequential reads. Source: `D06 T03 §4` and `D06-T03-s4.md` #10.
+- [x] Add `test_deny_list_atomic_replace_posix` to `TestLoadDenyList` in `tests/test_leak_scan.py` performing a deterministic real `os.replace` between `os.open` and `_read_fd_all` on POSIX against `load_deny_list` and verifying the returned entries match the exact original inode (`error is None`) while the pathname holds the new version. Done when: `python -B -m unittest -v tests.test_leak_scan.TestLoadDenyList.test_deny_list_atomic_replace_posix` executes and passes on Linux/WSL and skips cleanly on non-POSIX. Cheaper substitute: only testing sequential reads or allowing either version. Source: `D06 T03 §4` and `D06-T03-s4.md` #10.
 - [ ] Commit: `overlay: add POSIX atomic-replace deny-list snapshot regression test`
 
-**Test checkpoint:** `python -I -B -m unittest tests.test_leak_scan -k test_deny_list_atomic` passes.
+**Test checkpoint:** `python -B -m unittest -v tests.test_leak_scan.TestLoadDenyList.test_deny_list_atomic_replace_posix` passes on Linux/WSL (1 executed test, 0 skipped) and skips cleanly on Windows.
 
 ## 13. Pre-push hook outcome tests
 
