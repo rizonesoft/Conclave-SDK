@@ -6337,10 +6337,11 @@ class LaunchersPageTests(unittest.TestCase):
             pid_file = pathlib.Path(tmp) / "child.pid"
             # Parent spawns a sleeping grandchild, writes its PID, and waits.
             parent_code = (
-                "import pathlib, subprocess, sys, time; "
+                "import os, pathlib, subprocess, sys, time; "
                 "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
                 "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)); "
-                f"pathlib.Path({str(pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+                f"p = pathlib.Path({str(pid_file)!r}); t = p.with_suffix('.tmp'); "
+                "t.write_text(str(c.pid), encoding='utf-8'); os.replace(t, p); "
                 "time.sleep(60)"
             )
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -6371,11 +6372,12 @@ class LaunchersPageTests(unittest.TestCase):
             # Parent exits immediately while grandchild inherits stdout pipe and keeps communicate() waiting until timeout.
             pid_file.unlink()
             exiting_parent_code = (
-                "import pathlib, subprocess, sys; "
+                "import os, pathlib, subprocess, sys; "
                 "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
                 "stdout=sys.stdout, stderr=sys.stderr, "
                 "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)); "
-                f"pathlib.Path({str(pid_file)!r}).write_text(str(c.pid), encoding='utf-8')"
+                f"p = pathlib.Path({str(pid_file)!r}); t = p.with_suffix('.tmp'); "
+                "t.write_text(str(c.pid), encoding='utf-8'); os.replace(t, p)"
             )
             with self.assertRaises(subprocess.TimeoutExpired):
                 self._run_tree([sys.executable, "-c", exiting_parent_code], cwd=tmp, timeout=2.5)
