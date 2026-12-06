@@ -2,3 +2,6 @@
 # in bd2f6952 at tests/test_leak_scan.py; 066b4d5d replaced it with
 # runtime assembly but the earlier commit remains in history.
 bd2f6952ab2fe838f9245e55bef3f33f53e92c37:tests/test_leak_scan.py:generic-api-key:316
+
+# Proven false positive: TODO prose triggered generic-api-key in replan commit 5a49e3f2.
+5a49e3f22d7d35799c6a98a56977424f432c3640:todo/06-global/TODO-03-private-overlay.md:generic-api-key:160

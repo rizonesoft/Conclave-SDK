@@ -628,6 +628,28 @@ class TestGitleaksDetection(unittest.TestCase):
             self.assertEqual(r2.returncode, 1)
             self.assertNotIn(secret, r2.stdout.decode("utf-8", "replace") + r2.stderr.decode("utf-8", "replace"))
 
+    def test_normal_dated_and_section_filenames_do_not_false_positive(self):
+        """Dated run files and section review filenames must not trigger generic-api-key false positives."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            for rel in ("docs/phase-runs/2026-12-06-phase-10.md", "docs/reviews/06-global/D06-T03-s4-chain2.md"):
+                full = os.path.join(repo, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write("# clean note\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add normal docs")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            r = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent}..{head}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(r.returncode, 0, f"unexpected finding: {r.stdout.decode()} {r.stderr.decode()}")
+
     def test_incoming_gitleaks_policy_cannot_suppress_finding(self):
         """A pushed commit adding .gitleaks.toml or .gitleaksignore must not suppress a planted secret."""
         _require_or_skip_gitleaks(self)

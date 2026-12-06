@@ -14,6 +14,7 @@ matched text, raw filename, raw ref name, or deny-list entry.
 """
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -522,6 +523,22 @@ def _extract_added_lines_by_file(git_exe, root, commit, pathspecs=None):
     return by_file, None
 
 
+def _looks_high_entropy_token(value):
+    """True when value has the length, mixed character classes, and Shannon entropy of an opaque token."""
+    if len(value) < 24:
+        return False
+    if not (any(c.isdigit() for c in value) and any(c.isalpha() for c in value)):
+        return False
+    if re.match(r"^\d{4}-\d{2}-\d{2}-", value):
+        return False
+    counts = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(value)
+    entropy = -sum((cnt / n) * math.log2(cnt / n) for cnt in counts.values())
+    return entropy >= 3.8
+
+
 def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=None):
     """Run gitleaks stdin over commit messages, destination filenames, merge diffs,
     type-changed files, and binary/custom-diff-driver files in range_spec.
@@ -590,8 +607,11 @@ def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=No
                                 if len(tail) >= 16 and tail not in cands:
                                     cands.append(tail)
                     for c in cands:
-                        payload_lines.append(f'secret_path = "{c}"')
+                        payload_lines.append(c)
                         line_to_path.append(p)
+                        if _looks_high_entropy_token(c):
+                            payload_lines.append(f'api_key = "{c}"')
+                            line_to_path.append(p)
                 payload = ("\n".join(payload_lines) + "\n").encode("utf-8")
                 items, err = _run_gitleaks_stdin(
                     gitleaks_exe, cfg_path, ign_path, report_path, payload, tmp_dir,
@@ -1119,6 +1139,7 @@ def main():
         sys.exit(1)
 
     deny_path = args.deny_list if args.deny_list is not None else os.path.join(root, ".private", "deny-list.txt")
+    ignore_file = args.ignore_file or os.environ.get("CONCLAVE_TRUSTED_GITLEAKS_IGNORE") or None
     errors = []
     all_findings = []
     entries = []
@@ -1131,7 +1152,7 @@ def main():
 
     if args.full_history:
         gl_findings, gl_error = scan_gitleaks(
-            gitleaks_exe, root, "", full_history=True, git_exe=git_exe, ignore_file=args.ignore_file,
+            gitleaks_exe, root, "", full_history=True, git_exe=git_exe, ignore_file=ignore_file,
         )
         all_findings.extend(gl_findings)
         if gl_error:
@@ -1147,14 +1168,14 @@ def main():
 
         for rspec in ranges:
             gl_findings, gl_error = scan_gitleaks(
-                gitleaks_exe, root, rspec, full_history=False, git_exe=git_exe, ignore_file=args.ignore_file,
+                gitleaks_exe, root, rspec, full_history=False, git_exe=git_exe, ignore_file=ignore_file,
             )
             all_findings.extend(gl_findings)
             if gl_error:
                 errors.append(f"gitleaks: {gl_error}")
 
             ex_findings, ex_error = scan_gitleaks_extras(
-                gitleaks_exe, git_exe, root, rspec, ignore_file=args.ignore_file,
+                gitleaks_exe, git_exe, root, rspec, ignore_file=ignore_file,
             )
             all_findings.extend(ex_findings)
             if ex_error:
