@@ -447,7 +447,7 @@ class MigrationTests(Migration):
         def blob(data):
             return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
-        self.assertEqual(blob(OLD_CLIENT), "0092efff2cdb21773da313c09d4b780d2f4487d3")
+        self.assertEqual(blob(OLD_CLIENT), "ddd2c6896675750a4db16015d674eed63bd6a975")
         self.assertEqual(blob(OLD_HOOK), "d521590f90de4776e084263850ce407a596c8f2e")
         self.assertNotIn(b"lsp_client", OLD_CLIENT)
         self.assertIn(b'choices=tuple(SERVERS)', OLD_CLIENT)

@@ -1498,6 +1498,8 @@ def _wordpress_phpcs_hook_check(target_root: Path) -> tuple[str, str]:
         return "setup_required", f"{WORDPRESS_PHPCS_HOOK} is a symlink or unsafe path"
     if not (target_root / WORDPRESS_PHPCS_HOOK).is_file():
         return "missing", f"{WORDPRESS_PHPCS_HOOK} is not installed: run python forge.py kit <project> wordpress"
+    if not _has_enclosing_git(target_root):
+        return "ok", "not a git repository: no push to check"
 
     top = _git_bytes_answer(target_root, "rev-parse", "--show-toplevel")
     if top is None:

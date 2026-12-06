@@ -1017,7 +1017,7 @@ class ForgeProvisionTests(unittest.TestCase):
                         "import json, pathlib, sys; sys.path.insert(0, sys.argv[1]); import forge; "
                         "checks = {c['name']: c for c in forge.doctor_repo(pathlib.Path(sys.argv[2]), 'wordpress')['checks']}; "
                         "print(json.dumps(checks['wordpress-phpcs-hook']))",
-                        str(REPO), str(site),
+                        str(forge.FORGE_ROOT), str(site),
                     ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
