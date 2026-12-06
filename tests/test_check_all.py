@@ -950,6 +950,28 @@ class RealTable(unittest.TestCase):
             self.assertIn("escapes repository root", str(ctx.exception))
             self.assertFalse(sentinel.exists(), "__pycache__ external initializer must never be imported")
 
+    def test_unreadable_suite_directory_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self._init_git_root(root)
+            suite_dir = root / ".private" / "global" / "unreadable_suite"
+            pkg_dir = suite_dir / "locked_pkg"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            real_iterdir = Path.iterdir
+
+            def blocked_iterdir(self_path):
+                if self_path == pkg_dir:
+                    raise PermissionError("permission denied")
+                return real_iterdir(self_path)
+
+            ov_suites = [{**forge._unittest_suite("ov-unr", ".private/global/unreadable_suite", 60), "overlay": True}]
+            with mock.patch.object(Path, "iterdir", blocked_iterdir):
+                with self.assertRaises(forge.UnownedTestsError) as ctx:
+                    forge.check_all(suites=ov_suites, root=root, excluded={})
+            self.assertIn("cannot enumerate directory", str(ctx.exception))
+
     def test_every_repository_test_file_is_owned_or_explicitly_excluded(self):
         self.assertEqual(forge.unowned_tests(), [])
         self.assertEqual(forge._inventory_problems(ROOT, forge.SUITES, forge.EXCLUDED_TESTS), [])

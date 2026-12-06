@@ -6311,7 +6311,9 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
                 visited_real.add(real_cur)
                 try:
                     entries = sorted(cur_path.iterdir(), key=lambda p: p.name)
-                except OSError:
+                except OSError as exc:
+                    rel = cur_path.relative_to(target_root).as_posix()
+                    problems.append(f"{rel}: cannot enumerate directory ({exc})")
                     continue
                 for entry in entries:
                     if _path_escapes_root(target_root, entry):
