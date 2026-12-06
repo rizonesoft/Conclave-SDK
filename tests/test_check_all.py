@@ -923,6 +923,33 @@ class RealTable(unittest.TestCase):
             self.assertIn("escapes repository root", str(ctx.exception))
             self.assertFalse(sentinel.exists(), "indirect external module must never be imported")
 
+    def test_escaping_pycache_link_refused_without_importing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            outside = Path(tmp) / "outside_pycache"
+            sentinel = Path(tmp) / "pycache_sentinel.txt"
+            root.mkdir()
+            outside.mkdir()
+            self._init_git_root(root)
+            (outside / "__init__.py").write_text(
+                f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('RAN', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            suite_dir = root / ".private" / "global" / "pycache_suite"
+            suite_dir.mkdir(parents=True)
+            link_path = suite_dir / "__pycache__"
+            no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(outside)],
+                               check=True, capture_output=True, creationflags=no_window)
+            else:
+                os.symlink(outside, link_path)
+            ov_suites = [{**forge._unittest_suite("ov-pyc", ".private/global/pycache_suite", 60), "overlay": True}]
+            with self.assertRaises(forge.UnownedTestsError) as ctx:
+                forge.check_all(suites=ov_suites, root=root, excluded={})
+            self.assertIn("escapes repository root", str(ctx.exception))
+            self.assertFalse(sentinel.exists(), "__pycache__ external initializer must never be imported")
+
     def test_every_repository_test_file_is_owned_or_explicitly_excluded(self):
         self.assertEqual(forge.unowned_tests(), [])
         self.assertEqual(forge._inventory_problems(ROOT, forge.SUITES, forge.EXCLUDED_TESTS), [])

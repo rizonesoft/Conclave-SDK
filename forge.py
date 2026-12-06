@@ -6314,8 +6314,6 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
                 except OSError:
                     continue
                 for entry in entries:
-                    if entry.name == "__pycache__":
-                        continue
                     if _path_escapes_root(target_root, entry):
                         rel = entry.relative_to(target_root).as_posix()
                         kind = "directory" if entry.is_dir() else "test file"
