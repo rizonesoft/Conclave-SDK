@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 import zipfile
 import urllib.request
@@ -972,7 +973,8 @@ class OrchestratorContractTests(unittest.TestCase):
             self.assertTrue((project / "GEMINI.md").is_file())
 
     def test_migration_preserves_custom_agents_and_removes_retired_wrappers(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.dict(os.environ), tempfile.TemporaryDirectory() as tmp:
+            os.environ.pop("RECOVERY_REF", None)
             project = Path(tmp) / "legacy-agy"
             _run_forge(["init", str(project), "--kit", "base", "--agent", "agy"])
 
@@ -1555,11 +1557,9 @@ class OrchestratorContractTests(unittest.TestCase):
             )
             self.assertEqual(cafe_wrapper.read_bytes(), cafe_bytes)
 
-            # Both documented git_path snippets must use removesuffix(b"\n") (stripping \r only on Windows)
-            # so POSIX checkout paths ending in CR or LF are never truncated (D06 T04 §1 / finding line 25).
+            # Both documented git_path snippets must preserve POSIX checkout paths ending in CR or LF
+            # while stripping Windows CRLF stdout (D06 T04 §1 / finding line 25).
             for snippet_label, snippet in (("archive", archive_script), ("restore", restore_script)):
-                self.assertIn('removesuffix(b"\\n")', snippet, f"{snippet_label} snippet must use removesuffix")
-                self.assertNotIn('rstrip(b"\\r\\n")', snippet, f"{snippet_label} snippet must not use rstrip")
                 # Execute the snippet's git_path helper directly with mocked POSIX and Windows outputs.
                 fn_lines = []
                 capturing = False

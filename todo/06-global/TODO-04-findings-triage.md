@@ -43,6 +43,7 @@ depends_on: ["private-overlay"]
 | 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [ ] |
 | 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [ ] |
 | 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [ ] |
+| 13 | §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup | §1 | [ ] |
 
 ## 1. Every open finding scheduled, fixed or closed
 
@@ -70,7 +71,7 @@ depends_on: ["private-overlay"]
 - [x] Triage the open findings on lines 23 to 27 of `todo/findings.md` (baseline `6d872a79`) and assign lines 28 to 35 to `D06 T04 §12`: strike line 23 (`4b2d2ae8`, `D07 T02 §3`), strike lines 24, 26, and 27 (accurate risk acceptance on line 27 without claiming `st_size` closes the race), keep lines 28 to 35 verbatim for `D06 T04 §12`, and fix line 25 directly in `kits/base/README.md:96,147` (`removesuffix(b"\n")`, stripping `\r` on Windows only) and `tests/test_agy_agents.py:1539` (pin `RECOVERY_REF="pre-orchestrator-migration"` and verify both `git_path` snippets on POSIX CR/LF paths). Done when: no open finding remains on lines 23 to 27, `D06 T04 §12` resolves via `todo-graph.py resolve`, and `tests.test_agy_agents.OrchestratorContractTests.test_migration_preserves_custom_agents_and_removes_retired_wrappers` passes. Cheaper substitute: striking line 25 without fixing `kits/base/README.md` and `tests/test_agy_agents.py`, or leaving lines 28 to 35 unowned. Source: `todo/findings.md` lines 23-35.
 - [x] Commit: `todo: settle findings lines 7 to 27 (D06 T04 §1)`
 
-**Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -B -m unittest -v tests.test_agy_agents.OrchestratorContractTests.test_migration_preserves_custom_agents_and_removes_retired_wrappers` all exit 0, and a content-preserving Python check comparing `6d872a79:todo/findings.md` against working `todo/findings.md` confirms lines 1 to 6, 10, 11, and 28 to 35 are verbatim, every open bullet in lines 7 to 27 is preserved verbatim inside `- ~~<orig>~~ <disposition>` with a non-empty disposition, and `D06 T04 §2` through `D06 T04 §12` appear in `todo/implementation-plan.md`.
+**Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -B -m unittest -v tests.test_agy_agents.OrchestratorContractTests.test_migration_preserves_custom_agents_and_removes_retired_wrappers` all exit 0 (including with an unrelated `RECOVERY_REF` set in the caller environment), and a content-preserving Python check comparing `6d872a79:todo/findings.md` against working `todo/findings.md` confirms lines 1 to 6, 10, 11, and 28 to 35 are verbatim, every open bullet in lines 7 to 27 is preserved verbatim inside `- ~~<orig>~~ <disposition>` with a non-empty disposition, and `D06 T04 §2` through `D06 T04 §13` appear in `todo/implementation-plan.md`.
 
 ## 2. Wire or report wordpress-phpcs-pre-push hook in doctor
 
@@ -120,14 +121,14 @@ depends_on: ["private-overlay"]
 
 **Build order:**
 
-1. Inspect `_unstamp_adopted` in `kits/todo/templates/scripts/lib/todo_graph.py` and existing unstamp tests in `kits/todo/templates/scripts/tests/test_todo_graph.py`. Done when: the vulnerable path join and unlink call are located.
-2. Enforce `layout.receipts` containment in `_unstamp_adopted`, run `python forge.py self-sync`, and add regression tests for `..` traversal and symlink escape. Done when: the Test checkpoint passes.
+1. Inspect `_unstamp_adopted` in `kits/todo/templates/scripts/lib/todo_graph.py` and existing unstamp tests in `tests/test_todo_graph.py`. Done when: the vulnerable path join and unlink call are located.
+2. Enforce `layout.receipts` containment in `_unstamp_adopted`, run `python forge.py self-sync`, and add regression tests for `..` traversal and symlink escape in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
 
 - [ ] Update `_unstamp_adopted` in `kits/todo/templates/scripts/lib/todo_graph.py` to resolve `layout.receipts` and the receipt path (`strict=False` plus `is_relative_to`) and refuse any path escaping `layout.receipts` before copying or unlinking, then run `python forge.py self-sync`. Done when: traversal and symlink-escape receipt paths raise a clear refusal without touching external files. Cheaper substitute: checking `".." in path` with string matching instead of resolved containment. Source: `todo/findings.md:19`.
-- [ ] Add regression tests in `kits/todo/templates/scripts/tests/test_todo_graph.py` verifying `_unstamp_adopted` refuses `../` paths and external files remain intact. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only normal receipt paths. Source: `todo/findings.md:19`.
+- [ ] Add regression tests in `tests/test_todo_graph.py` verifying `_unstamp_adopted` refuses `../` paths and external files remain intact. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only normal receipt paths. Source: `todo/findings.md:19`.
 - [ ] Commit: `todo: contain adopted receipt paths in _unstamp_adopted (D06 T04 §4)`
 
-**Test checkpoint:** `python -B -m unittest -v kits.todo.templates.scripts.tests.test_todo_graph -k unstamp` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+**Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k unstamp` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
 
 ## 5. Strip attended and production from unattended CONCLAVE_HAVE
 
@@ -159,13 +160,13 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 **Build order:**
 
 1. Inspect `kits/todo/templates/scripts/hooks/pre-commit` where Python output is captured into shell variables or path checks. Done when: every Python stdout capture in `pre-commit` is identified.
-2. Strip `\r` (`tr -d '\r'` or shell `${var%$'\r'}`) on Python output in `kits/todo/templates/scripts/hooks/pre-commit`, run `python forge.py self-sync`, and add a regression test in `kits/todo/templates/scripts/tests/test_hooks.py` (or `test_todo_graph.py`). Done when: the Test checkpoint passes.
+2. Strip only the trailing Windows output CR terminator (`${var%$'\r'}` or Windows-only trailing `\r` strip, preserving any interior CR in a POSIX path) in `kits/todo/templates/scripts/hooks/pre-commit`, run `python forge.py self-sync`, and add regression tests in `tests/test_pre_commit_hook.py`. Done when: the Test checkpoint passes.
 
-- [ ] Strip carriage returns (`\r`) from Python stdout reads in `kits/todo/templates/scripts/hooks/pre-commit`, then run `python forge.py self-sync` so `scripts/hooks/pre-commit` matches. Done when: a simulated CRLF path output from Python matches the `docs/reviews/` pathspec under POSIX `sh`/Git Bash. Cheaper substitute: ignoring CRLF because Linux Python prints LF only. Source: `todo/findings.md:20`.
-- [ ] Add a regression test exercising `pre-commit` with CRLF-terminated Python stdout on a receipt-only commit so validation still runs and refuses an invalid receipt. Done when: the test fails before the fix and passes after it. Cheaper substitute: asserting only on text grep of the hook file. Source: `todo/findings.md:20`.
-- [ ] Commit: `todo: strip CR from Python output in pre-commit hook (D06 T04 §6)`
+- [ ] Strip only the trailing `\r` output terminator (never interior CR characters) from Python stdout reads in `kits/todo/templates/scripts/hooks/pre-commit`, then run `python forge.py self-sync` so `scripts/hooks/pre-commit` matches. Done when: a simulated CRLF-terminated path output from Python matches the `docs/reviews/` pathspec under POSIX `sh`/Git Bash while a configured path containing an interior CR is preserved unchanged. Cheaper substitute: running `tr -d '\r'` across the whole string and corrupting paths with interior CRs. Source: `todo/findings.md:20`.
+- [ ] Add regression tests in `tests/test_pre_commit_hook.py` exercising `pre-commit` with CRLF-terminated Python stdout on a receipt-only commit and verifying an interior CR in a configured receipts path survives intact. Done when: the tests fail before the fix and pass after it. Cheaper substitute: asserting only on text grep of the hook file. Source: `todo/findings.md:20`.
+- [ ] Commit: `todo: strip trailing CR from Python output in pre-commit hook (D06 T04 §6)`
 
-**Test checkpoint:** `python -B -m unittest discover -s kits/todo/templates/scripts/tests -k pre_commit -v` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+**Test checkpoint:** `python -B -m unittest -v tests.test_pre_commit_hook` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
 
 ## 7. Verify candidate contract parity in todo_graph stamp
 
@@ -181,10 +182,10 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 2. Compare the working-tree section contract (allowing only checkbox `[ ]`->`[x]` and stamp/Verified transitions) against the `--sha` commit in `stamp`, run `python forge.py self-sync`, and add regression tests. Done when: the Test checkpoint passes.
 
 - [ ] Add candidate contract parity verification in `kits/todo/templates/scripts/lib/todo_graph.py` `stamp` so modifying a section's `Needs`, `Surface`, `Phase`, checklist text, or `Test checkpoint` after the reviewed `--sha` commit causes `stamp` to refuse, then run `python forge.py self-sync`. Done when: `stamp` accepts checkbox-only updates and refuses altered contract lines. Cheaper substitute: checking only that the section heading exists at `--sha`. Source: `todo/findings.md:20`.
-- [ ] Add regression tests in `kits/todo/templates/scripts/tests/test_todo_graph.py` covering both accepted checkbox-only updates and refused post-review contract drift. Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only the happy path. Source: `todo/findings.md:20`.
+- [ ] Add regression tests in `tests/test_todo_graph.py` covering both accepted checkbox-only updates and refused post-review contract drift. Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only the happy path. Source: `todo/findings.md:20`.
 - [ ] Commit: `todo: verify candidate contract parity on stamp (D06 T04 §7)`
 
-**Test checkpoint:** `python -B -m unittest -v kits.todo.templates.scripts.tests.test_todo_graph -k stamp_contract` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+**Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k stamp_contract` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
 
 ## 8. Support adopted receipts in todo_graph query rounds
 
@@ -197,13 +198,13 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 **Build order:**
 
 1. Inspect `query rounds` and legacy receipt loading in `kits/todo/templates/scripts/lib/todo_graph.py`. Done when: the `KeyError: 'reviews'` site and adopted receipt schema are confirmed.
-2. Teach `query rounds` to read adopted receipts without crashing, run `python forge.py self-sync`, and add a regression test in `kits/todo/templates/scripts/tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
+2. Teach `query rounds` to read adopted receipts without crashing, run `python forge.py self-sync`, and add a regression test in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
 
 - [ ] Update `query rounds` in `kits/todo/templates/scripts/lib/todo_graph.py` to handle adopted receipts (including legacy `astra`-style receipts without a `reviews` key) and report their round counts cleanly, then run `python forge.py self-sync`. Done when: `query rounds` exits 0 on a tree mixing standard and adopted receipts. Cheaper substitute: silently skipping adopted receipts with `try/except KeyError`. Source: `todo/findings.md:21`.
-- [ ] Add a regression test in `kits/todo/templates/scripts/tests/test_todo_graph.py` running `query rounds` on an adopted tree whose receipts use the legacy `astra` format. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only current-schema receipts. Source: `todo/findings.md:21`.
+- [ ] Add a regression test in `tests/test_todo_graph.py` running `query rounds` on an adopted tree whose receipts use the legacy `astra` format. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only current-schema receipts. Source: `todo/findings.md:21`.
 - [ ] Commit: `todo: support adopted receipts in query rounds (D06 T04 §8)`
 
-**Test checkpoint:** `python -B -m unittest -v kits.todo.templates.scripts.tests.test_todo_graph -k query_rounds` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+**Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k query_rounds` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
 
 ## 9. Scope unattended-run stop to this checkout's tmux session
 
@@ -280,6 +281,25 @@ Five open entries were added to `todo/findings.md` after `3435bbf9` (lines 28, 2
 - [ ] Commit: `todo: triage findings lines 28 to 35 (D06 T04 §12)`
 
 **Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -c "import pathlib; lines=pathlib.Path('todo/findings.md').read_text(encoding='utf-8').splitlines(); bad=[i+1 for i,l in enumerate(lines) if l.startswith('- ') and not l.startswith('- ~~')]; assert not bad, bad; print('OK 0 unstruck in whole file')"` all exit 0.
+
+## 13. Fail closed on unreadable /proc environ in _pgid_for_cleanup
+
+In `kits/unattended/templates/scripts/unattended-run.py:404`, `_pgid_for_cleanup` catches `OSError` when reading `/proc/<pgid>/environ` and returns the recorded `pgid` without verifying the run's tag. On a same-boot Linux/WSL host where the numeric PGID was recycled to an unrelated process whose environment is unreadable (`PermissionError` / non-dumpable), recovery can signal that unrelated process group. Verify group membership and run-tag ownership across `/proc` (failing closed to `None` when identity cannot be proven) and add a regression test.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `_pgid_for_cleanup` and `end_run_processes` in `kits/unattended/templates/scripts/unattended-run.py` alongside `kits/unattended/templates/scripts/tests/test_run.py`. Done when: the `OSError` fallback path and existing PGID cleanup tests are confirmed.
+2. Tighten `_pgid_for_cleanup` so an unreadable `/proc/<pgid>/environ` fails closed (checking whether any readable member of that PGID carries the run's tag, otherwise returning `None`), and add a regression test in `kits/unattended/templates/scripts/tests/test_run.py`. Done when: the Test checkpoint passes.
+
+- [ ] Update `_pgid_for_cleanup` in `kits/unattended/templates/scripts/unattended-run.py` so `OSError` on `/proc/<pgid>/environ` never blindly returns the recorded `pgid` without proving this run's tag on a member of that group (distinguishing an exited leader with tagged children from a recycled unrelated PGID). Done when: an unreadable `/proc/<pgid>/environ` with no tagged group member returns `None`. Cheaper substitute: returning `pgid` on every `OSError` and risking `SIGKILL` on a recycled group. Source: `todo/findings.md:18`.
+- [ ] Add regression tests in `kits/unattended/templates/scripts/tests/test_run.py` covering both an unreadable recycled PGID (returns `None`) and an exited leader with a live tagged child (still cleans up). Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only the boot-time check. Source: `todo/findings.md:18`.
+- [ ] Commit: `unattended: fail closed on unreadable /proc environ in _pgid_for_cleanup (D06 T04 §13)`
+
+**Test checkpoint:** `python -B -m unittest -v kits.unattended.templates.scripts.tests.test_run -k pgid` exits 0 and `python scripts/todo-graph.py validate` exits 0.
 
 ## Verification
 
