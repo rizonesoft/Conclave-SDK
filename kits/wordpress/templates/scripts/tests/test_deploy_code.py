@@ -81,6 +81,8 @@ class StatefulFakeRemote:
         self.timeout_live_readback = False
         self.fail_publish = False
         self.drop_ack_after_publish = False
+        self.interrupt_after_exchange_before_backup = False
+        self.fail_mu_backup_truncated = False
         self.fail_recovery_probe = False
         self.fail_lock_release = False
         self.fail_backup_cleanup = False
@@ -228,33 +230,57 @@ class StatefulFakeRemote:
             lines.append("DONE")
             return subprocess.CompletedProcess(arguments, 0, "\n".join(lines) + "\n", "")
 
-        # 9. Publish swap (same-FS rename / renameat2 RENAME_EXCHANGE, cross-mount safe)
-        if "d_stage=$(stat -c %d" in cmd and "echo PUBLISHED" in cmd:
-            m_stage = re.search(r"swap_src=([^\s;]+);", cmd)
+        # 9. Publish swap (always sibling on live mount + raw os.replace / renameat2)
+        if "echo PUBLISHED" in cmd and "os.replace" in cmd:
+            is_single = "renameat2" not in cmd
+            if is_single:
+                m_prep = re.search(r"cp -p ([^\s;]+) ([^\s;]+) && chmod 0644", cmd)
+                m_bk = re.search(r"cp -p ([^\s;]+) ([^\s;]+) && python3 -c .*? ([^\s;]+) ([^\s;]+); then", cmd)
+                assert m_prep and m_bk, cmd
+                stage_p = self._map(shlex.split(m_prep.group(1))[0])
+                swap_p = self._map(shlex.split(m_prep.group(2))[0])
+                live_p = self._map(shlex.split(m_bk.group(1))[0])
+                btmp_p = self._map(shlex.split(m_bk.group(2))[0])
+                backup_p = self._map(shlex.split(m_bk.group(4))[0])
+                if self.fail_publish:
+                    return subprocess.CompletedProcess(arguments, 1, "ERR:publish\n", "")
+                if self.fail_mu_backup_truncated and live_p.exists():
+                    # Simulate disk-full during cp -p into backup_tmp (never promoted to backup_path!)
+                    btmp_p.write_bytes(b"<?php // TRUNCATED")
+                    return subprocess.CompletedProcess(arguments, 1, "ERR:backup\n", "")
+                out_lines = []
+                if live_p.exists():
+                    shutil.copy2(str(live_p), str(backup_p))
+                    out_lines.append("BACKED_UP")
+                    live_p.unlink()
+                shutil.copy2(str(stage_p), str(live_p))
+                if self.drop_ack_after_publish:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                out_lines.append("PUBLISHED")
+                return subprocess.CompletedProcess(arguments, 0, "\n".join(out_lines) + "\n", "")
+
+            m_prep = re.search(r"mkdir -m 0700 ([^\s;]+) && tar -cf [^\s;]+ -C ([^\s;]+) \.", cmd)
             m_live = re.search(r"if \[ -e ([^\s;]+) \]; then", cmd)
-            m_bk = re.search(r"(?:cp -p [^\s;]+|mv \"\$swap_src\") ([^\s;]+)", cmd)
-            assert m_stage and m_live and m_bk, cmd
-            stage_v = shlex.split(m_stage.group(1))[0]
-            live_v = shlex.split(m_live.group(1))[0]
-            backup_v = shlex.split(m_bk.group(1))[0]
-            live_p = self._map(live_v)
-            backup_p = self._map(backup_v)
-            stage_p = self._map(stage_v)
-            is_cp = "mv -f \"$swap_src\"" in cmd
-            out_lines = []
+            m_bk = re.search(r"os\.replace\(sys\.argv\[1\], sys\.argv\[2\]\)' ([^\s;]+) ([^\s;]+); then", cmd)
+            assert m_prep and m_live and m_bk, cmd
+            swap_p = self._map(shlex.split(m_prep.group(1))[0])
+            stage_p = self._map(shlex.split(m_prep.group(2))[0])
+            live_p = self._map(shlex.split(m_live.group(1))[0])
+            backup_p = self._map(shlex.split(m_bk.group(2))[0])
             if self.fail_publish:
                 return subprocess.CompletedProcess(arguments, 1, "ERR:publish\n", "")
+            out_lines = []
             if live_p.exists():
-                if is_cp:
-                    shutil.copy2(str(live_p), str(backup_p))
-                    live_p.unlink()
-                    shutil.move(str(stage_p), str(live_p))
-                else:
-                    shutil.move(str(live_p), str(backup_p))
-                    shutil.move(str(stage_p), str(live_p))
+                if self.interrupt_after_exchange_before_backup:
+                    # Simulate renameat2(swap, live) succeeded: old live is in swap_p, new release is in live_p, NO backup_p!
+                    shutil.move(str(live_p), str(swap_p))
+                    shutil.copytree(stage_p, live_p)
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                shutil.move(str(live_p), str(backup_p))
+                shutil.copytree(stage_p, live_p)
                 out_lines.append("BACKED_UP")
             else:
-                shutil.move(str(stage_p), str(live_p))
+                shutil.copytree(stage_p, live_p)
             if self.drop_ack_after_publish:
                 raise subprocess.TimeoutExpired(cmd, timeout)
             out_lines.append("PUBLISHED")
@@ -277,15 +303,15 @@ class StatefulFakeRemote:
             assert len(matches) == 3, cmd
             bk_p = self._map(shlex.split(matches[0])[0])
             lv_p = self._map(shlex.split(matches[1])[0])
-            st_p = self._map(shlex.split(matches[2])[0])
+            sw_p = self._map(shlex.split(matches[2])[0])
             out_lines = [
                 "HAS_BACKUP" if bk_p.exists() else "NO_BACKUP",
                 "HAS_LIVE" if lv_p.exists() else "NO_LIVE",
-                "HAS_STAGE" if st_p.exists() else "NO_STAGE",
+                "HAS_SWAP" if sw_p.exists() else "NO_SWAP",
             ]
             return subprocess.CompletedProcess(arguments, 0, "\n".join(out_lines) + "\n", "")
 
-        # 10. Rollback (atomic restore or remove new install)
+        # 10. Rollback (atomic restore, unswap, or remove new install)
         if "echo ROLLED_BACK" in cmd:
             m_rm = re.search(r"rm -rf (\S+) && \[ ! -e \S+ \] && echo ROLLED_BACK", cmd)
             if m_rm:
@@ -295,7 +321,15 @@ class StatefulFakeRemote:
                 elif live_p.exists():
                     live_p.unlink()
                 return subprocess.CompletedProcess(arguments, 0, "ROLLED_BACK\n", "")
-            m_file = re.search(r"mv -f (\S+) (\S+) && echo ROLLED_BACK", cmd)
+            m_unswap = re.search(r"chmod 0755 ([^\s;]+) && python3 -c .*? ([^\s;]+) ([^\s;]+) && rm -rf", cmd)
+            if m_unswap:
+                swap_p = self._map(shlex.split(m_unswap.group(2))[0])
+                live_p = self._map(shlex.split(m_unswap.group(3))[0])
+                if live_p.is_dir():
+                    shutil.rmtree(live_p)
+                shutil.move(str(swap_p), str(live_p))
+                return subprocess.CompletedProcess(arguments, 0, "ROLLED_BACK\n", "")
+            m_file = re.search(r"cp -p ([^\s;]+) [^\s;]+ && chmod 0644 .*? ([^\s;]+) && rm -f", cmd)
             if m_file:
                 backup_p = self._map(shlex.split(m_file.group(1))[0])
                 live_p = self._map(shlex.split(m_file.group(2))[0])
@@ -303,10 +337,10 @@ class StatefulFakeRemote:
                     live_p.unlink()
                 shutil.move(str(backup_p), str(live_p))
                 return subprocess.CompletedProcess(arguments, 0, "ROLLED_BACK\n", "")
-            m_dir = re.search(r"rb_src=(\S+);.*?mv (\S+) (\S+) && echo ROLLED_BACK", cmd)
+            m_dir = re.search(r"tar -cf [^\s;]+ -C ([^\s;]+) \..*?if \[ -e ([^\s;]+) \]; then", cmd)
             assert m_dir, cmd
-            backup_p = self._map(shlex.split(m_dir.group(2))[0])
-            live_p = self._map(shlex.split(m_dir.group(3))[0])
+            backup_p = self._map(shlex.split(m_dir.group(1))[0])
+            live_p = self._map(shlex.split(m_dir.group(2))[0])
             if live_p.is_dir():
                 shutil.rmtree(live_p)
             elif live_p.exists():
@@ -600,6 +634,55 @@ class DeployCodeTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn("publish outcome uncertain", err.getvalue())
                 self.assertNotIn("previous release preserved", err.getvalue())
+                (live_dir / "my-plugin.php").write_bytes(b"<?php // v2\n")
+                # 3d. Interrupted directory exchange BEFORE backup exists: recovery hashes swap_path and unswaps v2 back!
+                fake.interrupt_after_exchange_before_backup = True
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                fake.interrupt_after_exchange_before_backup = False
+                self.assertEqual(rc, 1)
+                self.assertIn("interrupted after exchange; rolled back to previous release", err.getvalue())
+                self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
+
+                # 3e. Failed MU-plugin backup leaving truncated backup_tmp NEVER overwrites healthy live file!
+                mu_src = root / "guard.php"
+                mu_src.write_bytes(b"<?php // healthy mu v1\n")
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(
+                    deploy_code.main(
+                        ["--kind", "mu-plugin", "--slug", "guard.php", "--source", "guard.php", "--yes"],
+                        root=root, out=out, err=err,
+                    ),
+                    0,
+                    err.getvalue(),
+                )
+                mu_src.write_bytes(b"<?php // mu v2\n")
+                fake.fail_mu_backup_truncated = True
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "mu-plugin", "--slug", "guard.php", "--source", "guard.php", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                fake.fail_mu_backup_truncated = False
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    (fake.wp_fs / "wp-content" / "mu-plugins" / "guard.php").read_bytes(),
+                    b"<?php // healthy mu v1\n",
+                )
+
+                # 3f. Structural assertions: no stat -c %d inference, no mv -f onto live, no unchecked tar pipe
+                pub_mu = deploy_code._build_publish_command("/h/s", "/w/.sw", "/w/a.php", "/h/b.tmp", "/h/b", "/h/t.tar", True)
+                pub_dir = deploy_code._build_publish_command("/h/s", "/w/.sw", "/w/p", "/h/b.tmp", "/h/b", "/h/t.tar", False)
+                self.assertNotIn("stat -c %d", pub_mu)
+                self.assertNotIn("mv -f", pub_mu)
+                self.assertIn("os.replace", pub_mu)
+                self.assertNotIn("stat -c %d", pub_dir)
+                self.assertNotIn(" | ", pub_dir)
+                self.assertIn("renameat2", pub_dir)
+
                 # Reset live back to v2 for subsequent checks
                 (live_dir / "my-plugin.php").write_bytes(b"<?php // v2\n")
 

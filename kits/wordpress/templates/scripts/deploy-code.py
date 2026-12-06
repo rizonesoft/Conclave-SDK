@@ -68,6 +68,7 @@ _RENAME_EXCHANGE_PY = (
     "rc = fn(-100, a, -100, b, 2) if fn is not None else (libc.syscall(nr, -100, a, -100, b, 2) if nr else -1); "
     "sys.exit(0 if rc == 0 else 1)"
 )
+_REPLACE_PY = "import os, sys; os.replace(sys.argv[1], sys.argv[2])"
 
 WP_LAYOUT_PROBE = (
     "$wc_raw = defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : ''; "
@@ -492,199 +493,210 @@ def _upload_manifest(pin: dict, stage_path: str, is_single_file: bool, manifest:
         raise Refusal("failed to upload staged release", 1)
 
 
+def _checked_dir_copy(src: str, dst: str, tmp_tar: str, final_mode: str) -> str:
+    """Copy directory `src` into new directory `dst` via a two-step tar archive so both producer and extractor exit codes are checked."""
+    qsrc = shlex.quote(src)
+    qdst = shlex.quote(dst)
+    qtar = shlex.quote(tmp_tar)
+    return (
+        f"umask 077 && rm -rf {qdst} {qtar} && mkdir -m 0700 {qdst} && "
+        f"tar -cf {qtar} -C {qsrc} . && "
+        f"(cd {qdst} && umask 022 && tar -xf {qtar}) && "
+        f"rm -f {qtar} && chmod {final_mode} {qdst}"
+    )
+
+
 def _build_publish_command(
-    stage_root: str,
-    parent_dir: str,
     stage_path: str,
-    xfs_stage: str,
+    swap_path: str,
     live_path: str,
+    backup_tmp: str,
     backup_path: str,
+    tmp_tar: str,
     is_single_file: bool,
 ) -> str:
-    """Build a remote publish command that guarantees same-filesystem atomic replacement.
+    """Build a remote publish command that always stages a sibling on `live_path`'s mount and publishes via raw kernel rename/renameat2.
 
-    When `$HOME/.conclave-deploy` and `parent_dir` share a filesystem, `stage_path` is swapped directly.
-    When they are on separate mounts, `stage_path` is copied to a private mode-0600/0700 temp path on the
-    live filesystem (`xfs_stage`), promoted to 0644/0755 once complete, then atomically moved or exchanged
-    via Linux `renameat2(RENAME_EXCHANGE)` so readers never see a missing slug or partially written file.
+    Preparing the replacement directly beside `live_path` avoids device-ID inference (which fails across Linux bind mounts),
+    using `os.replace` (raw `rename(2)`, never cross-device copy) for MU-plugins and new directories and `renameat2(RENAME_EXCHANGE)`
+    for existing directories. Backups are written to `backup_tmp` and promoted atomically to `backup_path` only after full copy.
     """
-    qstage_root = shlex.quote(stage_root)
-    qparent = shlex.quote(parent_dir)
     qstage = shlex.quote(stage_path)
-    qxfs = shlex.quote(xfs_stage)
+    qswap = shlex.quote(swap_path)
     qlive = shlex.quote(live_path)
+    qbtmp = shlex.quote(backup_tmp)
     qbackup = shlex.quote(backup_path)
+    qtar = shlex.quote(tmp_tar)
     qexchange = shlex.quote(_RENAME_EXCHANGE_PY)
+    qreplace = shlex.quote(_REPLACE_PY)
 
     if is_single_file:
-        xfs_prep = (
-            f"umask 077 && cp -p {qstage} {qxfs} && chmod 0644 {qxfs} || "
-            f"{{ rm -f {qxfs}; echo ERR:publish; exit 1; }}"
-        )
-        swap_body = (
+        return (
+            f"umask 077 && cp -p {qstage} {qswap} && chmod 0644 {qswap} || "
+            f"{{ rm -f {qswap}; echo ERR:publish; exit 1; }}; "
             f"if [ -e {qlive} ]; then "
-            f"  cp -p {qlive} {qbackup} && echo BACKED_UP || {{ rm -f {qxfs}; echo ERR:backup; exit 1; }}; "
+            f"  if cp -p {qlive} {qbtmp} && python3 -c {qreplace} {qbtmp} {qbackup}; then "
+            f"    echo BACKED_UP; "
+            f"  else "
+            f"    rm -f {qbtmp} {qswap}; echo ERR:backup; exit 1; "
+            f"  fi; "
             f"fi; "
-            f"if mv -f \"$swap_src\" {qlive}; then "
+            f"if python3 -c {qreplace} {qswap} {qlive}; then "
             f"  echo PUBLISHED; "
             f"else "
-            f"  rm -f {qxfs}; echo ERR:publish; exit 1; "
-            f"fi"
-        )
-    else:
-        xfs_prep = (
-            f"umask 077 && mkdir -m 0700 {qxfs} && "
-            f"(cd {qstage} && tar -cf - .) | (cd {qxfs} && umask 022 && tar -xf -) && chmod 0755 {qxfs} || "
-            f"{{ rm -rf {qxfs}; echo ERR:publish; exit 1; }}"
-        )
-        swap_body = (
-            f"if [ -e {qlive} ]; then "
-            f"  if python3 -c {qexchange} \"$swap_src\" {qlive}; then "
-            f"    if [ \"$swap_src\" = {qxfs} ]; then chmod 0700 \"$swap_src\"; fi; "
-            f"    if mv \"$swap_src\" {qbackup}; then "
-            f"      echo BACKED_UP; echo PUBLISHED; "
-            f"    else "
-            f"      if [ \"$swap_src\" = {qxfs} ]; then chmod 0755 \"$swap_src\"; fi; "
-            f"      if python3 -c {qexchange} \"$swap_src\" {qlive}; then rm -rf {qxfs}; echo RESTORED; "
-            f"      else echo ERR:restore; fi; "
-            f"      echo ERR:backup; exit 1; "
-            f"    fi; "
-            f"  else "
-            f"    rm -rf {qxfs}; echo ERR:exchange; exit 1; "
-            f"  fi; "
-            f"else "
-            f"  if mv \"$swap_src\" {qlive}; then "
-            f"    echo PUBLISHED; "
-            f"  else "
-            f"    rm -rf {qxfs}; echo ERR:publish; exit 1; "
-            f"  fi; "
+            f"  rm -f {qswap}; echo ERR:publish; exit 1; "
             f"fi"
         )
 
+    prep_swap = _checked_dir_copy(stage_path, swap_path, tmp_tar, "0755")
+    copy_backup = _checked_dir_copy(swap_path, backup_tmp, tmp_tar, "0700")
     return (
-        f"d_stage=$(stat -c %d {qstage_root} 2>/dev/null || df -P {qstage_root} | awk 'NR==2{{print $1}}'); "
-        f"d_parent=$(stat -c %d {qparent} 2>/dev/null || df -P {qparent} | awk 'NR==2{{print $1}}'); "
-        f"if [ -n \"$d_stage\" ] && [ \"$d_stage\" = \"$d_parent\" ]; then "
-        f"  swap_src={qstage}; "
+        f"({prep_swap}) || {{ rm -rf {qswap} {qtar}; echo ERR:publish; exit 1; }}; "
+        f"if [ -e {qlive} ]; then "
+        f"  if python3 -c {qexchange} {qswap} {qlive}; then "
+        f"    chmod 0700 {qswap}; "
+        f"    if ({copy_backup}) && python3 -c {qreplace} {qbtmp} {qbackup}; then "
+        f"      rm -rf {qswap}; echo BACKED_UP; echo PUBLISHED; "
+        f"    else "
+        f"      rm -rf {qbtmp} {qtar}; chmod 0755 {qswap}; "
+        f"      if python3 -c {qexchange} {qswap} {qlive}; then rm -rf {qswap}; echo RESTORED; "
+        f"      else echo ERR:restore; fi; "
+        f"      echo ERR:backup; exit 1; "
+        f"    fi; "
+        f"  else "
+        f"    rm -rf {qswap}; echo ERR:exchange; exit 1; "
+        f"  fi; "
         f"else "
-        f"  {xfs_prep}; "
-        f"  swap_src={qxfs}; "
-        f"fi; "
-        f"{swap_body}"
+        f"  if python3 -c {qreplace} {qswap} {qlive}; then "
+        f"    echo PUBLISHED; "
+        f"  else "
+        f"    rm -rf {qswap}; echo ERR:publish; exit 1; "
+        f"  fi; "
+        f"fi"
     )
 
 
 def _rollback_live(
     pin: dict,
-    stage_root: str,
-    parent_dir: str,
     live_path: str,
     backup_path: str,
-    xfs_rb: str,
+    rb_swap: str,
+    tmp_tar: str,
     is_single_file: bool,
     had_backup: bool,
 ) -> bool:
-    """Atomically restore `backup_path` onto `live_path` (or remove new `live_path` when `had_backup` is False)."""
+    """Atomically restore complete `backup_path` onto `live_path` (or remove new `live_path` when `had_backup` is False)."""
     qlive = shlex.quote(live_path)
     qbackup = shlex.quote(backup_path)
+    qrb = shlex.quote(rb_swap)
+    qtar = shlex.quote(tmp_tar)
+    qexchange = shlex.quote(_RENAME_EXCHANGE_PY)
+    qreplace = shlex.quote(_REPLACE_PY)
     if not had_backup:
         rb_cmd = f"rm -rf {qlive} && [ ! -e {qlive} ] && echo ROLLED_BACK"
+    elif is_single_file:
+        rb_cmd = (
+            f"umask 077 && cp -p {qbackup} {qrb} && chmod 0644 {qrb} && "
+            f"python3 -c {qreplace} {qrb} {qlive} && rm -f {qbackup} && echo ROLLED_BACK"
+        )
     else:
-        qstage_root = shlex.quote(stage_root)
-        qparent = shlex.quote(parent_dir)
-        qxfs = shlex.quote(xfs_rb)
-        qexchange = shlex.quote(_RENAME_EXCHANGE_PY)
-        if is_single_file:
-            rb_cmd = (
-                f"d_stage=$(stat -c %d {qstage_root} 2>/dev/null || df -P {qstage_root} | awk 'NR==2{{print $1}}'); "
-                f"d_parent=$(stat -c %d {qparent} 2>/dev/null || df -P {qparent} | awk 'NR==2{{print $1}}'); "
-                f"if [ -n \"$d_stage\" ] && [ \"$d_stage\" = \"$d_parent\" ]; then "
-                f"  mv -f {qbackup} {qlive} && echo ROLLED_BACK; "
-                f"else "
-                f"  umask 077 && cp -p {qbackup} {qxfs} && chmod 0644 {qxfs} && "
-                f"  mv -f {qxfs} {qlive} && rm -f {qbackup} && echo ROLLED_BACK; "
-                f"fi"
-            )
-        else:
-            rb_cmd = (
-                f"d_stage=$(stat -c %d {qstage_root} 2>/dev/null || df -P {qstage_root} | awk 'NR==2{{print $1}}'); "
-                f"d_parent=$(stat -c %d {qparent} 2>/dev/null || df -P {qparent} | awk 'NR==2{{print $1}}'); "
-                f"if [ -e {qlive} ]; then "
-                f"  if [ -n \"$d_stage\" ] && [ \"$d_stage\" = \"$d_parent\" ]; then "
-                f"    rb_src={qbackup}; "
-                f"  else "
-                f"    umask 077 && mkdir -m 0700 {qxfs} && "
-                f"    (cd {qbackup} && tar -cf - .) | (cd {qxfs} && umask 022 && tar -xf -) && chmod 0755 {qxfs} && "
-                f"    rb_src={qxfs}; "
-                f"  fi; "
-                f"  python3 -c {qexchange} \"$rb_src\" {qlive} && rm -rf \"$rb_src\" {qbackup} && echo ROLLED_BACK; "
-                f"else "
-                f"  mv {qbackup} {qlive} && echo ROLLED_BACK; "
-                f"fi"
-            )
+        prep_rb = _checked_dir_copy(backup_path, rb_swap, tmp_tar, "0755")
+        rb_cmd = (
+            f"({prep_rb}) && "
+            f"if [ -e {qlive} ]; then "
+            f"  python3 -c {qexchange} {qrb} {qlive} && rm -rf {qrb} {qbackup} && echo ROLLED_BACK; "
+            f"else "
+            f"  python3 -c {qreplace} {qrb} {qlive} && rm -rf {qbackup} && echo ROLLED_BACK; "
+            f"fi"
+        )
     try:
         rb = site_ssh.run("ssh", [rb_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
         return rb.returncode == 0 and _last_line(rb.stdout) == "ROLLED_BACK"
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
 def _recover_ambiguous_publish(
     pin: dict,
-    stage_root: str,
-    parent_dir: str,
-    stage_path: str,
-    xfs_stage: str,
-    xfs_rb: str,
+    swap_path: str,
+    rb_swap: str,
     live_path: str,
     backup_path: str,
+    tmp_tar: str,
     is_single_file: bool,
     pre_existed: bool,
     expected_hashes: dict[str, str],
-    slug: str,
     swap_lines: list[str],
-) -> str:
-    """Determine actual remote state after an incomplete or failed publish and recover before reporting."""
+) -> tuple[str, bool]:
+    """Determine actual remote state after an incomplete or failed publish and recover before reporting.
+
+    Returns `(message, preserve_recovery_paths)`. When `preserve_recovery_paths` is True, `finally` must NOT
+    delete `swap_path` or `backup_path` so an unverified or un-backed-up previous release is never destroyed.
+    """
     if "ERR:exchange" in swap_lines and "BACKED_UP" not in swap_lines:
-        return _fixed_remote_error("exchange", "atomic directory exchange failed")
+        return _fixed_remote_error("exchange", "atomic directory exchange failed"), False
     qbackup = shlex.quote(backup_path)
     qlive = shlex.quote(live_path)
-    qstage = shlex.quote(stage_path)
+    qswap = shlex.quote(swap_path)
+    qexchange = shlex.quote(_RENAME_EXCHANGE_PY)
     probe_cmd = (
         f"if [ -e {qbackup} ]; then echo HAS_BACKUP; else echo NO_BACKUP; fi; "
         f"if [ -e {qlive} ]; then echo HAS_LIVE; else echo NO_LIVE; fi; "
-        f"if [ -e {qstage} ]; then echo HAS_STAGE; else echo NO_STAGE; fi"
+        f"if [ -e {qswap} ]; then echo HAS_SWAP; else echo NO_SWAP; fi"
     )
     try:
         probe = site_ssh.run("ssh", [probe_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
-    except Exception:
-        return f"publish outcome uncertain (could not verify live state at {live_path})"
+    except (OSError, subprocess.SubprocessError):
+        return f"publish outcome uncertain (could not verify live state at {live_path})", True
     probe_lines = {line.strip() for line in (probe.stdout or "").splitlines() if line.strip()}
     if probe.returncode != 0 or not ({"HAS_BACKUP", "NO_BACKUP"} & probe_lines):
-        return f"publish outcome uncertain (could not verify live state at {live_path})"
+        return f"publish outcome uncertain (could not verify live state at {live_path})", True
 
+    # 1. A complete backup exists (promoted atomically from backup_tmp only after full copy).
     if "HAS_BACKUP" in probe_lines:
-        if _rollback_live(pin, stage_root, parent_dir, live_path, backup_path, xfs_rb, is_single_file, True):
-            return "publish failed or acknowledgement lost; rolled back to previous release"
-        return f"publish failed and rollback could not be verified (backup at {backup_path})"
+        if _rollback_live(pin, live_path, backup_path, rb_swap, tmp_tar, is_single_file, True):
+            return "publish failed or acknowledgement lost; rolled back to previous release", False
+        return f"publish failed and rollback could not be verified (backup at {backup_path})", True
 
+    # 2. First install: remove any unverified live path.
     if not pre_existed:
         if "HAS_LIVE" in probe_lines:
-            if _rollback_live(pin, stage_root, parent_dir, live_path, backup_path, xfs_rb, is_single_file, False):
-                return "failed to publish new release (unverified live path removed)"
-            return f"publish outcome uncertain; could not remove unverified live path at {live_path}"
-        return "failed to publish new release (live path absent)"
+            if _rollback_live(pin, live_path, backup_path, rb_swap, tmp_tar, is_single_file, False):
+                return "failed to publish new release (unverified live path removed)", False
+            return f"publish outcome uncertain; could not remove unverified live path at {live_path}", True
+        return "failed to publish new release (live path absent)", False
 
-    if "HAS_STAGE" in probe_lines and "HAS_LIVE" in probe_lines:
+    # 3. Existing directory update interrupted between renameat2(swap, live) and backup promotion:
+    #    `swap_path` holds the OLD release while `live_path` holds the NEW release!
+    if not is_single_file and "HAS_SWAP" in probe_lines and "HAS_LIVE" in probe_lines:
         try:
-            staged_now = _hash_remote_tree(pin, stage_path, is_single_file)
-            if is_single_file:
-                staged_now = {slug: next(iter(staged_now.values()))}
-            if staged_now == expected_hashes:
-                return "failed to publish staged release (previous release verified untouched)"
+            swap_now = _hash_remote_tree(pin, swap_path, False)
         except (Refusal, OSError, subprocess.SubprocessError):
-            return f"publish outcome uncertain; verify live release at {live_path}"
-    return f"publish outcome uncertain; verify live release at {live_path}"
+            return f"publish outcome uncertain; verify live release at {live_path} (swap preserved at {swap_path})", True
+        if swap_now == expected_hashes:
+            return "failed to publish staged release (previous release verified untouched)", False
+        # swap_path differs from expected_hashes: exchange already happened, so swap_path holds the old release!
+        unswap_cmd = (
+            f"chmod 0755 {qswap} && python3 -c {qexchange} {qswap} {qlive} && rm -rf {qswap} && echo ROLLED_BACK"
+        )
+        try:
+            unswap = site_ssh.run("ssh", [unswap_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
+            if unswap.returncode == 0 and _last_line(unswap.stdout) == "ROLLED_BACK":
+                return "publish interrupted after exchange; rolled back to previous release", False
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return f"publish interrupted after exchange and rollback failed (previous release at {swap_path})", True
+
+    if "NO_SWAP" in probe_lines and "HAS_LIVE" in probe_lines:
+        # Either swap_path was never created/already cleaned before replace (e.g. failed backup copy for MU-plugin),
+        # or MU-plugin os.replace succeeded after backup failed (impossible since backup failure exits before replace).
+        try:
+            live_now = _hash_remote_tree(pin, live_path, is_single_file)
+            if live_now != expected_hashes:
+                return "failed to publish staged release (previous release verified untouched)", False
+        except (Refusal, OSError, subprocess.SubprocessError):
+            pass
+    return f"publish outcome uncertain; verify live release at {live_path}", True
 
 
 def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes, str]], out) -> int:
@@ -701,15 +713,17 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
     live_path = f"{parent_dir}/{slug}"
     token = secrets.token_hex(8)
     stage_path = f"{stage_root}/stage-{slug}-{token}"
+    backup_tmp = f"{stage_root}/backup-{slug}-{token}.tmp"
     backup_path = f"{stage_root}/backup-{slug}-{token}"
-    xfs_stage = f"{parent_dir}/.conclave-swap-{token}.tmp" if is_single_file else f"{parent_dir}/.conclave-swap-{token}"
-    xfs_rb = f"{parent_dir}/.conclave-rb-{token}.tmp" if is_single_file else f"{parent_dir}/.conclave-rb-{token}"
+    tmp_tar = f"{stage_root}/copy-{slug}-{token}.tar"
+    swap_path = f"{parent_dir}/.conclave-swap-{token}.tmp" if is_single_file else f"{parent_dir}/.conclave-swap-{token}"
+    rb_swap = f"{parent_dir}/.conclave-rb-{token}.tmp" if is_single_file else f"{parent_dir}/.conclave-rb-{token}"
     expected_hashes = {rel: sha for rel, (_, sha) in manifest.items()}
 
     lock_dir = _acquire_lock(pin, stage_root, kind, slug)
     had_backup = False
-    published = False
     primary_failed = False
+    preserve_recovery_paths = False
     try:
         # 1. Verify wp-content and parent directory (creating optional wp-content/mu-plugins on first MU deploy).
         qcontent = shlex.quote(wp_content)
@@ -745,36 +759,35 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
             staged_hashes = {slug: next(iter(staged_hashes.values()))}
         _verify_hashes(expected_hashes, staged_hashes, "staged")
 
-        # 4. Atomically publish into live (same-FS rename / Linux renameat2 RENAME_EXCHANGE, cross-mount safe).
+        # 4. Atomically publish into live via sibling on live mount + raw rename(2) / renameat2(RENAME_EXCHANGE).
         swap_cmd = _build_publish_command(
-            stage_root, parent_dir, stage_path, xfs_stage, live_path, backup_path, is_single_file
+            stage_path, swap_path, live_path, backup_tmp, backup_path, tmp_tar, is_single_file
         )
         try:
             swap = site_ssh.run("ssh", [swap_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
         except BaseException:
-            msg = _recover_ambiguous_publish(
-                pin, stage_root, parent_dir, stage_path, xfs_stage, xfs_rb,
-                live_path, backup_path, is_single_file, pre_existed, expected_hashes, slug, [],
+            msg, preserve_recovery_paths = _recover_ambiguous_publish(
+                pin, swap_path, rb_swap, live_path, backup_path, tmp_tar,
+                is_single_file, pre_existed, expected_hashes, [],
             )
             raise Refusal(msg, 1) from None
         swap_lines = [line.strip() for line in (swap.stdout or "").splitlines() if line.strip()]
         had_backup = "BACKED_UP" in swap_lines
         if swap.returncode != 0 or "PUBLISHED" not in swap_lines:
-            msg = _recover_ambiguous_publish(
-                pin, stage_root, parent_dir, stage_path, xfs_stage, xfs_rb,
-                live_path, backup_path, is_single_file, pre_existed, expected_hashes, slug, swap_lines,
+            msg, preserve_recovery_paths = _recover_ambiguous_publish(
+                pin, swap_path, rb_swap, live_path, backup_path, tmp_tar,
+                is_single_file, pre_existed, expected_hashes, swap_lines,
             )
             raise Refusal(msg, 1)
-        published = True
 
         # 5. Independent read-back verification on the final live path; ANY exception triggers rollback.
         try:
             live_hashes = _hash_remote_tree(pin, live_path, is_single_file)
             _verify_hashes(expected_hashes, live_hashes, "read-back")
         except BaseException as verify_err:
-            rb_ok = _rollback_live(
-                pin, stage_root, parent_dir, live_path, backup_path, xfs_rb, is_single_file, had_backup
-            )
+            rb_ok = _rollback_live(pin, live_path, backup_path, rb_swap, tmp_tar, is_single_file, had_backup)
+            if not rb_ok:
+                preserve_recovery_paths = True
             if isinstance(verify_err, Refusal):
                 if not rb_ok:
                     raise Refusal(f"{verify_err}; rollback also failed (backup at {backup_path})", 1) from None
@@ -798,10 +811,13 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
         raise
     finally:
         cleanup_ok = False
+        cleanup_paths = [stage_path, backup_tmp, tmp_tar, rb_swap]
+        if not preserve_recovery_paths:
+            cleanup_paths.append(swap_path)
         try:
             cleanup_done = site_ssh.run(
                 "ssh",
-                [f"rm -rf {shlex.quote(stage_path)} {shlex.quote(xfs_stage)} {shlex.quote(xfs_rb)}"],
+                ["rm -rf " + " ".join(shlex.quote(p) for p in cleanup_paths)],
                 timeout=REMOTE_TIMEOUT,
                 pin=pin,
             )
