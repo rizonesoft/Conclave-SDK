@@ -36,19 +36,46 @@ def _is_link(path: Path) -> bool:
     return False
 
 
-def _win_open_no_follow(path: Path) -> int:
-    """Open path read-only on Windows with FILE_FLAG_OPEN_REPARSE_POINT so the kernel never follows
-    a leaf symlink, verify the opened handle is not a reparse point, and return a CRT file descriptor."""
+def _win_final_path_from_handle(handle) -> str:
+    """Return the kernel-resolved final path for an open Windows HANDLE."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+    size = kernel32.GetFinalPathNameByHandleW(handle, None, 0, 0)
+    if size == 0:
+        raise OSError(ctypes.get_last_error() or "GetFinalPathNameByHandleW failed")
+    buf = ctypes.create_unicode_buffer(size)
+    written = kernel32.GetFinalPathNameByHandleW(handle, buf, size, 0)
+    if written == 0 or written >= size:
+        raise OSError("GetFinalPathNameByHandleW returned invalid length")
+    raw = buf.value
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
+def _win_open_no_follow(path: Path) -> tuple[int, str]:
+    """Open parent directory and leaf file on Windows with FILE_FLAG_OPEN_REPARSE_POINT so the kernel
+    never follows a symlink or junction on either component, verify neither opened handle is a reparse
+    point, and return (crt_fd, canonical_parent_final_path)."""
     import ctypes
     import msvcrt
 
+    abs_target = Path(os.path.abspath(str(path)))
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     GENERIC_READ = 0x80000000
+    FILE_READ_ATTRIBUTES = 0x00000080
     FILE_SHARE_READ = 0x00000001
     FILE_SHARE_WRITE = 0x00000002
     FILE_SHARE_DELETE = 0x00000004
+    SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
     OPEN_EXISTING = 3
     FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
     FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
     ERROR_FILE_NOT_FOUND = 2
@@ -78,10 +105,35 @@ def _win_open_no_follow(path: Path) -> int:
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
 
+    parent_handle = kernel32.CreateFileW(
+        str(abs_target.parent),
+        FILE_READ_ATTRIBUTES,
+        SHARE_ALL,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if parent_handle in (None, 0, INVALID_HANDLE_VALUE):
+        err = ctypes.get_last_error()
+        if err in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
+            raise FileNotFoundError(err, os.strerror(err), str(abs_target))
+        raise OSError(err, f"CreateFileW(parent) failed (winerror {err})", str(abs_target.parent))
+    try:
+        pinfo = _BY_HANDLE_FILE_INFORMATION()
+        if not kernel32.GetFileInformationByHandle(parent_handle, ctypes.byref(pinfo)):
+            err = ctypes.get_last_error()
+            raise OSError(err, f"GetFileInformationByHandle(parent) failed (winerror {err})", str(abs_target.parent))
+        if pinfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise LocalSettingsError(f"{path}: not readable as UTF-8 TOML (symlinked parent)")
+        parent_final = _win_final_path_from_handle(parent_handle)
+    finally:
+        kernel32.CloseHandle(parent_handle)
+
     handle = kernel32.CreateFileW(
-        str(path),
+        str(abs_target),
         GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        SHARE_ALL,
         None,
         OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT,
@@ -90,18 +142,18 @@ def _win_open_no_follow(path: Path) -> int:
     if handle in (None, 0, INVALID_HANDLE_VALUE):
         err = ctypes.get_last_error()
         if err in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
-            raise FileNotFoundError(err, os.strerror(err), str(path))
-        raise OSError(err, f"CreateFileW failed (winerror {err})", str(path))
+            raise FileNotFoundError(err, os.strerror(err), str(abs_target))
+        raise OSError(err, f"CreateFileW failed (winerror {err})", str(abs_target))
     info = _BY_HANDLE_FILE_INFORMATION()
     if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
         err = ctypes.get_last_error()
         kernel32.CloseHandle(handle)
-        raise OSError(err, f"GetFileInformationByHandle failed (winerror {err})", str(path))
+        raise OSError(err, f"GetFileInformationByHandle failed (winerror {err})", str(abs_target))
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
         kernel32.CloseHandle(handle)
         raise LocalSettingsError(f"{path}: not readable as UTF-8 TOML (symlink or reparse point)")
     try:
-        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), parent_final
     except Exception:
         kernel32.CloseHandle(handle)
         raise
@@ -111,35 +163,18 @@ def _win_final_path(fd: int) -> str | None:
     """Return the kernel-resolved final path for an open file descriptor on Windows, or None on non-Windows."""
     if os.name != "nt":
         return None
-    import ctypes
     import msvcrt
 
-    handle = msvcrt.get_osfhandle(fd)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
-    kernel32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
-    size = kernel32.GetFinalPathNameByHandleW(handle, None, 0, 0)
-    if size == 0:
-        raise OSError(ctypes.get_last_error() or "GetFinalPathNameByHandleW failed")
-    buf = ctypes.create_unicode_buffer(size)
-    written = kernel32.GetFinalPathNameByHandleW(handle, buf, size, 0)
-    if written == 0 or written >= size:
-        raise OSError("GetFinalPathNameByHandleW returned invalid length")
-    raw = buf.value
-    if raw.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + raw[8:]
-    if raw.startswith("\\\\?\\"):
-        return raw[4:]
-    return raw
+    return _win_final_path_from_handle(msvcrt.get_osfhandle(fd))
 
 
 def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
     """Read and parse one UTF-8 TOML file. Raises FileNotFoundError only when the path is genuinely absent
     (not a symlink or junction); raises LocalSettingsError for any symlink/junction (working or broken),
     directory, FIFO, I/O error, or bad TOML. On POSIX opens parent with O_PATH (when available) + O_DIRECTORY
-    + O_NOFOLLOW and leaf with O_NOFOLLOW + dir_fd; on Windows opens with FILE_FLAG_OPEN_REPARSE_POINT
-    (rejecting reparse-point handles directly) and verifies the opened handle's final path with exact
-    case-sensitive leaf and parent component matching."""
+    + O_NOFOLLOW and leaf with O_NOFOLLOW + dir_fd; on Windows opens parent and leaf with
+    FILE_FLAG_OPEN_REPARSE_POINT (rejecting reparse-point handles directly) and verifies the opened file
+    handle's canonical parent path matches the non-reparse parent handle's canonical path exactly."""
     target = Path(path)
     shown = label if label is not None else str(target)
     try:
@@ -155,9 +190,10 @@ def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
         raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML ({exc})") from None
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     parent_fd: int | None = None
+    win_parent_final: str | None = None
     try:
         if os.name == "nt":
-            fd = _win_open_no_follow(target)
+            fd, win_parent_final = _win_open_no_follow(target)
         elif hasattr(os, "O_NOFOLLOW"):
             pbase = getattr(os, "O_PATH", os.O_RDONLY)
             pflags = pbase | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
@@ -165,7 +201,7 @@ def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
             fd = os.open(target.name, flags, dir_fd=parent_fd)
         else:
             fd = os.open(target, flags)
-    except LocalSettingsError as exc:
+    except LocalSettingsError:
         raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (symlink or reparse point)") from None
     except FileNotFoundError:
         try:
@@ -188,14 +224,7 @@ def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
             raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (not a regular file)")
         if os.name == "nt":
             final_path = _win_final_path(fd)
-            anchor = os.path.realpath(str(target.parent.parent))
-            final_p = Path(final_path) if final_path else None
-            if (
-                final_p is None
-                or final_p.name != target.name
-                or final_p.parent.name != target.parent.name
-                or os.path.normcase(str(final_p.parent.parent)) != os.path.normcase(anchor)
-            ):
+            if final_path is None or win_parent_final is None or str(Path(final_path).parent) != win_parent_final:
                 raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (symlink or junction redirect)")
         chunks: list[bytes] = []
         while True:

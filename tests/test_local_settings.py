@@ -328,11 +328,21 @@ class LocalSettingsReaderTests(unittest.TestCase):
             with unittest.mock.patch.object(self.ls, "_win_final_path", return_value=str(external.resolve())):
                 with self.assertRaisesRegex(self.ls.LocalSettingsError, r"symlink or junction redirect"):
                     self.ls.read_local_settings(self.root)
-            # Case-only sibling redirect (case-sensitive NTFS directory) refused
-            case_sibling = str(local_file.resolve().with_name("LOCAL.TOML"))
-            with unittest.mock.patch.object(self.ls, "_win_final_path", return_value=case_sibling):
+            # Case-only sibling checkout redirect (case-sensitive NTFS directory) refused
+            resolved_p = local_file.resolve()
+            alt_parent = resolved_p.parent.parent.with_name(resolved_p.parent.parent.name.swapcase())
+            case_checkout_redirect = str(alt_parent / resolved_p.parent.name / resolved_p.name)
+            with unittest.mock.patch.object(self.ls, "_win_final_path", return_value=case_checkout_redirect):
                 with self.assertRaisesRegex(self.ls.LocalSettingsError, r"symlink or junction redirect"):
                     self.ls.read_local_settings(self.root)
+            # Bare filename in CWD and different capitalization in case-insensitive Windows dir succeed
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(str(local_file.parent))
+                self.assertEqual(self.ls.read_toml_file("local.toml")["vault"]["cli"], "ok-op")
+                self.assertEqual(self.ls.read_toml_file("LOCAL.TOML")["vault"]["cli"], "ok-op")
+            finally:
+                os.chdir(old_cwd)
         else:
             # Parent replaced with a symlink right after _is_link returns False
             real_dir = self.root / "real_conf"
