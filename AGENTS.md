@@ -2,6 +2,8 @@
 
 Shared instructions for agents working in `Conclave-SDK`. Each agent loads this file alongside its own isolated entrypoint (`GEMINI.md`, `CLAUDE.md`, or `CODEX.md`).
 
+When `.private/AGENTS.md` exists, Codex and Antigravity read and follow it alongside these rules (Claude Code imports it from `CLAUDE.md`).
+
 ## Purpose
 
 `Conclave-SDK` holds the overlay kits (`kits/base`, `kits/todo`, `kits/reviewer`, `kits/automations`, `kits/launchers`, `kits/unattended`, `kits/desktop-tests`, `kits/lsp`, `kits/toolchain-cpp`, `kits/toolchain-web`, `kits/laravel`, `kits/wordpress`) that carry every agent skill, rule, subagent, script and template, plus prompts and the stdlib-only CLI `forge.py`, used to bootstrap projects. The SDK is a template: a project takes a copy once and owns it, and nothing links it back to the SDK. `forge.py` notes what it installed in the project's `.conclave/kits.json` (the SDK commit, each file's kit and a digest of its bytes as installed), a record with no path to the SDK that the project may delete.
