@@ -45,6 +45,7 @@ depends_on: ["private-overlay"]
 | 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [ ] |
 | 13 | §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup | §1 | [ ] |
 | 14 | §14 | Audit fleet kit adoption and close drift on lines 8 and 9 | §1 | [ ] |
+| 15 | §15 | Hold heartbeat stall count while background task is RUNNING | §1 | [ ] |
 
 ## 1. Every open finding scheduled, fixed or closed
 
@@ -331,6 +332,25 @@ In `kits/unattended/templates/scripts/unattended-run.py:404`, `_pgid_for_cleanup
 - [ ] Commit: `todo: verify fleet kit adoption and drift coverage (D06 T04 §14)`
 
 **Test checkpoint:** `python forge.py drift` reports RasterFold with zero unrecorded, zero missing, and zero `need a merge` files (every hand merge applied and recorded via `forge.py record --merged`, with no-restart guard and launcher templates installed), confirms Office and Isotone appear in the effective TOML `[[projects]]` registry (`.private/local.toml` / `.conclave/local.toml`) with measured drift rows and Impossible OS absent, and `python scripts/todo-graph.py validate` exits 0.
+
+## 15. Hold heartbeat stall count while background task is RUNNING
+
+In `kits/todo/templates/scripts/campaign_guard.py`, `fingerprint()` sees no repository tree change while an Antigravity session waits on its own long-running `RUNNING` background check (for example `bosun run -- python3 tools/prove.py .`), and `kits/todo/skill-patches/agents/process-plan/SKILL.md.json` (generated into `kits/todo/templates/.agents/skills/process-plan/SKILL.md`) unconditionally runs `campaign_guard.py heartbeat-still` at heartbeat step 5, ending runs as `end: stall` after ~60 minutes. Update `campaign_guard.py` and the `process-plan` agents skill-patch (never the generated copy directly) so the heartbeat holds the stall count while a session-owned background task is `RUNNING`, bounded by `bosun` or a hard ceiling, regenerate via `forge.py skill-copies` and `forge.py self-sync`, and add a regression test.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `kits/todo/templates/scripts/campaign_guard.py` (`heartbeat-still`, `fingerprint`), `kits/todo/skill-patches/agents/process-plan/SKILL.md.json`, and `tests/test_campaign_guard.py`. Done when: the stall counter and heartbeat step 5 contract are confirmed.
+2. Add a bounded active-background-task hold mode to `campaign_guard.py` `heartbeat-still` (with a hard ceiling so a wedged task still trips), update `kits/todo/skill-patches/agents/process-plan/SKILL.md.json` (or the Claude source skill), run `python forge.py skill-copies` and `python forge.py self-sync`, and add regression tests in `tests/test_campaign_guard.py`. Done when: the Test checkpoint passes.
+
+- [ ] Update `kits/todo/templates/scripts/campaign_guard.py` (`heartbeat-still`) so a heartbeat tick that observes a session-owned `RUNNING` background task holds the stall counter instead of advancing `hb_still`, subject to an explicit hard ceiling (or `bosun` timeout) so a permanently hung task still ends as `stall`, then run `python forge.py self-sync`. Done when: waiting on a `RUNNING` check past 30 minutes does not trip `trip 1` or `end: stall`, while exceeding the hard ceiling still ends the run. Cheaper substitute: disabling `heartbeat-still` completely without a hard ceiling. Source: Watcher finding 2026-12-06.
+- [ ] Update `kits/todo/skill-patches/agents/process-plan/SKILL.md.json` (never editing the generated `.agents/` copy directly) so heartbeat step 5 passes the active-task hold signal when a session-started background task is `RUNNING`, run `python forge.py skill-copies` and `python forge.py self-sync`, and add regression tests in `tests/test_campaign_guard.py`. Done when: `forge.py skill-copies --check` and the new `tests/test_campaign_guard.py` tests pass. Cheaper substitute: editing `kits/todo/templates/.agents/skills/process-plan/SKILL.md` directly and breaking `skill-copies --check`. Source: Watcher finding 2026-12-06.
+- [ ] Commit: `todo: hold heartbeat stall count while background task is RUNNING (D06 T04 §15)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_campaign_guard -k heartbeat`, `python forge.py skill-copies --check`, `python -B -m unittest tests.test_forge -k self_sync`, and `python scripts/todo-graph.py validate` all exit 0.
 
 ## Verification
 

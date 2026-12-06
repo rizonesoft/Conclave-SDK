@@ -238,7 +238,7 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 45 | Checklist items: 216
+Sections: 46 | Checklist items: 219
 
 | Status | Reference   | Deliverable                                                          | Needs       | Items |
 | ------ | ----------- | -------------------------------------------------------------------- | ----------- | ----- |
@@ -274,6 +274,7 @@ Sections: 45 | Checklist items: 216
 | [ ]    | D06 T04 §12 | Triage open findings lines 28 to 35 in todo/findings.md              | none        | 3     |
 | [ ]    | D06 T04 §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup         | none        | 3     |
 | [ ]    | D06 T04 §14 | Audit fleet kit adoption and close drift on lines 8 and 9            | none        | 3     |
+| [ ]    | D06 T04 §15 | Hold heartbeat stall count while background task is RUNNING          | none        | 3     |
 | [ ]    | D06 T05 §1  | Optional mechanics kit with the shared report-only caller            | third-party | 9     |
 | [ ]    | D06 T05 §7  | Call and spend budget in the shared caller                           | third-party | 8     |
 | [ ]    | D06 T05 §2  | Spiral detector in the reviewer kit's dispatcher                     | third-party | 7     |
@@ -299,6 +300,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 177/209 verified sections, 14 ready to run now.
+Progress: 177/210 verified sections, 15 ready to run now.
 
-Checklist: 1303/1454 items completed (includes Commit items).
+Checklist: 1303/1457 items completed (includes Commit items).
