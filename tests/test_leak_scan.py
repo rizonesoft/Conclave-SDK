@@ -249,6 +249,26 @@ class TestLoadDenyList(unittest.TestCase):
             self.assertEqual(entries, [])
             self.assertEqual(error, "deny list modified during read")
 
+    def test_fifo_deny_list_rejected_nonblocking(self):
+        """A FIFO at .private/deny-list.txt must be refused immediately without hanging."""
+        with tempfile.TemporaryDirectory() as tmp:
+            if hasattr(os, "mkfifo"):
+                fifo = os.path.join(tmp, "deny-fifo")
+                os.mkfifo(fifo)
+                entries, error = leak_scan.load_deny_list(fifo)
+                self.assertEqual(entries, [])
+                self.assertIn("not a regular file", error)
+            else:
+                # Verify non-regular fstat mode (S_IFIFO) is rejected cleanly
+                path = os.path.join(tmp, "deny.txt")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("X\n")
+                fake_st = mock.MagicMock(st_mode=0o010644, st_size=0, st_mtime_ns=0)
+                with mock.patch.object(os, "fstat", return_value=fake_st):
+                    entries, error = leak_scan.load_deny_list(path)
+                self.assertEqual(entries, [])
+                self.assertIn("not a regular file", error)
+
 
 class TestScanDenyList(unittest.TestCase):
     def test_empty_entries_returns_empty(self):
@@ -633,6 +653,64 @@ class TestGitleaksDetection(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertNotIn(secret, result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace"))
 
+    def test_gitleaks_detects_nul_binary_blob_without_gitattributes(self):
+        """A binary blob containing NUL bytes and a secret (no .gitattributes, no deny list) must be refused."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            secret = _fake_secret()
+            with open(os.path.join(repo, "blob.dat"), "wb") as f:
+                f.write(b"\x00\x01\x02\x00api_key = \"" + secret.encode("utf-8") + b"\"\x00\n")
+            _git(repo, "add", "blob.dat")
+            _git(repo, "commit", "-m", "add nul binary blob")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent}..{head}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(secret, result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace"))
+
+    def test_real_git_push_refuses_empty_file_and_pure_rename_filename_secrets(self):
+        """Real git push through installed trusted hook must refuse empty-file and pure-rename filename secrets."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            bare, clone = _make_bare_and_clone(tmp)
+            inst = subprocess.run(
+                [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
+                 "--install-hook", "--root", clone],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(inst.returncode, 0, inst.stderr.decode("utf-8", "replace"))
+            secret = _fake_secret()
+
+            # 1. Empty file with secret in filename
+            _git(clone, "checkout", "-b", "empty-name-secret")
+            open(os.path.join(clone, f"{secret}.empty"), "w", encoding="utf-8").close()
+            _git(clone, "add", f"{secret}.empty")
+            _git(clone, "commit", "-m", "add empty secret-named file")
+            p1 = _git(clone, "push", "origin", "empty-name-secret")
+            self.assertNotEqual(p1.returncode, 0)
+            self.assertNotEqual(_git(bare, "rev-parse", "--verify", "refs/heads/empty-name-secret").returncode, 0)
+            self.assertNotIn(secret, p1.stdout.decode("utf-8", "replace") + p1.stderr.decode("utf-8", "replace"))
+
+            # 2. Pure rename of clean file to secret-named file
+            _git(clone, "checkout", "-b", "rename-secret", "main")
+            with open(os.path.join(clone, "plain.txt"), "w", encoding="utf-8") as f:
+                f.write("clean content\n")
+            _git(clone, "add", "plain.txt")
+            _git(clone, "commit", "-m", "add plain")
+            _git(clone, "mv", "plain.txt", f"renamed-{secret}.txt")
+            _git(clone, "commit", "-m", "pure rename")
+            p2 = _git(clone, "push", "origin", "rename-secret")
+            self.assertNotEqual(p2.returncode, 0)
+            self.assertNotEqual(_git(bare, "rev-parse", "--verify", "refs/heads/rename-secret").returncode, 0)
+            self.assertNotIn(secret, p2.stdout.decode("utf-8", "replace") + p2.stderr.decode("utf-8", "replace"))
+
 
 class TestBaselineAndTempErrors(unittest.TestCase):
     def test_absent_baseline_uses_empty_ignore_and_read_failure_exits_2(self):
@@ -768,6 +846,18 @@ class TestGitleaksVersionAndMissing(unittest.TestCase):
         self.assertTrue(leak_scan._check_gitleaks_version(gitleaks))
         readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("8.19.0+", readme_text)
+
+    def test_find_gitleaks_ignores_cwd_executable(self):
+        """_find_gitleaks must never resolve a gitleaks executable from CWD."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir = _make_fake_gitleaks(tmp, version="8.30.1", name="cwd_gl")
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(fake_dir)
+                with mock.patch.dict(os.environ, {"PATH": ""}, clear=False):
+                    self.assertIsNone(leak_scan._find_gitleaks())
+            finally:
+                os.chdir(old_cwd)
 
 
 class TestPrePushHookAndEndToEndPush(unittest.TestCase):
@@ -915,6 +1005,60 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertFalse(leak_scan._is_verified_overlay_push(
                 git_exe, repo, "https://github.com/acme/private-overlay.git", env=env_trusted,
             ))
+
+    def test_unsafe_private_git_link_refuses_clean_push(self):
+        """A linked/junctioned .private/.git must cause exit 2 refusal even on a clean push."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            priv = os.path.join(repo, ".private")
+            os.makedirs(priv)
+            outside_git = os.path.join(tmp, "outside_git_dir")
+            os.makedirs(outside_git)
+            self.assertTrue(_make_dir_redirect(outside_git, os.path.join(priv, ".git")))
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            stdin_line = f"refs/heads/main {head} refs/heads/main {head}\n".encode()
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--pre-push", "origin", "https://example.com/public.git", "--root", repo],
+                capture_output=True, input=stdin_line,
+                env=_env_with_gitleaks(tmp),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("unsafe .private", result.stderr.decode("utf-8", "replace"))
+
+    def test_install_hook_refuses_missing_pre_push(self):
+        """--install-hook must fail exit 2 and leave core.hooksPath unchanged if pre-push is missing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--install-hook", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("pre-push missing or linked", result.stderr.decode("utf-8", "replace"))
+            self.assertNotEqual(_git(repo, "config", "--get", "core.hooksPath").returncode, 0)
+
+    def test_setup_repo_installs_trusted_hook_outside_worktree(self):
+        """Normal forge.setup_repo activates <git-common-dir>/conclave-hooks when pre-push and leak_scan exist."""
+        forge_spec = importlib.util.spec_from_file_location("forge_mod", ROOT / "forge.py")
+        forge_mod = importlib.util.module_from_spec(forge_spec)
+        forge_spec.loader.exec_module(forge_mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            bare, clone = _make_bare_and_clone(tmp)
+            # Minimal pre-commit & todo-graph stubs so _enable_pre_commit_hook enables hooks
+            with open(os.path.join(clone, "scripts", "hooks", "pre-commit"), "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            with open(os.path.join(clone, "scripts", "todo-graph.py"), "w", encoding="utf-8") as f:
+                f.write("# stub\n")
+            report = forge_mod.setup_repo(Path(clone), env={"PATH": os.path.join(tmp, "no-gh")})
+            self.assertEqual(report["hooks"], "enabled")
+            hooks_path = _git(clone, "config", "--get", "core.hooksPath").stdout.decode().strip()
+            self.assertTrue(hooks_path.endswith("conclave-hooks"), f"expected conclave-hooks, got {hooks_path}")
+            self.assertTrue(os.path.isfile(os.path.join(hooks_path, "pre-push")))
+            self.assertTrue(os.path.isfile(os.path.join(hooks_path, "leak_scan.py")))
 
 
 if __name__ == "__main__":

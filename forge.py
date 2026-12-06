@@ -1087,6 +1087,11 @@ def _hook_setup(target_root: Path) -> dict:
         folder = folder if folder.is_absolute() else top_path / folder  # git reads a relative path from the top level
         if _same_folder(folder, target_root / HOOKS_PATH):
             return {"state": "enabled"}
+        common_chk = _git_answer(target_root, "rev-parse", "--git-common-dir")
+        if common_chk is not None and common_chk[0] == 0 and common_chk[1]:
+            common_dir = Path(common_chk[1]) if Path(common_chk[1]).is_absolute() else target_root / common_chk[1]
+            if _same_folder(folder, common_dir / "conclave-hooks"):
+                return {"state": "enabled"}
         return {"state": "owned", "owner": f"core.hooksPath is {configured[1]}", "pre_commit": folder / "pre-commit"}
     common = _git_answer(target_root, "rev-parse", "--git-common-dir")
     if common is None or common[0] != 0:
@@ -1469,6 +1474,17 @@ def setup_repo(
     """Configure repository hooks (`core.hooksPath`) and clone the private overlay when accessible."""
     target_root = Path(target_root).resolve()
     hook_state = "dry-run" if dry_run else _enable_pre_commit_hook(target_root)
+    if (not dry_run and hook_state == "enabled"
+            and (target_root / HOOKS_PATH / "pre-push").is_file()
+            and (target_root / "scripts" / "leak_scan.py").is_file()):
+        inst = subprocess.run(
+            [sys.executable, "-I", str(target_root / "scripts" / "leak_scan.py"),
+             "--install-hook", "--root", str(target_root)],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if inst.returncode != 0:
+            hook_state = f"left: trusted pre-push hook install failed ({inst.stderr.strip() or 'exit ' + str(inst.returncode)})"
     overlay = setup_overlay(target_root, env=env, dry_run=dry_run)
     hooks_note = None
     if hook_state.startswith("left:"):

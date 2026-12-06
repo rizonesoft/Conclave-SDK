@@ -96,8 +96,8 @@ def _has_redirected_ancestor(path, stop_at=None):
     return False
 
 
-def _find_git():
-    """Locate git strictly from PATH, never from CWD."""
+def _find_on_path(name):
+    """Locate an executable strictly from absolute PATH entries, never from CWD or relative entries."""
     exts = [""]
     if os.name == "nt":
         exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
@@ -106,15 +106,20 @@ def _find_git():
         if not entry or entry == "." or not os.path.isabs(entry):
             continue
         for ext in exts:
-            cand = os.path.join(entry, "git" + ext)
+            cand = os.path.join(entry, name + ext)
             if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
                 return cand
     return None
 
 
+def _find_git():
+    """Locate git strictly from absolute PATH entries, never from CWD."""
+    return _find_on_path("git")
+
+
 def _find_gitleaks():
-    """Locate gitleaks on PATH."""
-    return shutil.which("gitleaks")
+    """Locate gitleaks strictly from absolute PATH entries, never from CWD."""
+    return _find_on_path("gitleaks")
 
 
 def _parse_gitleaks_version(version_str):
@@ -417,6 +422,44 @@ def _commit_dest_files(git_exe, root, commit):
     return out, None
 
 
+def _files_git_marks_binary(git_exe, root, commit):
+    """Return set of paths Git classifies as binary in commit (whether by NUL bytes or attributes)."""
+    res = _run(
+        [git_exe, "diff-tree", "-m", "--root", "-r", "--no-commit-id",
+         "--numstat", "-z", "--diff-filter=AMCRT", commit],
+        cwd=root, env=_clean_git_env(),
+    )
+    if res.returncode != 0:
+        return None
+    binary = set()
+    parts = res.stdout.split(b"\x00")
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        if not entry:
+            i += 1
+            continue
+        # Normal entry: "added\tdeleted\tpath"
+        # Rename entry with -z: "added\tdeleted\t" followed by old_path, new_path
+        fields = entry.split(b"\t", 2)
+        if len(fields) == 3:
+            added, deleted, rest = fields
+            if rest:
+                if added == b"-" and deleted == b"-":
+                    binary.add(rest.decode("utf-8", "replace"))
+                i += 1
+            else:
+                if i + 2 < len(parts):
+                    if added == b"-" and deleted == b"-":
+                        binary.add(parts[i + 2].decode("utf-8", "replace"))
+                    i += 3
+                else:
+                    i += 1
+        else:
+            i += 1
+    return binary
+
+
 def _files_with_nondefault_diff(git_exe, root, paths):
     """Return set of paths whose git diff attribute is unset (binary) or a custom driver."""
     if not paths:
@@ -569,7 +612,10 @@ def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=No
                 continue
             type_changed = {p for code, p in file_entries if code == "T"}
             nondefault_diff = _files_with_nondefault_diff(git_exe, root, unique_paths)
-            target_files = unique_paths if is_merge else sorted(type_changed | nondefault_diff)
+            git_binary = _files_git_marks_binary(git_exe, root, commit)
+            if git_binary is None:
+                git_binary = set(unique_paths)
+            target_files = unique_paths if is_merge else sorted(type_changed | nondefault_diff | git_binary)
             if target_files:
                 by_file, d_err = _extract_added_lines_by_file(
                     git_exe, root, commit, pathspecs=None if is_merge else target_files,
@@ -580,7 +626,9 @@ def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=No
                     for fpath, lines in by_file.items():
                         if not lines:
                             continue
-                        payload = ("\n".join(lines) + "\n").encode("utf-8")
+                        # Replace NUL bytes with newlines so binary blobs do not truncate gitleaks stdin scanning
+                        cleaned = [ln.replace("\x00", "\n") for ln in lines]
+                        payload = ("\n".join(cleaned) + "\n").encode("utf-8")
                         items, err = _run_gitleaks_stdin(
                             gitleaks_exe, cfg_path, ign_path, report_path, payload, tmp_dir,
                         )
@@ -624,7 +672,12 @@ def load_deny_list(path, root=None):
     if _has_redirected_ancestor(path, stop_at=root):
         return [], "deny list or ancestor is a symlink/reparse point, refusing"
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     for attempt in range(2):
         try:
             fd = os.open(path, flags)
@@ -826,26 +879,30 @@ def _resolve_trusted_overlay_identity(root, env=None):
     return None
 
 
-def _is_verified_overlay_push(git_exe, root, remote_url, env=None):
-    """Return True only when pushing to a verified, non-linked private overlay matching trusted settings."""
+def _check_overlay_push(git_exe, root, remote_url, env=None):
+    """Check whether this push targets a verified private overlay, refusing unsafe links.
+
+    Returns (is_exempt, error). If .private or .private/.git (or an ancestor) is a symlink
+    or Windows reparse point/junction, returns (False, error) so the push is refused exit 2.
+    """
     private_dir = os.path.join(root, ".private")
     private_git = os.path.join(private_dir, ".git")
-    if _has_redirected_ancestor(private_git, stop_at=root):
-        return False
+    if _has_redirected_ancestor(private_dir, stop_at=root) or _has_redirected_ancestor(private_git, stop_at=root):
+        return False, "unsafe .private or .private/.git symlink/reparse point, refusing"
     if not os.path.isdir(private_dir) or not os.path.isdir(private_git):
-        return False
+        return False, None
 
     trusted_id = _resolve_trusted_overlay_identity(root, env=env)
     if trusted_id is None:
-        return False
+        return False, None
 
     clean_env = _clean_git_env(env)
     priv_res = _run([git_exe, "-C", private_dir, "config", "--get", "remote.origin.url"], env=clean_env)
     if priv_res.returncode != 0:
-        return False
+        return False, None
     priv_url = priv_res.stdout.decode("utf-8", "replace").strip()
     if not priv_url:
-        return False
+        return False, None
 
     pub_res = _run([git_exe, "-C", root, "config", "--get", "remote.origin.url"], env=clean_env)
     pub_url = pub_res.stdout.decode("utf-8", "replace").strip() if pub_res.returncode == 0 else ""
@@ -855,14 +912,20 @@ def _is_verified_overlay_push(git_exe, root, remote_url, env=None):
     norm_pub = _normalize_remote_identity(pub_url) if pub_url else None
 
     if not norm_remote or not norm_priv:
-        return False
+        return False, None
     if norm_remote != norm_priv:
-        return False
+        return False, None
     if norm_remote != trusted_id:
-        return False
+        return False, None
     if norm_pub is not None and norm_remote == norm_pub:
-        return False
-    return True
+        return False, None
+    return True, None
+
+
+def _is_verified_overlay_push(git_exe, root, remote_url, env=None):
+    """Return True only when pushing to a verified, non-linked private overlay matching trusted settings."""
+    exempt, err = _check_overlay_push(git_exe, root, remote_url, env=env)
+    return exempt and err is None
 
 
 def _format_findings(findings):
@@ -909,10 +972,16 @@ def install_trusted_hook(git_exe, root):
 
     script_self = os.path.abspath(__file__)
     hooks_src_dir = os.path.join(root, "scripts", "hooks")
-    copies = [(script_self, os.path.join(target_dir, "leak_scan.py"), False)]
-    for hook_name in ("pre-push", "pre-commit", "post-merge"):
+    pre_push_src = os.path.join(hooks_src_dir, "pre-push")
+    if _has_redirected_ancestor(pre_push_src, stop_at=root) or not os.path.isfile(pre_push_src):
+        return None, "scripts/hooks/pre-push missing or linked, refusing"
+    copies = [
+        (script_self, os.path.join(target_dir, "leak_scan.py"), False),
+        (pre_push_src, os.path.join(target_dir, "pre-push"), True),
+    ]
+    for hook_name in ("pre-commit", "post-merge"):
         src = os.path.join(hooks_src_dir, hook_name)
-        if os.path.isfile(src) and not _is_link_or_reparse(src):
+        if os.path.isfile(src) and not _has_redirected_ancestor(src, stop_at=root):
             copies.append((src, os.path.join(target_dir, hook_name), True))
 
     try:
@@ -1030,7 +1099,11 @@ def main():
 
     if args.pre_push:
         remote_name, remote_url = args.pre_push
-        if _is_verified_overlay_push(git_exe, root, remote_url):
+        exempt, ov_err = _check_overlay_push(git_exe, root, remote_url)
+        if ov_err:
+            print(f"leak_scan: {ov_err}", file=sys.stderr)
+            sys.exit(2)
+        if exempt:
             sys.exit(0)
 
     gitleaks_exe = _find_gitleaks()
