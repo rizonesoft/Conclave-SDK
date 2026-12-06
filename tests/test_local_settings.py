@@ -335,14 +335,38 @@ class LocalSettingsReaderTests(unittest.TestCase):
             with unittest.mock.patch.object(self.ls, "_win_final_path", return_value=case_checkout_redirect):
                 with self.assertRaisesRegex(self.ls.LocalSettingsError, r"symlink or junction redirect"):
                     self.ls.read_local_settings(self.root)
-            # Bare filename in CWD and different capitalization in case-insensitive Windows dir succeed
+            # Bare filename in CWD and (when the temp dir is case-insensitive) uppercase spelling succeed
             old_cwd = os.getcwd()
             try:
                 os.chdir(str(local_file.parent))
                 self.assertEqual(self.ls.read_toml_file("local.toml")["vault"]["cli"], "ok-op")
-                self.assertEqual(self.ls.read_toml_file("LOCAL.TOML")["vault"]["cli"], "ok-op")
+                if Path("LOCAL.TOML").exists():
+                    self.assertEqual(self.ls.read_toml_file("LOCAL.TOML")["vault"]["cli"], "ok-op")
             finally:
                 os.chdir(old_cwd)
+            # Concurrent parent junction to an existing empty dir (missing local.toml) must refuse, never skip
+            empty_ext = self.root / "empty_ext"
+            empty_ext.mkdir()
+            junc_parent = self.root / ".private"
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_parent), str(empty_ext)],
+                check=True, capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            with unittest.mock.patch.object(
+                self.ls, "_win_open_no_follow", side_effect=FileNotFoundError(2, "missing", str(junc_parent / "local.toml"))
+            ):
+                # Bypass initial pre-check only to exercise the FileNotFoundError handler after a mid-open junction swap
+                real_is_link = self.ls._is_link
+                calls = {"n": 0}
+                def swap_is_link(p):
+                    if p == junc_parent:
+                        calls["n"] += 1
+                        return calls["n"] >= 2
+                    return real_is_link(p)
+                with unittest.mock.patch.object(self.ls, "_is_link", side_effect=swap_is_link):
+                    with self.assertRaisesRegex(self.ls.LocalSettingsError, r"symlinked parent"):
+                        self.ls.read_local_settings(self.root)
         else:
             # Parent replaced with a symlink right after _is_link returns False
             real_dir = self.root / "real_conf"

@@ -205,8 +205,12 @@ def read_toml_file(path: Path | str, *, label: str | None = None) -> dict:
         raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (symlink or reparse point)") from None
     except FileNotFoundError:
         try:
-            if _is_link(target) or (_is_link(target.parent) and not target.parent.exists()):
-                raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (broken symlink)") from None
+            if _is_link(target):
+                reason = "symlink" if target.exists() else "broken symlink"
+                raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML ({reason})") from None
+            if _is_link(target.parent):
+                reason = "symlinked parent" if target.parent.exists() else "broken symlink"
+                raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML ({reason})") from None
             if target.parent.exists() and not target.parent.is_dir():
                 raise LocalSettingsError(f"{shown}: not readable as UTF-8 TOML (parent is not a directory)") from None
         except LocalSettingsError:
