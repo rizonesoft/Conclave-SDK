@@ -103,12 +103,18 @@ def sanitize_conclave_have(raw: str | None) -> str:
 
 
 def _tmux_global_env(var: str) -> str | None:
-    """Read `var` from the tmux server's global environment when a server is running, else None."""
+    """Read `var` from the tmux server's global environment when a server is running, else None.
+    Raises `RunError` if tmux fails unexpectedly (for example on timeout) rather than silently dropping capabilities."""
     if os.name == "nt":
         return None
     shown = tmux("show-environment", "-g", var)
     if shown.returncode != 0:
-        return None
+        detail = (shown.stderr or shown.stdout or "").lower()
+        if shown.returncode == 1 and any(
+            msg in detail for msg in ("no server running", "can't find", "unknown variable", "no such file", "error connecting")
+        ):
+            return None
+        raise RunError(f"could not read tmux global {var}: {(shown.stderr or shown.stdout).strip()[-200:] or f'exit {shown.returncode}'}")
     line = shown.stdout.strip()
     if not line or line.startswith("-") or "=" not in line:
         return None

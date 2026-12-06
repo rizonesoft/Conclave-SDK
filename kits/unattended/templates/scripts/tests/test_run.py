@@ -3331,6 +3331,19 @@ class ConclaveHaveSanitizationTest(unittest.TestCase):
             self.assertEqual(run.effective_conclave_have({"CONCLAVE_HAVE": "windows-host,attended"}), "windows-host")
             self.assertEqual(run.effective_conclave_have({"CONCLAVE_HAVE": "attended,production"}), "")
 
+        # 2b. A timed-out/failed tmux show-environment lookup raises RunError instead of silently dropping capabilities
+        with (
+            unittest.mock.patch.object(os, "name", "posix"),
+            unittest.mock.patch.object(run, "tmux", return_value=subprocess.CompletedProcess([], -1, "", "timed out")),
+            self.assertRaises(run.RunError),
+        ):
+            run.effective_conclave_have({})
+        with (
+            unittest.mock.patch.object(os, "name", "posix"),
+            unittest.mock.patch.object(run, "tmux", return_value=subprocess.CompletedProcess([], 1, "", "unknown variable: CONCLAVE_HAVE")),
+        ):
+            self.assertEqual(run.effective_conclave_have({}), "")
+
         # 3. All three launch boundaries (_launch, run_preflight, _launch_heartbeat) pass CONCLAVE_UNATTENDED_RUN=1
         #    and sanitized CONCLAVE_HAVE (including explicit empty "" override when restricted-only) without mutating os.environ.
         with tempfile.TemporaryDirectory() as tmp:
@@ -3366,6 +3379,7 @@ class ConclaveHaveSanitizationTest(unittest.TestCase):
                         def poll(self):
                             return 0
 
+                    before_inside = os.environ.get("CONCLAVE_UNATTENDED_RUN")
                     with (
                         unittest.mock.patch.dict(os.environ, {"CONCLAVE_HAVE": raw_env}, clear=False),
                         unittest.mock.patch.object(run, "tmux", side_effect=fake_tmux),
@@ -3404,7 +3418,7 @@ class ConclaveHaveSanitizationTest(unittest.TestCase):
 
                         # Caller's own os.environ was not mutated (operator can still stop from launching shell)
                         self.assertEqual(os.environ.get("CONCLAVE_HAVE"), raw_env)
-                        self.assertNotEqual(os.environ.get("CONCLAVE_UNATTENDED_RUN"), "1")
+                        self.assertEqual(os.environ.get("CONCLAVE_UNATTENDED_RUN"), before_inside)
 
     @needs_tmux
     def test_conclave_have_stripped_in_real_tmux_writer_fresh_window_and_preflight(self):
@@ -3458,6 +3472,41 @@ class ConclaveHaveSanitizationTest(unittest.TestCase):
                     w2_env = json.loads(win2_out.read_text(encoding="utf-8"))
                     self.assertEqual(w2_env["have"], "network")
                     self.assertEqual(w2_env["inside"], "1")
+
+                    # Real preflight child re-injection: a project preflight check that re-injects CONCLAVE_HAVE=production
+                    # inherits CONCLAVE_UNATTENDED_RUN=1 through unattended-preflight.py and cannot regain production!
+                    pf_out = Path(tmp) / "preflight-reinject.json"
+                    todo_lib = TODO / "scripts" / "lib"
+                    pf_script = Path(tmp) / "check_reinject.py"
+                    pf_script.write_text(
+                        "import json, os, sys\n"
+                        f"sys.path.insert(0, {str(todo_lib)!r})\n"
+                        "import todo_graph\n"
+                        "os.environ['CONCLAVE_HAVE'] = 'network,production,ATTENDED'\n"
+                        "have = sorted(todo_graph.session_needs(os.getcwd()))\n"
+                        f"open({str(pf_out)!r}, 'w').write(json.dumps({{'inside': os.environ.get('CONCLAVE_UNATTENDED_RUN'), 'have': have}}))\n",
+                        encoding="utf-8",
+                    )
+                    (root / "todo").mkdir(exist_ok=True)
+                    (root / "todo" / "plan.json").write_text(
+                        json.dumps({"needs": ["windows-host", "arm64-host", "owner-decision", "network", "production", "attended"]}),
+                        encoding="utf-8",
+                    )
+                    (root / "docs").mkdir(exist_ok=True)
+                    (root / "docs" / "unattended-prompt.md").write_text(PROMPT, encoding="utf-8")
+                    (root / ".conclave").mkdir(exist_ok=True)
+                    pf_profile = {
+                        **PROFILE,
+                        "preflight": [{"name": "reinject", "command": [sys.executable, str(pf_script)], "timeout_seconds": 30}],
+                    }
+                    (root / ".conclave" / "unattended.json").write_text(json.dumps(pf_profile), encoding="utf-8")
+                    pf_buf = io.StringIO()
+                    run.run_preflight(root, None, pf_profile, pf_buf)
+                    self.assertTrue(pf_out.is_file(), f"preflight check must execute and record its env: {pf_buf.getvalue()}")
+                    pf_data = json.loads(pf_out.read_text(encoding="utf-8"))
+                    self.assertEqual(pf_data["inside"], "1")
+                    self.assertIn("network", pf_data["have"])
+                    self.assertEqual({v.lower() for v in pf_data["have"]} & {"attended", "production"}, set())
                 finally:
                     run.tmux("kill-server")
 

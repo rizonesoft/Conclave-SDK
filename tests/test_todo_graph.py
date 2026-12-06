@@ -6140,8 +6140,8 @@ class HostNeeds(Tree):
         with mock.patch.dict(os.environ, unattended_env, clear=False):
             have = tg.session_needs(self.root)
             self.assertIn("network", have)
-            self.assertNotIn("attended", have)
-            self.assertNotIn("production", have)
+            self.assertEqual({v.lower() for v in have} & {"attended", "production"}, set())
+            self.assertNotIn("PRODUCTION", have)
         code, ready_rows = self.cli("query", "ready", "--have", "auto", env=unattended_env)
         self.assertEqual(code, 0, ready_rows)
         refs = {row["ref"] for row in ready_rows}
