@@ -134,19 +134,22 @@ depends_on: ["private-overlay"]
 
 ## 4. Contain adopted receipt paths in todo_graph unstamp
 
-`kits/todo/templates/scripts/lib/todo_graph.py` `_unstamp_adopted` trusts the receipt path recorded in `legacy-receipts.json`, so a relative path containing `..` or a symlink escaping `layout.receipts` could copy or unlink a file outside the receipts folder. Resolve the candidate path and refuse any target outside `layout.receipts`, then sync the SDK copy via `forge.py self-sync`.
+> **Started:** 2026-12-06T22:18Z
+
+`kits/todo/templates/scripts/lib/todo_graph.py` `_unstamp_adopted` trusts the receipt path recorded in `legacy-receipts.json`, so a relative path containing `..`, an absolute path, a symlink escaping `receipts_folder(root)`, or a path naming `legacy-receipts.json` itself could rename (`os.replace`) or read a file outside the receipts folder. Resolve the candidate path and refuse any target outside `receipts_folder(root)`, any symlink/junction, or `legacy-receipts.json` itself in `_unstamp_adopted` (and enforce the same containment in `adopted_unchanged` and `adopt_stamps`), then sync the SDK copy via `forge.py self-sync`.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** Platforms: Windows 11 and Linux/WSL (Python 3.11+, stdlib only). Concurrent writers: `_unstamp_adopted` already serializes on `repo_lock` and `todo_lock`; containment validation runs under the locks before any registry, TODO, or `os.replace` mutation, so a refused path leaves all files byte-identical. Hostile/special filesystem objects: `entry["review"]` is validated component-by-component and via `Path.resolve(strict=False)` against `(root / receipts_folder(root)).resolve(strict=False)`, refusing empty/NUL/absolute paths, `..` escapes, symlinks or Windows NTFS junctions (both intermediate and final, including dangling symlinks), non-regular files when present, and `legacy-receipts.json` itself; a legitimately absent receipt inside `receipts_folder(root)` still allows reopening (`receipt_path = None`). Input origin: `docs/reviews/legacy-receipts.json` `adopted[ref]["review"]` (untrusted JSON input on disk) and `> **Review:**` lines scanned during `adopt_stamps`.
 
 **Build order:**
 
-1. Inspect `_unstamp_adopted` in `kits/todo/templates/scripts/lib/todo_graph.py` and existing unstamp tests in `tests/test_todo_graph.py`. Done when: the vulnerable path join and unlink call are located.
-2. Enforce `layout.receipts` containment in `_unstamp_adopted`, run `python forge.py self-sync`, and add regression tests for `..` traversal and symlink escape in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
+1. Inspect `_unstamp_adopted`, `adopted_unchanged`, and `adopt_stamps` in `kits/todo/templates/scripts/lib/todo_graph.py` and existing unstamp tests in `tests/test_todo_graph.py`. Done when: all `entry["review"]` path joins and `os.replace` / `read_bytes` calls are located.
+2. Add a shared `_contain_adopted_receipt(root, review_rel)` helper enforcing `receipts_folder(root)` containment, symlink/junction refusal, and `legacy-receipts.json` exclusion in `_unstamp_adopted`, `adopted_unchanged`, and `adopt_stamps`, run `python forge.py self-sync`, and add regression tests for `..` traversal, absolute path, symlink escape (live and dangling), `legacy-receipts.json` self-target, and missing-in-folder receipt in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
 
-- [ ] Update `_unstamp_adopted` in `kits/todo/templates/scripts/lib/todo_graph.py` to resolve `layout.receipts` and the receipt path (`strict=False` plus `is_relative_to`) and refuse any path escaping `layout.receipts` before copying or unlinking, then run `python forge.py self-sync`. Done when: traversal and symlink-escape receipt paths raise a clear refusal without touching external files. Cheaper substitute: checking `".." in path` with string matching instead of resolved containment. Source: `todo/findings.md:19`.
-- [ ] Add regression tests in `tests/test_todo_graph.py` verifying `_unstamp_adopted` refuses `../` paths and external files remain intact. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only normal receipt paths. Source: `todo/findings.md:19`.
+- [ ] Update `_unstamp_adopted` in `kits/todo/templates/scripts/lib/todo_graph.py` to resolve `receipts_folder(root)` and the receipt path (`strict=False` plus `is_relative_to`, refusing symlinks/junctions and `legacy-receipts.json` itself) and refuse any path escaping `receipts_folder(root)` before `os.replace` (and enforce the same containment in `adopted_unchanged` and `adopt_stamps`), then run `python forge.py self-sync`. Done when: traversal, absolute, symlink-escape, and registry-self-target receipt paths raise a clear refusal without touching external files. Cheaper substitute: checking `".." in path` with string matching instead of resolved containment. Source: `todo/findings.md:19`.
+- [ ] Add regression tests in `tests/test_todo_graph.py` verifying `_unstamp_adopted` refuses `../`, absolute, symlink-escape, and `legacy-receipts.json` paths while external files and registry remain intact. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only normal receipt paths. Source: `todo/findings.md:19`.
 - [ ] Commit: `todo: contain adopted receipt paths in _unstamp_adopted (D06 T04 §4)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k unstamp` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
