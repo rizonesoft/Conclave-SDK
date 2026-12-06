@@ -1111,9 +1111,9 @@ def _strip_shell_comment(line: str) -> str:
     return line
 
 
-def _pre_push_invokes_wordpress_phpcs(text: str) -> tuple[bool, str]:
+def _pre_push_invokes_wordpress_phpcs(text: str, target_root: Path | None = None) -> tuple[bool, str]:
     """Verify a pre-push hook contains a reachable, non-sourced, failure-propagating top-level invocation of
-    `scripts/hooks/wordpress-phpcs-pre-push.sh`."""
+    this project's `scripts/hooks/wordpress-phpcs-pre-push.sh`."""
     active_lines: list[str] = []
     for raw in text.replace("\r\n", "\n").splitlines():
         cleaned = _strip_shell_comment(raw).strip()
@@ -1123,20 +1123,35 @@ def _pre_push_invokes_wordpress_phpcs(text: str) -> tuple[bool, str]:
     errexit = False
     terminated = False
     block_depth = 0
+    brace_depth = 0
     saw_ref_reason: str | None = None
     hook_pat = re.escape(WORDPRESS_PHPCS_HOOK)
-    # Must invoke the script as a command (direct path or via bash/sh/env bash, optionally prefixed by exec).
+    # Capture the script token invoked as a command (direct path or via bash/sh/env bash, optionally prefixed by exec).
     direct_cmd_re = re.compile(
         rf"^(?:exec\s+)?(?:(?:/usr/bin/env\s+(?:bash|sh)|(?:/(?:usr/)?bin/)?(?:bash|sh))\s+)?"
-        rf"[\"']?(?:\./|\$\{{?[\w]+\}}?/|[^\s\"'&|;]*?/)?{hook_pat}[\"']?(?=\s|$|;|\|\||&&)"
+        rf"([\"']?)([^\s\"'&|;]*{hook_pat})\1(?=\s|$|;|\|\||&&|\|)"
     )
 
+    def _matches_project_script(script_token: str) -> bool:
+        norm = script_token.replace("\\", "/")
+        if norm in (WORDPRESS_PHPCS_HOOK, f"./{WORDPRESS_PHPCS_HOOK}"):
+            return True
+        if target_root is not None:
+            candidate = Path(script_token)
+            if candidate.is_absolute():
+                expected = target_root / WORDPRESS_PHPCS_HOOK
+                return candidate.name == expected.name and _same_folder(candidate.parent, expected.parent)
+        return False
+
     for idx, cmd in enumerate(active_lines):
-        # Track block depth for multiline if/case/for/while/until blocks so conditional exits do not
-        # falsely mark subsequent top-level commands unreachable.
+        # Track multiline shell block depth (if/case/for/while/until) AND brace/function depth ({ ... }).
         opens = len(re.findall(r"(?:^|[;&|]\s*)(?:if|case|for|while|until)\b", cmd))
         closes = len(re.findall(r"(?:^|[;&|]\s*)(?:fi|esac|done)\b", cmd))
-        effective_depth = max(0, block_depth - closes) if closes > opens and re.match(r"^(?:fi|esac|done)\b", cmd) else block_depth
+        brace_opens = len(re.findall(r"(?:^|[\s();&|])\{(?:\s|$)", cmd))
+        brace_closes = len(re.findall(r"(?:^|[\s;&|])\}(?:[\s;&|]|$)", cmd))
+        eff_block = max(0, block_depth - closes) if closes > opens and re.match(r"^(?:fi|esac|done)\b", cmd) else block_depth
+        eff_brace = max(0, brace_depth - brace_closes) if brace_closes > brace_opens and cmd.startswith("}") else brace_depth
+        effective_depth = eff_block + eff_brace
 
         if WORDPRESS_PHPCS_HOOK in cmd:
             if terminated:
@@ -1145,22 +1160,30 @@ def _pre_push_invokes_wordpress_phpcs(text: str) -> tuple[bool, str]:
                 rf"(?:&&|\|\||;)\s*(?:source|\.)\s+[^\n]*{hook_pat}", cmd
             ):
                 saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} must be run as its own command, never sourced"
-            elif effective_depth > 0 or re.match(r"^(?:if|elif|while|until|!)\s+", cmd):
-                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} runs inside a conditional block whose execution or exit status is not unconditional"
-            elif not direct_cmd_re.match(cmd):
-                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is referenced as data rather than executed as a command"
+            elif effective_depth > 0 or re.match(r"^(?:if|elif|while|until|!|function\s+|[A-Za-z_]\w*\s*\(\s*\))\s*", cmd):
+                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} runs inside a conditional or function block rather than an unconditional top-level command"
             else:
-                after_hook = cmd.split(WORDPRESS_PHPCS_HOOK, 1)[1]
-                if re.search(r"\|\|\s*(?:true|:|echo\b|printf\b|exit\s+0+(?:\b|$))", after_hook):
-                    saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is swallowed instead of failing the push"
+                m = direct_cmd_re.match(cmd)
+                if not m:
+                    saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is referenced as data rather than executed as a command"
+                elif not _matches_project_script(m.group(2)):
+                    saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} target {m.group(2)!r} does not identify this project's installed script"
                 else:
-                    explicit_fail = bool(re.search(r"\|\|\s*exit(?:\s+(?:[1-9]\d*|\$\?))?(?=\s|$|;)", after_hook))
-                    is_exec = bool(re.match(r"^exec\s+(?!\d*[<>])", cmd))
-                    is_last = idx == len(active_lines) - 1
-                    has_trailing_cmd = bool(re.search(r";\s*\S+", after_hook))
-                    if explicit_fail or is_exec or (errexit and not has_trailing_cmd) or (is_last and not has_trailing_cmd):
-                        return True, "ok"
-                    saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is not propagated when followed by later commands"
+                    after_hook = cmd[m.end():]
+                    if re.search(r"(?<!\|)\|(?!\|)", after_hook):
+                        saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is piped to another command, which can hide lint failure"
+                    elif re.search(r"(?<!&)&(?!&)", after_hook):
+                        saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is backgrounded instead of blocking the push"
+                    elif re.search(r"\|\|\s*(?:true|:|echo\b|printf\b|exit\s+0+(?:\b|$))", after_hook):
+                        saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is swallowed instead of failing the push"
+                    else:
+                        explicit_fail = bool(re.search(r"\|\|\s*exit(?:\s+(?:[1-9]\d*|\$\?))?(?=\s|$|;)", after_hook))
+                        is_exec = bool(re.match(r"^exec\s+(?!\d*[<>])", cmd))
+                        is_last = idx == len(active_lines) - 1
+                        has_trailing_cmd = bool(re.search(r";\s*\S+", after_hook))
+                        if explicit_fail or is_exec or (errexit and not has_trailing_cmd) or (is_last and not has_trailing_cmd):
+                            return True, "ok"
+                        saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is not propagated when followed by later commands"
         elif effective_depth == 0:
             if re.match(r"^set\s+", cmd):
                 if re.search(r"(?:^|\s)-[a-zA-Z]*e[a-zA-Z]*(?:\s|$)|-o\s+errexit\b", cmd):
@@ -1171,6 +1194,7 @@ def _pre_push_invokes_wordpress_phpcs(text: str) -> tuple[bool, str]:
                 terminated = True
 
         block_depth = max(0, block_depth + opens - closes)
+        brace_depth = max(0, brace_depth + brace_opens - brace_closes)
 
     return False, saw_ref_reason or f"does not invoke {WORDPRESS_PHPCS_HOOK}"
 
@@ -1232,7 +1256,7 @@ def _wordpress_phpcs_hook_check(target_root: Path) -> tuple[str, str]:
     if read_err is not None or text is None:
         return "setup_required", f"{pre_push.as_posix()} is {read_err}: cannot verify {WORDPRESS_PHPCS_HOOK}"
 
-    wired, reason = _pre_push_invokes_wordpress_phpcs(text)
+    wired, reason = _pre_push_invokes_wordpress_phpcs(text, target_root=target_root)
     if not wired:
         return (
             "setup_required",

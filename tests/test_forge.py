@@ -858,10 +858,21 @@ class ForgeProvisionTests(unittest.TestCase):
         self.assertEqual(row["status"], "setup_required")
         self.assertIn("unreachable", row["detail"])
 
-        # 2f. Swallowed failure (|| true, || exit 0), echo-only reference, and bare call followed by exit 0 -> setup_required
+        # 2f. Swallowed failure (|| true, || exit 0), pipeline (| tee), foreign checkout path, uncalled function,
+        # echo-only reference, and bare call followed by exit 0 -> setup_required
         _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || true\n")
         self.assertEqual(_hook_row(site)["status"], "setup_required")
         _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 0\n")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh | tee phpcs.log\n")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        other_script = (self.target / "other-checkout" / "scripts/hooks/wordpress-phpcs-pre-push.sh").as_posix()
+        _write_hook(default_pre_push, f"#!/usr/bin/env bash\nbash {other_script} || exit 1\n")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(
+            default_pre_push,
+            "#!/usr/bin/env bash\nrun_phpcs() {\n  bash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n}\n",
+        )
         self.assertEqual(_hook_row(site)["status"], "setup_required")
         _write_hook(default_pre_push, "#!/usr/bin/env bash\necho scripts/hooks/wordpress-phpcs-pre-push.sh\n")
         self.assertEqual(_hook_row(site)["status"], "setup_required")
