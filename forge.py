@@ -6284,10 +6284,21 @@ def _overlay_state(target_root: Path) -> tuple[bool, str | None]:
     return True, None
 
 
+def _rel_display(path: Path, target_root: Path, real_root: Path) -> str:
+    """Return a POSIX relative path under target_root or its resolved form (handles Windows 8.3 aliases)."""
+    for base in (target_root, real_root):
+        try:
+            return path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    return path.as_posix()
+
+
 def _suite_containment_problems(target_root: Path, table: list[dict], overlay_present: bool) -> list[str]:
     """Validate recursively that every active suite folder, nested package, and test file stays inside target_root,
     and that a present overlay provides every declared overlay suite."""
     problems: list[str] = []
+    real_root = Path(os.path.realpath(str(target_root)))
     for suite in table:
         if suite.get("overlay") and not overlay_present:
             continue
@@ -6307,21 +6318,21 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
                 cur_path = stack.pop()
                 real_cur = os.path.realpath(str(cur_path))
                 if _path_escapes_root(target_root, Path(real_cur)):
-                    rel = cur_path.relative_to(target_root).as_posix()
+                    rel = _rel_display(cur_path, target_root, real_root)
                     problems.append(f"{rel}: directory escapes repository root")
                     continue
                 if real_cur in visited_real:
                     continue
                 visited_real.add(real_cur)
                 try:
-                    entries = sorted(Path(real_cur).iterdir(), key=lambda p: p.name)
+                    entries = sorted(cur_path.iterdir(), key=lambda p: p.name)
                 except OSError as exc:
-                    rel = cur_path.relative_to(target_root).as_posix()
+                    rel = _rel_display(cur_path, target_root, real_root)
                     problems.append(f"{rel}: cannot enumerate directory ({exc})")
                     continue
                 for entry in entries:
                     if _path_escapes_root(target_root, entry):
-                        rel = entry.relative_to(target_root).as_posix()
+                        rel = _rel_display(entry, target_root, real_root)
                         kind = "directory" if entry.is_dir() else "test file"
                         problems.append(f"{rel}: {kind} escapes repository root")
                         continue

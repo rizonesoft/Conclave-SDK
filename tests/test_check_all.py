@@ -998,6 +998,42 @@ class RealTable(unittest.TestCase):
                     forge.check_all(suites=ov_suites, root=root, excluded={})
             self.assertIn("escapes repository root", str(ctx.exception))
 
+    def test_containment_handles_windows_short_path_root_alias(self):
+        """Reproduces Windows CI RUNNER~1 vs runneradmin realpath alias during recursive suite containment."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            outside = Path(tmp) / "outside_dir"
+            root.mkdir()
+            outside.mkdir()
+            self._init_git_root(root)
+            suite_dir = root / ".private" / "global" / "alias_suite"
+            pkg_dir = suite_dir / "pkg"
+            pkg_dir.mkdir(parents=True)
+            link_path = pkg_dir / "ext_pkg"
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_path), str(outside)],
+                    check=True, capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                os.symlink(outside, link_path)
+            real_realpath = os.path.realpath
+            alias_base = str(Path(tmp) / "ALIAS~1")
+
+            def aliased_realpath(path_str):
+                resolved = real_realpath(path_str)
+                real_root_s = real_realpath(str(root))
+                if os.path.normcase(resolved).startswith(os.path.normcase(real_root_s)):
+                    return alias_base + resolved[len(real_root_s):]
+                return resolved
+
+            ov_suites = [{**forge._unittest_suite("ov-alias", ".private/global/alias_suite", 60), "overlay": True}]
+            with mock.patch.object(os.path, "realpath", side_effect=aliased_realpath):
+                with self.assertRaises(forge.UnownedTestsError) as ctx:
+                    forge.check_all(suites=ov_suites, root=root, excluded={})
+            self.assertIn("escapes repository root", str(ctx.exception))
+
     def test_every_repository_test_file_is_owned_or_explicitly_excluded(self):
         self.assertEqual(forge.unowned_tests(), [])
         self.assertEqual(forge._inventory_problems(ROOT, forge.SUITES, forge.EXCLUDED_TESTS), [])
