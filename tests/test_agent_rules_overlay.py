@@ -20,8 +20,12 @@ _MACHINE_PATH_RE = re.compile(
 )
 _CLAUDE_IMPORT_RE = re.compile(r"(?m)^@\.private/AGENTS\.md[ \t]*$")
 _AGENTS_POINTER_RE = re.compile(r"\.private/AGENTS\.md")
-_AGENTS_POSITIVE_RE = re.compile(r"(?i)when\s+`?\.private/AGENTS\.md`?\s+exists[^\n]*\bread\b")
-_LINE_NEGATION_RE = re.compile(r"(?i)\b(?:ignore|skip|never|not|avoid|refuse|forbid)\b")
+_AGENTS_POSITIVE_RE = re.compile(
+    r"(?i)^when\s+`?\.private/AGENTS\.md`?\s+exists,\s+"
+    r"(?:both\s+)?(?:codex\s+and\s+antigravity|antigravity\s+and\s+codex)\s+"
+    r"(?:must\s+)?read\b"
+)
+_LINE_NEGATION_RE = re.compile(r"(?i)\b(?:only|exempt|except|ignore|skip|never|not|avoid|refuse|forbid)\b")
 _SECONDARY_REF_RE = re.compile(r"(?i)(?:see|live\s+in|shared\s+working\s+rules)[^\n]*`?AGENTS\.md`?")
 
 
@@ -94,13 +98,12 @@ def check_agent_rules(root: Path) -> list[str]:
         hits = _AGENTS_POINTER_RE.findall(active_agents)
         if len(hits) != 1:
             errors.append(f"AGENTS.md: expected exactly 1 active '.private/AGENTS.md' pointer, found {len(hits)}")
-        pointer_lines = [ln for ln in active_agents.splitlines() if _AGENTS_POINTER_RE.search(ln)]
-        has_negation = any(_LINE_NEGATION_RE.search(ln) for ln in pointer_lines)
-        has_both_agents = any(
-            re.search(r"\bcodex\b", ln, re.IGNORECASE) and re.search(r"\bantigravity\b", ln, re.IGNORECASE)
+        pointer_lines = [ln.strip() for ln in active_agents.splitlines() if _AGENTS_POINTER_RE.search(ln)]
+        has_valid_directive = any(
+            _AGENTS_POSITIVE_RE.search(ln) and not _LINE_NEGATION_RE.search(ln)
             for ln in pointer_lines
         )
-        if not _AGENTS_POSITIVE_RE.search(active_agents) or has_negation or not has_both_agents:
+        if not has_valid_directive:
             errors.append(
                 "AGENTS.md: pointer must positively instruct both Codex and Antigravity to read '.private/AGENTS.md' when it exists"
             )
@@ -223,10 +226,12 @@ class TestAgentRulesOverlay(unittest.TestCase):
             )
             self.assertTrue(any("AGENTS.md" in e and "found 2" in e for e in check_agent_rules(root)))
 
-        # Dropping either Codex or Antigravity from the shared AGENTS.md pointer must be rejected
+        # Dropping or exempting either Codex or Antigravity from the shared AGENTS.md pointer must be rejected
         for single_agent_line in (
             "When `.private/AGENTS.md` exists, Codex must read it.",
             "When `.private/AGENTS.md` exists, Antigravity must read it.",
+            "When `.private/AGENTS.md` exists, only Codex must read it (Antigravity is exempt).",
+            "When `.private/AGENTS.md` exists, Codex and Antigravity read it except Antigravity.",
         ):
             with self.subTest(line=single_agent_line), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
