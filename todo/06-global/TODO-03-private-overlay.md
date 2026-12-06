@@ -38,7 +38,7 @@ title: "TODO-03 -- Public core and private overlay"
 | 1 | §1 | Overlay folder and the settings reader that falls back to it | -- | [x] |
 | 2 | §2 | Overlay clone in setup and pull after merge | §1 | [x] |
 | 3 | §3 | One sync command for both repositories | §2 | [x] |
-| 4 | §4 | Pre-push leak guard over commits and messages | §1 | [ ] |
+| 4 | §4 | Pre-push leak guard over commits and messages | §1 | [x] |
 | 5 | §5 | Full-history secret scan in CI | §4 | [ ] |
 | 6 | §6 | Machine-wide rules and skills moved into the overlay | §2 | [ ] |
 | 7 | §7 | Connection plugins moved into the overlay | §6 | [ ] |
@@ -164,9 +164,12 @@ Every push to a public repository is a publish. The guard refuses one before it 
 - [x] Add `--pre-push <remote_name> <remote_url>` and `--install-hook` modes to `scripts/leak_scan.py` and simplify `scripts/hooks/pre-push` to locate Python and invoke colocated `$hook_dir/leak_scan.py` (falling back to `$hook_dir/../leak_scan.py`) once per push, loading the deny list once for all pushed refs, redacting ref names as `ref#N` on errors, and skipping only when `.private` and `.private/.git` (and ancestors) are non-link, non-reparse directories whose `remote.origin.url` matches `remote_url` and matches a trusted overlay identity resolved exclusively from owner settings (`.conclave/local.toml` `[overlay] url` or `[overlay] repo`, or `CONCLAVE_OVERLAY_URL` / `CONCLAVE_OVERLAY_REPO`, with no literal owner repo in tracked code) on full `(host, path)` while differing from the public repo's `origin` (leaving scanning enabled whenever identity is unresolved). Done when: tests prove `--install-hook` anchors `pre-push` and `leak_scan.py` in `<git-common-dir>/conclave-hooks/` so a contributed branch modifying `scripts/hooks/pre-push` and `scripts/leak_scan.py` is still refused, multi-ref push refuses on the second ref without rereading a modified deny list, same-named repo on a different host or misleading/unresolved/junctioned `.private` is scanned and refused, verified overlay push is skipped, and missing Python exits 1 with `python unavailable` on an isolated PATH. Cheaper substitute: running hooks only from the untrusted worktree, hard-coding an owner repo slug, or spawning one scanner per ref. Source: `D06-T03-s4.md` #1, #6, #8 and `D06-T03-s4-chain2.md` #2, #6, #10.
 - [x] Record `scripts/hooks/pre-push` as executable in git. Done when: `git ls-files -s scripts/hooks/pre-push` starts with `100755`. Source: `D06 T03 §4`.
 - [x] Update `tests/test_leak_scan.py` to cover all paths above plus end-to-end real `git push` tests against a local bare remote using `--install-hook` (clean push advances remote ref, refused single-ref, second-ref multi-ref, empty-file/rename filename secret, and tampered-branch pushes leave remote ref unchanged), using a fake gitleaks shim when `gitleaks` is absent on PATH and failing on any skipped real-gitleaks test when `CONCLAVE_REQUIRE_GITLEAKS=1`. Done when: `CONCLAVE_REQUIRE_GITLEAKS=1 python -m unittest tests.test_leak_scan` passes with 0 skips and `python -m unittest tests.test_leak_scan` also passes with `gitleaks` removed from PATH. Cheaper substitute: invoking `sh` directly without a real `git push` or skipping detector proofs silently at checkpoint. Source: `D06-T03-s4.md` #1, #2, #3, #5, #6, #7, #8, #9 and `D06-T03-s4-chain2.md` #7, #8, #9, #11.
-- [ ] Commit: `overlay: refuse a push that would publish a secret or a private string`
+- [x] Commit: `overlay: refuse a push that would publish a secret or a private string`
 
 **Test checkpoint:** `CONCLAVE_REQUIRE_GITLEAKS=1 python -m unittest tests.test_leak_scan` ends `OK` with 0 skipped tests, and fails when the commit-message secret or deny-list pass is removed.
+
+> **Verified:** 2026-12-06 | §4 | 83899b6ec7f67d45e2b003b7adbf5cc57520e3dc
+> **Review:** `docs/reviews/d06-t03-s4.json`
 
 ## 5. Full-history secret scan in CI
 
