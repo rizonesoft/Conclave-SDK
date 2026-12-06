@@ -2,7 +2,7 @@
 schema_version: 1
 id: private-overlay
 domain: 06-global
-status: active
+status: done
 title: "TODO-03 -- Public core and private overlay"
 ---
 
@@ -44,7 +44,7 @@ title: "TODO-03 -- Public core and private overlay"
 | 7 | §7 | Connection plugins moved into the overlay | §6 | [x] |
 | 8 | §8 | Agent rules split into public and overlay halves | §1 | [x] |
 | 9 | §9 | Owner values in the core moved into overlay settings | §1, §8 | [x] |
-| 10 | §10 | Live documents and plans scrubbed, deny list seeded | §4, §7, §9 | [ ] |
+| 10 | §10 | Live documents and plans scrubbed, deny list seeded | §4, §7, §9 | [x] |
 | 11 | §11 | Outgoing-ref coverage for repointed remotes | -- | [x] |
 | 12 | §12 | Deny-list atomic snapshot | -- | [x] |
 | 13 | §13 | Pre-push hook outcome tests | -- | [x] |
@@ -346,9 +346,12 @@ The last private details sit in live documents and open plan sections. Live text
 - [x] Leave stamped `[x]` sections, `status: done` TODO files, `docs/phase-runs/`, and other sections' digest-frozen `docs/reviews/` findings files untouched as written, and record that historical-preservation decision under this section. Done when: `git diff ef59070b..HEAD` touches zero stamped sections, `status: done` TODO files, `docs/phase-runs/` entries, or other sections' `docs/reviews/` files (excluding this section's own `docs/reviews/06-global/D06-T03-s10.md`), and the dated preservation note is recorded under `## 10.`. Cheaper substitute: rewriting stamped checklists or digest-frozen findings files. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Add an explicit rule to `.private/AGENTS.md` (written atomically, committed via `--only`, and pushed to `.private/` `origin/main` at `0ac1cd91846862d3f3dd4fd57f9e691291168b19`) requiring future commit messages for client work in `rizonesoft/Conclave-SDK` to be worded neutrally (client names stay in `.private/` only). Done when: `.private/AGENTS.md` on `origin/main` carries the neutral client-commit-message rule and passes read-back. Cheaper substitute: putting the rule only in a local uncommitted edit. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Run `python scripts/leak_scan.py --full-history --no-deny-list` over the full public history and `python scripts/leak_scan.py --range ef59070b350a2eeb0dbfe8d1a6047a06859956b2..HEAD` over the committed scrub range with `.private/deny-list.txt` present. Done when: both commands exit 0 with zero findings beyond the recorded `.gitleaksignore` entries and `git rev-list --count ef59070b350a2eeb0dbfe8d1a6047a06859956b2..HEAD` is >= 1. Cheaper substitute: running `--range` before committing the scrub so the range is empty, or omitting `--full-history`. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
-- [ ] Commit: `overlay: scrub live documents and plans, seed the deny list`
+- [x] Commit: `overlay: scrub live documents and plans, seed the deny list`
 
 **Test checkpoint:** `CONCLAVE_REQUIRE_GITLEAKS=1 python -B -m unittest -v tests.test_leak_scan` ends `OK` (all new `LiveDocsScrubTests` and real-gitleaks tests execute; only the existing POSIX-only `test_deny_list_atomic_replace_posix` skips on Windows), `python scripts/leak_scan.py --full-history --no-deny-list` exits 0, `python scripts/leak_scan.py --range ef59070b350a2eeb0dbfe8d1a6047a06859956b2..HEAD` exits 0 on the committed scrub with `.private/deny-list.txt` present, and `python scripts/todo-graph.py validate` exits 0.
+
+> **Verified:** 2026-12-06 | §10 | dfba58b0c1f88ba63b4de43e3ff5a8ae2d139fbb
+> **Review:** `docs/reviews/d06-t03-s10.json`
 
 ## 11. Outgoing-ref coverage for repointed remotes
 
