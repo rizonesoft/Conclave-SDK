@@ -596,8 +596,8 @@ _SUPPORTS_DIR_FD = (
     and hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
     and os.open in getattr(os, "supports_dir_fd", set())
-    and os.replace in getattr(os, "supports_dir_fd", set())
-    and os.lstat in getattr(os, "supports_dir_fd", set())
+    and os.rename in getattr(os, "supports_dir_fd", set())
+    and os.stat in getattr(os, "supports_dir_fd", set())
 )
 
 
@@ -4209,8 +4209,13 @@ def adopt_stamps(root=ROOT, phase_map=None, date=None):
             if phase is None:
                 problems.append(f"{ref}: no phase (no Phase field, and the phase map names neither it nor its file)")
                 continue
-            review = re.search(r"^> \*\*Review:\*\*\s*`?([^`\n]+?)`?\s*$", section, re.M)
-            review_rel = review[1].strip() if review else None
+            review = re.search(r"^> \*\*Review:\*\*(.*)$", section, re.M)
+            review_rel = None
+            if review is not None:
+                raw_rev = review[1].strip()
+                if len(raw_rev) >= 2 and raw_rev[0] == "`" and raw_rev[-1] == "`":
+                    raw_rev = raw_rev[1:-1].strip()
+                review_rel = raw_rev
             receipt_bytes = None
             if review_rel is not None:
                 try:
@@ -4354,6 +4359,7 @@ def _unstamp_adopted(root, ref, reason, date):
             registry_bytes = registry.read_bytes()
             data = json.loads(registry_bytes.decode("utf-8"))
             require(ref in data.get("adopted", {}), f"not stamped: {ref}")
+            root_real = Path(root).resolve(strict=True)
             entry = data["adopted"].pop(ref)
             receipt_path = None
             revoked_path = None
@@ -4361,7 +4367,7 @@ def _unstamp_adopted(root, ref, reason, date):
             leaf_name = None
             revoked_name = None
             if entry["review"] is not None:
-                candidate, exists, receipts_dir, rel_under = _contain_adopted_receipt(root, entry["review"])
+                candidate, exists, receipts_dir, rel_under = _contain_adopted_receipt(root_real, entry["review"])
                 if exists:
                     receipt_path = candidate
                     leaf_name = rel_under[-1]
@@ -4377,7 +4383,7 @@ def _unstamp_adopted(root, ref, reason, date):
             try:
                 body = re.sub(r"\n*^> \*\*(?:Verified|Review):\*\*[^\n]*$", "", row.body, flags=re.M)
                 body = re.sub(r"^- \[x\] (Commit:.+)$", r"- [ ] \1", body, flags=re.M)
-                note = f" (revoked receipt `{revoked_path.relative_to(root).as_posix()}`)" if revoked_path else ""
+                note = f" (revoked receipt `{revoked_path.relative_to(root_real).as_posix()}`)" if revoked_path else ""
                 body += f"\n\n> **Unstamped:** {date}: {reason.strip()}{note}"
                 original_bytes = path.read_bytes()
                 text = read_text(path)
@@ -4388,9 +4394,8 @@ def _unstamp_adopted(root, ref, reason, date):
                 require(len(line.findall(text)) == 1, f"implementation row not found: {ref}")
                 text = line.sub(r"\1[ ]\2", text)
                 text = re.sub(r"\A(---\n(?:.*\n)*?)status: done\n", r"\1status: active\n", text, count=1)
-                plan_path = root / plan_file(root)
+                plan_path = root_real / plan_file(root_real)
                 original_plan_bytes = plan_path.read_bytes() if plan_path.is_file() else None
-                renamed = False
                 try:
                     atomic(registry, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
                     atomic(path, text)
@@ -4398,33 +4403,51 @@ def _unstamp_adopted(root, ref, reason, date):
                         if parent_fd is not None:
                             os.replace(leaf_name, revoked_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                         else:
-                            _contain_adopted_receipt(root, entry["review"])
+                            _contain_adopted_receipt(root_real, entry["review"])
                             os.replace(receipt_path, revoked_path)
-                        renamed = True
-                    others = _faults_elsewhere(root, ref, row.path)
+                    others = _faults_elsewhere(root_real, ref, row.path)
                     require(not others, "unstamp rolled back: reopening " + ref + " leaves faults elsewhere:\n  " +
                             "\n  ".join(others))
                     remaining = []
-                    graph(root, remaining)
+                    graph(root_real, remaining)
                     if original_plan_bytes is not None and not remaining:  # a reopened section in its own format waits for repair:
-                        projections(root, sync=True)  # the plan syncs then, and the pre-commit hook asks for both
+                        projections(root_real, sync=True)  # the plan syncs then, and the pre-commit hook asks for both
                 except BaseException:  # an interrupt between writes must roll back as an error does
                     try:
-                        if renamed:
+                        if revoked_path is not None:
                             if parent_fd is not None:
-                                os.replace(revoked_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                            elif not receipt_path.is_file() and revoked_path.is_file():
+                                if not _path_occupied(leaf_name, dir_fd=parent_fd) and _path_occupied(revoked_name, dir_fd=parent_fd):
+                                    os.replace(revoked_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                            elif not _path_occupied(receipt_path) and _path_occupied(revoked_path):
+                                _contain_adopted_receipt(root_real, entry["review"])
                                 os.replace(revoked_path, receipt_path)
-                        if registry.read_bytes() != registry_bytes:
-                            atomic(registry, registry_bytes)
-                        if not path.is_file() or path.read_bytes() != original_bytes:
-                            atomic(path, original_bytes)
                     finally:
-                        if original_plan_bytes is not None and (not plan_path.is_file()
-                                                                or plan_path.read_bytes() != original_plan_bytes):
-                            atomic(plan_path, original_plan_bytes)
+                        try:
+                            # Only restore registry when receipts_folder has not been swapped to a link/junction.
+                            reg_parts = [p for p in receipts_folder(root_real).replace("\\", "/").split("/") if p not in ("", ".")]
+                            cur_reg = root_real
+                            reg_safe = True
+                            for part in reg_parts + [LEGACY_RECEIPTS]:
+                                cur_reg = cur_reg / part
+                                try:
+                                    st_reg = os.lstat(cur_reg)
+                                except FileNotFoundError:
+                                    continue
+                                if _is_reparse_or_link_stat(st_reg):
+                                    reg_safe = False
+                                    break
+                            if reg_safe and (not registry.is_file() or registry.read_bytes() != registry_bytes):
+                                atomic(registry, registry_bytes)
+                        finally:
+                            try:
+                                if not path.is_file() or path.read_bytes() != original_bytes:
+                                    atomic(path, original_bytes)
+                            finally:
+                                if original_plan_bytes is not None and (not plan_path.is_file()
+                                                                        or plan_path.read_bytes() != original_plan_bytes):
+                                    atomic(plan_path, original_plan_bytes)
                     raise
-                return revoked_path.relative_to(root).as_posix() if revoked_path else "none (no receipt was recorded)"
+                return revoked_path.relative_to(root_real).as_posix() if revoked_path else "none (no receipt was recorded)"
             finally:
                 if parent_fd is not None:
                     os.close(parent_fd)

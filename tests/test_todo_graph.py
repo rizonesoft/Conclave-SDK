@@ -6752,6 +6752,8 @@ class Adoption(Tree):
                 return res
 
             try:
+                if os.name != "nt":
+                    self.assertTrue(tg._SUPPORTS_DIR_FD)
                 with mock.patch.object(tg, "atomic", side_effect=_swap_before_replace):
                     if tg._SUPPORTS_DIR_FD:
                         tg.unstamp(self.root, "D00 T01 §1", "toctou", "2026-11-14")
@@ -6765,6 +6767,73 @@ class Adoption(Tree):
                     rf_dir.unlink()
                 if backup_rf.exists() and not rf_dir.exists():
                     backup_rf.rename(rf_dir)
+
+        # 5b. KeyboardInterrupt right after os.replace still rolls back the renamed receipt
+        self.tearDown()
+        self.setUp()
+        self.build()
+        tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
+        real_replace = os.replace
+        interrupted = {"done": False}
+
+        def _replace_then_interrupt(src, dst, **kwargs):
+            real_replace(src, dst, **kwargs)
+            if not interrupted["done"] and "revoked-2026-11-14" in str(dst):
+                interrupted["done"] = True
+                raise KeyboardInterrupt("simulated ctrl-c after rename")
+
+        with mock.patch.object(os, "replace", side_effect=_replace_then_interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            tg.unstamp(self.root, "D00 T01 §1", "interrupt", "2026-11-14")
+        self.assertTrue((self.root / "docs/reviews/rf/d00-t01-s1.md").is_file())
+        self.assertFalse((self.root / "docs/reviews/rf/d00-t01-s1.revoked-2026-11-14.md").exists())
+
+        # 5c. Relative repository root Path(".") succeeds when reopening a valid adopted receipt
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            rel_out = tg.unstamp(pathlib.Path("."), "D00 T01 §1", "relative root", "2026-11-14")
+            self.assertEqual(rel_out, "docs/reviews/rf/d00-t01-s1.revoked-2026-11-14.md")
+        finally:
+            os.chdir(old_cwd)
+
+        # 5d. Swapping receipts folder to symlink during rollback does NOT overwrite external registry and still restores TODO
+        if can_symlink:
+            self.tearDown()
+            self.setUp()
+            self.build()
+            tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
+            ext_dir = self.root.parent / f"ext-reg-{os.getpid()}"
+            ext_dir.mkdir(exist_ok=True)
+            ext_reg = ext_dir / "legacy-receipts.json"
+            ext_reg.write_text('{"external": true}\n', encoding="utf-8")
+            self.addCleanup(lambda: shutil.rmtree(ext_dir, ignore_errors=True))
+            reviews_dir = self.root / "docs/reviews"
+            reviews_bak = self.root / "docs/reviews-bak"
+            todo_p = self.root / "todo/00-workspace/TODO-01-a.md"
+            before_todo_bytes = todo_p.read_bytes()
+            real_atomic2 = tg.atomic
+            swapped_reg = {"done": False}
+
+            def _swap_reviews_dir(target, *args, **kwargs):
+                res = real_atomic2(target, *args, **kwargs)
+                if not swapped_reg["done"] and pathlib.Path(target) == todo_p:
+                    swapped_reg["done"] = True
+                    reviews_dir.rename(reviews_bak)
+                    reviews_dir.symlink_to(ext_dir, target_is_directory=True)
+                    raise tg.Refused("simulated failure after todo write")
+                return res
+
+            try:
+                with mock.patch.object(tg, "atomic", side_effect=_swap_reviews_dir), self.assertRaises(tg.Refused):
+                    tg.unstamp(self.root, "D00 T01 §1", "reg swap", "2026-11-14")
+                self.assertEqual(ext_reg.read_text(encoding="utf-8"), '{"external": true}\n')
+                self.assertEqual(todo_p.read_bytes(), before_todo_bytes)
+            finally:
+                if reviews_dir.is_symlink():
+                    reviews_dir.unlink()
+                if reviews_bak.exists() and not reviews_dir.exists():
+                    reviews_bak.rename(reviews_dir)
 
         # 6. Dangling symlink at revoked filename is treated as occupied and skipped to -2
         if can_symlink:
@@ -6788,10 +6857,10 @@ class Adoption(Tree):
         outside.write_text("SECRET OUTSIDE\n", encoding="utf-8")
         self.addCleanup(lambda: outside.unlink() if outside.exists() else None)
 
-        # 1. adopt_stamps refuses unsafe Review: path BEFORE creating legacy-receipts.json
+        # 1. adopt_stamps refuses unsafe or empty Review: path BEFORE creating legacy-receipts.json
         todo_a = self.root / "todo/00-workspace/TODO-01-a.md"
         orig_a = todo_a.read_text(encoding="utf-8")
-        for bad_rev in (f"../{outside.name}", str(outside), "docs/reviews/legacy-receipts.json"):
+        for bad_rev in (f"../{outside.name}", str(outside), "docs/reviews/legacy-receipts.json", ""):
             with self.subTest(adopt_bad=bad_rev):
                 todo_a.write_text(orig_a.replace("docs/reviews/rf/d00-t01-s1.md", bad_rev), encoding="utf-8")
                 with self.assertRaises(tg.Refused) as ctx:
@@ -6822,12 +6891,29 @@ class Adoption(Tree):
         tg.graph(self.root, faults)
         self.assertEqual(faults, [])
 
-        # 3. graph / adopted_unchanged faults on unsafe persisted review WITHOUT reading the external target
+        # 3. graph / adopted_unchanged faults on unsafe persisted review WITHOUT reading/opening the external target
         reg["adopted"]["D00 T01 §1"]["review"] = f"../{outside.name}"
         reg["adopted"]["D00 T01 §1"]["receipt"] = tg._digest(outside.read_bytes())
         (self.root / "custom/receipts/legacy-receipts.json").write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+        real_open = os.open
+        real_read_bytes = pathlib.Path.read_bytes
+        touched = []
+
+        def _spy_open(p, *args, **kwargs):
+            if outside.name in str(p):
+                touched.append(str(p))
+            return real_open(p, *args, **kwargs)
+
+        def _spy_read_bytes(p):
+            if outside.name in str(p):
+                touched.append(str(p))
+            return real_read_bytes(p)
+
         faults = []
-        tg.graph(self.root, faults)
+        with mock.patch.object(os, "open", side_effect=_spy_open), \
+                mock.patch.object(pathlib.Path, "read_bytes", _spy_read_bytes):
+            tg.graph(self.root, faults)
+        self.assertEqual(touched, [])
         self.assertTrue(any(ref == "D00 T01 §1" for ref, _ in faults), faults)
 
 
