@@ -26,10 +26,23 @@ _AGENTS_DIRECTIVE_RE = re.compile(
     r"read (?:and follow )?it(?: alongside these rules)?"
     r"(?:\s*\((?P<note>[^)]*)\))?\.?$"
 )
-_NOTE_EXEMPTION_RE = re.compile(
-    r"(?i)(?:\b(?:codex|antigravity)\b[^)]*\b(?:exempt|except|ignore|skip|never|not)\b"
-    r"|\b(?:exempt|except|ignore|skip|never|not)\b[^)]*\b(?:codex|antigravity)\b)"
+_NOTE_FORBIDDEN_RE = re.compile(
+    r"(?i)\b(?:omit|optional|exempt|except|ignore|skip|never|not|avoid|refuse|forbid)\b"
 )
+_AGENT_NAME_RE = re.compile(r"(?i)\b(?:codex|antigravity)\b")
+_UNLIKE_PREFIX_RE = re.compile(r"(?i)^\s*unlike\b")
+
+
+def _note_exempts_agent(note: str) -> bool:
+    """True if any clause in an optional parenthetical note exempts Codex or Antigravity."""
+    if not note:
+        return False
+    for clause in re.split(r"[,;]", note):
+        if _UNLIKE_PREFIX_RE.search(clause):
+            continue
+        if _AGENT_NAME_RE.search(clause) and _NOTE_FORBIDDEN_RE.search(clause):
+            return True
+    return False
 _SECONDARY_REF_RE = re.compile(r"(?i)(?:see|live\s+in|shared\s+working\s+rules)[^\n]*`?AGENTS\.md`?")
 
 
@@ -106,7 +119,7 @@ def check_agent_rules(root: Path) -> list[str]:
         has_valid_directive = False
         for ln in pointer_lines:
             m = _AGENTS_DIRECTIVE_RE.fullmatch(ln)
-            if m and not _NOTE_EXEMPTION_RE.search(m.group("note") or ""):
+            if m and not _note_exempts_agent(m.group("note") or ""):
                 has_valid_directive = True
                 break
         if not has_valid_directive:
@@ -240,6 +253,7 @@ class TestAgentRulesOverlay(unittest.TestCase):
             "When `.private/AGENTS.md` exists, Codex and Antigravity read it except Antigravity.",
             "When `.private/AGENTS.md` exists, Codex and Antigravity read the public rules instead.",
             "When `.private/AGENTS.md` exists, Codex and Antigravity read it (Antigravity is exempt).",
+            "When `.private/AGENTS.md` exists, Codex and Antigravity read it (Antigravity may omit this step).",
         ):
             with self.subTest(line=bad_directive), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -247,15 +261,16 @@ class TestAgentRulesOverlay(unittest.TestCase):
                 (root / "AGENTS.md").write_text(f"# AGENTS.md\n{bad_directive}\n", encoding="utf-8")
                 self.assertTrue(any("both Codex and Antigravity" in e for e in check_agent_rules(root)))
 
-        # Valid parenthetical mentioning 'only Claude' must be accepted
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_clean_fixture(root)
-            (root / "AGENTS.md").write_text(
-                "# AGENTS.md\nWhen `.private/AGENTS.md` exists, Codex and Antigravity read it (only Claude imports it automatically).\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(check_agent_rules(root), [])
+        # Valid parentheticals clarifying Claude behavior must be accepted
+        for good_note_line in (
+            "When `.private/AGENTS.md` exists, Codex and Antigravity read it (only Claude imports it automatically).",
+            "When `.private/AGENTS.md` exists, Codex and Antigravity read it (unlike Codex and Antigravity, Claude does not need an explicit read).",
+        ):
+            with self.subTest(line=good_note_line), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write_clean_fixture(root)
+                (root / "AGENTS.md").write_text(f"# AGENTS.md\n{good_note_line}\n", encoding="utf-8")
+                self.assertEqual(check_agent_rules(root), [])
 
     def test_rejects_symlinked_rule_file(self):
         with tempfile.TemporaryDirectory() as tmp:
