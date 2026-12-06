@@ -1090,111 +1090,309 @@ def _read_regular_file_bounded(path: Path, max_bytes: int = _HOOK_READ_LIMIT) ->
         os.close(fd)
 
 
-def _strip_shell_comment(line: str) -> str:
-    """Remove a `#` shell comment outside single or double quotes."""
+def _tokenize_shell_statements(text: str) -> list[list[tuple[str, str]]]:
+    """Tokenize a POSIX shell script into logical statements of `(kind, value)` pairs.
+    `kind` is `'op'` (shell control operator), `'redir'` (I/O redirection), or `'word'` (unquoted word).
+    Joins backslash-newline continuations outside single quotes and preserves spaces inside quotes."""
+    src = text.replace("\r\n", "\n")
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(src)
+
+    def _emit_word(chars: list[str], quoted: bool) -> None:
+        if chars or quoted:
+            tokens.append(("word", "".join(chars)))
+
+    buf: list[str] = []
+    has_quote = False
     in_single = False
     in_double = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
+
+    while i < n:
+        ch = src[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
             continue
-        if ch == "\\" and not in_single:
-            escaped = True
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                nxt = src[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                    i += 2
+                    continue
+            if ch == '"':
+                in_double = False
+            else:
+                buf.append(ch)
+            i += 1
             continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double and (idx == 0 or line[idx - 1].isspace()):
-            return line[:idx]
-    return line
+
+        # Outside quotes: backslash-newline is a line continuation.
+        if ch == "\\" and i + 1 < n:
+            if src[i + 1] == "\n":
+                i += 2
+                continue
+            buf.append(src[i + 1])
+            has_quote = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            has_quote = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            has_quote = True
+            i += 1
+            continue
+        if ch == "#" and not buf and not has_quote:
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch in (" ", "\t"):
+            _emit_word(buf, has_quote)
+            buf, has_quote = [], False
+            i += 1
+            continue
+        if ch == "\n":
+            _emit_word(buf, has_quote)
+            buf, has_quote = [], False
+            tokens.append(("op", "\n"))
+            i += 1
+            continue
+
+        # Redirections: [digits](>&[digits|-]|<&[digits|-]|>>|<>|>|<) or &>> / &>
+        if not buf and not has_quote:
+            redir_m = re.match(r"(?:\d*(?:>&(?:\d+|-)?|<&(?:\d+|-)?|>>|<>|[<>])|&>>|&>)", src[i:])
+            if redir_m:
+                tokens.append(("redir", redir_m.group(0)))
+                i += redir_m.end()
+                continue
+        elif buf and not has_quote and "".join(buf).isdigit() and ch in ("<", ">"):
+            redir_m = re.match(r"(?:>&(?:\d+|-)?|<&(?:\d+|-)?|>>|<>|[<>])", src[i:])
+            if redir_m:
+                tokens.append(("redir", "".join(buf) + redir_m.group(0)))
+                buf, has_quote = [], False
+                i += redir_m.end()
+                continue
+
+        # Two-char and one-char shell control operators.
+        two = src[i:i + 2]
+        if two in ("&&", "||", ";;", "|&"):
+            _emit_word(buf, has_quote)
+            buf, has_quote = [], False
+            tokens.append(("op", two))
+            i += 2
+            continue
+        if ch in (";", "|", "&", "(", ")"):
+            _emit_word(buf, has_quote)
+            buf, has_quote = [], False
+            tokens.append(("op", ch))
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    _emit_word(buf, has_quote)
+
+    # Split into logical statements on newline or ';' at depth 0, while keeping compound blocks together.
+    # For top-level inspection we split on newline and ';' so each statement has its exact depth tracked.
+    statements: list[list[tuple[str, str]]] = []
+    cur: list[tuple[str, str]] = []
+    for tok in tokens:
+        if tok in (("op", "\n"), ("op", ";")):
+            if cur:
+                statements.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        statements.append(cur)
+    return statements
 
 
 def _pre_push_invokes_wordpress_phpcs(text: str, target_root: Path | None = None) -> tuple[bool, str]:
     """Verify a pre-push hook contains a reachable, non-sourced, failure-propagating top-level invocation of
     this project's `scripts/hooks/wordpress-phpcs-pre-push.sh`."""
-    active_lines: list[str] = []
-    for raw in text.replace("\r\n", "\n").splitlines():
-        cleaned = _strip_shell_comment(raw).strip()
-        if cleaned:
-            active_lines.append(cleaned)
+    statements = _tokenize_shell_statements(text)
 
-    errexit = False
-    terminated = False
-    block_depth = 0
-    brace_depth = 0
-    saw_ref_reason: str | None = None
-    hook_pat = re.escape(WORDPRESS_PHPCS_HOOK)
-    # Capture the script token invoked as a command (direct path or via bash/sh/env bash, optionally prefixed by exec).
-    direct_cmd_re = re.compile(
-        rf"^(?:exec\s+)?(?:(?:/usr/bin/env\s+(?:bash|sh)|(?:/(?:usr/)?bin/)?(?:bash|sh))\s+)?"
-        rf"([\"']?)([^\s\"'&|;]*{hook_pat})\1(?=\s|$|;|\|\||&&|\|)"
-    )
-
-    def _matches_project_script(script_token: str) -> bool:
+    def _matches_project_script(script_token: str, cwd_changed: bool) -> tuple[bool, str]:
         norm = script_token.replace("\\", "/")
         if norm in (WORDPRESS_PHPCS_HOOK, f"./{WORDPRESS_PHPCS_HOOK}"):
-            return True
+            if cwd_changed:
+                return False, f"working directory changed before relative {WORDPRESS_PHPCS_HOOK} invocation"
+            return True, "ok"
         if target_root is not None:
             candidate = Path(script_token)
             if candidate.is_absolute():
                 expected = target_root / WORDPRESS_PHPCS_HOOK
-                return candidate.name == expected.name and _same_folder(candidate.parent, expected.parent)
-        return False
+                if candidate.name == expected.name and _same_folder(candidate.parent, expected.parent):
+                    return True, "ok"
+        return False, f"{WORDPRESS_PHPCS_HOOK} target {script_token!r} does not identify this project's installed script"
 
-    for idx, cmd in enumerate(active_lines):
-        # Track multiline shell block depth (if/case/for/while/until) AND brace/function depth ({ ... }).
-        opens = len(re.findall(r"(?:^|[;&|]\s*)(?:if|case|for|while|until)\b", cmd))
-        closes = len(re.findall(r"(?:^|[;&|]\s*)(?:fi|esac|done)\b", cmd))
-        brace_opens = len(re.findall(r"(?:^|[\s();&|])\{(?:\s|$)", cmd))
-        brace_closes = len(re.findall(r"(?:^|[\s;&|])\}(?:[\s;&|]|$)", cmd))
-        eff_block = max(0, block_depth - closes) if closes > opens and re.match(r"^(?:fi|esac|done)\b", cmd) else block_depth
-        eff_brace = max(0, brace_depth - brace_closes) if brace_closes > brace_opens and cmd.startswith("}") else brace_depth
-        effective_depth = eff_block + eff_brace
+    def _strip_redirs(toks: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Drop redirection operators and their target filename word (e.g. `> file`, `2>&1`)."""
+        out: list[tuple[str, str]] = []
+        skip_next = False
+        for kind, val in toks:
+            if skip_next:
+                skip_next = False
+                continue
+            if kind == "redir":
+                # File-descriptor duplications like `>&2` / `2>&1` / `>&-` are self-contained;
+                # bare `>`, `>>`, `<`, `&>`, `&>>`, `>&`, `<&` consume the next word as a target.
+                if not re.search(r"[<>]&(?:\d+|-)$", val):
+                    skip_next = True
+                continue
+            out.append((kind, val))
+        return out
 
-        if WORDPRESS_PHPCS_HOOK in cmd:
+    def _extract_script_invocation(words: list[str]) -> tuple[bool, str | None, bool]:
+        """Return (is_invocation, script_token, is_exec) if `words` directly invokes the PHPCS script."""
+        if not words:
+            return False, None, False
+        idx = 0
+        is_exec = False
+        if words[idx] == "exec":
+            is_exec = True
+            idx += 1
+        if idx >= len(words):
+            return False, None, is_exec
+        if words[idx] == "/usr/bin/env" and idx + 1 < len(words) and words[idx + 1] in ("bash", "sh"):
+            idx += 2
+        elif words[idx] in ("bash", "sh", "/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/bin/sh"):
+            idx += 1
+        if idx < len(words) and WORDPRESS_PHPCS_HOOK in words[idx].replace("\\", "/"):
+            return True, words[idx], is_exec
+        return False, None, is_exec
+
+    errexit = False
+    terminated = False
+    cwd_changed = False
+    kw_depth = 0
+    brace_depth = 0
+    paren_depth = 0
+    saw_ref_reason: str | None = None
+
+    for stmt_idx, raw_stmt in enumerate(statements):
+        stmt = _strip_redirs(raw_stmt)
+        if not stmt:
+            continue
+
+        # Detect closing tokens at the start of the statement before evaluating its depth.
+        first_kind, first_val = stmt[0]
+        eff_kw = max(0, kw_depth - 1) if (first_kind == "word" and first_val in ("fi", "esac", "done")) else kw_depth
+        eff_brace = max(0, brace_depth - 1) if (first_kind == "word" and first_val == "}") else brace_depth
+        eff_paren = max(0, paren_depth - 1) if (first_kind == "op" and first_val == ")") else paren_depth
+        effective_depth = eff_kw + eff_brace + eff_paren
+
+        # Check whether this statement mentions the PHPCS hook anywhere.
+        mentions_hook = any(k == "word" and WORDPRESS_PHPCS_HOOK in v.replace("\\", "/") for k, v in stmt)
+        # Check whether this statement defines a function (e.g. `foo() {` or `foo() (` or `function foo`).
+        is_func_def = (
+            (first_kind == "word" and first_val == "function")
+            or (len(stmt) >= 3 and stmt[0][0] == "word" and stmt[1] == ("op", "(") and stmt[2] == ("op", ")"))
+        )
+
+        if mentions_hook:
             if terminated:
                 saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is unreachable after terminal exec/exit"
-            elif re.match(r"^(?:source|\.)\s+", cmd) or re.search(
-                rf"(?:&&|\|\||;)\s*(?:source|\.)\s+[^\n]*{hook_pat}", cmd
+            elif effective_depth > 0 or is_func_def or (first_kind == "word" and first_val in ("if", "elif", "while", "until", "!")):
+                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} runs inside a conditional, subshell, or function block rather than an unconditional top-level command"
+            elif any(
+                k == "word" and v in ("source", ".") and i + 1 < len(stmt)
+                and WORDPRESS_PHPCS_HOOK in stmt[i + 1][1].replace("\\", "/")
+                for i, (k, v) in enumerate(stmt)
             ):
                 saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} must be run as its own command, never sourced"
-            elif effective_depth > 0 or re.match(r"^(?:if|elif|while|until|!|function\s+|[A-Za-z_]\w*\s*\(\s*\))\s*", cmd):
-                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} runs inside a conditional or function block rather than an unconditional top-level command"
+            elif any(k == "op" and v in ("|", "|&") for k, v in stmt):
+                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is piped to another command, which can hide lint failure"
+            elif any(k == "op" and v == "&" for k, v in stmt):
+                saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is backgrounded instead of blocking the push"
             else:
-                m = direct_cmd_re.match(cmd)
-                if not m:
+                # Split top-level command chain on `||` / `&&`.
+                op_pos = next((i for i, (k, v) in enumerate(stmt) if k == "op" and v in ("||", "&&")), None)
+                head_toks = stmt if op_pos is None else stmt[:op_pos]
+                head_words = [v for k, v in head_toks if k == "word"]
+                is_inv, script_tok, is_exec = _extract_script_invocation(head_words)
+                if not is_inv or script_tok is None:
                     saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is referenced as data rather than executed as a command"
-                elif not _matches_project_script(m.group(2)):
-                    saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} target {m.group(2)!r} does not identify this project's installed script"
                 else:
-                    after_hook = cmd[m.end():]
-                    if re.search(r"(?<!\|)\|(?!\|)", after_hook):
-                        saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is piped to another command, which can hide lint failure"
-                    elif re.search(r"(?<!&)&(?!&)", after_hook):
-                        saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} is backgrounded instead of blocking the push"
-                    elif re.search(r"\|\|\s*(?:true|:|echo\b|printf\b|exit\s+0+(?:\b|$))", after_hook):
-                        saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is swallowed instead of failing the push"
+                    id_ok, id_reason = _matches_project_script(script_tok, cwd_changed)
+                    if not id_ok:
+                        saw_ref_reason = id_reason
+                    elif op_pos is not None:
+                        op_val = stmt[op_pos][1]
+                        tail = stmt[op_pos + 1:]
+                        tail_words = [v for k, v in tail if k == "word"]
+                        has_more_ops = any(k == "op" for k, _ in tail)
+                        if op_val == "||":
+                            if (
+                                not has_more_ops
+                                and tail_words
+                                and tail_words[0] == "exit"
+                                and (
+                                    len(tail_words) == 1
+                                    or (len(tail_words) == 2 and (tail_words[1] == "$?" or re.fullmatch(r"[1-9]\d*", tail_words[1])))
+                                )
+                            ):
+                                return True, "ok"
+                            saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is swallowed instead of failing the push"
+                        else:
+                            saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is not guaranteed to propagate across chained commands"
                     else:
-                        explicit_fail = bool(re.search(r"\|\|\s*exit(?:\s+(?:[1-9]\d*|\$\?))?(?=\s|$|;)", after_hook))
-                        is_exec = bool(re.match(r"^exec\s+(?!\d*[<>])", cmd))
-                        is_last = idx == len(active_lines) - 1
-                        has_trailing_cmd = bool(re.search(r";\s*\S+", after_hook))
-                        if explicit_fail or is_exec or (errexit and not has_trailing_cmd) or (is_last and not has_trailing_cmd):
+                        is_last = stmt_idx == len(statements) - 1
+                        if is_exec or errexit or is_last:
                             return True, "ok"
                         saw_ref_reason = f"{WORDPRESS_PHPCS_HOOK} exit status is not propagated when followed by later commands"
-        elif effective_depth == 0:
-            if re.match(r"^set\s+", cmd):
-                if re.search(r"(?:^|\s)-[a-zA-Z]*e[a-zA-Z]*(?:\s|$)|-o\s+errexit\b", cmd):
-                    errexit = True
-                if re.search(r"(?:^|\s)\+[a-zA-Z]*e[a-zA-Z]*(?:\s|$)|\+o\s+errexit\b", cmd):
-                    errexit = False
-            if re.match(r"^(?:exec\s+(?!\d*[<>])|exit(?:\s|$))", cmd):
-                terminated = True
+        elif effective_depth == 0 and not is_func_def:
+            words_only = [v for k, v in stmt if k == "word"]
+            if words_only:
+                head = words_only[0]
+                if head == "set":
+                    for arg in words_only[1:]:
+                        if re.fullmatch(r"-[a-zA-Z]*e[a-zA-Z]*", arg):
+                            errexit = True
+                        elif re.fullmatch(r"\+[a-zA-Z]*e[a-zA-Z]*", arg):
+                            errexit = False
+                    for j in range(1, len(words_only) - 1):
+                        if words_only[j] == "-o" and words_only[j + 1] == "errexit":
+                            errexit = True
+                        elif words_only[j] == "+o" and words_only[j + 1] == "errexit":
+                            errexit = False
+                elif head in ("cd", "pushd", "popd"):
+                    cwd_changed = True
+                elif head == "exit":
+                    terminated = True
+                elif head == "exec" and len(words_only) > 1:
+                    terminated = True
 
-        block_depth = max(0, block_depth + opens - closes)
-        brace_depth = max(0, brace_depth + brace_opens - brace_closes)
+        # Update compound block depths across the statement.
+        for tok_i, (k, v) in enumerate(stmt):
+            if k == "word":
+                if v in ("if", "case", "for", "while", "until"):
+                    kw_depth += 1
+                elif v in ("fi", "esac", "done"):
+                    kw_depth = max(0, kw_depth - 1)
+                elif v == "{":
+                    brace_depth += 1
+                elif v == "}":
+                    brace_depth = max(0, brace_depth - 1)
+            elif k == "op":
+                # Ignore the empty `()` in a function header `name() (` or `name() {`.
+                if v == "(" and not (tok_i >= 1 and stmt[tok_i - 1][0] == "word" and tok_i + 1 < len(stmt) and stmt[tok_i + 1] == ("op", ")")):
+                    paren_depth += 1
+                elif v == ")" and not (tok_i >= 2 and stmt[tok_i - 2][0] == "word" and stmt[tok_i - 1] == ("op", "(")):
+                    paren_depth = max(0, paren_depth - 1)
 
     return False, saw_ref_reason or f"does not invoke {WORDPRESS_PHPCS_HOOK}"
 
