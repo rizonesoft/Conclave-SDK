@@ -173,7 +173,7 @@ class Graph(Tree):
         self.refuses("prerequisite in later phase")
 
     def test_unknown_need_refuses(self):
-        self.write(todo_file([(1, "A", 0, "novamira", "--")]))
+        self.write(todo_file([(1, "A", 0, "custom-tool", "--")]))
         self.refuses("unknown/duplicate Needs")
 
     def test_commit_must_be_the_last_item(self):

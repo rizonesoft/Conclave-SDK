@@ -18,7 +18,7 @@ Run `python3 forge.py doctor <repo> wordpress` after each step; it lists what is
 
 ## 2. SSH/SFTP
 
-Look for an existing Conclave item first (`conclave-op item list --vault Conclave`, titles only). Reuse a working one instead of resetting.
+Look for an existing vault item first (`<vault.cli> item list --vault <vault.name>`, using `[vault]` from `.conclave/local.toml` or `.private/local.toml`, defaults `conclave-op` and `Conclave`; titles only). Reuse a working one instead of resetting.
 
 - **Pressable:** with the owner's approval, `python3 scripts/sftp-item.py --title "<Site> Production SSH SFTP"` resets the owner FTP account's password through the Pressable MCP and pipes it straight into a new vault item. It needs the Pressable MCP connection from step 3 pinned first. Put the printed `item_id` and `username` into `ssh.item` and `ssh.username`.
 - **WordPress.com (Atomic):** the connector cannot create SFTP credentials, so this is the owner's step: Hosting Dashboard, the site, Settings, SFTP/SSH, Create credentials, then Enable SSH access. Ask the owner to create a Conclave Login item (never paste the password in chat) with fields labelled `username`, `password`, `hostname` (the SFTP URL shown there), `ssh_hostname` (`ssh.wp.com`), `port`, `site_id`, `site_url` and `environment`, matching the pin exactly. Both hosts are checked, so an edited pin can never send the password elsewhere. Copy the SFTP URL and username into `ssh.sftp_host` and `ssh.username`, and the item's id into `ssh.item`.
@@ -32,13 +32,13 @@ Then add the SSH host key once (`ssh-keyscan -t ed25519 <ssh_host> >> ~/.ssh/kno
   2. `<site>-wordpress`, `scheme: basic`, `url: <url>/wp-json/mcp/mcp-adapter-default-server`, `username` and `wordpress_user_id` from `bin/wp-remote user list --role=administrator`.
 
   With approval, enable the adapter with Pressable `toggle_site_wordpress_mcp` (Pressable installs and updates `mcp-adapter`). If Elementor 4.3+ is active and `bin/wp-remote option get elementor_mcp_enabled` is missing or false, Elementor removes the adapter's default server: set the option to `1` after a backup (the reference project's "The Elementor 4.3 trap"). With approval, run `python3 scripts/create-application-password.py <site>-wordpress --title "<Site> Production WordPress MCP"` and put the printed UUID into `application_password_uuid` and the item id into `item`. Prove both with `python3 scripts/check-mcp.py`.
-- **WordPress.com:** the WordPress.com connector (user scope) is the WordPress MCP. Confirm `wpcom-user-sites` reports `mcp_access: available` for the site. Add nothing to `.mcp.json` and never install `mcp-adapter`, unless the owner asks for the site's own MCP servers (the MCP Adapter or Elementor MCP) beside the connector: then pin each as a `basic` entry whose url is on the pinned site under `/wp-json/`, with its Application Password in a new vault item, and port `mcp-headers.py`, `check-mcp.py`, `create-application-password.py` and `lib/mcp_http.py` from `hosts/pressable/templates/scripts/` as road-diamond-com did. `wp_site.py` refuses any other url and every `bearer` entry on a WordPress.com pin.
+- **WordPress.com:** the WordPress.com connector (user scope) is the WordPress MCP. Confirm `wpcom-user-sites` reports `mcp_access: available` for the site. Add nothing to `.mcp.json` and never install `mcp-adapter`, unless the owner asks for the site's own MCP servers (the MCP Adapter or Elementor MCP) beside the connector: then pin each as a `basic` entry whose url is on the pinned site under `/wp-json/`, with its Application Password in a new vault item, and port `mcp-headers.py`, `check-mcp.py`, `create-application-password.py` and `lib/mcp_http.py` from `hosts/pressable/templates/scripts/`. `wp_site.py` refuses any other url and every `bearer` entry on a WordPress.com pin.
 
 If the site still has Novamira, ask before removing it and follow the port source's "Novamira removal" recipe; never install it.
 
 ## 4. Local DDEV (Pressable; WordPress.com Atomic on request)
 
-WordPress.com sites get no DDEV unless the owner asks for the mirror on an Atomic site (SSH; a Simple site never has one): then copy `.ddev/providers/production.yaml`, `bin/ddev` and `bin/wp` from `hosts/pressable/templates/` as road-diamond-com did. Match production's PHP and database versions (`bin/wp-remote cli info`, `bin/wp-remote db query 'SELECT VERSION()'`):
+WordPress.com sites get no DDEV unless the owner asks for the mirror on an Atomic site (SSH; a Simple site never has one): then copy `.ddev/providers/production.yaml`, `bin/ddev` and `bin/wp` from `hosts/pressable/templates/`. Match production's PHP and database versions (`bin/wp-remote cli info`, `bin/wp-remote db query 'SELECT VERSION()'`):
 
 ```bash
 bin/ddev config --project-type=wordpress --docroot=public --php-version=<x.y> --database=mariadb:<x.y> --router-http-port=8088 --router-https-port=8448

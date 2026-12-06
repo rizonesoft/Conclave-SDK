@@ -112,7 +112,7 @@ TABLE = ("# TODO-01 -- Demo\n\n## Implementation Order\n\n| Order | § | Deliver
 
 def windowless():
     """No console window of its own for any process a test starts on Windows (a console child of a parent with
-    none opens one over the owner's work: 2026-11-12, Office's launcher tests flashed 5 to 10); 0 elsewhere."""
+    none opens one over the owner's work: 2026-11-12, launcher tests flashed 5 to 10); 0 elsewhere."""
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 

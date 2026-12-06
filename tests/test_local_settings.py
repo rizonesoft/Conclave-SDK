@@ -69,7 +69,7 @@ class LocalSettingsReaderTests(unittest.TestCase):
         _write(
             self.root,
             ".private/local.toml",
-            '[alert]\nsender = "ov@example.com"\nto = "ov-to@example.com"\nkey_item = "op://Conclave/item1"\n'
+            '[alert]\nsender = "ov@example.com"\nto = "ov-to@example.com"\nkey_item = "op://Vault/item1"\n'
             '[nested.deep]\nkeep = "from-overlay"\nwin = "from-overlay"\n'
             '[replace]\nlist_val = ["a", "b"]\nstr_val = "keep"\ntable_to_scalar = { k = 1 }\n',
         )
@@ -83,7 +83,7 @@ class LocalSettingsReaderTests(unittest.TestCase):
         merged = self.ls.read_local_settings(self.root)
         self.assertEqual(merged["alert"]["sender"], "ov@example.com")
         self.assertEqual(merged["alert"]["to"], "local-to@example.com")
-        self.assertEqual(merged["alert"]["key_item"], "op://Conclave/item1")
+        self.assertEqual(merged["alert"]["key_item"], "op://Vault/item1")
         self.assertEqual(merged["nested"]["deep"], {"keep": "from-overlay", "win": "from-override"})
         self.assertEqual(merged["replace"]["list_val"], [])
         self.assertEqual(merged["replace"]["str_val"], "")
@@ -343,7 +343,7 @@ class ConsumerIntegrationTests(unittest.TestCase):
         _write(
             self.root,
             ".private/local.toml",
-            '[alert]\nsender = "ov@example.com"\nto = "ov-to@example.com"\nkey_item = "op://Conclave/item1"\n',
+            '[alert]\nsender = "ov@example.com"\nto = "ov-to@example.com"\nkey_item = "op://Vault/item1"\n',
         )
         cfg = alert.settings(str(self.root))
         self.assertEqual(cfg["sender"], "ov@example.com")
@@ -365,7 +365,7 @@ class ConsumerIntegrationTests(unittest.TestCase):
         _write(
             self.root,
             ".conclave/local.toml",
-            '[alert]\nsender = "a@example.com"\nto = "b@example.com"\nkey_item = "op://Conclave/item1"\n',
+            '[alert]\nsender = "a@example.com"\nto = "b@example.com"\nkey_item = "op://Vault/item1"\n',
         )
         with self.assertRaisesRegex(alert.Refused, r"\.private/local\.toml"):
             alert.settings(str(self.root))
@@ -409,7 +409,7 @@ class ConsumerIntegrationTests(unittest.TestCase):
         _write(
             target,
             ".private/local.toml",
-            '[alert]\nsender = "ov@example.com"\nto = "owner@example.com"\nkey_item = "op://Conclave/item1"\n',
+            '[alert]\nsender = "ov@example.com"\nto = "owner@example.com"\nkey_item = "op://Vault/item1"\n',
         )
         other_cwd = self.root / "other_cwd"
         other_cwd.mkdir()
@@ -453,7 +453,7 @@ class ConsumerIntegrationTests(unittest.TestCase):
         _write(
             target,
             ".private/local.toml",
-            '[alert]\nsender = "ov@example.com"\nto = "owner@example.com"\nkey_item = "op://Conclave/item1"\n',
+            '[alert]\nsender = "ov@example.com"\nto = "owner@example.com"\nkey_item = "op://Vault/item1"\n',
         )
         proc = subprocess.run(
             [sys.executable, str(target / ".conclave/automations/alert.py"), "demo-check", "--dry-run"],
@@ -736,7 +736,7 @@ class ConsumerIntegrationTests(unittest.TestCase):
         target = self.root / "wp_both_bad_override"
         target.mkdir()
         forge.apply_kit(target, "wordpress")
-        _write(target, ".private/local.toml", '[vault]\ncli = "conclave-op"\nname = "Conclave"\n')
+        _write(target, ".private/local.toml", '[vault]\ncli = "conclave-op"\nname = "Vault"\n')
         _write(target, ".conclave/local.toml", "vault = []\n")
         orig_path = list(sys.path)
         saved = {name: sys.modules.pop(name, None) for name in ("wp_site", "site_ssh")}
@@ -1386,13 +1386,13 @@ class ConsumerIntegrationTests(unittest.TestCase):
         _write(
             self.root,
             ".private/local.toml",
-            '[alert]\nsender = "ov@example.com"\nto = "owner@example.com"\nkey_item = "op://Conclave/item1"\n',
+            '[alert]\nsender = "ov@example.com"\nto = "owner@example.com"\nkey_item = "op://Vault/item1"\n',
         )
         _write(self.root, ".conclave/local.toml", '[paths]\nscratch = "C:\\\\work\\\\tmp"\n')
         cfg = alert.settings(str(self.root))
         self.assertEqual(cfg["sender"], "ov@example.com")
         self.assertEqual(cfg["to"], "owner@example.com")
-        self.assertEqual(cfg["key_item"], "op://Conclave/item1")
+        self.assertEqual(cfg["key_item"], "op://Vault/item1")
 
     def test_private_gitignore_in_sdk_and_provisioned_target(self):
         import forge
@@ -1424,6 +1424,81 @@ class ConsumerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(target_check.returncode, 0, target_check.stderr)
         self.assertIn(".private/", target_check.stdout)
+
+    def test_owner_overlay_migration_value_and_origin_parity(self):
+        """Moving [vault], [alert], [[projects]], [wordpress] to .private/local.toml while keeping [paths]
+        in .conclave/local.toml preserves exact value-for-value parity and per-group origins."""
+        ls = _load("test_ls_mig_parity", KIT_LS)
+        full_toml = (
+            '[paths]\nscratch = "C:\\\\work\\\\scratch"\n\n'
+            '[vault]\ncli = "conclave-op"\nname = "Vault"\n\n'
+            '[alert]\nsender = "alerts@example.com"\nto = "owner@example.com"\nkey_item = "op://Vault/item1"\n\n'
+            '[[projects]]\nname = "alpha"\npath = "C:\\\\work\\\\alpha"\n\n'
+            '[[projects]]\nname = "beta"\npath = "C:\\\\work\\\\beta"\n\n'
+            '[wordpress]\nreference = "C:\\\\work\\\\ref"\nport_source = "C:\\\\work\\\\port"\n'
+        )
+        _write(self.root, ".conclave/local.toml", full_toml)
+        before_data, _, _ = ls.load_local_settings_with_origins(self.root)
+
+        owner_toml = full_toml.split("[vault]", 1)[1]
+        _write(self.root, ".private/local.toml", "[vault]" + owner_toml)
+        _write(self.root, ".conclave/local.toml", '[paths]\nscratch = "C:\\\\work\\\\scratch"\n')
+
+        after_data, _, origins = ls.load_local_settings_with_origins(self.root)
+        self.assertEqual(after_data, before_data)
+        for grp in ("vault", "alert", "projects", "wordpress"):
+            self.assertEqual(origins.get((grp,)), ".private/local.toml")
+        self.assertEqual(origins.get(("paths",)), ".conclave/local.toml")
+
+        # Equal-size but altered [[projects]] list must fail value-for-value comparison
+        altered_owner = ("[vault]" + owner_toml).replace('name = "beta"', 'name = "gamma"')
+        _write(self.root, ".private/local.toml", altered_owner)
+        altered_data, _, _ = ls.load_local_settings_with_origins(self.root)
+        self.assertEqual(len(altered_data["projects"]), len(before_data["projects"]))
+        self.assertNotEqual(altered_data, before_data)
+
+    def test_public_core_has_no_owner_or_client_literals(self):
+        """Tracked public core files carry no client site names or non-neutral owner fixtures outside
+        the exact documented overlay repository slug references."""
+        import re
+
+        forbidden = re.compile(
+            "|".join([
+                "road-" + "diamond",
+                "Demo" + "'s",
+                "Office" + "'s",
+                "op://" + "Conclave",
+                "rizone" + "tech",
+            ]),
+            re.IGNORECASE,
+        )
+        allowed_overlay_slug = (
+            ("forge.py", 'DEFAULT_OVERLAY_REPO = "rizone' + 'tech/Conclave-SDK-private"'),
+            ("AGENTS.md", "(from `rizone" + "tech/Conclave-SDK-private`)"),
+        )
+        res = subprocess.run(
+            ["git", "ls-files", "kits", "forge.py", "scripts", "tests", ".claude", ".codex", ".agents", "AGENTS.md"],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        hits = []
+        for rel in res.stdout.splitlines():
+            p = REPO / rel
+            if not p.is_file():
+                continue
+            try:
+                text = p.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if forbidden.search(line):
+                    if any(rel == f and marker in line for f, marker in allowed_overlay_slug):
+                        continue
+                    hits.append(f"{rel}:{lineno}")
+        self.assertEqual(hits, [], f"unexpected owner/client literals in public core: {hits}")
 
 
 if __name__ == "__main__":

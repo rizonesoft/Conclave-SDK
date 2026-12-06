@@ -2,7 +2,7 @@
 
 Additive overlay that connects a WordPress project to its one live site on Pressable or WordPress.com: a site pin, SSH/SFTP through a pinned Conclave credential, the WordPress MCP and, on Pressable (or a WordPress.com Atomic site that asks for one), a pull-only DDEV mirror. It also brings PHPCS WordPress-Extra wiring and the `wordpress-site-safety` and `wordpress-connect` skills for Gemini (`.agents/`), Claude (`.claude/`) and Codex (`.codex/`). No site, vault or owner is named in the kit: the vault and its tool come from `[vault]` in `.conclave/local.toml` or `.private/local.toml`, and the projects the setup is modelled on from `[wordpress]` there (the base kit's `.conclave/local.example.toml` is the template).
 
-The kit copies files and never installs WordPress, WP-CLI, PHPCS, DDEV or a plugin. A local WordPress tree is optional: on Pressable the `wordpress-connect` skill creates it with DDEV, and a WordPress.com site has none unless the owner asks for the mirror on an Atomic site (SSH), as road-diamond-com did. Install `kits/base` (or `python forge.py init`) first when the repo should speak the full agent contract.
+The kit copies files and never installs WordPress, WP-CLI, PHPCS, DDEV or a plugin. A local WordPress tree is optional: on Pressable the `wordpress-connect` skill creates it with DDEV, and a WordPress.com site has none unless the owner asks for the mirror on an Atomic site (SSH). Install `kits/base` (or `python forge.py init`) first when the repo should speak the full agent contract.
 
 ## What lands
 

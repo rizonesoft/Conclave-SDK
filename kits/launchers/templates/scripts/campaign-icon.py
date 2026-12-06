@@ -425,7 +425,7 @@ def hex_colour(value: str) -> tuple[int, int, int]:
 
 
 def badge_frame(size: int, rgba: bytearray, fill: str, mark: str | None) -> bytearray:
-    """`rgba` (a `size`-square frame) with the runner's badge in the bottom right: Office's geometry, a white ring
+    """`rgba` (a `size`-square frame) with the runner's badge in the bottom right: standard badge geometry, a white ring
     around the runner's colour, and the mark in white from MARK_FROM pixels up."""
     out = bytearray(rgba)
     radius = size * 0.24

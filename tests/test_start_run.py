@@ -31,7 +31,7 @@ $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $env:STUB_REPORT -E
 def windowless():
     """The creation flag that starts a console child with no window of its own: these tests start pwsh, and on
     Windows a console child of a parent with no console (as some runners are) opens one that shows over the owner's
-    work. On 2026-11-12 Office's launcher tests flashed 5 to 10 console windows per run."""
+    work. On 2026-11-12 launcher tests flashed 5 to 10 console windows per run."""
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
@@ -198,7 +198,7 @@ class StartRunTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "a .lnk shortcut is a Windows file")
     def test_the_two_campaign_shortcuts_start_this_script_for_their_runner_with_a_badged_icon(self):
-        # The owner's shape (2026-11-12), as Office's and Isotone's launchers have it: "<project> Claude campaign" and
+        # Standard launcher shape (2026-11-12): "<project> Claude campaign" and
         # "<project> Gemini campaign", each with the project's mark and its runner's badge, locking the Windows
         # Terminal tab title with --title and --suppressApplicationTitle when wt.exe is available.
         def read_shortcut(link):

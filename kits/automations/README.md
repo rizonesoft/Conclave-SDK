@@ -1,6 +1,6 @@
 # Automations kit
 
-Additive overlay that gives a project scheduled jobs that report their own failures: one task list, one runner that logs every run and emails the operator when one fails, installers for Windows Task Scheduler and for systemd user timers on Linux and WSL, and a skill for Gemini (`.agents/`), Claude (`.claude/`) and Codex (`.codex/`). Generalized from Demo's `.conclave/automations/` (2026-10-19), which was itself adapted from the Rizonetech systemd automations; Demo's `tasks.json` loads unchanged.
+Additive overlay that gives a project scheduled jobs that report their own failures: one task list, one runner that logs every run and emails the operator when one fails, installers for Windows Task Scheduler and for systemd user timers on Linux and WSL, and a skill for Gemini (`.agents/`), Claude (`.claude/`) and Codex (`.codex/`). Generalized from an existing project's `.conclave/automations/` layout (2026-10-19) so existing `tasks.json` files load unchanged.
 
 ## What lands
 

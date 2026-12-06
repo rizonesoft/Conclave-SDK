@@ -99,7 +99,7 @@ elif rest[:1] == ["find"]:
 
 def windowless(group=False):
     """No console window of its own for any process a test starts on Windows (a console child of a parent with
-    none opens one over the owner's work: 2026-11-12, Office's launcher tests flashed 5 to 10), in a process group of
+    none opens one over the owner's work: 2026-11-12, launcher tests flashed 5 to 10), in a process group of
     its own with `group`; 0 elsewhere."""
     if os.name != "nt":
         return 0

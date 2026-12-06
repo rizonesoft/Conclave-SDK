@@ -11,9 +11,9 @@
 #   pwsh scripts/start-run.ps1 -Effort high       start the run at another effort (default medium)
 #   pwsh scripts/start-run.ps1 -TakeOver          take over a held run guard without being asked
 #
-# Each shortcut's icon is the SDK's mark (assets/brand/conclave-sdk.ico) with its runner's badge in the corner, as
-# Office's and Isotone's campaign launchers carry it: rendered on this machine into %LOCALAPPDATA%\Conclave-SDK by the
-# launchers kit's stdlib renderer (kits/launchers/templates/scripts/campaign-icon.py), never into the repository.
+# Each shortcut's icon is the SDK's mark (assets/brand/conclave-sdk.ico) with its runner's badge in the corner:
+# rendered on this machine into %LOCALAPPDATA%\Conclave-SDK by the launchers kit's stdlib renderer
+# (kits/launchers/templates/scripts/campaign-icon.py), never into the repository.
 #
 # The goal is a Claude Code /goal, which is checked after every turn: the plan finished through the process-plan
 # skill. That skill starts the run guard itself (scripts/campaign_guard.py and a heartbeat inside the session), so this
