@@ -158,12 +158,19 @@ def _run(cmd, cwd=None, timeout=300, env=None, stdin_bytes=None):
         return subprocess.CompletedProcess(cmd, 126, b"", b"os error\n")
 
 
+def _is_path_inside_root(candidate, root):
+    """True when candidate resolves to root itself or any descendant beneath root (volume-root safe)."""
+    real_root = os.path.normcase(os.path.realpath(root))
+    real_cand = os.path.normcase(os.path.realpath(candidate))
+    try:
+        return os.path.commonpath([real_root, real_cand]) == real_root
+    except ValueError:
+        return False
+
+
 def _check_tmpdir_outside_repo(root):
     """Return an error string if tempfile.gettempdir() resolves inside root, else None."""
-    real_root = os.path.realpath(root)
-    tmp_dir = tempfile.gettempdir()
-    real_tmp = os.path.realpath(tmp_dir)
-    if real_tmp == real_root or real_tmp.startswith(real_root + os.sep):
+    if _is_path_inside_root(tempfile.gettempdir(), root):
         return "temp directory is inside the worktree; set TMPDIR outside it"
     return None
 
@@ -176,9 +183,7 @@ def _read_baseline_ignore(git_exe, root, ignore_file=None):
     if ignore_file is not None:
         if _has_redirected_ancestor(ignore_file):
             return None, "ignore file or ancestor is a link, refusing"
-        real_root = os.path.realpath(root)
-        real_ign = os.path.realpath(ignore_file)
-        if real_ign == real_root or real_ign.startswith(real_root + os.sep):
+        if _is_path_inside_root(ignore_file, root):
             return None, "explicit ignore file inside checkout, refusing"
         try:
             st = os.lstat(ignore_file)

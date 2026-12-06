@@ -839,6 +839,15 @@ class TestBaselineAndTempErrors(unittest.TestCase):
             self.assertEqual(r2.returncode, 2)
             self.assertIn("inside checkout", r2.stderr.decode("utf-8", "replace"))
 
+            # Volume-root checkout (e.g. D:\ on Windows or / on POSIX) must also refuse descendants
+            drive_root = os.path.splitdrive(os.path.realpath(in_repo_ign))[0] + os.sep
+            text3, err3 = leak_scan._read_baseline_ignore(leak_scan._find_git(), drive_root, ignore_file=in_repo_ign)
+            self.assertIsNone(text3)
+            self.assertIn("inside checkout", err3)
+            # Sibling directory sharing a prefix (repo vs repo-sibling) must NOT be treated as inside
+            sibling = os.path.join(tmp, "repo-sibling", "ok.ignore")
+            self.assertFalse(leak_scan._is_path_inside_root(sibling, repo))
+
     def test_tmpdir_inside_worktree_refused_without_writing_into_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
