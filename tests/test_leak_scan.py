@@ -1427,7 +1427,8 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertNotIn(marker, out_a)
             self.assertEqual(_git(new_bare, "for-each-ref").stdout.strip(), b"")
 
-            # (b) Repoint both fetch+push URL (set-url) and push a brand-new clean topic branch above marked ancestor
+            # (b) Clear explicit pushurl and repoint fetch+push URL (set-url); push clean topic branch
+            _git(clone, "config", "--unset-all", "remote.origin.pushurl")
             _git(clone, "remote", "set-url", "origin", new_bare)
             _git(clone, "checkout", "-b", "topic-clean")
             with open(os.path.join(clone, "topic.txt"), "w", encoding="utf-8") as f:
@@ -1442,9 +1443,13 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertNotIn(marker, out_b)
             self.assertNotEqual(_git(new_bare, "rev-parse", "--verify", "refs/heads/topic-clean").returncode, 0)
 
-            # (c) Direct push to destination path without named remote -> refused
+            # (c) Direct push to destination path without named remote -> refused with ancestor finding
             p_direct = _git(clone, "push", new_bare, "topic-clean", env=env)
             self.assertNotEqual(p_direct.returncode, 0)
+            out_c = (p_direct.stdout + p_direct.stderr).decode("utf-8", "replace")
+            self.assertIn(marked_sha[:12], out_c)
+            self.assertIn("deny-list", out_c)
+            self.assertNotIn(marker, out_c)
             self.assertEqual(_git(new_bare, "for-each-ref").stdout.strip(), b"")
 
             # (e) Malformed stdin (option-shaped SHA and extra 5th field) -> hook exits 2 with redacted diagnostic
@@ -1462,6 +1467,50 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
                 err_txt = (res_bad.stdout + res_bad.stderr).decode("utf-8", "replace")
                 self.assertIn("malformed pre-push input at ref#0", err_txt)
                 self.assertNotIn(needle, err_txt)
+
+            # (f) Local refs/replace graft hiding marked ancestor does not bypass pre-push scan
+            tip_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            self.assertEqual(_git(clone, "replace", "--graft", tip_sha).returncode, 0)
+            p_graft = _git(clone, "push", new_bare, "topic-clean", env=env)
+            self.assertNotEqual(p_graft.returncode, 0)
+            out_f = (p_graft.stdout + p_graft.stderr).decode("utf-8", "replace")
+            self.assertIn(marked_sha[:12], out_f)
+            self.assertIn("deny-list", out_f)
+            self.assertNotIn(marker, out_f)
+            self.assertEqual(_git(new_bare, "for-each-ref").stdout.strip(), b"")
+
+            # (g) Unicode nonbreaking space in ref name accepted, and duplicate tips deduplicated
+            nbsp_ref = "refs/heads/release\u00a0notes"
+            stdin_nbsp = (
+                f"{nbsp_ref} {tip_sha} {nbsp_ref} {zero}\n"
+                f"refs/heads/topic-clean {tip_sha} refs/heads/topic-clean {zero}\n"
+            )
+            ranges, ref_errs = leak_scan._resolve_push_ranges(shutil.which("git"), clone, stdin_nbsp)
+            self.assertEqual(ref_errs, [])
+            self.assertEqual(ranges, [tip_sha])
+
+            # (h) SHA-256 repository commit messages are parsed and scanned (64-hex headers)
+            sha256_repo = os.path.join(tmp, "sha256_repo")
+            os.makedirs(sha256_repo)
+            init256 = _git(sha256_repo, "init", "--object-format=sha256", "-b", "main")
+            self.assertEqual(init256.returncode, 0, init256.stderr.decode("utf-8", "replace"))
+            _git(sha256_repo, "config", "user.email", "test@example.com")
+            _git(sha256_repo, "config", "user.name", "Test")
+            with open(os.path.join(sha256_repo, "clean.txt"), "w", encoding="utf-8") as f:
+                f.write("clean tree\n")
+            _git(sha256_repo, "add", "clean.txt")
+            secret_msg = _fake_secret()
+            _git(sha256_repo, "commit", "-m", f"root commit\n\napi_key = {secret_msg}")
+            sha256_head = _git(sha256_repo, "rev-parse", "HEAD").stdout.decode().strip()
+            self.assertEqual(len(sha256_head), 64)
+            ex_findings, ex_err = leak_scan.scan_gitleaks_extras(
+                shutil.which("gitleaks"), shutil.which("git"), sha256_repo, sha256_head,
+            )
+            self.assertIsNone(ex_err)
+            self.assertTrue(
+                any(c == sha256_head[:12] and loc == "message" for c, loc, _ in ex_findings),
+                f"expected SHA-256 commit-message finding, got: {ex_findings}",
+            )
 
 
 class CISecretsScanTests(unittest.TestCase):

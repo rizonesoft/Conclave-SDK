@@ -27,7 +27,6 @@ from urllib.parse import urlparse
 
 MINIMUM_GITLEAKS_VERSION = (8, 19, 0)
 MINIMUM_GITLEAKS_MAJOR = 8
-ZERO_SHA = "0" * 40
 TRUSTED_GITLEAKS_CONFIG = "[extend]\nuseDefault = true\n"
 
 _GIT_OCTAL_RE = re.compile(rb"\\([0-3][0-7]{2})")
@@ -59,10 +58,11 @@ def _git_unquote(name):
 
 
 def _clean_git_env(env=None):
-    """Copy env with repository-local Git variables removed so nested git calls stay scoped."""
+    """Copy env with repository-local Git variables removed and replacement refs disabled."""
     cleaned = dict(os.environ if env is None else env)
     for key in _GIT_ENV_STRIP:
         cleaned.pop(key, None)
+    cleaned["GIT_NO_REPLACE_OBJECTS"] = "1"
     return cleaned
 
 
@@ -353,7 +353,7 @@ def scan_gitleaks(gitleaks_exe, root, range_spec, full_history=False, git_exe=No
             cmd.extend(["--log-opts", range_spec])
         cmd.append(git_dir)
 
-        result = _run(cmd, cwd=tmp_dir, timeout=600)
+        result = _run(cmd, cwd=tmp_dir, env=_clean_git_env(), timeout=600)
         if result.returncode == 124:
             scan_err = "gitleaks timed out"
         elif result.returncode != 0:
@@ -504,7 +504,7 @@ def _looks_high_entropy_token(value):
 
 
 _COMMIT_MARKER = "\x1e__CONCLAVE_COMMIT__"
-_COMMIT_HEADER_RE = re.compile(r"^\n?" + re.escape(_COMMIT_MARKER) + r"([0-9a-f]{40})$")
+_COMMIT_HEADER_RE = re.compile(r"^\n?" + re.escape(_COMMIT_MARKER) + r"([0-9a-f]{40}|[0-9a-f]{64})$")
 _STDIN_BATCH_MAX_BYTES = 512 * 1024
 _STDIN_OVERLAP_CHARS = 256
 
@@ -1267,15 +1267,17 @@ def _repo_sha_len(git_exe, root, env):
     return None, f"unsupported repository object format: {fmt}"
 
 
-def _resolve_push_ranges(git_exe, root, remote_name, stdin_text):
+def _resolve_push_ranges(git_exe, root, stdin_text):
     """Parse git pre-push stdin lines into (ranges, errors) with redacted ref#N identifiers.
 
-    Validates exact 4-field protocol lines and object-format hex IDs. Every newly created
-    destination ref (all-zero remote SHA) scans all commits reachable from local_sha so stale
-    local tracking refs on a repointed remote can never exclude outgoing ancestry; updates to
-    existing destination refs retain remote_sha..local_sha.
+    Validates exact 4-field ASCII-space protocol lines and object-format hex IDs (preserving
+    Unicode characters inside ref names). Every newly created destination ref (all-zero remote
+    SHA) scans all commits reachable from local_sha so stale local tracking refs on a repointed
+    remote can never exclude outgoing ancestry; updates to existing destination refs retain
+    remote_sha..local_sha. Identical ranges are deduplicated in order.
     """
     ranges = []
+    seen_ranges = set()
     errors = []
     env = _clean_git_env()
     sha_len, fmt_err = _repo_sha_len(git_exe, root, env)
@@ -1284,14 +1286,14 @@ def _resolve_push_ranges(git_exe, root, remote_name, stdin_text):
     zero_sha = "0" * sha_len
     hex_re = re.compile(rf"^[0-9a-f]{{{sha_len}}}$")
     ref_idx = 0
-    for raw_line in stdin_text.splitlines():
-        line = raw_line.strip()
+    for raw_line in stdin_text.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if not line:
             continue
         ref_label = f"ref#{ref_idx}"
         ref_idx += 1
-        parts = line.split()
-        if len(parts) != 4:
+        parts = line.split(" ")
+        if len(parts) != 4 or not parts[0] or not parts[2]:
             errors.append(f"malformed pre-push input at {ref_label}")
             continue
         _local_ref, local_sha, _remote_ref, remote_sha = parts
@@ -1300,10 +1302,10 @@ def _resolve_push_ranges(git_exe, root, remote_name, stdin_text):
             continue
         if local_sha == zero_sha:
             continue
-        if remote_sha == zero_sha:
-            ranges.append(local_sha)
-        else:
-            ranges.append(f"{remote_sha}..{local_sha}")
+        spec = local_sha if remote_sha == zero_sha else f"{remote_sha}..{local_sha}"
+        if spec not in seen_ranges:
+            seen_ranges.add(spec)
+            ranges.append(spec)
     return ranges, errors
 
 
@@ -1412,9 +1414,8 @@ def main():
                 errors.append(f"deny-list scan: {dl_scan_error}")
     else:
         if args.pre_push:
-            remote_name, _remote_url = args.pre_push
             stdin_text = sys.stdin.read()
-            ranges, ref_errors = _resolve_push_ranges(git_exe, root, remote_name, stdin_text)
+            ranges, ref_errors = _resolve_push_ranges(git_exe, root, stdin_text)
             errors.extend(ref_errors)
         else:
             ranges = [args.range_spec]
