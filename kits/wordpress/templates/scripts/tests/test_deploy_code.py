@@ -83,6 +83,7 @@ class StatefulFakeRemote:
         self.drop_ack_after_publish = False
         self.interrupt_after_exchange_before_backup = False
         self.interrupt_before_exchange_partial_swap = False
+        self.publisher_still_alive_on_probe = False
         self.fail_mu_backup_truncated = False
         self.fail_recovery_probe = False
         self.fail_lock_release = False
@@ -310,6 +311,8 @@ class StatefulFakeRemote:
         if "echo HAS_BACKUP" in cmd and "LIVE_ID:" in cmd:
             if self.fail_recovery_probe:
                 raise subprocess.TimeoutExpired(cmd, timeout)
+            if self.publisher_still_alive_on_probe:
+                return subprocess.CompletedProcess(arguments, 0, "PUB_ALIVE\n", "")
             m_bk = re.search(r"if \[ -e ([^\s;]+) \]; then echo HAS_BACKUP;", cmd)
             m_lv = re.search(r"if \[ -e ([^\s;]+) \]; then printf 'LIVE_ID:", cmd)
             m_st = re.search(r"if \[ -e ([^\s;]+) \]; then printf 'STAGE_ID:", cmd)
@@ -671,6 +674,22 @@ class DeployCodeTests(unittest.TestCase):
                 self.assertIn("previous release inode verified untouched", err.getvalue())
                 self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
                 self.assertFalse((live_dir / "partial-incoming.php").exists())
+
+                # 3d-alive. Remote publisher still active during recovery probe -> reports uncertain & preserves paths!
+                fake.interrupt_before_exchange_partial_swap = True
+                fake.publisher_still_alive_on_probe = True
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                fake.interrupt_before_exchange_partial_swap = False
+                fake.publisher_still_alive_on_probe = False
+                self.assertEqual(rc, 1)
+                self.assertIn("remote publisher still active", err.getvalue())
+                # Clean leftover swap dir from simulated live publisher before next sub-case
+                for p in (fake.wp_fs / "wp-content" / "plugins").glob(".conclave-swap-*"):
+                    shutil.rmtree(p)
 
                 # 3d. Interrupted directory exchange BEFORE backup exists: recovery checks orig_dev_ino on swap_path and unswaps v2 back!
                 fake.interrupt_after_exchange_before_backup = True

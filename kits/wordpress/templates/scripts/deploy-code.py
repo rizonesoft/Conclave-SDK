@@ -527,6 +527,7 @@ def _build_publish_command(
     tmp_tar: str,
     is_single_file: bool,
     orig_mode: str | None = None,
+    pub_pid_path: str | None = None,
 ) -> str:
     """Build a remote publish command that tries direct atomic rename/renameat2 from private `$HOME/.conclave-deploy` first.
 
@@ -544,9 +545,14 @@ def _build_publish_command(
     qexchange = shlex.quote(_RENAME_EXCHANGE_PY)
     qreplace = shlex.quote(_REPLACE_PY)
     restore_dir_mode = orig_mode if (orig_mode and orig_mode.isdigit()) else "0755"
+    pid_prefix = ""
+    if pub_pid_path:
+        qpid = shlex.quote(pub_pid_path)
+        pid_prefix = f"printf '%s\\n' \"$$\" > {qpid}; trap 'rm -f {qpid}' EXIT; "
 
     if is_single_file:
         return (
+            f"{pid_prefix}"
             f"if [ -e {qlive} ]; then "
             f"  if cp -p {qlive} {qbtmp} && python3 -c {qreplace} {qbtmp} {qbackup}; then "
             f"    echo BACKED_UP; "
@@ -569,6 +575,7 @@ def _build_publish_command(
     prep_swap = _checked_dir_copy(stage_path, swap_path, tmp_tar, "0755")
     copy_backup = _checked_dir_copy(swap_path, backup_tmp, tmp_tar, "0700")
     return (
+        f"{pid_prefix}"
         f"if [ -e {qlive} ]; then "
         f"  python3 -c {qexchange} {qstage} {qlive}; rc=$?; "
         f"  if [ $rc -eq 0 ]; then "
@@ -674,6 +681,7 @@ def _recover_ambiguous_publish(
     orig_dev_ino: str | None,
     orig_mode: str | None,
     swap_lines: list[str],
+    pub_pid_path: str | None = None,
 ) -> tuple[str, bool]:
     """Determine actual remote state using pre-publish inode identity (`orig_dev_ino`) and recover before reporting.
 
@@ -690,7 +698,22 @@ def _recover_ambiguous_publish(
     qstat = shlex.quote(_STAT_ID_PY)
     qexchange = shlex.quote(_RENAME_EXCHANGE_PY)
     restore_dir_mode = orig_mode if (orig_mode and orig_mode.isdigit()) else "0755"
+    quiesce = ""
+    if pub_pid_path:
+        qpid = shlex.quote(pub_pid_path)
+        quiesce = (
+            f"if [ -f {qpid} ]; then "
+            f"  pid=$(cat {qpid} 2>/dev/null); "
+            f"  if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then "
+            f"    kill -TERM \"$pid\" 2>/dev/null; sleep 1; "
+            f"    if kill -0 \"$pid\" 2>/dev/null; then kill -KILL \"$pid\" 2>/dev/null; sleep 1; fi; "
+            f"    if kill -0 \"$pid\" 2>/dev/null; then echo PUB_ALIVE; exit 0; fi; "
+            f"  fi; "
+            f"  rm -f {qpid}; "
+            f"fi; "
+        )
     probe_cmd = (
+        f"{quiesce}"
         f"if [ -e {qbackup} ]; then echo HAS_BACKUP; else echo NO_BACKUP; fi; "
         f"if [ -e {qlive} ]; then printf 'LIVE_ID:%s\\n' \"$(python3 -c {qstat} {qlive})\"; else echo NO_LIVE; fi; "
         f"if [ -e {qstage} ]; then printf 'STAGE_ID:%s\\n' \"$(python3 -c {qstat} {qstage})\"; else echo NO_STAGE; fi; "
@@ -701,6 +724,8 @@ def _recover_ambiguous_publish(
     except (OSError, subprocess.SubprocessError):
         return f"publish outcome uncertain (could not verify live state at {live_path})", True
     probe_lines = [line.strip() for line in (probe.stdout or "").splitlines() if line.strip()]
+    if "PUB_ALIVE" in probe_lines:
+        return f"publish outcome uncertain (remote publisher still active for {live_path})", True
     if probe.returncode != 0 or not any(line in ("HAS_BACKUP", "NO_BACKUP") for line in probe_lines):
         return f"publish outcome uncertain (could not verify live state at {live_path})", True
 
@@ -791,6 +816,7 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
     expected_hashes = {rel: sha for rel, (_, sha) in manifest.items()}
 
     lock_dir = _acquire_lock(pin, stage_root, kind, slug)
+    pub_pid_path = f"{lock_dir}/publish.pid"
     had_backup = False
     primary_failed = False
     preserve_recovery_paths = False
@@ -842,14 +868,14 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
 
         # 4. Atomically publish into live (direct private rename/renameat2 first, EXDEV sibling fallback).
         swap_cmd = _build_publish_command(
-            stage_path, swap_path, live_path, backup_tmp, backup_path, tmp_tar, is_single_file, orig_mode
+            stage_path, swap_path, live_path, backup_tmp, backup_path, tmp_tar, is_single_file, orig_mode, pub_pid_path
         )
         try:
             swap = site_ssh.run("ssh", [swap_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
         except BaseException:
             msg, preserve_recovery_paths = _recover_ambiguous_publish(
                 pin, stage_path, swap_path, rb_swap, live_path, backup_path, tmp_tar,
-                is_single_file, pre_existed, orig_dev_ino, orig_mode, [],
+                is_single_file, pre_existed, orig_dev_ino, orig_mode, [], pub_pid_path,
             )
             raise Refusal(msg, 1) from None
         swap_lines = [line.strip() for line in (swap.stdout or "").splitlines() if line.strip()]
@@ -857,7 +883,7 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
         if swap.returncode != 0 or "PUBLISHED" not in swap_lines:
             msg, preserve_recovery_paths = _recover_ambiguous_publish(
                 pin, stage_path, swap_path, rb_swap, live_path, backup_path, tmp_tar,
-                is_single_file, pre_existed, orig_dev_ino, orig_mode, swap_lines,
+                is_single_file, pre_existed, orig_dev_ino, orig_mode, swap_lines, pub_pid_path,
             )
             raise Refusal(msg, 1)
 
@@ -894,7 +920,7 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
         cleanup_ok = False
         cleanup_paths = [backup_tmp, tmp_tar, rb_swap]
         if not preserve_recovery_paths:
-            cleanup_paths.extend([stage_path, swap_path])
+            cleanup_paths.extend([stage_path, swap_path, pub_pid_path])
         try:
             cleanup_done = site_ssh.run(
                 "ssh",
