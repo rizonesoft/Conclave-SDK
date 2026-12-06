@@ -962,22 +962,28 @@ def load_deny_list(path, root=None):
 def load_overlay_deny_list(root, explicit_path=None):
     """Load the effective deny list for a repository checkout.
 
-    When explicit_path is provided (--deny-list), load that path directly (absent is
-    permitted). When explicit_path is None, inspect .private/ under root:
+    When explicit_path is provided (--deny-list), it must exist as an ordinary regular
+    non-empty UTF-8 file with non-redirected ancestors all the way to the filesystem root;
+    missing, empty, comments-only, redirected, or unreadable explicit lists fail closed.
+    When explicit_path is None, inspect .private/ under root:
     - If .private is absent (public clone), return ([], None).
-    - If .private is present, it must be an ordinary non-redirected directory holding a
-      valid, non-empty regular UTF-8 deny-list.txt; missing, empty, comments-only,
-      symlinked/junctioned, or unreadable overlay deny lists fail closed with a redacted
-      configuration error.
+    - If .private is present, it and every ancestor up to the filesystem root must be
+      ordinary non-redirected directories holding a valid, non-empty regular UTF-8
+      deny-list.txt; missing, empty, comments-only, symlinked/junctioned, or unreadable
+      overlay deny lists fail closed with a redacted configuration error.
     """
     if explicit_path is not None:
         entries, err = load_deny_list(explicit_path, root=None)
-        if err and err != "absent":
+        if err == "absent":
+            return [], "explicit deny list is missing, refusing"
+        if err:
             return [], err
+        if not entries:
+            return [], "explicit deny list has no active entries, refusing"
         return entries, None
 
     overlay_dir = os.path.join(root, ".private")
-    if _has_redirected_ancestor(overlay_dir, stop_at=root):
+    if _has_redirected_ancestor(overlay_dir, stop_at=None):
         return [], "overlay directory or ancestor is a symlink/reparse point, refusing"
     try:
         st = os.lstat(overlay_dir)
@@ -989,7 +995,7 @@ def load_overlay_deny_list(root, explicit_path=None):
         return [], "overlay path is not a directory, refusing"
 
     deny_path = os.path.join(overlay_dir, "deny-list.txt")
-    entries, err = load_deny_list(deny_path, root=root)
+    entries, err = load_deny_list(deny_path, root=None)
     if err == "absent":
         return [], "overlay present but deny list is missing, refusing"
     if err:

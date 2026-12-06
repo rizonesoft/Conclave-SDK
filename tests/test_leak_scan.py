@@ -1761,6 +1761,28 @@ class LiveDocsScrubTests(unittest.TestCase):
     )
 
     @classmethod
+    def _is_done_frontmatter(cls, text):
+        m = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", text, re.DOTALL)
+        if not m:
+            return False
+        return bool(re.search(r"(?m)^status:\s*done\s*$", m.group(1)))
+
+    @classmethod
+    def _is_stamped_section(cls, part):
+        in_fence = False
+        stamp_re = re.compile(r"^> \*\*Verified:\*\* \d{4}-\d{2}-\d{2} \| §\d+ \| [0-9a-f]{40}\s*$")
+        review_re = re.compile(r"^> \*\*Review:\*\* `[^`\r\n]+`\s*$")
+        lines = part.splitlines()
+        for idx, line in enumerate(lines):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if not in_fence and stamp_re.match(line):
+                if idx + 1 < len(lines) and review_re.match(lines[idx + 1]):
+                    return True
+        return False
+
+    @classmethod
     def _iter_live_doc_lines(cls, root):
         """Yield (rel_posix, lineno, line) for every live public doc, subtracting frozen history."""
         root_path = Path(root)
@@ -1771,7 +1793,7 @@ class LiveDocsScrubTests(unittest.TestCase):
             for sub in ("plans", "specs"):
                 sub_dir = docs_dir / sub
                 if sub_dir.is_dir():
-                    fixed_files.extend(sorted(sub_dir.glob("*.md")))
+                    fixed_files.extend(sorted(sub_dir.rglob("*.md")))
         for p in fixed_files:
             if p.is_file():
                 for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
@@ -1790,12 +1812,12 @@ class LiveDocsScrubTests(unittest.TestCase):
                         continue
                     yield rel, i, line
                 continue
-            if re.search(r"(?m)^status:\s*done\s*$", text):
+            if cls._is_done_frontmatter(text):
                 continue
             parts = re.split(r"(?m)^(?=## \d+\. )", text)
             line_offset = 1
             for part in parts:
-                is_stamped = bool(re.search(r"(?m)^> \*\*Verified:\*\*", part))
+                is_stamped = cls._is_stamped_section(part)
                 part_lines = part.splitlines()
                 if not is_stamped:
                     for idx, line in enumerate(part_lines, line_offset):
@@ -1815,9 +1837,18 @@ class LiveDocsScrubTests(unittest.TestCase):
     def _scan_deny_entries(cls, root, entries):
         pats = [re.compile(re.escape(e), re.IGNORECASE) for e in entries]
         hits = []
+        redacted_ids = {}
+        seen_paths = set()
         for rel, lineno, line in cls._iter_live_doc_lines(root):
+            path_sensitive = any(pat.search(rel) for pat in pats)
+            if path_sensitive and rel not in redacted_ids:
+                redacted_ids[rel] = f"doc#{len(redacted_ids)}"
+            display = redacted_ids.get(rel, rel)
+            if path_sensitive and rel not in seen_paths:
+                seen_paths.add(rel)
+                hits.append(f"{display}:0 [deny-list:path]")
             if any(pat.search(line) for pat in pats):
-                hits.append(f"{rel}:{lineno} [deny-list]")
+                hits.append(f"{display}:{lineno} [deny-list]")
         return hits
 
     def test_overlay_present_missing_empty_or_comments_deny_list_refuses_push(self):
@@ -1947,18 +1978,32 @@ class LiveDocsScrubTests(unittest.TestCase):
             self.assertEqual(Path(repo, "other.txt").read_text(encoding="utf-8"), "v2-worktree\n")
 
     def test_selector_catches_index_preamble_open_and_ignores_stamped(self):
-        """Live-doc selector catches hits in indexes, active preambles, and open sections while ignoring stamped history."""
+        """Live-doc selector catches exact lines in indexes, nested plans, active preambles, and open sections (even with fenced examples) while ignoring stamped history."""
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             (t / "todo" / "00-demo").mkdir(parents=True)
+            (t / "docs" / "plans" / "feature").mkdir(parents=True)
             (t / "docs" / "reviews").mkdir(parents=True)
             (t / "docs" / "phase-runs").mkdir(parents=True)
             marker = "PRIVATE_SELECTOR_MARKER"
+            (t / "docs" / "plans" / "feature" / "plan.md").write_text(f"# Nested\n{marker}\n", encoding="utf-8")
             (t / "todo" / "00-demo" / "INDEX.md").write_text(f"# Index\n{marker}\n", encoding="utf-8")
             (t / "todo" / "00-demo" / "TODO-01-active.md").write_text(
-                f"---\nstatus: active\n---\n> **Goal:** {marker}\n\n"
-                f"## 1. Stamped\n\n{marker}\n\n> **Verified:** 2026-12-06 | §1 | {'a' * 40}\n\n"
-                f"## 2. Open\n\n{marker}\n",
+                "---\n"                                                     # line 1
+                "status: active\n"                                          # line 2
+                "---\n"                                                     # line 3
+                f"> **Goal:** {marker}\n"                                   # line 4 (preamble hit)
+                "```yaml\nstatus: done\n```\n\n"                            # lines 5-8 (fenced done must NOT skip file)
+                "## 1. Stamped\n\n"                                         # lines 9-10
+                f"{marker}\n\n"                                             # lines 11-12 (stamped: MUST be ignored)
+                f"> **Verified:** 2026-12-06 | §1 | {'a' * 40}\n"           # line 13
+                "> **Review:** `docs/reviews/d00-t01-s1.json`\n\n"          # lines 14-15
+                "## 2. Open\n\n"                                            # lines 16-17
+                "```markdown\n"                                             # line 18
+                f"> **Verified:** 2026-12-06 | §2 | {'b' * 40}\n"           # line 19 (fenced Verified must NOT skip section)
+                "> **Review:** `docs/reviews/d00-t01-s2.json`\n"            # line 20
+                "```\n"                                                     # line 21
+                f"{marker}\n",                                              # line 22 (open section hit)
                 encoding="utf-8",
             )
             (t / "todo" / "00-demo" / "TODO-02-done.md").write_text(
@@ -1969,12 +2014,73 @@ class LiveDocsScrubTests(unittest.TestCase):
             (t / "docs" / "phase-runs" / "run.md").write_text(f"{marker}\n", encoding="utf-8")
 
             hits = self._scan_deny_entries(t, [marker])
-            files_hit = [h.split(":", 1)[0] for h in hits]
-            self.assertEqual(files_hit.count("todo/00-demo/INDEX.md"), 1)
-            self.assertEqual(files_hit.count("todo/00-demo/TODO-01-active.md"), 2)  # preamble + open §2, NOT stamped §1
-            self.assertNotIn("todo/00-demo/TODO-02-done.md", files_hit)
-            self.assertNotIn("docs/reviews/frozen.md", files_hit)
-            self.assertNotIn("docs/phase-runs/run.md", files_hit)
+            self.assertEqual(
+                hits,
+                [
+                    "docs/plans/feature/plan.md:2 [deny-list]",
+                    "todo/00-demo/INDEX.md:2 [deny-list]",
+                    "todo/00-demo/TODO-01-active.md:4 [deny-list]",
+                    "todo/00-demo/TODO-01-active.md:22 [deny-list]",
+                ],
+            )
+
+    def test_explicit_deny_list_missing_empty_or_comments_fails_closed(self):
+        """Explicit --deny-list pointing at a missing, empty, or comments-only file must fail closed (exit 2)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            env = _env_with_gitleaks(tmp)
+            missing = os.path.join(tmp, "no-such-deny-list.txt")
+            empty = os.path.join(tmp, "empty-deny-list.txt")
+            comments = os.path.join(tmp, "comments-deny-list.txt")
+            Path(empty).write_text("", encoding="utf-8")
+            Path(comments).write_text("# comment\n  \n", encoding="utf-8")
+
+            for path, expected_msg in (
+                (missing, "explicit deny list is missing"),
+                (empty, "no active entries"),
+                (comments, "no active entries"),
+            ):
+                entries, err = leak_scan.load_overlay_deny_list(repo, explicit_path=path)
+                self.assertEqual(entries, [])
+                self.assertIn(expected_msg, err or "")
+                res = subprocess.run(
+                    [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                     "--range", "HEAD", "--deny-list", path, "--root", repo],
+                    capture_output=True, env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(res.returncode, 2)
+                self.assertIn(expected_msg, res.stderr.decode("utf-8", "replace"))
+
+    def test_redirected_ancestor_above_root_is_refused(self):
+        """A symlink or Windows junction above --root must be refused by load_overlay_deny_list."""
+        with tempfile.TemporaryDirectory() as tmp:
+            real_parent = os.path.join(tmp, "real_parent")
+            repo_real = os.path.join(real_parent, "repo")
+            priv = os.path.join(repo_real, ".private")
+            os.makedirs(priv, exist_ok=True)
+            Path(priv, "deny-list.txt").write_text("SECRET_MARKER\n", encoding="utf-8")
+
+            link_parent = os.path.join(tmp, "link_parent")
+            linked = False
+            if os.name == "nt":
+                mk = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", link_parent, real_parent],
+                    capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                linked = mk.returncode == 0
+            else:
+                os.symlink(real_parent, link_parent)
+                linked = True
+            if not linked:
+                self.skipTest("cannot create junction/symlink on this host")
+
+            via_link_repo = os.path.join(link_parent, "repo")
+            entries, err = leak_scan.load_overlay_deny_list(via_link_repo)
+            self.assertEqual(entries, [])
+            self.assertIsNotNone(err)
+            self.assertIn("symlink/reparse point", err)
 
     def test_live_docs_have_no_machine_paths_or_private_op_uris(self):
         """Live public docs carry zero owner machine paths or non-neutral op:// URIs (with planted-hit negative proof)."""
@@ -1988,7 +2094,7 @@ class LiveDocsScrubTests(unittest.TestCase):
             self.assertEqual(hits, ["README.md:1 [win_path]"])
 
     def test_live_docs_have_no_overlay_deny_list_hits(self):
-        """When .private/ is present, live public docs carry zero deny-list hits and never print matched entries."""
+        """When .private/ is present, live public docs carry zero deny-list hits and never print matched entries or sensitive filenames."""
         if not (ROOT / ".private").exists():
             entries, err = leak_scan.load_overlay_deny_list(str(ROOT))
             self.assertIsNone(err)
@@ -2001,13 +2107,14 @@ class LiveDocsScrubTests(unittest.TestCase):
         hits = self._scan_deny_entries(ROOT, entries)
         self.assertEqual(hits, [], f"live docs contain deny-list hits at: {hits}")
 
-        # Negative fixture: planted hit is caught without echoing the matched value
+        # Negative fixture: planted hit in BOTH filename and content is caught without echoing the matched value
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             sample = "SYNTHETIC_NEG_DENY_ENTRY"
-            (t / "README.md").write_text(f"value: {sample}\n", encoding="utf-8")
+            (t / "docs" / "plans").mkdir(parents=True)
+            (t / "docs" / "plans" / f"{sample}.md").write_text(f"value: {sample}\n", encoding="utf-8")
             neg_hits = self._scan_deny_entries(t, [sample])
-            self.assertEqual(neg_hits, ["README.md:1 [deny-list]"])
+            self.assertEqual(neg_hits, ["doc#0:0 [deny-list:path]", "doc#0:1 [deny-list]"])
             self.assertNotIn(sample, " ".join(neg_hits))
 
 
