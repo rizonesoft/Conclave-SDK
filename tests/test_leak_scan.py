@@ -1186,6 +1186,139 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertIn("failed copying", err2)
             self.assertEqual(Path(target_dir, "pre-push").read_bytes(), orig_hook)
 
+    def _find_sh(self):
+        sh_exe = shutil.which("sh")
+        if sh_exe:
+            return sh_exe
+        git_exe = leak_scan._find_git()
+        if git_exe and os.name == "nt":
+            cand = Path(git_exe).resolve().parent.parent / "usr" / "bin" / "sh.exe"
+            if cand.is_file():
+                return str(cand)
+        self.fail("POSIX sh executable not found for pre-push hook test")
+
+    def test_hook_mixed_delete_and_planted_ref(self):
+        """Delete ref (0000...) first + clean update exits 0; delete first + planted update exits 1 with redacted hit."""
+        sh_exe = self._find_sh()
+        zero = "0" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            bare, clone = _make_bare_and_clone(tmp)
+            env = _env_with_gitleaks(tmp)
+            inst = subprocess.run(
+                [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
+                 "--install-hook", "--root", clone],
+                capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(inst.returncode, 0, inst.stderr.decode("utf-8", "replace"))
+            hooks_dir = _git(clone, "config", "--get", "core.hooksPath").stdout.decode().strip()
+            hook_path = os.path.join(hooks_dir, "pre-push")
+
+            priv_dir = os.path.join(clone, ".private")
+            os.makedirs(priv_dir, exist_ok=True)
+            marker = "FORBIDDEN_" + "MIXED_REF_TOKEN"
+            with open(os.path.join(priv_dir, "deny-list.txt"), "w", encoding="utf-8") as f:
+                f.write(marker + "\n")
+
+            base_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            # Push a branch to delete later
+            _git(clone, "checkout", "-b", "to-delete")
+            with open(os.path.join(clone, "del.txt"), "w", encoding="utf-8") as f:
+                f.write("branch to delete\n")
+            _git(clone, "add", "del.txt")
+            _git(clone, "commit", "-m", "branch to delete")
+            old_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            self.assertEqual(_git(clone, "push", "origin", "to-delete", env=env).returncode, 0)
+
+            # Create a clean commit on main
+            _git(clone, "checkout", "main")
+            with open(os.path.join(clone, "clean.txt"), "w", encoding="utf-8") as f:
+                f.write("clean update\n")
+            _git(clone, "add", "clean.txt")
+            _git(clone, "commit", "-m", "clean update")
+            clean_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+
+            # 1. Delete-first + clean update -> exit 0
+            stdin_clean = (
+                f"(delete) {zero} refs/heads/to-delete {old_sha}\n"
+                f"refs/heads/main {clean_sha} refs/heads/main {base_sha}\n"
+            ).encode("utf-8")
+            res_clean = subprocess.run(
+                [sh_exe, hook_path, "origin", bare],
+                cwd=clone, input=stdin_clean, capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res_clean.returncode, 0, res_clean.stderr.decode("utf-8", "replace"))
+
+            # 2. Delete-first + planted update -> exit 1 with redacted finding naming planted commit
+            with open(os.path.join(clone, "planted.txt"), "w", encoding="utf-8") as f:
+                f.write(f"secret = {marker}\n")
+            _git(clone, "add", "planted.txt")
+            _git(clone, "commit", "-m", "planted hit")
+            bad_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+
+            stdin_bad = (
+                f"(delete) {zero} refs/heads/to-delete {old_sha}\n"
+                f"refs/heads/main {bad_sha} refs/heads/main {base_sha}\n"
+            ).encode("utf-8")
+            res_bad = subprocess.run(
+                [sh_exe, hook_path, "origin", bare],
+                cwd=clone, input=stdin_bad, capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res_bad.returncode, 1, res_bad.stderr.decode("utf-8", "replace"))
+            combined = (res_bad.stdout + res_bad.stderr).decode("utf-8", "replace")
+            self.assertIn(bad_sha[:12], combined)
+            self.assertIn("deny-list", combined)
+            self.assertNotIn(marker, combined)
+
+    def test_hook_empty_stdin_exits_0(self):
+        """Empty stdin exits 0 with no finding even when HEAD contains a planted detectable value."""
+        sh_exe = self._find_sh()
+        with tempfile.TemporaryDirectory() as tmp:
+            bare, clone = _make_bare_and_clone(tmp)
+            env = _env_with_gitleaks(tmp)
+            inst = subprocess.run(
+                [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
+                 "--install-hook", "--root", clone],
+                capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(inst.returncode, 0, inst.stderr.decode("utf-8", "replace"))
+            hooks_dir = _git(clone, "config", "--get", "core.hooksPath").stdout.decode().strip()
+            hook_path = os.path.join(hooks_dir, "pre-push")
+
+            priv_dir = os.path.join(clone, ".private")
+            os.makedirs(priv_dir, exist_ok=True)
+            marker = "FORBIDDEN_" + "EMPTY_STDIN_TOKEN"
+            with open(os.path.join(priv_dir, "deny-list.txt"), "w", encoding="utf-8") as f:
+                f.write(marker + "\n")
+
+            base_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            with open(os.path.join(clone, "planted.txt"), "w", encoding="utf-8") as f:
+                f.write(f"value = {marker}\n")
+            _git(clone, "add", "planted.txt")
+            _git(clone, "commit", "-m", "planted on HEAD")
+            bad_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+
+            # 0-byte stdin -> exit 0 with no finding
+            res_empty = subprocess.run(
+                [sh_exe, hook_path, "origin", bare],
+                cwd=clone, input=b"", capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res_empty.returncode, 0, res_empty.stderr.decode("utf-8", "replace"))
+            self.assertEqual(res_empty.stdout.strip(), b"")
+
+            # Sanity check: same checkout with the actual ref update exits 1
+            ref_line = f"refs/heads/main {bad_sha} refs/heads/main {base_sha}\n".encode("utf-8")
+            res_real = subprocess.run(
+                [sh_exe, hook_path, "origin", bare],
+                cwd=clone, input=ref_line, capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res_real.returncode, 1)
+
 
 class CISecretsScanTests(unittest.TestCase):
     """Behavioral and policy regression tests for D06 T03 §5 full-history CI secret scan."""

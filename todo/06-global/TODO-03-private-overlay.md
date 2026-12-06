@@ -366,7 +366,7 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). The p
 
 > **Started:** 2026-12-06T05:39Z
 
-**Corrected 2026-12-06:** reconciled with `D06 T03 §4` (`D06-T03-s4.md` #10). Core planted-hit refusal and verified overlay-exemption hook tests now ship in §4; this section retains only explicit hook-protocol edge tests (branch deletion `0000...` ref lines mixed with real updates, and empty stdin).
+**Corrected 2026-12-06:** reconciled with `D06 T03 §4` (`D06-T03-s4.md` #10) and folded in all 4 P2 plan-review findings from `D06-T03-s13.md`: (1) placed both tests in `TestPrePushHookAndEndToEndPush` and updated the checkpoint to invoke their fully qualified IDs with `python -B -m unittest -v` (zero skips); (2) `test_hook_mixed_delete_and_planted_ref` puts the zero-SHA delete record first followed by a clean update (asserting exit 0) and then followed by a planted update (asserting exit 1, planted commit SHA in output, and redacted secret); (3) `test_hook_empty_stdin_exits_0` runs against a checkout whose HEAD contains a planted detectable hit, asserting 0-byte stdin exits 0 with no finding while a real ref line on the same checkout exits 1; (4) ordinary OS/disk I/O failures (full temp volume, Windows sharing violation) are already covered by `scripts/leak_scan.py`'s fail-closed error path (`sys.exit(2)`) and existing tests in `tests/test_leak_scan.py`.
 
 **Phase:** 10
 **Needs:** none
@@ -375,12 +375,12 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). The p
 
 **Build order:**
 
-1. Hook-protocol edge outcome tests. Done when: mixed delete+update stdin and empty stdin are tested end to end through `scripts/hooks/pre-push`.
+1. Hook-protocol edge outcome tests. Done when: mixed delete+clean (exit 0), mixed delete+planted (exit 1 with redacted commit finding), and empty stdin on a planted checkout (exit 0) are tested end to end through the installed `pre-push` hook in `TestPrePushHookAndEndToEndPush`.
 
-- [ ] Add `test_hook_mixed_delete_and_planted_ref` and `test_hook_empty_stdin_exits_0` to `tests/test_leak_scan.py`. Done when: mixed delete+planted ref exits 1 and empty stdin exits 0. Cheaper substitute: testing only single non-delete refs. Source: `D06 T03 §4` and `D06-T03-s4.md` #10.
+- [x] Add `test_hook_mixed_delete_and_planted_ref` and `test_hook_empty_stdin_exits_0` to `TestPrePushHookAndEndToEndPush` in `tests/test_leak_scan.py`. Done when: `python -B -m unittest -v tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_hook_mixed_delete_and_planted_ref tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_hook_empty_stdin_exits_0` runs both tests with 0 skips and passes. Cheaper substitute: testing only single non-delete refs or running empty stdin on a clean checkout. Source: `D06 T03 §4` and `D06-T03-s4.md` #10.
 - [ ] Commit: `overlay: add pre-push hook delete-ref and empty-stdin outcome tests`
 
-**Test checkpoint:** `python -I -B -m unittest tests.test_leak_scan -k test_hook_mixed_delete -k test_hook_empty_stdin` passes.
+**Test checkpoint:** `python -B -m unittest -v tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_hook_mixed_delete_and_planted_ref tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_hook_empty_stdin_exits_0` runs both tests with 0 skips and passes.
 
 ## Verification
 
