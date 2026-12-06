@@ -318,17 +318,23 @@ class LocalSettingsReaderTests(unittest.TestCase):
             self.ls.read_local_settings(self.root)
 
     def test_check_open_race_redirect_is_refused_on_both_platforms(self):
-        """Even if a symlink/junction replaces the file or parent directory between _is_link and os.open,
-        read_toml_file refuses the redirected read (O_NOFOLLOW+dir_fd on POSIX, handle final-path on Windows)."""
+        """Even if a symlink/junction replaces the file or parent directory between _is_link and open,
+        read_toml_file refuses the redirected read (O_PATH+O_NOFOLLOW+dir_fd on POSIX; FILE_FLAG_OPEN_REPARSE_POINT
+        + exact case-sensitive leaf/parent final-path verification on Windows)."""
         external = _write(self.root, "external.toml", '[vault]\ncli = "evil-op"\n')
         local_file = _write(self.root, ".conclave/local.toml", '[vault]\ncli = "ok-op"\n')
         if os.name == "nt":
-            # Simulate a check-open race where the opened handle resolves to an external target
+            # External redirect refused
             with unittest.mock.patch.object(self.ls, "_win_final_path", return_value=str(external.resolve())):
                 with self.assertRaisesRegex(self.ls.LocalSettingsError, r"symlink or junction redirect"):
                     self.ls.read_local_settings(self.root)
+            # Case-only sibling redirect (case-sensitive NTFS directory) refused
+            case_sibling = str(local_file.resolve().with_name("LOCAL.TOML"))
+            with unittest.mock.patch.object(self.ls, "_win_final_path", return_value=case_sibling):
+                with self.assertRaisesRegex(self.ls.LocalSettingsError, r"symlink or junction redirect"):
+                    self.ls.read_local_settings(self.root)
         else:
-            # Simulate parent replaced with a symlink right after _is_link returns False
+            # Parent replaced with a symlink right after _is_link returns False
             real_dir = self.root / "real_conf"
             real_dir.mkdir()
             (real_dir / "local.toml").write_text('[vault]\ncli = "evil-op"\n', encoding="utf-8")
@@ -338,6 +344,20 @@ class LocalSettingsReaderTests(unittest.TestCase):
             with unittest.mock.patch.object(self.ls, "_is_link", return_value=False):
                 with self.assertRaises(self.ls.LocalSettingsError):
                     self.ls.read_local_settings(self.root)
+
+    @unittest.skipIf(os.name == "nt", "POSIX directory search-only permission test")
+    def test_search_only_parent_directory_remains_readable_on_linux(self):
+        """A search-only (0o111) settings directory with a readable local.toml succeeds via O_PATH."""
+        if not hasattr(os, "O_PATH") or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("requires non-root POSIX with O_PATH")
+        local_file = _write(self.root, ".conclave/local.toml", '[vault]\ncli = "search-only-op"\n')
+        parent = local_file.parent
+        os.chmod(parent, 0o111)
+        try:
+            data = self.ls.read_local_settings(self.root)
+            self.assertEqual(data["vault"]["cli"], "search-only-op")
+        finally:
+            os.chmod(parent, 0o755)
 
     def test_removing_overlay_reverts_cleanly_to_override_only(self):
         overlay = _write(self.root, ".private/local.toml", '[alert]\nsender = "ov@example.com"\nto = "ov@example.com"\n')
