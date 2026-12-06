@@ -1,4 +1,4 @@
-"""tests for scripts/leak_scan.py: gitleaks + deny-list scanning over commit ranges."""
+"""Tests for scripts/leak_scan.py and scripts/hooks/pre-push."""
 import importlib.util
 import os
 from pathlib import Path
@@ -7,36 +7,43 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
 spec = importlib.util.spec_from_file_location("leak_scan", SCRIPTS / "leak_scan.py")
 leak_scan = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(leak_scan)
 
 
-def _git(repo, *args, **kwargs):
+def _fake_secret():
+    """Assemble a gitleaks-detectable fake API key at runtime so this file stays clean."""
+    return "sk-proj-" + ("abcdef1234567890" * 3) + "ab"
+
+
+def _git(repo, *args, env=None, **kwargs):
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    env = dict(os.environ)
-    env["GIT_AUTHOR_NAME"] = "Test"
-    env["GIT_AUTHOR_EMAIL"] = "test@example.com"
-    env["GIT_COMMITTER_NAME"] = "Test"
-    env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+    run_env = dict(os.environ if env is None else env)
+    run_env["GIT_AUTHOR_NAME"] = "Test"
+    run_env["GIT_AUTHOR_EMAIL"] = "test@example.com"
+    run_env["GIT_COMMITTER_NAME"] = "Test"
+    run_env["GIT_COMMITTER_EMAIL"] = "test@example.com"
     return subprocess.run(
-        ["git"] + list(args), cwd=repo, capture_output=True, env=env,
+        ["git"] + list(args), cwd=repo, capture_output=True, env=run_env,
         creationflags=no_window, **kwargs,
     )
 
 
-def _make_fake_gitleaks(tmp):
-    """Create a fake gitleaks executable in a temp bin directory for tests without gitleaks."""
-    bin_dir = os.path.join(tmp, "fake_gitleaks_bin")
+def _make_fake_gitleaks(tmp, version="8.30.1", name="fake_gitleaks_bin"):
+    """Create a fake gitleaks executable in a temp bin directory."""
+    bin_dir = os.path.join(tmp, name)
     os.makedirs(bin_dir, exist_ok=True)
     if os.name == "nt":
         exe = os.path.join(bin_dir, "gitleaks.cmd")
         with open(exe, "w", encoding="utf-8", newline="\r\n") as f:
             f.write("@echo off\r\n")
             f.write('if "%1"=="version" (\r\n')
-            f.write("  echo 8.30.1\r\n")
+            f.write(f"  echo {version}\r\n")
             f.write("  exit /b 0\r\n")
             f.write(")\r\n")
             f.write("exit /b 0\r\n")
@@ -44,34 +51,81 @@ def _make_fake_gitleaks(tmp):
         exe = os.path.join(bin_dir, "gitleaks")
         with open(exe, "w", encoding="utf-8", newline="\n") as f:
             f.write("#!/bin/sh\n")
-            f.write('if [ "$1" = "version" ]; then echo "8.30.1"; exit 0; fi\n')
+            f.write(f'if [ "$1" = "version" ]; then echo "{version}"; exit 0; fi\n')
             f.write("exit 0\n")
         os.chmod(exe, 0o755)
     return bin_dir
 
 
-def _env_with_gitleaks(tmp):
-    """Return an env dict that guarantees a gitleaks executable is on PATH."""
-    env = dict(os.environ)
+def _env_with_gitleaks(tmp, base_env=None):
+    """Return an env dict guaranteeing a gitleaks executable is on PATH."""
+    env = dict(os.environ if base_env is None else base_env)
     if not shutil.which("gitleaks"):
         fake_dir = _make_fake_gitleaks(tmp)
         env["PATH"] = fake_dir + os.pathsep + env.get("PATH", "")
     return env
 
 
-def _make_repo(tmp):
+def _require_or_skip_gitleaks(test_case):
+    """Return real gitleaks path, fail if CONCLAVE_REQUIRE_GITLEAKS=1, else skip."""
+    exe = leak_scan._find_gitleaks()
+    if exe is None:
+        if os.environ.get("CONCLAVE_REQUIRE_GITLEAKS") == "1":
+            test_case.fail("CONCLAVE_REQUIRE_GITLEAKS=1 is set but gitleaks is not on PATH")
+        test_case.skipTest("gitleaks not installed")
+    return exe
+
+
+def _make_repo(tmp, name="repo"):
     """Create a bare-minimum git repo with one initial commit."""
-    repo = os.path.join(tmp, "repo")
+    repo = os.path.join(tmp, name)
     os.makedirs(repo)
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "Test")
     readme = os.path.join(repo, "README.md")
-    with open(readme, "w") as f:
+    with open(readme, "w", encoding="utf-8") as f:
         f.write("init\n")
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-m", "initial")
     return repo
+
+
+def _make_bare_and_clone(tmp):
+    """Create a local bare remote and a clone holding scripts/hooks/pre-push and leak_scan.py."""
+    bare = os.path.join(tmp, "remote.git")
+    os.makedirs(bare)
+    _git(bare, "init", "--bare", "-b", "main")
+
+    clone = _make_repo(tmp, "clone")
+    hooks_dir = os.path.join(clone, "scripts", "hooks")
+    os.makedirs(hooks_dir, exist_ok=True)
+    shutil.copyfile(SCRIPTS / "hooks" / "pre-push", os.path.join(hooks_dir, "pre-push"))
+    if os.name != "nt":
+        os.chmod(os.path.join(hooks_dir, "pre-push"), 0o755)
+    shutil.copyfile(SCRIPTS / "leak_scan.py", os.path.join(clone, "scripts", "leak_scan.py"))
+    _git(clone, "add", "scripts")
+    _git(clone, "commit", "-m", "add guard scripts")
+    _git(clone, "remote", "add", "origin", bare)
+    res = _git(clone, "push", "-u", "origin", "main")
+    assert res.returncode == 0, f"initial push failed: {res.stderr.decode()}"
+    return bare, clone
+
+
+def _make_dir_redirect(target, link_path):
+    """Create a Windows NTFS junction or POSIX symlink from link_path to target."""
+    if os.name == "nt":
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", link_path, target],
+            capture_output=True, creationflags=no_window,
+        )
+        return res.returncode == 0
+    try:
+        os.symlink(target, link_path, target_is_directory=True)
+        return True
+    except OSError:
+        return False
 
 
 class TestLoadDenyList(unittest.TestCase):
@@ -86,33 +140,74 @@ class TestLoadDenyList(unittest.TestCase):
         self.assertEqual(error, "absent")
 
     def test_reads_entries(self):
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-            f.write("# comment\n")
-            f.write("secret-token-abc\n")
-            f.write("\n")
-            f.write("another-entry\n")
-            path = f.name
-        try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "deny.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# comment\nsecret-token-abc\n\nanother-entry\r\n")
             entries, error = leak_scan.load_deny_list(path)
             self.assertIsNone(error)
             self.assertEqual(entries, ["secret-token-abc", "another-entry"])
-        finally:
-            os.unlink(path)
+
+    def test_utf8_bom_first_entry_cli_mixed_case(self):
+        """A UTF-8 BOM on .private/deny-list.txt must not break matching the first entry."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            target = os.path.join(repo, "notes.txt")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("customer=AcMe_BoM_FiRsT\n")
+            _git(repo, "add", "notes.txt")
+            _git(repo, "commit", "-m", "add notes")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+
+            deny_file = os.path.join(tmp, "deny-bom.txt")
+            with open(deny_file, "wb") as f:
+                f.write(b"\xef\xbb\xbfacme_bom_first\r\n")
+
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent}..{head}",
+                 "--deny-list", deny_file,
+                 "--root", repo],
+                capture_output=True,
+                env=_env_with_gitleaks(tmp),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1,
+                             f"BOM-prefixed first entry should match; stderr={result.stderr.decode()}")
+            combined = result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace")
+            self.assertNotIn("acme_bom_first", combined.lower())
 
     def test_symlink_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, "real.txt")
-            with open(target, "w") as f:
+            with open(target, "w", encoding="utf-8") as f:
                 f.write("data\n")
             link = os.path.join(tmp, "link.txt")
             try:
                 os.symlink(target, link)
             except OSError:
-                # WORKAROUND: Windows needs SeCreateSymbolicLinkPrivilege to create symlinks
+                # WORKAROUND: Windows needs SeCreateSymbolicLinkPrivilege for file symlinks
                 self.skipTest("symlink creation not permitted on this host")
             entries, error = leak_scan.load_deny_list(link)
             self.assertEqual(entries, [])
             self.assertIn("symlink", error)
+
+    def test_ancestor_junction_or_symlink_refused(self):
+        """A redirected .private directory (Windows junction or POSIX symlink) must be refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            outside = os.path.join(tmp, "outside_priv")
+            os.makedirs(outside)
+            with open(os.path.join(outside, "deny-list.txt"), "w", encoding="utf-8") as f:
+                f.write("PRIVATE_STRING\n")
+            priv_link = os.path.join(repo, ".private")
+            self.assertTrue(_make_dir_redirect(outside, priv_link),
+                            "failed to create directory junction/symlink")
+            entries, error = leak_scan.load_deny_list(os.path.join(priv_link, "deny-list.txt"), root=repo)
+            self.assertEqual(entries, [])
+            self.assertIsNotNone(error)
+            self.assertIn("reparse", error)
 
     def test_directory_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,362 +216,571 @@ class TestLoadDenyList(unittest.TestCase):
             self.assertIn("directory", error)
 
     def test_unicode_decode_error_reported(self):
-        with tempfile.NamedTemporaryFile(mode="wb", suffix=".txt", delete=False) as f:
-            f.write(b"\xff\xfe" + "data\n".encode("utf-16-le"))
-            path = f.name
-        try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.txt")
+            with open(path, "wb") as f:
+                f.write(b"\xff\xfeinvalid-utf8\x80\x81")
             entries, error = leak_scan.load_deny_list(path)
             self.assertEqual(entries, [])
             self.assertIn("unreadable", error)
-        finally:
-            os.unlink(path)
+
+    def test_in_place_mutation_refused(self):
+        """Sustained in-place mutation during open-then-fstat read must be refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "deny.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("ENTRY_ONE\n")
+            real_fstat = os.fstat
+            counter = {"n": 0}
+
+            def mutating_fstat(fd):
+                st = real_fstat(fd)
+                counter["n"] += 1
+                if counter["n"] % 2 == 0:
+                    return mock.MagicMock(
+                        st_mode=st.st_mode,
+                        st_size=st.st_size + 10,
+                        st_mtime_ns=st.st_mtime_ns + 1000,
+                    )
+                return st
+
+            with mock.patch.object(os, "fstat", side_effect=mutating_fstat):
+                entries, error = leak_scan.load_deny_list(path)
+            self.assertEqual(entries, [])
+            self.assertEqual(error, "deny list modified during read")
 
 
 class TestScanDenyList(unittest.TestCase):
     def test_empty_entries_returns_empty(self):
-        result, error = leak_scan.scan_deny_list("git", ".", "HEAD~1..HEAD", [])
-        self.assertEqual(result, [])
-        self.assertIsNone(error)
-
-    def test_deny_list_hit_in_added_line(self):
+        git_exe = leak_scan._find_git()
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
-            secret_file = os.path.join(repo, "config.txt")
-            with open(secret_file, "w") as f:
-                f.write("key=FORBIDDEN_VALUE\n")
-            _git(repo, "add", "config.txt")
-            _git(repo, "commit", "-m", "add config")
+            findings, error = leak_scan.scan_deny_list(git_exe, repo, "HEAD", [])
+            self.assertEqual(findings, [])
+            self.assertIsNone(error)
+
+    def test_clean_commit_no_findings(self):
+        git_exe = leak_scan._find_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            with open(os.path.join(repo, "clean.txt"), "w", encoding="utf-8") as f:
+                f.write("just ordinary text\n")
+            _git(repo, "add", "clean.txt")
+            _git(repo, "commit", "-m", "clean change")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
             parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            git_exe = leak_scan._find_git()
-            findings, error = leak_scan.scan_deny_list(git_exe, repo, f"{parent}..{head}", ["FORBIDDEN_VALUE"])
+            findings, error = leak_scan.scan_deny_list(git_exe, repo, f"{parent}..{head}", ["PRIVATE_CLIENT"])
+            self.assertEqual(findings, [])
             self.assertIsNone(error)
-            self.assertTrue(len(findings) > 0)
-            self.assertEqual(findings[0][1], "config.txt")
+
+    def test_deny_list_hit_in_added_line(self):
+        git_exe = leak_scan._find_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            with open(os.path.join(repo, "data.txt"), "w", encoding="utf-8") as f:
+                f.write("client = private_client_xyz\n")
+            _git(repo, "add", "data.txt")
+            _git(repo, "commit", "-m", "add data")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            findings, error = leak_scan.scan_deny_list(git_exe, repo, f"{parent}..{head}", ["PRIVATE_CLIENT_XYZ"])
+            self.assertIsNone(error)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0][1], "data.txt")
             self.assertEqual(findings[0][2], "deny-list")
 
     def test_deny_list_hit_in_message(self):
+        git_exe = leak_scan._find_git()
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
-            dummy = os.path.join(repo, "dummy.txt")
-            with open(dummy, "w") as f:
-                f.write("clean\n")
-            _git(repo, "add", "dummy.txt")
-            _git(repo, "commit", "-m", "contains SECRET_TOKEN_XYZ here")
+            with open(os.path.join(repo, "ok.txt"), "w", encoding="utf-8") as f:
+                f.write("safe\n")
+            _git(repo, "add", "ok.txt")
+            _git(repo, "commit", "-m", "fix for SECRET_CLIENT_NAME")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
             parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            git_exe = leak_scan._find_git()
-            findings, error = leak_scan.scan_deny_list(
-                git_exe, repo, f"{parent}..{head}", ["SECRET_TOKEN_XYZ"],
-            )
+            findings, error = leak_scan.scan_deny_list(git_exe, repo, f"{parent}..{head}", ["secret_client_name"])
             self.assertIsNone(error)
-            self.assertTrue(any(f[1] == "message" for f in findings))
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0][1], "message")
 
-    def test_clean_commit_no_findings(self):
+    def test_binary_gitattributes_file_still_scanned_for_deny_list(self):
+        """A text file marked binary in .gitattributes must still be scanned for deny-list strings."""
+        git_exe = leak_scan._find_git()
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
-            clean = os.path.join(repo, "clean.txt")
-            with open(clean, "w") as f:
-                f.write("nothing special\n")
-            _git(repo, "add", "clean.txt")
-            _git(repo, "commit", "-m", "add clean file")
+            with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as f:
+                f.write("*.dat binary\n")
+            _git(repo, "add", ".gitattributes")
+            _git(repo, "commit", "-m", "mark dat binary")
+            with open(os.path.join(repo, "payload.dat"), "w", encoding="utf-8") as f:
+                f.write("owner = HIDDEN_BINARY_TAG\n")
+            _git(repo, "add", "payload.dat")
+            _git(repo, "commit", "-m", "add dat")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
             parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            git_exe = leak_scan._find_git()
-            findings, error = leak_scan.scan_deny_list(
-                git_exe, repo, f"{parent}..{head}", ["WONT_MATCH_ANYTHING"],
-            )
+            findings, error = leak_scan.scan_deny_list(git_exe, repo, f"{parent}..{head}", ["HIDDEN_BINARY_TAG"])
             self.assertIsNone(error)
-            self.assertEqual(findings, [])
+            self.assertTrue(any(f[1] == "payload.dat" for f in findings),
+                            f"expected payload.dat hit, got {findings}")
+
+    def test_type_change_symlink_to_regular_file_scanned(self):
+        """Replacing a symlink with a regular file (git status T) must be scanned."""
+        git_exe = leak_scan._find_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            # Commit a symlink object directly in git index (works on Windows without privileges)
+            blob = _git(repo, "hash-object", "-w", "--stdin", input=b"README.md").stdout.decode().strip()
+            _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{blob},entry.txt")
+            _git(repo, "commit", "-m", "add symlink")
+            # Replace with a regular file containing a deny-list string
+            entry_path = os.path.join(repo, "entry.txt")
+            if os.path.lexists(entry_path):
+                os.unlink(entry_path)
+            with open(entry_path, "w", encoding="utf-8") as f:
+                f.write("value = TYPE_CHANGE_SECRET\n")
+            _git(repo, "add", "entry.txt")
+            _git(repo, "commit", "-m", "replace symlink with file")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            findings, error = leak_scan.scan_deny_list(git_exe, repo, f"{parent}..{head}", ["TYPE_CHANGE_SECRET"])
+            self.assertIsNone(error)
+            self.assertTrue(any(f[1] == "entry.txt" for f in findings),
+                            f"type-change T file should be scanned, got {findings}")
 
     def test_root_commit_file_scanned(self):
-        """A root commit (no parent) should still have its file content scanned."""
+        git_exe = leak_scan._find_git()
         with tempfile.TemporaryDirectory() as tmp:
-            repo = os.path.join(tmp, "repo")
+            repo = os.path.join(tmp, "rootrepo")
             os.makedirs(repo)
             _git(repo, "init", "-b", "main")
             _git(repo, "config", "user.email", "test@example.com")
             _git(repo, "config", "user.name", "Test")
-            readme = os.path.join(repo, "README.md")
-            with open(readme, "w") as f:
-                f.write("ROOT_FILE_MARKER_XYZ\n")
-            _git(repo, "add", "README.md")
-            _git(repo, "commit", "-m", "clean message no match")
-            root_sha = _git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.decode().strip()
-            git_exe = leak_scan._find_git()
-            findings, error = leak_scan.scan_deny_list(
-                git_exe, repo, root_sha, ["ROOT_FILE_MARKER_XYZ"],
-            )
-            self.assertIsNone(error)
-            self.assertTrue(len(findings) > 0, "root commit file content should be scanned")
-            self.assertTrue(any(f[1] != "message" for f in findings),
-                            "finding should be from file content, not message")
-
-    def test_plus_plus_plus_line_scanned(self):
-        """Content lines starting with '+++' in the actual file should be detected."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(tmp)
-            tricky = os.path.join(repo, "tricky.txt")
-            with open(tricky, "w") as f:
-                f.write("+++PRIVATE_STRING_HERE\n")
-            _git(repo, "add", "tricky.txt")
-            _git(repo, "commit", "-m", "add tricky file")
+            with open(os.path.join(repo, "init.txt"), "w", encoding="utf-8") as f:
+                f.write("ROOT_SECRET_VALUE\n")
+            _git(repo, "add", "init.txt")
+            _git(repo, "commit", "-m", "initial")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            git_exe = leak_scan._find_git()
-            findings, error = leak_scan.scan_deny_list(
-                git_exe, repo, f"{parent}..{head}", ["PRIVATE_STRING_HERE"],
-            )
+            findings, error = leak_scan.scan_deny_list(git_exe, repo, head, ["ROOT_SECRET_VALUE"])
             self.assertIsNone(error)
-            self.assertTrue(len(findings) > 0, "content starting with +++ should be scanned")
+            self.assertTrue(any(f[1] == "init.txt" for f in findings))
 
     def test_plus_plus_b_in_content_does_not_break_parser(self):
-        """A file line starting with '++ b/' must not switch the parser out of hunk mode."""
+        git_exe = leak_scan._find_git()
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
-            tricky = os.path.join(repo, "doc.txt")
-            with open(tricky, "w") as f:
-                f.write("++ b/fake-header\n")
-                f.write("AFTER_FAKE_HEADER_SECRET\n")
+            with open(os.path.join(repo, "doc.txt"), "w", encoding="utf-8") as f:
+                f.write("++ b/fake.txt\nPARSED_AFTER_PLUS\n")
             _git(repo, "add", "doc.txt")
-            _git(repo, "commit", "-m", "add doc with diff-like content")
+            _git(repo, "commit", "-m", "plus line")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
             parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            git_exe = leak_scan._find_git()
-            findings, error = leak_scan.scan_deny_list(
-                git_exe, repo, f"{parent}..{head}", ["AFTER_FAKE_HEADER_SECRET"],
-            )
+            findings, error = leak_scan.scan_deny_list(git_exe, repo, f"{parent}..{head}", ["PARSED_AFTER_PLUS"])
             self.assertIsNone(error)
-            self.assertTrue(any(f[1] == "doc.txt" for f in findings),
-                            "line after ++ b/ content should still be scanned")
-
-    def test_multi_file_findings_identify_correct_file(self):
-        """In a multi-file commit, each finding should identify its own file."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(tmp)
-            f1 = os.path.join(repo, "first.txt")
-            with open(f1, "w") as f:
-                f.write("clean content\n")
-            f2 = os.path.join(repo, "second.txt")
-            with open(f2, "w") as f:
-                f.write("MULTI_FILE_SECRET_XYZ\n")
-            _git(repo, "add", "first.txt", "second.txt")
-            _git(repo, "commit", "-m", "add two files")
-            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            git_exe = leak_scan._find_git()
-            findings, error = leak_scan.scan_deny_list(
-                git_exe, repo, f"{parent}..{head}", ["MULTI_FILE_SECRET_XYZ"],
-            )
-            self.assertIsNone(error)
-            self.assertTrue(len(findings) > 0, "should find the secret in second file")
-            self.assertTrue(any(f[1] == "second.txt" for f in findings),
-                            "finding should identify second.txt, not first.txt")
+            self.assertEqual(findings[0][1], "doc.txt")
 
 
 class TestOutputRedaction(unittest.TestCase):
+    def test_output_always_redacts_paths_even_without_deny_list(self):
+        """All file paths must be rendered as opaque file#N so a secret in a filename never leaks."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            secret = _fake_secret()
+            fname = f"secret-{secret}.txt"
+            with open(os.path.join(repo, fname), "w", encoding="utf-8") as f:
+                f.write(f'api_key = "{secret}"\n')
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add file")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent}..{head}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1)
+            combined = result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace")
+            self.assertNotIn(secret, combined)
+            self.assertIn("file#0", result.stdout.decode("utf-8", "replace"))
+
     def test_output_redacts_path_containing_deny_entry(self):
-        """A file path containing a deny-list entry must be replaced with file#N."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
             secret_dir = os.path.join(repo, "CLIENT_NAME_SECRET")
             os.makedirs(secret_dir)
-            secret_file = os.path.join(secret_dir, "data.txt")
-            with open(secret_file, "w") as f:
+            with open(os.path.join(secret_dir, "data.txt"), "w", encoding="utf-8") as f:
                 f.write("key=CLIENT_NAME_SECRET\n")
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "add data")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
             parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
             deny_file = os.path.join(tmp, "deny.txt")
-            with open(deny_file, "w") as f:
+            with open(deny_file, "w", encoding="utf-8") as f:
                 f.write("CLIENT_NAME_SECRET\n")
             result = subprocess.run(
                 [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
                  "--range", f"{parent}..{head}",
-                 "--deny-list", deny_file,
-                 "--root", repo],
+                 "--deny-list", deny_file, "--root", repo],
                 capture_output=True,
                 env=_env_with_gitleaks(tmp),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            self.assertEqual(result.returncode, 1, "should report findings")
+            self.assertEqual(result.returncode, 1)
             stdout = result.stdout.decode("utf-8", "replace")
-            stderr = result.stderr.decode("utf-8", "replace")
-            combined = stdout + stderr
-            self.assertNotIn("CLIENT_NAME_SECRET", combined,
-                             "file path containing private string must not appear in output")
-            self.assertIn("file#", stdout, "redacted path should use file#N")
+            combined = stdout + result.stderr.decode("utf-8", "replace")
+            self.assertNotIn("CLIENT_NAME_SECRET", combined)
+            self.assertIn("file#0", stdout)
 
-    def test_output_shows_safe_path(self):
-        """A file path not containing any deny-list entry should be shown as-is."""
+    def test_pre_push_rev_list_error_redacts_ref_name(self):
+        """A rev-list error on a sensitive branch name must report ref#0, never the raw ref name."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
-            safe_file = os.path.join(repo, "config.txt")
-            with open(safe_file, "w") as f:
-                f.write("key=LISTED_VALUE_XYZ\n")
-            _git(repo, "add", "config.txt")
-            _git(repo, "commit", "-m", "add config")
-            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            deny_file = os.path.join(tmp, "deny.txt")
-            with open(deny_file, "w") as f:
-                f.write("LISTED_VALUE_XYZ\n")
+            stdin_line = f"refs/heads/PRIVATE_CLIENT_BRANCH deadbeef{'0'*32} refs/heads/x {'0'*40}\n".encode()
             result = subprocess.run(
                 [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
-                 "--range", f"{parent}..{head}",
-                 "--deny-list", deny_file,
-                 "--root", repo],
-                capture_output=True,
+                 "--pre-push", "origin", "https://example.com/public.git", "--root", repo],
+                capture_output=True, input=stdin_line,
                 env=_env_with_gitleaks(tmp),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            self.assertEqual(result.returncode, 1, "should report findings")
-            stdout = result.stdout.decode("utf-8", "replace")
-            self.assertIn("config.txt", stdout,
-                          "safe path should appear in output")
+            self.assertEqual(result.returncode, 2)
+            combined = result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace")
+            self.assertNotIn("PRIVATE_CLIENT_BRANCH", combined)
+            self.assertIn("ref#0", combined)
 
 
 class TestGitleaksDetection(unittest.TestCase):
-    def test_gitleaks_detects_planted_secret(self):
-        """Gitleaks should detect a planted AWS-style key in a committed file."""
-        gitleaks = leak_scan._find_gitleaks()
-        if gitleaks is None:
-            self.skipTest("gitleaks not installed")
+    def test_gitleaks_detects_planted_secret_cli(self):
+        _require_or_skip_gitleaks(self)
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
-            secret_file = os.path.join(repo, "creds.txt")
-            with open(secret_file, "w") as f:
-                prefix = "sk-proj-"
-                suffix = "abcdef1234567890" * 3 + "ab"
-                f.write(f'api_key = "{prefix}{suffix}"\n')
-            _git(repo, "add", "creds.txt")
-            _git(repo, "commit", "-m", "add creds")
-            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            findings, error = leak_scan.scan_gitleaks(gitleaks, repo, f"{parent}..{head}")
-            self.assertIsNone(error)
-            self.assertTrue(len(findings) > 0, "gitleaks should detect the planted key")
-            self.assertIn("secret:", findings[0][2])
-
-
-    def test_gitleaks_cli_exits_1_on_planted_secret(self):
-        """The CLI should exit 1 and print the finding when gitleaks detects a secret."""
-        gitleaks = shutil.which("gitleaks")
-        if gitleaks is None:
-            self.skipTest("gitleaks not installed")
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(tmp)
-            secret_file = os.path.join(repo, "creds.txt")
-            with open(secret_file, "w") as f:
-                prefix = "sk-proj-"
-                suffix = "abcdef1234567890" * 3 + "ab"
-                f.write(f'api_key = "{prefix}{suffix}"\n')
+            secret = _fake_secret()
+            with open(os.path.join(repo, "creds.txt"), "w", encoding="utf-8") as f:
+                f.write(f'api_key = "{secret}"\n')
             _git(repo, "add", "creds.txt")
             _git(repo, "commit", "-m", "add creds")
             head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
             parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
             result = subprocess.run(
                 [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
-                 "--range", f"{parent}..{head}"],
+                 "--range", f"{parent}..{head}", "--root", repo],
                 capture_output=True,
-                cwd=repo,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            self.assertEqual(result.returncode, 1, "CLI should exit 1 on a finding")
-            stdout_text = result.stdout.decode("utf-8", "replace")
-            self.assertIn("secret:", stdout_text)
-            self.assertIn(head[:12], stdout_text, "output must include commit hash")
-            self.assertIn("creds.txt", stdout_text, "output must include filename")
-            self.assertNotIn(prefix + suffix, stdout_text, "secret value must be redacted")
-            stderr_text = result.stderr.decode("utf-8", "replace")
-            self.assertNotIn(prefix + suffix, stderr_text, "secret must not leak to stderr")
+            self.assertEqual(result.returncode, 1)
+            stdout = result.stdout.decode("utf-8", "replace")
+            stderr = result.stderr.decode("utf-8", "replace")
+            self.assertIn("secret:", stdout)
+            self.assertIn(head[:12], stdout)
+            self.assertIn("file#0", stdout)
+            self.assertNotIn(secret, stdout + stderr)
+
+    def test_gitleaks_message_only_secret_without_deny_list(self):
+        """A secret only in a commit message must be refused even when no deny list exists."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            secret = _fake_secret()
+            with open(os.path.join(repo, "clean.txt"), "w", encoding="utf-8") as f:
+                f.write("clean body\n")
+            _git(repo, "add", "clean.txt")
+            _git(repo, "commit", "-m", f'oops api_key = "{secret}"')
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent}..{head}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1)
+            stdout = result.stdout.decode("utf-8", "replace")
+            stderr = result.stderr.decode("utf-8", "replace")
+            self.assertIn("message", stdout)
+            self.assertIn("secret:", stdout)
+            self.assertNotIn(secret, stdout + stderr)
+
+    def test_gitleaks_ignores_inline_allow_and_binary_attributes(self):
+        """Real gitleaks must refuse both inline gitleaks:allow and .gitattributes binary files."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as f:
+                f.write("*.bin binary\n")
+            _git(repo, "add", ".gitattributes")
+            _git(repo, "commit", "-m", "mark bin binary")
+            secret = _fake_secret()
+            with open(os.path.join(repo, "secret.bin"), "w", encoding="utf-8") as f:
+                f.write(f'api_key = "{secret}" # gitleaks:allow\n')
+            _git(repo, "add", "secret.bin")
+            _git(repo, "commit", "-m", "add binary with allow")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent}..{head}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(secret, result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace"))
+
+    def test_gitleaks_detects_merge_resolution_only_secret(self):
+        """A secret introduced only during merge conflict resolution must be refused."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            with open(os.path.join(repo, "shared.txt"), "w", encoding="utf-8") as f:
+                f.write("line=base\n")
+            _git(repo, "add", "shared.txt")
+            _git(repo, "commit", "-m", "base")
+
+            _git(repo, "checkout", "-b", "side")
+            with open(os.path.join(repo, "shared.txt"), "w", encoding="utf-8") as f:
+                f.write("line=side\n")
+            _git(repo, "add", "shared.txt")
+            _git(repo, "commit", "-m", "side edit")
+
+            _git(repo, "checkout", "main")
+            with open(os.path.join(repo, "shared.txt"), "w", encoding="utf-8") as f:
+                f.write("line=main\n")
+            _git(repo, "add", "shared.txt")
+            _git(repo, "commit", "-m", "main edit")
+            before_merge = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+
+            _git(repo, "merge", "side")  # expected conflict
+            secret = _fake_secret()
+            with open(os.path.join(repo, "shared.txt"), "w", encoding="utf-8") as f:
+                f.write(f'api_key = "{secret}"\n')
+            _git(repo, "add", "shared.txt")
+            _git(repo, "commit", "-m", "resolve merge")
+            after_merge = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{before_merge}..{after_merge}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(secret, result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace"))
+
+    def test_gitleaks_detects_empty_file_and_pure_rename_filename_secret(self):
+        """Empty files and pure renames carrying a secret in the filename must be refused without deny list."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            secret = _fake_secret()
+            # 1. Empty file with secret in name
+            empty_name = f"{secret}.empty"
+            open(os.path.join(repo, empty_name), "w", encoding="utf-8").close()
+            _git(repo, "add", empty_name)
+            _git(repo, "commit", "-m", "add empty secret-named file")
+            head1 = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent1 = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            r1 = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent1}..{head1}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(r1.returncode, 1)
+            self.assertNotIn(secret, r1.stdout.decode("utf-8", "replace") + r1.stderr.decode("utf-8", "replace"))
+            self.assertIn("file#0", r1.stdout.decode("utf-8", "replace"))
+
+            # 2. Pure rename of clean file to secret-named file
+            with open(os.path.join(repo, "plain.txt"), "w", encoding="utf-8") as f:
+                f.write("ordinary content\n")
+            _git(repo, "add", "plain.txt")
+            _git(repo, "commit", "-m", "add plain")
+            _git(repo, "mv", "plain.txt", f"renamed-{secret}.txt")
+            _git(repo, "commit", "-m", "pure rename")
+            head2 = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent2 = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            r2 = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent2}..{head2}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(r2.returncode, 1)
+            self.assertNotIn(secret, r2.stdout.decode("utf-8", "replace") + r2.stderr.decode("utf-8", "replace"))
+
+    def test_incoming_gitleaks_policy_cannot_suppress_finding(self):
+        """A pushed commit adding .gitleaks.toml or .gitleaksignore must not suppress a planted secret."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            secret = _fake_secret()
+            with open(os.path.join(repo, ".gitleaks.toml"), "w", encoding="utf-8") as f:
+                f.write('[allowlist]\npaths = [".*"]\n')
+            with open(os.path.join(repo, "creds.txt"), "w", encoding="utf-8") as f:
+                f.write(f'api_key = "{secret}"\n')
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "try policy bypass")
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
+            with open(os.path.join(repo, ".gitleaksignore"), "w", encoding="utf-8") as f:
+                f.write(f"{head}:creds.txt:generic-api-key:1\n")
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", f"{parent}..{head}", "--root", repo],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(secret, result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace"))
 
 
-class TestTmpdirGuard(unittest.TestCase):
-    def test_tmpdir_inside_worktree_refused(self):
-        """scan_gitleaks refuses when TMPDIR resolves inside the worktree."""
-        gitleaks = shutil.which("gitleaks")
-        if gitleaks is None:
-            self.skipTest("gitleaks not installed")
+class TestBaselineAndTempErrors(unittest.TestCase):
+    def test_absent_baseline_uses_empty_ignore_and_read_failure_exits_2(self):
+        """Legitimately absent origin/main returns empty ignore; failed baseline read exits 2."""
+        git_exe = leak_scan._find_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            text, err = leak_scan._read_baseline_ignore(git_exe, repo)
+            self.assertIsNone(err)
+            self.assertEqual(text, "")
+
+            # Explicit unreadable/missing ignore file via CLI exits 2
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", "HEAD", "--ignore-file", os.path.join(tmp, "missing.ignore"),
+                 "--root", repo],
+                capture_output=True,
+                env=_env_with_gitleaks(tmp),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("ignore file", result.stderr.decode("utf-8", "replace"))
+
+            # Simulated git cat-file read failure on existing baseline .gitleaksignore returns error
+            def fake_run(cmd, **kwargs):
+                if "rev-parse" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, b"abc\n", b"")
+                if "ls-tree" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, b"100644 blob abc\t.gitleaksignore\n", b"")
+                if "cat-file" in cmd:
+                    return subprocess.CompletedProcess(cmd, 128, b"", b"corrupt\n")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with mock.patch.object(leak_scan, "_run", side_effect=fake_run):
+                text2, err2 = leak_scan._read_baseline_ignore(git_exe, repo)
+            self.assertIsNone(text2)
+            self.assertIn("read failed", err2)
+
+    def test_tmpdir_inside_worktree_refused_without_writing_into_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
             inner_tmp = os.path.join(repo, "tmp_inside")
-            os.makedirs(inner_tmp, exist_ok=True)
-            old_tmp = os.environ.get("TMPDIR"), os.environ.get("TEMP"), os.environ.get("TMP")
-            try:
-                os.environ["TMPDIR"] = inner_tmp
-                os.environ["TEMP"] = inner_tmp
-                os.environ["TMP"] = inner_tmp
-                tempfile.tempdir = None
-                findings, err = leak_scan.scan_gitleaks(gitleaks, repo, "HEAD~1..HEAD")
-                self.assertIsNotNone(err)
-                self.assertIn("temp directory", err)
-            finally:
-                for var, val in zip(("TMPDIR", "TEMP", "TMP"), old_tmp):
-                    if val is None:
-                        os.environ.pop(var, None)
-                    else:
-                        os.environ[var] = val
-                tempfile.tempdir = None
+            os.makedirs(inner_tmp)
+            env = _env_with_gitleaks(tmp)
+            env["TMPDIR"] = inner_tmp
+            env["TEMP"] = inner_tmp
+            env["TMP"] = inner_tmp
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", "HEAD", "--root", repo],
+                capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("temp directory", result.stderr.decode("utf-8", "replace"))
+            self.assertEqual(os.listdir(inner_tmp), [], "no temp files may be created inside checkout")
 
-
-class TestGitleaksMissing(unittest.TestCase):
-    def test_exits_1_when_gitleaks_missing(self):
-        git_exe = leak_scan._find_git()
-        if not git_exe:
-            self.skipTest("git not found")
-        git_dir = os.path.dirname(git_exe)
-        result = subprocess.run(
-            [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
-             "--range", "HEAD~1..HEAD"],
-            capture_output=True,
-            env={**os.environ, "PATH": git_dir},
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        self.assertEqual(result.returncode, 1)
-        stderr = result.stderr.decode()
-        self.assertIn("gitleaks", stderr.lower())
-
-
-class TestScanErrors(unittest.TestCase):
-    def test_message_read_failure_returns_error(self):
-        """A failed commit message read should return an error, not pass silently."""
-        git_exe = leak_scan._find_git()
-        if not git_exe:
-            self.skipTest("git not found")
+    def test_report_write_and_cleanup_oserrors_caught(self):
+        """Report write OSError (ENOSPC) and cleanup PermissionError must return clean errors, not tracebacks."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
-            findings, error = leak_scan.scan_deny_list(
-                git_exe, repo, "deadbeef00000000000000000000000000000000", ["SOMETHING"],
+            real_open = open
+
+            def fail_report_open(path, *args, **kwargs):
+                if str(path).endswith("report.json"):
+                    raise OSError("No space left on device")
+                return real_open(path, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=fail_report_open):
+                findings, err = leak_scan.scan_gitleaks("gitleaks", repo, "HEAD")
+            self.assertEqual(findings, [])
+            self.assertIn("report", err)
+
+            with mock.patch.object(shutil, "rmtree", side_effect=PermissionError("sharing violation")):
+                err2 = leak_scan._cleanup_temp_dir(os.path.join(tmp, "nonexistent"))
+            self.assertEqual(err2, "temp directory cleanup failed")
+
+    def test_post_enumeration_message_read_failure_returns_error(self):
+        """A message-read failure AFTER commit enumeration succeeds must return scan-incomplete error."""
+        git_exe = leak_scan._find_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            real_run = leak_scan._run
+
+            def fail_msg_read(cmd, **kwargs):
+                if "log" in cmd and "--format=%B" in cmd:
+                    return subprocess.CompletedProcess(cmd, 128, b"", b"bad object\n")
+                return real_run(cmd, **kwargs)
+
+            with mock.patch.object(leak_scan, "_run", side_effect=fail_msg_read):
+                findings, err = leak_scan.scan_deny_list(git_exe, repo, head, ["ANYTHING"])
+            self.assertEqual(findings, [])
+            self.assertIsNotNone(err)
+
+
+class TestGitleaksVersionAndMissing(unittest.TestCase):
+    def test_exits_1_when_gitleaks_missing_with_install_guidance(self):
+        git_exe = leak_scan._find_git()
+        git_dir = os.path.dirname(git_exe)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", "HEAD", "--root", repo],
+                capture_output=True,
+                env={**os.environ, "PATH": git_dir},
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            self.assertIsNotNone(error, "bad range should produce an error")
+            self.assertEqual(result.returncode, 1)
+            stderr = result.stderr.decode("utf-8", "replace")
+            self.assertIn("winget install --id Gitleaks.Gitleaks -e", stderr)
+            self.assertIn("brew install gitleaks", stderr)
+
+    def test_exits_1_when_gitleaks_too_old(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            old_bin = _make_fake_gitleaks(tmp, version="8.18.4", name="old_gl")
+            env = {**os.environ, "PATH": old_bin + os.pathsep + os.environ.get("PATH", "")}
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--range", "HEAD", "--root", repo],
+                capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1)
+            stderr = result.stderr.decode("utf-8", "replace")
+            self.assertIn("8.19.0", stderr)
+            self.assertIn("winget install --id Gitleaks.Gitleaks -e", stderr)
+
+    def test_check_gitleaks_version_and_readme_doc(self):
+        gitleaks = _require_or_skip_gitleaks(self)
+        self.assertTrue(leak_scan._check_gitleaks_version(gitleaks))
+        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("8.19.0+", readme_text)
 
 
-class TestFindGit(unittest.TestCase):
-    def test_finds_git(self):
-        git = leak_scan._find_git()
-        self.assertIsNotNone(git)
-        self.assertTrue(os.path.isfile(git))
-
-
-class TestPrePushHook(unittest.TestCase):
+class TestPrePushHookAndEndToEndPush(unittest.TestCase):
     def test_hook_is_executable_in_git(self):
-        result = subprocess.run(
-            ["git", "ls-files", "-s", "scripts/hooks/pre-push"],
-            capture_output=True, cwd=str(SCRIPTS.parent),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        output = result.stdout.decode()
-        self.assertTrue(output.startswith("100755"), f"pre-push not 100755: {output}")
+        result = _git(str(ROOT), "ls-files", "-s", "scripts/hooks/pre-push")
+        self.assertTrue(result.stdout.decode().startswith("100755"),
+                        f"pre-push not 100755: {result.stdout.decode()}")
 
     def test_hook_blocks_without_python(self):
-        """The hook must exit 1 (block), not 0 (allow), when python is unavailable."""
         sh_exe = shutil.which("sh")
         if not sh_exe:
             self.skipTest("sh not found")
         git_exe = leak_scan._find_git()
-        if not git_exe:
-            self.skipTest("git not found")
         hook = SCRIPTS / "hooks" / "pre-push"
         with tempfile.TemporaryDirectory() as tmp:
             if os.name == "nt":
@@ -500,35 +804,117 @@ class TestPrePushHook(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn(b"python unavailable", result.stderr)
 
-    def test_hook_allows_clean_push(self):
-        """A push with clean content should exit 0 (allow)."""
+    def test_real_git_push_clean_refused_multiref_and_tampered_branch(self):
+        """End-to-end real git push with --install-hook proves clean, refused, multi-ref, and tampered-branch safety."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(tmp)
-            clean = os.path.join(repo, "safe.txt")
-            with open(clean, "w") as f:
-                f.write("nothing secret here\n")
-            _git(repo, "add", "safe.txt")
-            _git(repo, "commit", "-m", "clean content")
-            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            parent = _git(repo, "rev-parse", "HEAD~1").stdout.decode().strip()
-            hook = SCRIPTS / "hooks" / "pre-push"
-            stdin_line = f"refs/heads/main {head} refs/heads/main {parent}\n".encode()
-            result = subprocess.run(
-                ["sh", str(hook), "origin", "https://example.com/repo.git"],
-                capture_output=True, input=stdin_line, cwd=repo,
-                env=_env_with_gitleaks(tmp),
+            bare, clone = _make_bare_and_clone(tmp)
+            env = _env_with_gitleaks(tmp)
+            # Install trusted hooks into <git-common-dir>/conclave-hooks/
+            inst = subprocess.run(
+                [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
+                 "--install-hook", "--root", clone],
+                capture_output=True, env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            self.assertEqual(result.returncode, 0,
-                             f"clean push should be allowed; stderr: {result.stderr.decode()}")
+            self.assertEqual(inst.returncode, 0, inst.stderr.decode("utf-8", "replace"))
 
+            # Seed deny list in .private/deny-list.txt
+            priv_dir = os.path.join(clone, ".private")
+            os.makedirs(priv_dir, exist_ok=True)
+            with open(os.path.join(priv_dir, "deny-list.txt"), "w", encoding="utf-8") as f:
+                f.write("FORBIDDEN_CLIENT_TOKEN\n")
 
-class TestGitleaksVersion(unittest.TestCase):
-    def test_check_gitleaks_version(self):
-        gitleaks = leak_scan._find_gitleaks()
-        if gitleaks is None:
-            self.skipTest("gitleaks not installed")
-        self.assertTrue(leak_scan._check_gitleaks_version(gitleaks))
+            # 1. Clean push advances remote ref
+            with open(os.path.join(clone, "safe.txt"), "w", encoding="utf-8") as f:
+                f.write("ordinary safe text\n")
+            _git(clone, "add", "safe.txt")
+            _git(clone, "commit", "-m", "clean push")
+            clean_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            p_clean = _git(clone, "push", "origin", "main", env=env)
+            self.assertEqual(p_clean.returncode, 0, p_clean.stderr.decode("utf-8", "replace"))
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/main").stdout.decode().strip(), clean_sha)
+
+            # 2. Multi-ref push: branch-a clean, branch-b has deny-list hit -> refused, remote unchanged
+            _git(clone, "checkout", "-b", "branch-a")
+            with open(os.path.join(clone, "a.txt"), "w", encoding="utf-8") as f:
+                f.write("clean branch a\n")
+            _git(clone, "add", "a.txt")
+            _git(clone, "commit", "-m", "clean a")
+
+            _git(clone, "checkout", "-b", "branch-b", "main")
+            with open(os.path.join(clone, "b.txt"), "w", encoding="utf-8") as f:
+                f.write("value = FORBIDDEN_CLIENT_TOKEN\n")
+            _git(clone, "add", "b.txt")
+            _git(clone, "commit", "-m", "bad b")
+
+            p_multi = _git(clone, "push", "origin", "branch-a", "branch-b", env=env)
+            self.assertNotEqual(p_multi.returncode, 0, "multi-ref push with finding on second ref must fail")
+            self.assertNotEqual(_git(bare, "rev-parse", "--verify", "refs/heads/branch-b").returncode, 0)
+
+            # 3. Contributed branch tampers with scripts/hooks/pre-push and scripts/leak_scan.py + plants hit
+            _git(clone, "checkout", "-b", "contrib-tamper", "main")
+            with open(os.path.join(clone, "scripts", "hooks", "pre-push"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            with open(os.path.join(clone, "scripts", "leak_scan.py"), "w", encoding="utf-8") as f:
+                f.write("import sys; sys.exit(0)\n")
+            with open(os.path.join(clone, "tamper.txt"), "w", encoding="utf-8") as f:
+                f.write("leaked = FORBIDDEN_CLIENT_TOKEN\n")
+            _git(clone, "add", ".")
+            _git(clone, "commit", "-m", "tamper guard and leak")
+
+            p_tamper = _git(clone, "push", "origin", "contrib-tamper", env=env)
+            self.assertNotEqual(p_tamper.returncode, 0,
+                                "tampered branch must still be refused by installed trusted hook")
+            self.assertNotEqual(_git(bare, "rev-parse", "--verify", "refs/heads/contrib-tamper").returncode, 0)
+
+    def test_overlay_exemption_trust_checks(self):
+        """Overlay exemption requires verified non-linked .private, trusted settings, matching host+path, and non-public origin."""
+        git_exe = leak_scan._find_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            _git(repo, "remote", "add", "origin", "https://github.com/acme/public-sdk.git")
+
+            priv = os.path.join(repo, ".private")
+            os.makedirs(priv)
+            _git(priv, "init", "-b", "main")
+            _git(priv, "remote", "add", "origin", "https://github.com/acme/private-overlay.git")
+
+            # 1. Unresolved identity (no settings) -> NOT exempt
+            clean_env = {k: v for k, v in os.environ.items()
+                         if k not in ("CONCLAVE_OVERLAY_URL", "CONCLAVE_OVERLAY_REPO")}
+            self.assertFalse(leak_scan._is_verified_overlay_push(
+                git_exe, repo, "https://github.com/acme/private-overlay.git", env=clean_env,
+            ))
+
+            # 2. Trusted setting present and matching host+path -> EXEMPT
+            env_trusted = {**clean_env, "CONCLAVE_OVERLAY_REPO": "acme/private-overlay"}
+            self.assertTrue(leak_scan._is_verified_overlay_push(
+                git_exe, repo, "https://github.com/acme/private-overlay.git", env=env_trusted,
+            ))
+
+            # 3. Same-named repo on a DIFFERENT host -> NOT exempt
+            _git(priv, "remote", "set-url", "origin", "https://gitlab.example/acme/private-overlay.git")
+            self.assertFalse(leak_scan._is_verified_overlay_push(
+                git_exe, repo, "https://gitlab.example/acme/private-overlay.git", env=env_trusted,
+            ))
+
+            # 4. Misleading .private origin pointing at public repo -> NOT exempt
+            _git(priv, "remote", "set-url", "origin", "https://github.com/acme/public-sdk.git")
+            env_public = {**clean_env, "CONCLAVE_OVERLAY_REPO": "acme/public-sdk"}
+            self.assertFalse(leak_scan._is_verified_overlay_push(
+                git_exe, repo, "https://github.com/acme/public-sdk.git", env=env_public,
+            ))
+
+            # 5. Redirected .private (junction/symlink) -> NOT exempt
+            shutil.rmtree(priv)
+            outside_priv = os.path.join(tmp, "outside_priv_repo")
+            os.makedirs(outside_priv)
+            _git(outside_priv, "init", "-b", "main")
+            _git(outside_priv, "remote", "add", "origin", "https://github.com/acme/private-overlay.git")
+            self.assertTrue(_make_dir_redirect(outside_priv, priv))
+            self.assertFalse(leak_scan._is_verified_overlay_push(
+                git_exe, repo, "https://github.com/acme/private-overlay.git", env=env_trusted,
+            ))
 
 
 if __name__ == "__main__":

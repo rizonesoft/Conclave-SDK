@@ -282,7 +282,7 @@ On Windows, `pwsh scripts/start-run.ps1` starts a Claude Code session in this ch
 
 ## Development
 
-**Optional tool:** [gitleaks](https://github.com/gitleaks/gitleaks) 8.x (`winget install --id Gitleaks.Gitleaks -e` on Windows, or `brew install gitleaks` on macOS/Linux) enables the pre-push secret scanner (`scripts/hooks/pre-push`). The hook refuses a push when gitleaks is missing; install it to scan locally.
+**Optional tool:** [gitleaks](https://github.com/gitleaks/gitleaks) 8.19.0+ (`winget install --id Gitleaks.Gitleaks -e` on Windows, or `brew install gitleaks` on macOS/Linux) enables the pre-push secret scanner (`scripts/hooks/pre-push`). The hook refuses a push when gitleaks is missing or older than 8.19.0; install it to scan locally.
 
 ```powershell
 python forge.py setup                                                    # enable hooks and clone the private overlay when accessible
