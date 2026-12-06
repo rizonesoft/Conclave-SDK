@@ -364,6 +364,8 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). The p
 
 ## 13. Pre-push hook outcome tests
 
+> **Started:** 2026-12-06T05:39Z
+
 **Corrected 2026-12-06:** reconciled with `D06 T03 §4` (`D06-T03-s4.md` #10). Core planted-hit refusal and verified overlay-exemption hook tests now ship in §4; this section retains only explicit hook-protocol edge tests (branch deletion `0000...` ref lines mixed with real updates, and empty stdin).
 
 **Phase:** 10
