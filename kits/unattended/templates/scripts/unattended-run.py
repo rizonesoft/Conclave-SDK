@@ -578,11 +578,11 @@ def update_kits(root: Path, out) -> bool:
     try:
         forge = Path(json.loads(pointer.read_text(encoding="utf-8"))["path"]) / "forge.py"
     except (OSError, ValueError, KeyError, TypeError):
-        print(f"kits: not updated: no Conclave-SDK pointer at {pointer} (the SDK's global/deploy.py writes it)",
+        print(f"kits: not updated: no Conclave-SDK pointer at {pointer} (the SDK's .private/global/deploy.py writes it)",
               file=out, flush=True)
         return False
     if not forge.is_file():
-        print(f"kits: not updated: {forge} is not there (run the SDK's global/deploy.py again)", file=out, flush=True)
+        print(f"kits: not updated: {forge} is not there (run the SDK's .private/global/deploy.py again)", file=out, flush=True)
         return False
     print("kits: bringing this project's kits up to date (forge.py fleet-update); a kit with updates is tested first",
           file=out, flush=True)

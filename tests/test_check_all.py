@@ -754,7 +754,10 @@ class RealTable(unittest.TestCase):
     def test_every_suite_stands_on_something_that_exists(self):
         names = [suite["name"] for suite in forge.SUITES]
         self.assertEqual(len(names), len(set(names)))
+        overlay_present = (ROOT / ".private").is_dir()
         for suite in forge.SUITES:
+            if suite.get("overlay") and not overlay_present:
+                continue
             path = ROOT / suite["path"]
             self.assertTrue(path.exists(), suite["name"])
             self.assertTrue(any(arg == suite["path"] or arg.startswith(suite["path"] + "/")
@@ -767,14 +770,91 @@ class RealTable(unittest.TestCase):
                         self.assertTrue((ROOT / arg).is_file(), f"{suite['name']}: missing {arg}")
 
     def test_every_folder_of_script_tests_in_the_repository_is_a_suite(self):
-        listed = subprocess.run(["git", "ls-files", "tests", "scripts/tests", "kits", "global", "plugins/claude"],
+        listed = subprocess.run(["git", "ls-files", "tests", "scripts/tests", "kits", "plugins/claude"],
                                 cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
         folders = {str(Path(name).parent.as_posix()) for name in listed
                    if Path(name).name.startswith("test_") and name.endswith(".py")
-                   and (name.startswith(("tests/", "scripts/tests/", "global/", "plugins/claude/"))
+                   and (name.startswith(("tests/", "scripts/tests/", "plugins/claude/"))
                         or "/templates/scripts/tests/" in name)}
         top = {folder for folder in folders if not any(folder.startswith(other + "/") for other in folders)}
-        self.assertEqual(top, {suite["path"] for suite in forge.SUITES if suite["kind"] == "unittest"})
+        self.assertEqual(top, {suite["path"] for suite in forge.SUITES
+                               if suite["kind"] == "unittest" and not suite.get("overlay")})
+        overlay_suites = {suite["name"] for suite in forge.SUITES if suite.get("overlay")}
+        self.assertEqual(overlay_suites, {
+            "global-claude-hooks", "global-codex-hooks", "global-tests",
+            "global-claude-ticktick", "global-codex-ticktick",
+        })
+
+    def _init_git_root(self, folder: Path) -> None:
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(["git", "init", "-q"], cwd=folder, check=True, creationflags=no_window)
+
+    def test_overlay_suites_skip_when_overlay_absent_and_fail_when_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self._init_git_root(root)
+            ov_suites = [
+                {**forge._unittest_suite("ov-a", ".private/global/a", 60), "overlay": True},
+                {**forge._unittest_suite("ov-b", ".private/global/b", 60), "overlay": True},
+            ]
+            # 1. Absent .private/ -> all overlay suites skipped in both ordinary and sharded runs
+            res = forge.check_all(suites=ov_suites, root=root, excluded={})
+            self.assertEqual([r["name"] for r in res], ["ov-a", "ov-b"])
+            self.assertTrue(all(r["skipped"] and not r["passed"] for r in res))
+            res_sharded = forge.check_all(suites=ov_suites, root=root, excluded={}, shard=(1, 2))
+            self.assertTrue(all(r["skipped"] and not r["passed"] for r in res_sharded))
+
+            # 2. Present .private/ with only ov-a (ov-b missing) -> fails in ordinary and sharded runs
+            (root / ".private" / "global" / "a").mkdir(parents=True)
+            (root / ".private" / "global" / "a" / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(forge.UnownedTestsError) as ctx:
+                forge.check_all(only=("ov-b",), suites=ov_suites, root=root, excluded={})
+            self.assertIn("overlay suite missing", str(ctx.exception))
+            with self.assertRaises(forge.UnownedTestsError):
+                forge.check_all(only=("ov-b",), suites=ov_suites, root=root, excluded={}, shard=(1, 2))
+
+            # 3. Complete overlay -> runs and propagates test failure
+            (root / ".private" / "global" / "b").mkdir(parents=True)
+            (root / ".private" / "global" / "b" / "test_fail.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_fail(self): self.fail('boom')\n",
+                encoding="utf-8",
+            )
+            res_full = forge.check_all(suites=ov_suites, root=root, excluded={})
+            by_name = {r["name"]: r for r in res_full}
+            self.assertTrue(by_name["ov-a"]["passed"])
+            self.assertFalse(by_name["ov-b"]["passed"])
+            self.assertFalse(by_name["ov-b"]["skipped"])
+
+    def test_escaping_suite_link_refused_without_importing_external_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            outside = Path(tmp) / "outside_suite"
+            sentinel = Path(tmp) / "sentinel_imported.txt"
+            root.mkdir()
+            outside.mkdir()
+            self._init_git_root(root)
+            (outside / "test_escape.py").write_text(
+                f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('RAN', encoding='utf-8')\n"
+                "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n",
+                encoding="utf-8",
+            )
+            (root / ".private" / "global").mkdir(parents=True)
+            link_path = root / ".private" / "global" / "escaped"
+            if os.name == "nt":
+                no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(outside)],
+                               check=True, capture_output=True, creationflags=no_window)
+            else:
+                os.symlink(outside, link_path)
+            ov_suites = [{**forge._unittest_suite("ov-esc", ".private/global/escaped", 60), "overlay": True}]
+            with self.assertRaises(forge.UnownedTestsError) as ctx:
+                forge.check_all(suites=ov_suites, root=root, excluded={})
+            self.assertIn("escapes repository root", str(ctx.exception))
+            self.assertFalse(sentinel.exists(), "external module must never be imported")
 
     def test_every_repository_test_file_is_owned_or_explicitly_excluded(self):
         self.assertEqual(forge.unowned_tests(), [])

@@ -238,7 +238,7 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 32 | Checklist items: 176
+Sections: 32 | Checklist items: 177
 
 | Status | Reference   | Deliverable                                                          | Needs       | Items |
 | ------ | ----------- | -------------------------------------------------------------------- | ----------- | ----- |
@@ -252,7 +252,7 @@ Sections: 32 | Checklist items: 176
 | [x]    | D06 T03 §3  | One sync command for both repositories                               | none        | 7     |
 | [x]    | D06 T03 §4  | Pre-push leak guard over commits and messages                        | none        | 7     |
 | [ ]    | D06 T03 §5  | Full-history secret scan in CI                                       | none        | 6     |
-| [ ]    | D06 T03 §6  | Machine-wide rules and skills moved into the overlay                 | none        | 5     |
+| [ ]    | D06 T03 §6  | Machine-wide rules and skills moved into the overlay                 | none        | 6     |
 | [ ]    | D06 T03 §7  | Connection plugins moved into the overlay                            | none        | 7     |
 | [x]    | D06 T03 §8  | Agent rules split into public and overlay halves                     | none        | 5     |
 | [ ]    | D06 T03 §9  | Owner values in the core moved into overlay settings                 | none        | 6     |
@@ -288,4 +288,4 @@ Sections: 4 | Checklist items: 33
 
 Progress: 167/196 verified sections, 8 ready to run now.
 
-Checklist: 1262/1414 items completed (includes Commit items).
+Checklist: 1267/1415 items completed (includes Commit items).

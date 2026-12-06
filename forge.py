@@ -5891,12 +5891,12 @@ SUITES: list[dict] = [
     _unittest_suite("sdk-scripts", "scripts/tests", 1800),
     {"name": "agent-tiers", "kind": "command", "path": "scripts/verify-agent-tiers.mjs", "timeout": 300,
      "argv": ["node", "scripts/verify-agent-tiers.mjs"]},
-    # Global suites under global/ (five unittest suites verified offline on Windows and POSIX).
-    _unittest_suite("global-claude-hooks", "global/claude/hooks", 300),
-    _unittest_suite("global-codex-hooks", "global/codex/hooks", 300),
-    _unittest_suite("global-tests", "global/tests", 300),
-    _unittest_suite("global-claude-ticktick", "global/claude/skills/process-ticktick-task/scripts", 300),
-    _unittest_suite("global-codex-ticktick", "global/codex/skills/process-ticktick-task/scripts", 300),
+    # Global suites under .private/global/ (five unittest suites in the private overlay; skipped when .private/ is absent).
+    {**_unittest_suite("global-claude-hooks", ".private/global/claude/hooks", 300), "overlay": True},
+    {**_unittest_suite("global-codex-hooks", ".private/global/codex/hooks", 300), "overlay": True},
+    {**_unittest_suite("global-tests", ".private/global/tests", 300), "overlay": True},
+    {**_unittest_suite("global-claude-ticktick", ".private/global/claude/skills/process-ticktick-task/scripts", 300), "overlay": True},
+    {**_unittest_suite("global-codex-ticktick", ".private/global/codex/skills/process-ticktick-task/scripts", 300), "overlay": True},
     _unittest_suite("plugin-claude-scripts", "plugins/claude/scripts", 300),
     {"name": "plugin-codex-scripts", "kind": "command", "path": "plugins/codex/scripts", "timeout": 30,
      "argv": ["node", "--test", "plugins/codex/scripts/check-approval-policy.test.mjs"]},
@@ -6260,6 +6260,49 @@ def shard_modules(folder: Path, k: int, n: int, system: str | None = None) -> li
     return sorted(shards[k - 1])
 
 
+def _path_escapes_root(target_root: Path, candidate: Path) -> bool:
+    """True when candidate (or a symlink/junction along it) resolves outside target_root."""
+    try:
+        real_root = os.path.realpath(str(target_root))
+        real_cand = os.path.realpath(str(candidate))
+        return os.path.commonpath([real_root, real_cand]) != real_root
+    except (OSError, ValueError):
+        return True
+
+
+def _overlay_state(target_root: Path) -> tuple[bool, str | None]:
+    """Detect private overlay presence once: returns (present, problem_or_none)."""
+    overlay_dir = Path(target_root) / ".private"
+    if not overlay_dir.exists() and not overlay_dir.is_symlink():
+        return False, None
+    if _path_escapes_root(target_root, overlay_dir):
+        return True, ".private: symlink or junction escapes repository root"
+    if not overlay_dir.is_dir():
+        return True, ".private: exists but is not a directory"
+    return True, None
+
+
+def _suite_containment_problems(target_root: Path, table: list[dict], overlay_present: bool) -> list[str]:
+    """Validate that every active suite folder and discovered test file stays inside target_root,
+    and that a present overlay provides every declared overlay suite."""
+    problems: list[str] = []
+    for suite in table:
+        if suite.get("overlay") and not overlay_present:
+            continue
+        suite_path = Path(target_root) / suite["path"]
+        if _path_escapes_root(target_root, suite_path):
+            problems.append(f"{suite['path']}: suite path escapes repository root")
+            continue
+        if suite.get("overlay") and not suite_path.exists():
+            problems.append(f"{suite['path']}: overlay suite missing while .private/ is present")
+            continue
+        if suite.get("kind") == "unittest" and suite_path.is_dir():
+            for f in sorted(suite_path.glob("test*.py")):
+                if _path_escapes_root(target_root, f):
+                    problems.append(f"{suite['path']}/{f.name}: test file escapes repository root")
+    return problems
+
+
 def check_all(full: bool = False, only=(), skip=(), suites: list[dict] | None = None, root: Path | None = None,
               on_result=None, excluded: dict[str, str] | None = None, shard: tuple[int, int] | None = None) -> list[dict]:
     """Run every suite (those named by `only`, less those named by `skip`), each to its end whatever the one before
@@ -6277,10 +6320,17 @@ def check_all(full: bool = False, only=(), skip=(), suites: list[dict] | None = 
     unknown = [name for name in (*only, *skip) if name not in names]
     if unknown:
         raise ValueError(f"unknown suite {', '.join(unknown)} (the suites are: {', '.join(names)})")
+    overlay_present, overlay_err = _overlay_state(Path(target_root))
     problems = _inventory_problems(target_root, table, excluded_map)
-    if shard is not None:
+    if overlay_err:
+        problems.append(overlay_err)
+    else:
+        problems += _suite_containment_problems(Path(target_root), table, overlay_present)
+    if shard is not None and not problems:
         # Every test file of a sharded suite must fall in one of its shards, or no CI job would run it.
         for suite in table:
+            if suite.get("overlay") and not overlay_present:
+                continue
             if suite["kind"] == "unittest":
                 folder = Path(target_root) / suite["path"]
                 covered = {m for k in range(1, shard[1] + 1) for m in shard_modules(folder, k, shard[1])}
@@ -6299,6 +6349,13 @@ def check_all(full: bool = False, only=(), skip=(), suites: list[dict] | None = 
     results = []
     for suite in table:
         if (only and suite["name"] not in only) or suite["name"] in skip:
+            continue
+        if suite.get("overlay") and not overlay_present:
+            results.append({"name": suite["name"], "passed": False, "skipped": True, "exit": None,
+                            "tests": None, "reason": "private overlay not present (.private/)",
+                            "tail": "", "seconds": 0.0})
+            if on_result:
+                on_result(results[-1])
             continue
         if shard is not None:
             k, n = shard

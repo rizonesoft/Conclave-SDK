@@ -43,7 +43,7 @@ def repository_files():
 # Imported material, copied byte for byte from the owner's retired configuration repositories: account-bound
 # plugins and machine-level rules, hooks and skills. forge.py never installs it, and it is not held to the SDK's
 # writing rules (its rules files quote the very characters those rules forbid).
-IMPORTED = ("global/", "plugins/")
+IMPORTED = ("plugins/",)
 # Captured content: a reviewer's reply is recorded byte for byte under a digest, so its own punctuation stays.
 CAPTURED = ("docs/reviews/",)
 
@@ -53,7 +53,7 @@ def written_files():
     apply to."""
     return [path for path in repository_files()
             if not path.relative_to(FORGE_ROOT).as_posix().startswith(IMPORTED + CAPTURED)
-            or path.relative_to(FORGE_ROOT).as_posix() in ("global/README.md", "plugins/README.md")]
+            or path.relative_to(FORGE_ROOT).as_posix() == "plugins/README.md"]
 
 
 def run_kit_suite(target, timeout):
@@ -1465,7 +1465,9 @@ class BosunPageTests(unittest.TestCase):
             self.assertNotIn(chr(0x2013), line)
 
     def test_the_global_readme_links_the_page(self):
-        readme = FORGE_ROOT / "global/README.md"
+        readme = FORGE_ROOT / ".private/global/README.md"
+        if not readme.is_file():
+            self.skipTest("private overlay not present (.private/global/README.md)")
         links = re.findall(r"\]\(([^)]*bosun\.md)\)", readme.read_text(encoding="utf-8"))
         self.assertEqual(len(links), 1)
         self.assertEqual((readme.parent / links[0]).resolve(), self.PAGE.resolve())

@@ -1077,7 +1077,10 @@ def _check_plugin_drift() -> str | None:
 
         if not drifted:
             return None
-        deploy_py = os.path.normpath(os.path.join(src_root, "..", "..", "global", "deploy.py")).replace("\\", "/")
+        sdk_parent = os.path.normpath(os.path.join(src_root, "..", ".."))
+        priv_deploy = os.path.join(sdk_parent, ".private", "global", "deploy.py")
+        pub_deploy = os.path.join(sdk_parent, "global", "deploy.py")
+        deploy_py = (priv_deploy if os.path.isfile(priv_deploy) else pub_deploy).replace("\\", "/")
         py_cmd = "python" if os.name == "nt" else "python3"
         return (
             f"Conclave plugin drift detected in {', '.join(drifted)} "
@@ -1197,8 +1200,11 @@ def _judge_path() -> str:
     if override:
         return override
     source = os.environ.get("CONCLAVE_AGY_SOURCE") or DEPLOYED_FROM
-    # DEPLOYED_FROM is <SDK>/plugins/agy; the source hook sits at <SDK>/plugins/agy/powertools/hooks.
+    # DEPLOYED_FROM is <SDK>/plugins/agy or <SDK>/.private/plugins/agy; source hook sits under plugins/agy/powertools/hooks.
     sdk = os.path.dirname(os.path.dirname(source)) if source else os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(HERE))))
+    priv_judge = os.path.join(sdk, ".private", "global", "mechanics", "judge.py")
+    if os.path.isfile(priv_judge):
+        return priv_judge
     return os.path.join(sdk, "global", "mechanics", "judge.py")
 
 
