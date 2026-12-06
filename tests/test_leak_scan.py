@@ -1197,13 +1197,20 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
                 return str(cand)
         self.fail("POSIX sh executable not found for pre-push hook test")
 
+    def _hook_env(self, tmp, sh_exe):
+        env = _env_with_gitleaks(tmp)
+        sh_dir = os.path.dirname(sh_exe)
+        if sh_dir and sh_dir not in env.get("PATH", "").split(os.pathsep):
+            env["PATH"] = env.get("PATH", "") + os.pathsep + sh_dir
+        return env
+
     def test_hook_mixed_delete_and_planted_ref(self):
-        """Delete ref (0000...) first + clean update exits 0; delete first + planted update exits 1 with redacted hit."""
+        """Delete ref (0000...) first + clean update exits 0; delete first + non-HEAD planted update exits 1 redacted."""
         sh_exe = self._find_sh()
         zero = "0" * 40
         with tempfile.TemporaryDirectory() as tmp:
             bare, clone = _make_bare_and_clone(tmp)
-            env = _env_with_gitleaks(tmp)
+            env = self._hook_env(tmp, sh_exe)
             inst = subprocess.run(
                 [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
                  "--install-hook", "--root", clone],
@@ -1250,16 +1257,19 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             )
             self.assertEqual(res_clean.returncode, 0, res_clean.stderr.decode("utf-8", "replace"))
 
-            # 2. Delete-first + planted update -> exit 1 with redacted finding naming planted commit
+            # 2. Plant hit on a separate branch, then switch HEAD back to clean main so HEAD != bad_sha
+            _git(clone, "checkout", "-b", "planted-branch")
             with open(os.path.join(clone, "planted.txt"), "w", encoding="utf-8") as f:
                 f.write(f"secret = {marker}\n")
             _git(clone, "add", "planted.txt")
             _git(clone, "commit", "-m", "planted hit")
             bad_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            _git(clone, "checkout", "main")
+            self.assertEqual(_git(clone, "rev-parse", "HEAD").stdout.decode().strip(), clean_sha)
 
             stdin_bad = (
                 f"(delete) {zero} refs/heads/to-delete {old_sha}\n"
-                f"refs/heads/main {bad_sha} refs/heads/main {base_sha}\n"
+                f"refs/heads/planted-branch {bad_sha} refs/heads/planted-branch {zero}\n"
             ).encode("utf-8")
             res_bad = subprocess.run(
                 [sh_exe, hook_path, "origin", bare],
@@ -1273,11 +1283,11 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertNotIn(marker, combined)
 
     def test_hook_empty_stdin_exits_0(self):
-        """Empty stdin exits 0 with no finding even when HEAD contains a planted detectable value."""
+        """Empty stdin exits 0 with empty stdout and stderr even when HEAD contains a planted detectable value."""
         sh_exe = self._find_sh()
         with tempfile.TemporaryDirectory() as tmp:
             bare, clone = _make_bare_and_clone(tmp)
-            env = _env_with_gitleaks(tmp)
+            env = self._hook_env(tmp, sh_exe)
             inst = subprocess.run(
                 [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
                  "--install-hook", "--root", clone],
@@ -1301,7 +1311,7 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             _git(clone, "commit", "-m", "planted on HEAD")
             bad_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
 
-            # 0-byte stdin -> exit 0 with no finding
+            # 0-byte stdin -> exit 0 with empty stdout and empty stderr
             res_empty = subprocess.run(
                 [sh_exe, hook_path, "origin", bare],
                 cwd=clone, input=b"", capture_output=True, env=env,
@@ -1309,8 +1319,9 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             )
             self.assertEqual(res_empty.returncode, 0, res_empty.stderr.decode("utf-8", "replace"))
             self.assertEqual(res_empty.stdout.strip(), b"")
+            self.assertEqual(res_empty.stderr.strip(), b"")
 
-            # Sanity check: same checkout with the actual ref update exits 1
+            # Positive control: same checkout with the actual ref update exits 1 with redacted deny-list finding
             ref_line = f"refs/heads/main {bad_sha} refs/heads/main {base_sha}\n".encode("utf-8")
             res_real = subprocess.run(
                 [sh_exe, hook_path, "origin", bare],
@@ -1318,6 +1329,10 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             self.assertEqual(res_real.returncode, 1)
+            real_out = (res_real.stdout + res_real.stderr).decode("utf-8", "replace")
+            self.assertIn(bad_sha[:12], real_out)
+            self.assertIn("deny-list", real_out)
+            self.assertNotIn(marker, real_out)
 
 
 class CISecretsScanTests(unittest.TestCase):
