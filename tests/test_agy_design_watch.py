@@ -642,7 +642,19 @@ class DesignWatchTest(unittest.TestCase):
         texts = [s["systemMessage"]["systemMessage"] for s in out.get("injectSteps", [])]
         self.assertTrue(any("findings" in t for t in texts))
         self.assertTrue(hook._judge_path().endswith(os.path.join("global", "mechanics", "judge.py")))
-        self.assertTrue(os.path.isfile(hook._judge_path()))
+        if (Path(__file__).resolve().parents[1] / ".private").is_dir():
+            self.assertTrue(os.path.isfile(hook._judge_path()))
+        # Prove .private/global/mechanics/judge.py resolution works even on public clones without .private/
+        fake_sdk = Path(self.tmp.name) / "fake_sdk"
+        fake_judge = fake_sdk / ".private" / "global" / "mechanics" / "judge.py"
+        fake_judge.parent.mkdir(parents=True, exist_ok=True)
+        fake_judge.write_text("# stub judge\n", encoding="utf-8")
+        os.environ["CONCLAVE_AGY_SOURCE"] = str(fake_sdk / "plugins" / "agy")
+        try:
+            self.assertEqual(os.path.normpath(hook._judge_path()), os.path.normpath(str(fake_judge)))
+            self.assertTrue(os.path.isfile(hook._judge_path()))
+        finally:
+            os.environ.pop("CONCLAVE_AGY_SOURCE", None)
         state = hook.load_state("conv-8")
         state["design_seen"] = ["x%d" % i for i in range(watch.SEEN_LIMIT)]
         hook.save_state("conv-8", state)
