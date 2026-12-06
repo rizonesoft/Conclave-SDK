@@ -160,22 +160,24 @@ depends_on: ["private-overlay"]
 
 ## 5. Strip attended and production from unattended CONCLAVE_HAVE
 
-In `kits/todo/templates/scripts/lib/todo_graph.py` and `kits/unattended/templates/scripts/unattended-run.py`, an inherited `CONCLAVE_HAVE` environment variable can include `attended` or `production` during an unattended run, causing `query ready --have auto` to select rows that require a human or production gate. Strip `attended` and `production` from `CONCLAVE_HAVE` in unattended runs and cover it with a regression test.
+> **Started:** 2026-12-06T23:27Z
+
+In `kits/todo/templates/scripts/lib/todo_graph.py` (`session_needs`) and `kits/unattended/templates/scripts/unattended-run.py` (`_launch`, `run_preflight`, `_launch_heartbeat`), an inherited `CONCLAVE_HAVE` environment variable (from the caller's shell or the `tmux` server's global environment) can include `attended` or `production` during an unattended run, causing `query ready --have auto` to select rows that require a human or production gate. Strip `attended` and `production` from `CONCLAVE_HAVE` in `unattended-run.py` on every child launch AND in `todo_graph.py` `session_needs` when `CONCLAVE_UNATTENDED_RUN=1`, sync `scripts/lib/todo_graph.py` via `forge.py self-sync`, and cover both layers with regression tests.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** Platforms: Linux/WSL for live tmux unattended runs (`unattended-run.py`); Windows 11 and Linux/WSL for pure unit tests and `todo_graph.py` (`session_needs`). Concurrent writers: environment sanitization is pure in-memory string filtering passed explicitly via `tmux respawn-pane -e CONCLAVE_HAVE=...`, `tmux new-session -e CONCLAVE_HAVE=...`, and `subprocess.Popen(env=...)`, with no shared file mutation. Hostile/special inputs: `CONCLAVE_HAVE` is untrusted environment text (may contain whitespace, mixed case like `ATTENDED`/`Production`, duplicate commas, empty tokens, or pre-existing `tmux` global environment values); passing `-e CONCLAVE_HAVE=<sanitized>` unconditionally overrides any inherited `tmux` global `CONCLAVE_HAVE`, and `todo_graph.py` `session_needs` enforces the same strip when `CONCLAVE_UNATTENDED_RUN=1` (even if a child or probe re-injects them). Input origin: operator shell `CONCLAVE_HAVE`, `tmux` server global environment, and `CONCLAVE_UNATTENDED_RUN`.
 
 **Build order:**
 
-1. Inspect `CONCLAVE_HAVE` handling in `kits/unattended/templates/scripts/unattended-run.py` and `kits/todo/templates/scripts/lib/todo_graph.py`. Done when: the unattended runner environment builder is confirmed as the owning layer.
-2. Strip `attended` and `production` tokens from `CONCLAVE_HAVE` when launching unattended sessions in `kits/unattended/templates/scripts/unattended-run.py`, and add a regression test in `kits/unattended/templates/scripts/tests/test_run.py`. Done when: the Test checkpoint passes.
+1. Add `HAVE_ENV`, `UNATTENDED_STRIPPED_NEEDS`, and `sanitize_conclave_have` to `kits/unattended/templates/scripts/unattended-run.py` and pass sanitized `CONCLAVE_HAVE` unconditionally in `_launch`, `run_preflight`, and `_launch_heartbeat`; strip `attended` and `production` in `kits/todo/templates/scripts/lib/todo_graph.py` `session_needs` when `CONCLAVE_UNATTENDED_RUN=1`, then run `python forge.py self-sync`. Done when: `test_run.py -k conclave_have`, `test_todo_graph.py -k conclave_have`, and `test_forge -k self_sync` all pass on Windows and WSL.
 
-- [ ] Sanitize `CONCLAVE_HAVE` in `kits/unattended/templates/scripts/unattended-run.py` so `attended` and `production` capabilities are always stripped from the child environment while preserving non-restricted capabilities (such as `network` or `windows-host`). Done when: an unattended launch started with `CONCLAVE_HAVE=network,attended,production` passes only `network` to the runner. Cheaper substitute: clearing `CONCLAVE_HAVE` completely and dropping valid host capabilities. Source: `todo/findings.md:19`.
-- [ ] Add a regression test in `kits/unattended/templates/scripts/tests/test_run.py` verifying `attended` and `production` are stripped from `CONCLAVE_HAVE` while other capabilities survive. Done when: the test fails before the fix and passes after it. Cheaper substitute: documenting that operators should unset `CONCLAVE_HAVE`. Source: `todo/findings.md:19`.
+- [ ] Sanitize `CONCLAVE_HAVE` in `kits/unattended/templates/scripts/unattended-run.py` (and `kits/todo/templates/scripts/lib/todo_graph.py` `session_needs` under `CONCLAVE_UNATTENDED_RUN=1`, synced via `python forge.py self-sync`) so `attended` and `production` capabilities are always stripped from the child environment while preserving non-restricted capabilities (such as `network` or `windows-host`). Done when: an unattended launch started with `CONCLAVE_HAVE=network,attended,production` passes only `network` to the runner. Cheaper substitute: clearing `CONCLAVE_HAVE` completely and dropping valid host capabilities. Source: `todo/findings.md:19`.
+- [ ] Add regression tests in `kits/unattended/templates/scripts/tests/test_run.py` and `tests/test_todo_graph.py` verifying `attended` and `production` are stripped from `CONCLAVE_HAVE` (including tmux global env inheritance and `session_needs` under `CONCLAVE_UNATTENDED_RUN=1`) while other capabilities survive. Done when: the tests fail before the fix and pass after it. Cheaper substitute: documenting that operators should unset `CONCLAVE_HAVE`. Source: `todo/findings.md:19`.
 - [ ] Commit: `unattended: strip attended and production from CONCLAVE_HAVE (D06 T04 §5)`
 
-**Test checkpoint:** `python -B -m unittest -v kits.unattended.templates.scripts.tests.test_run -k conclave_have` exits 0 and `python scripts/todo-graph.py validate` exits 0.
+**Test checkpoint:** `python -B -m unittest -v kits.unattended.templates.scripts.tests.test_run -k conclave_have`, `python -B -m unittest -v tests.test_todo_graph -k conclave_have`, `python -B -m unittest tests.test_forge -k self_sync`, and `python scripts/todo-graph.py validate` all exit 0.
 
 ## 6. Strip CR from Python output in pre-commit under Git Bash
 
