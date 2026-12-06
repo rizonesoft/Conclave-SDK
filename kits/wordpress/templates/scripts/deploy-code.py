@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import secrets
 import shlex
 import stat
 import sys
+import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 import site_ssh
@@ -33,8 +35,8 @@ KINDS = {
     "plugin": "wp-content/plugins",
     "mu-plugin": "wp-content/mu-plugins",
 }
-SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
+SLUG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 REMOTE_TIMEOUT = 120
 STAGE_DIR_NAME = ".conclave-deploy"
 WINDOWS = (
@@ -42,6 +44,17 @@ WINDOWS = (
     "python3 scripts/deploy-code.py from WSL or Linux (use --dry-run on Windows to preview)"
 )
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+_REMOTE_ERRORS = {
+    "parent": "remote parent directory is missing or not a directory",
+    "wp-content": "remote wp-content directory is missing or is a symbolic link",
+    "symlink": "remote path is an unexpected symbolic link",
+    "type": "remote target has an incompatible file type",
+    "missing": "remote target is missing",
+    "directory": "remote target is a directory",
+    "no-sha256": "remote host lacks sha256sum and shasum",
+    "stage-symlink": "remote staging root is a symbolic link",
+}
 
 WP_LAYOUT_PROBE = (
     "$wc_raw = defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : ''; "
@@ -79,6 +92,10 @@ def _say(stream, text: str) -> None:
     print("deploy-code: " + text, file=stream)
 
 
+def _fixed_remote_error(tag: str, fallback: str) -> str:
+    return _REMOTE_ERRORS.get(tag, fallback)
+
+
 def _is_link_or_reparse(path: Path) -> bool:
     """True when `path` is a symlink or a Windows reparse point (junction)."""
     try:
@@ -94,7 +111,7 @@ def _is_link_or_reparse(path: Path) -> bool:
 def _validate_slug(kind: str, slug: str) -> str:
     if kind not in KINDS:
         raise Refusal(f"unsupported kind {kind!r}; expected theme, plugin, or mu-plugin", 2)
-    if not slug or not SLUG_RE.match(slug) or ".." in slug:
+    if not slug or not SLUG_RE.fullmatch(slug) or ".." in slug:
         raise Refusal(f"unsafe slug {slug!r}: use letters, digits, dots, underscores, or hyphens without '..'", 2)
     if kind == "mu-plugin" and not slug.endswith(".php"):
         raise Refusal("mu-plugin slug must be a top-level .php file name (for example my-helper.php)", 2)
@@ -111,7 +128,16 @@ def _load_pin(root: Path = ROOT) -> dict:
         raise Refusal(f"the site pin is invalid: {error}", 2) from None
     if not wp_site.ssh_enabled(pin):
         raise Refusal("deploy-code needs SSH (ssh.ssh_host is null in .conclave/wordpress-site.json)", 2)
-    missing = wp_site.unset(pin, "url", "ssh.wp_path")
+    missing = wp_site.unset(
+        pin,
+        "url",
+        "ssh.item",
+        "ssh.ssh_host",
+        "ssh.sftp_host",
+        "ssh.port",
+        "ssh.username",
+        "ssh.wp_path",
+    )
     if missing:
         raise Refusal("not set in .conclave/wordpress-site.json yet: " + ", ".join(missing), 2)
     return pin
@@ -124,13 +150,11 @@ def _resolve_contained_source(source_arg: str, root: Path = ROOT) -> Path:
     root_real = root.resolve(strict=True)
     raw = Path(source_arg)
     if raw.is_absolute():
-        # Check every prefix of raw that lies under root_real before resolving links.
-        candidate = raw
         try:
-            rel_parts = candidate.relative_to(root_real).parts
+            rel_parts = raw.relative_to(root_real).parts
         except ValueError:
             try:
-                rel_parts = candidate.relative_to(root).parts
+                rel_parts = raw.relative_to(root).parts
             except ValueError:
                 raise Refusal("source path must stay inside the project root", 2) from None
     else:
@@ -156,10 +180,15 @@ def _resolve_contained_source(source_arg: str, root: Path = ROOT) -> Path:
 
 
 def _read_regular_bytes(path: Path) -> bytes:
-    """Read a regular file without following symlinks (O_NOFOLLOW on POSIX) and verify S_ISREG via fstat."""
+    """Read a regular file without following symlinks or blocking on FIFOs, verifying S_ISREG via fstat."""
     if _is_link_or_reparse(path):
         raise Refusal(f"refusing symbolic link or junction: {path.name}", 2)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -197,11 +226,19 @@ def collect_manifest(kind: str, slug: str, source_arg: str, root: Path = ROOT) -
     if not source.is_dir():
         raise Refusal(f"{kind} source must be a directory", 2)
 
+    def _on_walk_error(exc: OSError) -> None:
+        raise Refusal(f"unreadable source directory: {exc.filename or source_arg}", 2)
+
     files: dict[str, tuple[bytes, str]] = {}
-    for dirpath, dirnames, filenames in os.walk(source, topdown=True, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(source, topdown=True, followlinks=False, onerror=_on_walk_error):
         cur_dir = Path(dirpath)
         dirnames.sort()
         filenames.sort()
+        if not dirnames and not filenames:
+            rel_empty = cur_dir.relative_to(source).as_posix()
+            if rel_empty == ".":
+                raise Refusal(f"{kind} source directory is empty", 2)
+            raise Refusal(f"refusing empty directory in source tree: {rel_empty}", 2)
         for dname in dirnames:
             dpath = cur_dir / dname
             if _is_link_or_reparse(dpath):
@@ -248,8 +285,9 @@ def _remote_wp_root(pin: dict) -> str:
     return root
 
 
-def _verify_remote_layout(pin: dict, kind: str) -> str:
-    """Confirm the remote site is not multisite and its effective directory for `kind` matches `ssh.wp_path/wp-content/...`."""
+def _verify_remote_layout(pin: dict, kind: str) -> tuple[str, str, str]:
+    """Confirm the remote site is not multisite and both `WP_CONTENT_DIR` and the effective directory for `kind`
+    match `ssh.wp_path/wp-content/...`. Returns `(wp_root, wp_content_dir, parent_dir)`."""
     try:
         done = site_ssh.wp([f"--url={pin['url']}", "eval", WP_LAYOUT_PROBE], timeout=REMOTE_TIMEOUT, pin=pin)
     except KeyboardInterrupt:
@@ -269,18 +307,20 @@ def _verify_remote_layout(pin: dict, kind: str) -> str:
         raise Refusal("multisite installations are not supported by deploy-code", 1)
 
     wp_root = _remote_wp_root(pin)
+    expected_content = f"{wp_root}/wp-content"
+    actual_content = str(payload.get("wp_content") or "").replace("\\", "/").rstrip("/")
+    if not actual_content or actual_content != expected_content:
+        raise Refusal("WordPress WP_CONTENT_DIR is relocated from ssh.wp_path/wp-content; refusing to deploy", 1)
+
     expected_parent = f"{wp_root}/{KINDS[kind]}"
     actual_parent = str(payload.get(kind) or "").replace("\\", "/").rstrip("/")
     if not actual_parent or actual_parent != expected_parent:
-        raise Refusal(
-            f"WordPress {kind} directory ({actual_parent or 'unknown'}) does not match {expected_parent}; refusing to deploy",
-            1,
-        )
-    return expected_parent
+        raise Refusal(f"WordPress {kind} directory is relocated from {KINDS[kind]}; refusing to deploy", 1)
+    return wp_root, expected_content, expected_parent
 
 
 def _remote_home(pin: dict) -> str:
-    done = site_ssh.run("ssh", ['printf "%s\\n" "$HOME"'], timeout=REMOTE_TIMEOUT, pin=pin)
+    done = site_ssh.run("ssh", ['cd "$HOME" && pwd -P'], timeout=REMOTE_TIMEOUT, pin=pin)
     if done.returncode != 0:
         raise Refusal("could not resolve the remote home directory for private staging", 1)
     home = _last_line(done.stdout).replace("\\", "/").rstrip("/")
@@ -289,13 +329,27 @@ def _remote_home(pin: dict) -> str:
     return home
 
 
+def _paths_overlap(a: str, b: str) -> bool:
+    na = a.rstrip("/") + "/"
+    nb = b.rstrip("/") + "/"
+    return a == b or na.startswith(nb) or nb.startswith(na)
+
+
 def _acquire_lock(pin: dict, stage_root: str, kind: str, slug: str) -> str:
     lock_dir = f"{stage_root}/lock-{kind}-{slug}.d"
     qroot = shlex.quote(stage_root)
     qlock = shlex.quote(lock_dir)
-    cmd = f"umask 077 && mkdir -p {qroot} && chmod 0700 {qroot} && mkdir {qlock} && echo LOCKED"
+    cmd = (
+        f"umask 077 && "
+        f"if [ -L {qroot} ]; then echo ERR:stage-symlink; exit 1; fi; "
+        f"if [ -e {qroot} ] && [ ! -d {qroot} ]; then echo ERR:type; exit 1; fi; "
+        f"mkdir -p {qroot} && chmod 0700 {qroot} && mkdir {qlock} && echo LOCKED"
+    )
     done = site_ssh.run("ssh", [cmd], timeout=REMOTE_TIMEOUT, pin=pin)
-    if done.returncode != 0 or _last_line(done.stdout) != "LOCKED":
+    last = _last_line(done.stdout)
+    if last.startswith("ERR:"):
+        raise Refusal(_fixed_remote_error(last[4:], "remote private staging root check failed"), 1)
+    if done.returncode != 0 or last != "LOCKED":
         raise Refusal(f"another deploy is already in progress for {kind}/{slug} (lock held at {lock_dir})", 1)
     return lock_dir
 
@@ -326,11 +380,11 @@ def _hash_remote_tree(pin: dict, remote_path: str, is_single_file: bool) -> dict
             raise Refusal("could not read back the remote file hash", 1)
         last = _last_line(done.stdout)
         if last.startswith("ERR:"):
-            raise Refusal(f"remote read-back failed ({last[4:]})", 1)
+            raise Refusal(_fixed_remote_error(last[4:], "remote read-back failed"), 1)
         if not last.startswith("HASH:"):
             raise Refusal("remote read-back returned malformed digest output", 1)
-        digest = last[5:].strip().lower()
-        if not HEX64.match(digest):
+        digest = last[5:].strip()
+        if not HEX64.fullmatch(digest):
             raise Refusal("remote read-back returned malformed digest output", 1)
         return {Path(remote_path).name: digest}
 
@@ -352,8 +406,8 @@ def _hash_remote_tree(pin: dict, remote_path: str, is_single_file: bool) -> dict
         raise Refusal("could not read back remote directory hashes", 1)
     lines = [line.rstrip("\r\n") for line in (done.stdout or "").splitlines() if line.strip()]
     if not lines or any(line.startswith("ERR:") for line in lines):
-        err_tag = next((line[4:] for line in lines if line.startswith("ERR:")), "empty")
-        raise Refusal(f"remote read-back failed ({err_tag})", 1)
+        err_tag = next((line[4:] for line in lines if line.startswith("ERR:")), "")
+        raise Refusal(_fixed_remote_error(err_tag, "remote read-back failed"), 1)
     if lines[-1] != "DONE":
         raise Refusal("remote read-back output was truncated", 1)
     found: dict[str, str] = {}
@@ -362,8 +416,8 @@ def _hash_remote_tree(pin: dict, remote_path: str, is_single_file: bool) -> dict
             raise Refusal("remote read-back returned malformed digest output", 1)
         rest = line[5:]
         digest, sep, rel = rest.partition(":")
-        digest = digest.strip().lower()
-        if not sep or not HEX64.match(digest) or not rel:
+        digest = digest.strip()
+        if not sep or not HEX64.fullmatch(digest) or not rel:
             raise Refusal("remote read-back returned malformed digest output", 1)
         found[rel] = digest
     return found
@@ -384,14 +438,45 @@ def _verify_hashes(expected: dict[str, str], actual: dict[str, str], phase: str)
         raise Refusal(f"{phase} hash verification failed ({'; '.join(parts)})", 1)
 
 
-def _upload_file(pin: dict, remote_dest: str, data: bytes) -> None:
-    qdest = shlex.quote(remote_dest)
-    qparent = shlex.quote(str(Path(remote_dest).parent).replace("\\", "/"))
-    b64 = base64.b64encode(data).decode("ascii") + "\n"
-    cmd = f"umask 077 && mkdir -p {qparent} && base64 -d > {qdest} && echo UPLOADED"
+def _build_tar_bytes(manifest: dict[str, tuple[bytes, str]]) -> bytes:
+    """Pack validated manifest bytes into an in-memory tar stream with explicit web-readable 0755/0644 modes."""
+    buf = io.BytesIO()
+    seen_dirs: set[str] = set()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for rel, (data, _) in manifest.items():
+            parts = rel.split("/")
+            for depth in range(1, len(parts)):
+                drel = "/".join(parts[:depth])
+                if drel not in seen_dirs:
+                    seen_dirs.add(drel)
+                    dinfo = tarfile.TarInfo(name=drel)
+                    dinfo.type = tarfile.DIRTYPE
+                    dinfo.mode = 0o755
+                    tf.addfile(dinfo)
+            finfo = tarfile.TarInfo(name=rel)
+            finfo.size = len(data)
+            finfo.mode = 0o644
+            tf.addfile(finfo, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _upload_manifest(pin: dict, stage_path: str, is_single_file: bool, manifest: dict[str, tuple[bytes, str]]) -> None:
+    """Upload the entire manifest in a single SSH call with explicit web-readable 0755/0644 permissions."""
+    qstage = shlex.quote(stage_path)
+    if is_single_file:
+        data, _ = next(iter(manifest.values()))
+        b64 = base64.b64encode(data).decode("ascii") + "\n"
+        cmd = f"umask 077 && base64 -d > {qstage} && chmod 0644 {qstage} && echo UPLOADED"
+    else:
+        tar_bytes = _build_tar_bytes(manifest)
+        b64 = base64.b64encode(tar_bytes).decode("ascii") + "\n"
+        cmd = (
+            f"umask 022 && mkdir -p {qstage} && chmod 0755 {qstage} && "
+            f"base64 -d | tar -xf - -C {qstage} && echo UPLOADED"
+        )
     done = site_ssh.run("ssh", [cmd], input=b64, timeout=REMOTE_TIMEOUT, pin=pin)
     if done.returncode != 0 or _last_line(done.stdout) != "UPLOADED":
-        raise Refusal(f"failed to upload staged file {Path(remote_dest).name}", 1)
+        raise Refusal("failed to upload staged release", 1)
 
 
 def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes, str]], out) -> int:
@@ -399,8 +484,11 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
     if native_windows():
         raise Refusal(WINDOWS, 2)
 
-    parent_dir = _verify_remote_layout(pin, kind)
+    wp_root, wp_content, parent_dir = _verify_remote_layout(pin, kind)
     stage_root = f"{_remote_home(pin)}/{STAGE_DIR_NAME}"
+    if _paths_overlap(stage_root, wp_root) or _paths_overlap(stage_root, wp_content):
+        raise Refusal("private staging directory overlaps the served WordPress tree; refusing to deploy", 1)
+
     is_single_file = kind == "mu-plugin"
     live_path = f"{parent_dir}/{slug}"
     token = secrets.token_hex(8)
@@ -412,33 +500,34 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
     lock_dir = _acquire_lock(pin, stage_root, kind, slug)
     had_backup = False
     published = False
+    primary_failed = False
     try:
-        # 1. Verify parent directory is a real non-symlink directory and live target is not a symlink.
+        # 1. Verify wp-content and parent directory (creating optional wp-content/mu-plugins on first MU deploy).
+        qcontent = shlex.quote(wp_content)
         qparent = shlex.quote(parent_dir)
         qlive = shlex.quote(live_path)
         type_guard = f"[ ! -d {qlive} ]" if is_single_file else f"[ ! -f {qlive} ]"
+        create_mu = (
+            f"if [ ! -e {qparent} ]; then mkdir -m 0755 {qparent} || {{ echo ERR:parent; exit 0; }}; fi; "
+            if is_single_file
+            else ""
+        )
         precheck = (
+            f"if [ -L {qcontent} ] || [ ! -d {qcontent} ]; then echo ERR:wp-content; exit 0; fi; "
+            f"{create_mu}"
             f"if [ -L {qparent} ] || [ ! -d {qparent} ]; then echo ERR:parent; exit 0; fi; "
             f"if [ -L {qlive} ]; then echo ERR:symlink; exit 0; fi; "
             f"if [ -e {qlive} ] && ! {type_guard}; then echo ERR:type; exit 0; fi; "
             f"echo OK"
         )
         done = site_ssh.run("ssh", [precheck], timeout=REMOTE_TIMEOUT, pin=pin)
-        if done.returncode != 0 or _last_line(done.stdout) != "OK":
-            tag = _last_line(done.stdout)
-            raise Refusal(f"remote destination check failed ({tag or 'ssh error'})", 1)
+        last = _last_line(done.stdout)
+        if done.returncode != 0 or last != "OK":
+            tag = last[4:] if last.startswith("ERR:") else ""
+            raise Refusal(_fixed_remote_error(tag, "remote destination check failed"), 1)
 
-        # 2. Upload every file into private staging outside web-served directories.
-        if is_single_file:
-            data, _ = manifest[slug]
-            _upload_file(pin, stage_path, data)
-        else:
-            mk = site_ssh.run("ssh", [f"umask 077 && mkdir -p {shlex.quote(stage_path)} && echo READY"],
-                              timeout=REMOTE_TIMEOUT, pin=pin)
-            if mk.returncode != 0 or _last_line(mk.stdout) != "READY":
-                raise Refusal("could not create private remote staging directory", 1)
-            for rel, (data, _) in manifest.items():
-                _upload_file(pin, f"{stage_path}/{rel}", data)
+        # 2. Upload the full release in ONE SSH call into private staging outside web-served directories.
+        _upload_manifest(pin, stage_path, is_single_file, manifest)
 
         # 3. Verify staged hashes before touching live.
         staged_hashes = _hash_remote_tree(pin, stage_path, is_single_file)
@@ -446,23 +535,36 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
             staged_hashes = {slug: next(iter(staged_hashes.values()))}
         _verify_hashes(expected_hashes, staged_hashes, "staged")
 
-        # 4. Atomic swap into live, preserving any previous release in private backup until read-back passes.
+        # 4. Publish into live while preserving any existing release in private backup until read-back passes.
+        # For single-file MU-plugins, copy live to backup first then `mv -f` atomically (zero missing-file window).
+        # For directories, stage on the live filesystem if cross-device, then swap cleanly with immediate restore on error.
         qstage = shlex.quote(stage_path)
         qbackup = shlex.quote(backup_path)
-        swap_cmd = (
-            f"umask 022 && "
-            f"if [ -e {qlive} ]; then "
-            f"  mv {qlive} {qbackup} && echo BACKED_UP || {{ echo ERR:backup; exit 1; }}; "
-            f"fi; "
-            f"if mv {qstage} {qlive}; then "
-            f"  echo PUBLISHED; "
-            f"else "
-            f"  if [ -e {qbackup} ]; then "
-            f"    if mv {qbackup} {qlive}; then echo RESTORED; else echo ERR:restore; fi; "
-            f"  fi; "
-            f"  echo ERR:publish; exit 1; "
-            f"fi"
-        )
+        if is_single_file:
+            swap_cmd = (
+                f"if [ -e {qlive} ]; then "
+                f"  cp -p {qlive} {qbackup} && echo BACKED_UP || {{ echo ERR:backup; exit 1; }}; "
+                f"fi; "
+                f"if mv -f {qstage} {qlive}; then "
+                f"  echo PUBLISHED; "
+                f"else "
+                f"  echo ERR:publish; exit 1; "
+                f"fi"
+            )
+        else:
+            swap_cmd = (
+                f"if [ -e {qlive} ]; then "
+                f"  mv {qlive} {qbackup} && echo BACKED_UP || {{ echo ERR:backup; exit 1; }}; "
+                f"fi; "
+                f"if mv {qstage} {qlive}; then "
+                f"  echo PUBLISHED; "
+                f"else "
+                f"  if [ -e {qbackup} ]; then "
+                f"    if mv {qbackup} {qlive}; then echo RESTORED; else echo ERR:restore; fi; "
+                f"  fi; "
+                f"  echo ERR:publish; exit 1; "
+                f"fi"
+            )
         swap = site_ssh.run("ssh", [swap_cmd], timeout=REMOTE_TIMEOUT, pin=pin)
         swap_lines = [line.strip() for line in (swap.stdout or "").splitlines() if line.strip()]
         had_backup = "BACKED_UP" in swap_lines
@@ -472,12 +574,11 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
             raise Refusal("failed to publish staged release to live path (previous release preserved)", 1)
         published = True
 
-        # 5. Independent read-back verification on the final live path.
+        # 5. Independent read-back verification on the final live path; ANY exception triggers rollback.
         try:
             live_hashes = _hash_remote_tree(pin, live_path, is_single_file)
             _verify_hashes(expected_hashes, live_hashes, "read-back")
-        except Refusal as verify_err:
-            # Roll back live path from private backup so a failed read-back never leaves corrupt/mixed code live.
+        except BaseException as verify_err:
             qfailed = shlex.quote(failed_path)
             if had_backup:
                 rb_cmd = (
@@ -492,24 +593,35 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
                 rb_ok = rb.returncode == 0 and _last_line(rb.stdout) == "ROLLED_BACK"
             except Exception:
                 rb_ok = False
+            if isinstance(verify_err, Refusal):
+                if not rb_ok:
+                    raise Refusal(f"{verify_err}; rollback also failed (backup at {backup_path})", 1) from None
+                raise
             if not rb_ok:
-                raise Refusal(f"{verify_err}; rollback also failed (backup at {backup_path})", 1) from None
+                raise Refusal(f"final read-back interrupted and rollback failed (backup at {backup_path})", 1) from None
             raise
 
         # 6. Verified: remove private backup now that live read-back matched byte for byte.
         if had_backup:
-            site_ssh.run("ssh", [f"rm -rf {qbackup}"], timeout=REMOTE_TIMEOUT, pin=pin)
+            rm_bk = site_ssh.run("ssh", [f"rm -rf {qbackup} && [ ! -e {qbackup} ] && echo CLEANED"],
+                                 timeout=REMOTE_TIMEOUT, pin=pin)
+            if rm_bk.returncode != 0 or _last_line(rm_bk.stdout) != "CLEANED":
+                raise Refusal(f"deployed release verified, but failed to remove backup at {backup_path}", 1)
 
         print(f"deployed: {kind}/{slug} -> {KINDS[kind]}/{slug} ({len(manifest)} file(s), read-back verified)", file=out)
         return 0
+    except BaseException:
+        primary_failed = True
+        raise
     finally:
-        # Clean up this invocation's staging directory/file if still present (never touching live).
         if not published:
             try:
                 site_ssh.run("ssh", [f"rm -rf {shlex.quote(stage_path)}"], timeout=REMOTE_TIMEOUT, pin=pin)
             except Exception:
                 pass
-        _release_lock(pin, lock_dir)
+        lock_released = _release_lock(pin, lock_dir)
+        if not lock_released and not primary_failed:
+            raise Refusal(f"deployed release verified, but failed to release deploy lock at {lock_dir}", 1)
 
 
 def build_parser() -> argparse.ArgumentParser:

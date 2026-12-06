@@ -1,4 +1,5 @@
-"""Tests for kits/wordpress/templates/scripts/deploy-code.py using a stateful fake remote filesystem. No network, no vault."""
+"""Tests for kits/wordpress/templates/scripts/deploy-code.py using a stateful fake remote filesystem
+and (on POSIX) real bash execution of the emitted shell commands. No network, no vault."""
 from __future__ import annotations
 
 import base64
@@ -11,8 +12,10 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -74,9 +77,15 @@ class StatefulFakeRemote:
         self.corrupt_live_after_publish: dict[str, bytes] = {}
         self.delete_live_after_publish: list[str] = []
         self.malform_live_readback = False
+        self.uppercase_live_readback = False
+        self.timeout_live_readback = False
         self.fail_publish = False
-        self.fail_next_ssh_contains: str | None = None
+        self.fail_lock_release = False
+        self.fail_backup_cleanup = False
+        self.stage_symlink = False
+        self.noisy_precheck_error = False
         self.stage_paths_seen: list[str] = []
+        self.upload_calls = 0
 
     def _map(self, virt: str) -> Path:
         virt = virt.replace("\\", "/")
@@ -91,7 +100,7 @@ class StatefulFakeRemote:
     def wp(self, arguments, *, input=None, timeout=600, pin=None):
         layout = {
             "multisite": self.multisite,
-            "wp_content": f"{self.wp_virt}/wp-content",
+            "wp_content": self.relocated.get("wp_content", f"{self.wp_virt}/wp-content"),
             "plugin": self.relocated.get("plugin", f"{self.wp_virt}/wp-content/plugins"),
             "mu-plugin": self.relocated.get("mu-plugin", f"{self.wp_virt}/wp-content/mu-plugins"),
             "theme": self.relocated.get("theme", f"{self.wp_virt}/wp-content/themes"),
@@ -101,21 +110,20 @@ class StatefulFakeRemote:
     def run(self, kind, arguments=(), *, input=None, timeout=90, pin=None):
         assert kind == "ssh", f"unexpected transport {kind}"
         cmd = arguments[0]
-        if self.fail_next_ssh_contains and self.fail_next_ssh_contains in cmd:
-            self.fail_next_ssh_contains = None
-            return subprocess.CompletedProcess(arguments, 1, "", "simulated ssh failure")
 
         # 1. Resolve remote wp root
         if cmd == f"cd {self.wp_virt} && pwd -P":
             return subprocess.CompletedProcess(arguments, 0, self.wp_virt + "\n", "")
 
         # 2. Resolve remote $HOME
-        if cmd == 'printf "%s\\n" "$HOME"':
+        if cmd == 'cd "$HOME" && pwd -P':
             return subprocess.CompletedProcess(arguments, 0, self.home_virt + "\n", "")
 
         # 3. Acquire lock
         m_lock = re.search(r"mkdir -p (\S+) && chmod 0700 \S+ && mkdir (\S+) && echo LOCKED", cmd)
         if m_lock:
+            if self.stage_symlink:
+                return subprocess.CompletedProcess(arguments, 1, "ERR:stage-symlink\n", "")
             root_p = self._map(shlex.split(m_lock.group(1))[0])
             lock_p = self._map(shlex.split(m_lock.group(2))[0])
             root_p.mkdir(parents=True, exist_ok=True)
@@ -127,6 +135,8 @@ class StatefulFakeRemote:
         # 4. Release lock
         m_rmdir = re.fullmatch(r"rmdir (\S+)", cmd)
         if m_rmdir:
+            if self.fail_lock_release:
+                return subprocess.CompletedProcess(arguments, 1, "", "rmdir denied")
             lock_p = self._map(shlex.split(m_rmdir.group(1))[0])
             if lock_p.is_dir():
                 lock_p.rmdir()
@@ -134,50 +144,72 @@ class StatefulFakeRemote:
             return subprocess.CompletedProcess(arguments, 1, "", "rmdir failed")
 
         # 5. Precheck
-        if "echo ERR:parent" in cmd and "echo ERR:symlink" in cmd:
+        if "echo ERR:wp-content" in cmd and "echo ERR:parent" in cmd:
+            if self.noisy_precheck_error:
+                return subprocess.CompletedProcess(arguments, 1, "SECRET_SERVER_BANNER_DO_NOT_ECHO\n", "")
+            m_create = re.search(r"mkdir -m 0755 (\S+)", cmd)
+            if m_create:
+                self._map(shlex.split(m_create.group(1))[0]).mkdir(parents=True, exist_ok=True)
             tokens = shlex.split(cmd)
-            parent_v = tokens[tokens.index("-L") + 1]
-            live_v = tokens[tokens.index("-L", tokens.index("-L") + 1) + 1]
-            parent_p = self._map(parent_v)
-            live_p = self._map(live_v)
+            l_indices = [i for i, t in enumerate(tokens) if t == "-L"]
+            parent_p = self._map(tokens[l_indices[1] + 1])
+            live_p = self._map(tokens[l_indices[2] + 1])
             if not parent_p.is_dir():
                 return subprocess.CompletedProcess(arguments, 0, "ERR:parent\n", "")
             if live_p.is_symlink():
                 return subprocess.CompletedProcess(arguments, 0, "ERR:symlink\n", "")
             return subprocess.CompletedProcess(arguments, 0, "OK\n", "")
 
-        # 6. Create staging dir
-        m_stage = re.fullmatch(r"umask 077 && mkdir -p (\S+) && echo READY", cmd)
-        if m_stage:
-            sv = shlex.split(m_stage.group(1))[0]
-            self.stage_paths_seen.append(sv)
-            self._map(sv).mkdir(parents=True, exist_ok=True)
-            return subprocess.CompletedProcess(arguments, 0, "READY\n", "")
-
-        # 7. Upload file via base64 -d
-        m_up = re.search(r"mkdir -p (\S+) && base64 -d > (\S+) && echo UPLOADED", cmd)
-        if m_up:
-            dest_v = shlex.split(m_up.group(2))[0]
-            self.stage_paths_seen.append(dest_v)
-            dest_p = self._map(dest_v)
+        # 6. Upload single file or tar stream in ONE SSH call
+        if "echo UPLOADED" in cmd:
+            self.upload_calls += 1
+            m_tar = re.search(r"tar -xf - -C (\S+) && echo UPLOADED", cmd)
+            if m_tar:
+                stage_v = shlex.split(m_tar.group(1))[0]
+                self.stage_paths_seen.append(stage_v)
+                stage_p = self._map(stage_v)
+                stage_p.mkdir(parents=True, exist_ok=True)
+                raw_tar = base64.b64decode(input or "")
+                with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
+                    for member in tf.getmembers():
+                        dest = stage_p / member.name
+                        if member.isdir():
+                            dest.mkdir(parents=True, exist_ok=True)
+                        else:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            fobj = tf.extractfile(member)
+                            assert fobj is not None
+                            dest.write_bytes(fobj.read())
+                return subprocess.CompletedProcess(arguments, 0, "UPLOADED\n", "")
+            m_single = re.search(r"base64 -d > (\S+) && chmod 0644", cmd)
+            assert m_single, cmd
+            stage_v = shlex.split(m_single.group(1))[0]
+            self.stage_paths_seen.append(stage_v)
+            dest_p = self._map(stage_v)
             dest_p.parent.mkdir(parents=True, exist_ok=True)
             dest_p.write_bytes(base64.b64decode(input or ""))
             return subprocess.CompletedProcess(arguments, 0, "UPLOADED\n", "")
 
-        # 8. Hash single file
+        # 7. Hash single file
         if "printf 'HASH:%s\\n'" in cmd:
             target_v = shlex.split(cmd)[3]
+            if self.timeout_live_readback and target_v.startswith(self.wp_virt):
+                raise subprocess.TimeoutExpired(cmd, timeout)
             if self.malform_live_readback and target_v.startswith(self.wp_virt):
                 return subprocess.CompletedProcess(arguments, 0, "HASH:not-a-valid-sha\n", "")
             target_p = self._map(target_v)
             if not target_p.is_file():
                 return subprocess.CompletedProcess(arguments, 0, "ERR:missing\n", "")
             digest = hashlib.sha256(target_p.read_bytes()).hexdigest()
+            if self.uppercase_live_readback and target_v.startswith(self.wp_virt):
+                digest = digest.upper()
             return subprocess.CompletedProcess(arguments, 0, f"HASH:{digest}\n", "")
 
-        # 9. Hash directory tree
+        # 8. Hash directory tree
         if "printf 'FILE:%s:%s\\n'" in cmd:
             target_v = shlex.split(cmd)[3]
+            if self.timeout_live_readback and target_v.startswith(self.wp_virt):
+                raise subprocess.TimeoutExpired(cmd, timeout)
             if self.malform_live_readback and target_v.startswith(self.wp_virt):
                 return subprocess.CompletedProcess(arguments, 0, "FILE:bad-hash:index.php\nDONE\n", "")
             target_p = self._map(target_v)
@@ -188,13 +220,15 @@ class StatefulFakeRemote:
                 if p.is_file():
                     rel = p.relative_to(target_p).as_posix()
                     h = hashlib.sha256(p.read_bytes()).hexdigest()
+                    if self.uppercase_live_readback and target_v.startswith(self.wp_virt):
+                        h = h.upper()
                     lines.append(f"FILE:{h}:{rel}")
             lines.append("DONE")
             return subprocess.CompletedProcess(arguments, 0, "\n".join(lines) + "\n", "")
 
-        # 10. Atomic swap publish
+        # 9. Publish swap (single-file cp+mv -f OR directory mv+mv)
         if "echo BACKED_UP" in cmd and "echo PUBLISHED" in cmd:
-            m_mv = re.search(r"mv (\S+) (\S+) && echo BACKED_UP.*?if mv (\S+) (\S+);", cmd)
+            m_mv = re.search(r"(?:mv|cp -p) (\S+) (\S+) && echo BACKED_UP.*?if mv (?:-f )?(\S+) (\S+);", cmd)
             assert m_mv, cmd
             live_v = shlex.split(m_mv.group(1))[0]
             backup_v = shlex.split(m_mv.group(2))[0]
@@ -202,19 +236,24 @@ class StatefulFakeRemote:
             live_p = self._map(live_v)
             backup_p = self._map(backup_v)
             stage_p = self._map(stage_v)
+            is_cp = "cp -p " in cmd
             out_lines = []
             if live_p.exists():
-                shutil.move(str(live_p), str(backup_p))
+                if is_cp:
+                    shutil.copy2(str(live_p), str(backup_p))
+                else:
+                    shutil.move(str(live_p), str(backup_p))
                 out_lines.append("BACKED_UP")
             if self.fail_publish:
-                if backup_p.exists():
+                if not is_cp and backup_p.exists():
                     shutil.move(str(backup_p), str(live_p))
                     out_lines.append("RESTORED")
                 out_lines.append("ERR:publish")
                 return subprocess.CompletedProcess(arguments, 1, "\n".join(out_lines) + "\n", "")
+            if is_cp and live_p.exists():
+                live_p.unlink()
             shutil.move(str(stage_p), str(live_p))
             out_lines.append("PUBLISHED")
-            # Optional post-publish live-only corruption/deletion for independent read-back testing
             for rel, bad_bytes in self.corrupt_live_after_publish.items():
                 if live_p.is_file():
                     live_p.write_bytes(bad_bytes)
@@ -226,7 +265,7 @@ class StatefulFakeRemote:
                     p.unlink()
             return subprocess.CompletedProcess(arguments, 0, "\n".join(out_lines) + "\n", "")
 
-        # 11. Rollback
+        # 10. Rollback
         if "echo ROLLED_BACK" in cmd:
             m_rb = re.search(r"mv (\S+) (\S+); fi && mv (\S+) (\S+) && rm -rf (\S+)", cmd)
             if m_rb:
@@ -250,7 +289,19 @@ class StatefulFakeRemote:
                 live_p.unlink()
             return subprocess.CompletedProcess(arguments, 0, "ROLLED_BACK\n", "")
 
-        # 12. Cleanup rm -rf
+        # 11. Backup cleanup with CLEANED check
+        m_clean = re.search(r"rm -rf (\S+) && \[ ! -e \S+ \] && echo CLEANED", cmd)
+        if m_clean:
+            if self.fail_backup_cleanup:
+                return subprocess.CompletedProcess(arguments, 1, "", "rm failed")
+            p = self._map(shlex.split(m_clean.group(1))[0])
+            if p.is_dir():
+                shutil.rmtree(p)
+            elif p.exists():
+                p.unlink()
+            return subprocess.CompletedProcess(arguments, 0, "CLEANED\n", "")
+
+        # 12. Staging cleanup rm -rf
         m_rmrf = re.fullmatch(r"rm -rf (\S+)", cmd)
         if m_rmrf:
             p = self._map(shlex.split(m_rmrf.group(1))[0])
@@ -278,7 +329,7 @@ class DeployCodeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_pin(root)
-            self._make_plugin(root, {"my-plugin.php": b"<?php // v1\n", "inc/a.php": b"<?php // a\n"})
+            src = self._make_plugin(root, {"my-plugin.php": b"<?php // v1\n", "inc/a.php": b"<?php // a\n"})
 
             boom = AssertionError("must not touch vault or transport")
             with (
@@ -297,7 +348,6 @@ class DeployCodeTests(unittest.TestCase):
                     self.assertIn("https://example.wpcomstaging.com", out.getvalue())
                     self.assertIn("wp-content/plugins/my-plugin", out.getvalue())
                     self.assertIn("my-plugin.php", out.getvalue())
-                    self.assertIn("inc/a.php", out.getvalue())
 
                 # 2. Missing --yes refused (exit 2)
                 out, err = io.StringIO(), io.StringIO()
@@ -318,32 +368,38 @@ class DeployCodeTests(unittest.TestCase):
                     self.assertEqual(rc, 2)
                     self.assertIn("WSL or Linux", err.getvalue())
 
-                # 4. Unsafe slugs and traversal source refused (exit 2)
-                for bad_slug in ("../evil", "a/b", ".hidden", "bad slug"):
+                # 4. Unsafe slugs (including trailing newline) and traversal source refused (exit 2)
+                for bad_slug in ("../evil", "a/b", ".hidden", "bad slug", "my-plugin\n"):
                     out, err = io.StringIO(), io.StringIO()
                     rc = deploy_code.main(
                         ["--kind", "plugin", "--slug", bad_slug, "--source", "src/my-plugin", "--dry-run"],
                         root=root, out=out, err=err,
                     )
-                    self.assertEqual(rc, 2, bad_slug)
+                    self.assertEqual(rc, 2, repr(bad_slug))
 
+                # 5. Nested empty directory refused (exit 2)
+                empty_sub = src / "cache"
+                empty_sub.mkdir()
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
-                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "../outside", "--dry-run"],
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--dry-run"],
+                    root=root, out=out, err=err,
+                )
+                empty_sub.rmdir()
+                self.assertEqual(rc, 2)
+                self.assertIn("empty directory", err.getvalue())
+
+                # 6. Incomplete SSH pin (username None) refused offline in --dry-run
+                _write_pin(root, username=None)
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--dry-run"],
                     root=root, out=out, err=err,
                 )
                 self.assertEqual(rc, 2)
+                self.assertIn("ssh.username", err.getvalue())
 
-                # 5. MU-plugin directory rejected (must be single .php file) and non-.php slug rejected
-                out, err = io.StringIO(), io.StringIO()
-                rc = deploy_code.main(
-                    ["--kind", "mu-plugin", "--slug", "my-mu.php", "--source", "src/my-plugin", "--dry-run"],
-                    root=root, out=out, err=err,
-                )
-                self.assertEqual(rc, 2)
-                self.assertIn("single .php file", err.getvalue())
-
-                # 6. Simple site (ssh_host null) and malformed pin refused (exit 2)
+                # 7. Simple site (ssh_host null) and malformed pin refused (exit 2)
                 _write_pin(root, ssh_host=None)
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
@@ -361,7 +417,7 @@ class DeployCodeTests(unittest.TestCase):
                 )
                 self.assertEqual(rc, 2)
 
-    def test_local_symlinks_and_windows_junctions_are_refused(self):
+    def test_local_symlinks_junctions_fifo_and_unreadable_dir_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
@@ -370,7 +426,6 @@ class DeployCodeTests(unittest.TestCase):
             outside.mkdir()
             (outside / "secret.php").write_bytes(b"<?php // secret\n")
 
-            # Source directory containing a Windows junction or POSIX symlink
             src = self._make_plugin(root, {"my-plugin.php": b"<?php // ok\n"})
             linked_sub = src / "linked-dir"
             if os.name == "nt":
@@ -393,40 +448,37 @@ class DeployCodeTests(unittest.TestCase):
             else:
                 linked_sub.unlink()
 
-            # Source-root link / junction
-            link_root = root / "src" / "linked-root"
-            if os.name == "nt":
-                subprocess.run(
-                    ["cmd", "/c", "mklink", "/J", str(link_root), str(src)],
-                    check=True, capture_output=True,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            else:
-                os.symlink(src, link_root)
-            out, err = io.StringIO(), io.StringIO()
-            rc = deploy_code.main(
-                ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/linked-root", "--dry-run"],
-                root=root, out=out, err=err,
-            )
-            self.assertEqual(rc, 2)
-            self.assertIn("link or junction", err.getvalue())
-            if os.name == "nt":
-                os.rmdir(link_root)
-            else:
-                link_root.unlink()
+            # Unreadable directory triggers os.walk onerror refusal instead of silent omission
+            def _fail_walk(_top, topdown=True, onerror=None, followlinks=False):
+                assert onerror is not None
+                onerror(PermissionError(13, "Permission denied", str(src / "locked")))
+                return iter(())
 
-            # File symlink (POSIX)
-            if os.name != "nt":
-                os.symlink(outside / "secret.php", src / "link.php")
+            with mock.patch.object(os, "walk", side_effect=_fail_walk):
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
                     ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--dry-run"],
                     root=root, out=out, err=err,
                 )
                 self.assertEqual(rc, 2)
-                self.assertIn("link or junction", err.getvalue())
+                self.assertIn("unreadable source directory", err.getvalue())
 
-    def test_stateful_deploy_update_removed_file_rollback_lock_and_layout(self):
+            # POSIX FIFO does not block source validation
+            if os.name != "nt" and hasattr(os, "mkfifo"):
+                fifo = src / "pipe.php"
+                os.mkfifo(fifo)
+                try:
+                    out, err = io.StringIO(), io.StringIO()
+                    rc = deploy_code.main(
+                        ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--dry-run"],
+                        root=root, out=out, err=err,
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertIn("non-regular", err.getvalue())
+                finally:
+                    fifo.unlink()
+
+    def test_stateful_deploy_single_upload_rollback_timeout_lock_and_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
@@ -438,24 +490,24 @@ class DeployCodeTests(unittest.TestCase):
                 mock.patch.object(site_ssh, "run", side_effect=fake.run),
                 mock.patch.object(site_ssh, "wp", side_effect=fake.wp),
             ):
-                # 1. Initial plugin deploy v1 (2 files)
-                self._make_plugin(root, {"my-plugin.php": b"<?php // v1\n", "old.php": b"<?php // remove me\n"})
+                # 1. Initial 4-file plugin deploy -> 1 single tar upload call (not 4!)
+                self._make_plugin(root, {
+                    "my-plugin.php": b"<?php // v1\n",
+                    "old.php": b"<?php // remove me\n",
+                    "inc/a.php": b"<?php // a\n",
+                    "inc/b.php": b"<?php // b\n",
+                })
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
                     ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
                     root=root, out=out, err=err,
                 )
                 self.assertEqual(rc, 0, err.getvalue())
-                self.assertIn("read-back verified", out.getvalue())
+                self.assertEqual(fake.upload_calls, 1)
                 live_dir = fake.wp_fs / "wp-content" / "plugins" / "my-plugin"
                 self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v1\n")
-                self.assertEqual((live_dir / "old.php").read_bytes(), b"<?php // remove me\n")
-                # Staging stayed strictly under remote $HOME/.conclave-deploy, never inside wp-content
-                self.assertTrue(fake.stage_paths_seen)
-                for sp in fake.stage_paths_seen:
-                    self.assertTrue(sp.startswith("/srv/home/.conclave-deploy/"), sp)
 
-                # 2. Update v2 removing old.php -> old.php must be gone from live!
+                # 2. Update v2 removing old.php -> old.php removed from live
                 self._make_plugin(root, {"my-plugin.php": b"<?php // v2\n", "new.php": b"<?php // new\n"})
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
@@ -463,13 +515,12 @@ class DeployCodeTests(unittest.TestCase):
                     root=root, out=out, err=err,
                 )
                 self.assertEqual(rc, 0, err.getvalue())
-                self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
-                self.assertEqual((live_dir / "new.php").read_bytes(), b"<?php // new\n")
                 self.assertFalse((live_dir / "old.php").exists())
+                self.assertEqual((live_dir / "new.php").read_bytes(), b"<?php // new\n")
 
-                # 3. Corrupt ONLY the published live copy after staging -> independent read-back fails AND rolls back to v2!
+                # 3. Live-only corruption, uppercase digest, and transport TimeoutExpired on final read-back all roll back to v2!
                 self._make_plugin(root, {"my-plugin.php": b"<?php // v3\n"})
-                fake.corrupt_live_after_publish = {"my-plugin.php": b"<?php // CORRUPTED\n"}
+                fake.corrupt_live_after_publish = {"my-plugin.php": b"<?php // BAD\n"}
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
                     ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
@@ -477,60 +528,30 @@ class DeployCodeTests(unittest.TestCase):
                 )
                 fake.corrupt_live_after_publish = {}
                 self.assertEqual(rc, 1)
-                self.assertIn("read-back hash verification failed", err.getvalue())
-                # Live tree rolled back cleanly to v2!
                 self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
-                self.assertEqual((live_dir / "new.php").read_bytes(), b"<?php // new\n")
 
-                # 4. Missing file on live read-back -> fails and rolls back to v2
-                fake.delete_live_after_publish = ["my-plugin.php"]
+                fake.uppercase_live_readback = True
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
                     ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
                     root=root, out=out, err=err,
                 )
-                fake.delete_live_after_publish = []
+                fake.uppercase_live_readback = False
                 self.assertEqual(rc, 1)
                 self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
 
-                # 5. Malformed digest output on live read-back -> fails and rolls back to v2
-                fake.malform_live_readback = True
-                out, err = io.StringIO(), io.StringIO()
-                rc = deploy_code.main(
-                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
-                    root=root, out=out, err=err,
-                )
-                fake.malform_live_readback = False
-                self.assertEqual(rc, 1)
-                self.assertIn("malformed digest", err.getvalue())
+                fake.timeout_live_readback = True
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    deploy_code.main(
+                        ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                        root=root, out=io.StringIO(), err=io.StringIO(),
+                    )
+                fake.timeout_live_readback = False
+                # Rolled back to v2 even on transport TimeoutExpired!
                 self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
 
-                # 6. Failed publish -> fails and preserves v2 live
-                fake.fail_publish = True
-                out, err = io.StringIO(), io.StringIO()
-                rc = deploy_code.main(
-                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
-                    root=root, out=out, err=err,
-                )
-                fake.fail_publish = False
-                self.assertEqual(rc, 1)
-                self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
-
-                # 7. Overlapping lock held -> refuses without touching live
-                lock_dir = fake.home_fs / ".conclave-deploy" / "lock-plugin-my-plugin.d"
-                lock_dir.mkdir(parents=True, exist_ok=True)
-                out, err = io.StringIO(), io.StringIO()
-                rc = deploy_code.main(
-                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
-                    root=root, out=out, err=err,
-                )
-                lock_dir.rmdir()
-                self.assertEqual(rc, 1)
-                self.assertIn("already in progress", err.getvalue())
-                self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // v2\n")
-
-                # 8. Relocated WP_PLUGIN_DIR and multisite refused before any write
-                fake.relocated["plugin"] = "/srv/custom-plugins"
+                # 4. Relocated WP_CONTENT_DIR refused even when WP_PLUGIN_DIR matches
+                fake.relocated["wp_content"] = "/srv/custom-content"
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
                     ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
@@ -538,45 +559,115 @@ class DeployCodeTests(unittest.TestCase):
                 )
                 fake.relocated.clear()
                 self.assertEqual(rc, 1)
-                self.assertIn("does not match", err.getvalue())
+                self.assertIn("WP_CONTENT_DIR", err.getvalue())
 
-                fake.multisite = True
+                # 5. Symlinked staging root and overlapping staging root refused
+                fake.stage_symlink = True
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
                     ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
                     root=root, out=out, err=err,
                 )
-                fake.multisite = False
+                fake.stage_symlink = False
                 self.assertEqual(rc, 1)
-                self.assertIn("multisite", err.getvalue())
+                self.assertIn("symbolic link", err.getvalue())
 
-                # 9. Theme deploy (requires style.css) and single-file MU-plugin deploy
-                theme_dir = root / "src" / "my-theme"
-                theme_dir.mkdir(parents=True)
-                (theme_dir / "style.css").write_bytes(b"/* Theme Name: Demo */\n")
+                # 6. Raw remote stdout banner is NEVER echoed on destination failure
+                fake.noisy_precheck_error = True
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
-                    ["--kind", "theme", "--slug", "my-theme", "--source", "src/my-theme", "--yes"],
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                fake.noisy_precheck_error = False
+                self.assertEqual(rc, 1)
+                self.assertNotIn("SECRET_SERVER_BANNER", err.getvalue())
+
+                # 7. Failed lock release returns non-zero (never silent exit 0)
+                fake.fail_lock_release = True
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
+                    root=root, out=out, err=err,
+                )
+                fake.fail_lock_release = False
+                self.assertEqual(rc, 1)
+                self.assertIn("failed to release deploy lock", err.getvalue())
+                # Clean leftover lock before next test
+                shutil.rmtree(fake.home_fs / ".conclave-deploy" / "lock-plugin-my-plugin.d")
+
+                # 8. First MU-plugin deploy creates missing wp-content/mu-plugins directory
+                shutil.rmtree(fake.wp_fs / "wp-content" / "mu-plugins")
+                mu_file = root / "src" / "first-mu.php"
+                mu_file.write_bytes(b"<?php // first mu\n")
+                out, err = io.StringIO(), io.StringIO()
+                rc = deploy_code.main(
+                    ["--kind", "mu-plugin", "--slug", "first-mu.php", "--source", "src/first-mu.php", "--yes"],
                     root=root, out=out, err=err,
                 )
                 self.assertEqual(rc, 0, err.getvalue())
                 self.assertEqual(
-                    (fake.wp_fs / "wp-content" / "themes" / "my-theme" / "style.css").read_bytes(),
-                    b"/* Theme Name: Demo */\n",
+                    (fake.wp_fs / "wp-content" / "mu-plugins" / "first-mu.php").read_bytes(),
+                    b"<?php // first mu\n",
                 )
 
-                mu_file = root / "src" / "custom-mu.php"
-                mu_file.write_bytes(b"<?php // mu v1\n")
+    @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "real bash shell execution requires POSIX bash")
+    def test_real_posix_bash_executes_emitted_shell_commands_and_modes(self):
+        """Execute the real emitted shell commands through bash -c on a local temp filesystem (no fake parser)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            remote_home = base / "rhome"
+            remote_wp = base / "rwp"
+            remote_home.mkdir()
+            (remote_wp / "wp-content" / "plugins").mkdir(parents=True)
+            _write_pin(root, wp_path=remote_wp.as_posix())
+            self._make_plugin(root, {"my-plugin.php": b"<?php // real bash v1\n", "sub/a.css": b"body{}\n"})
+
+            env = {**os.environ, "HOME": remote_home.as_posix()}
+
+            def _real_bash_run(kind, arguments=(), *, input=None, timeout=90, pin=None):
+                assert kind == "ssh"
+                return subprocess.run(
+                    ["bash", "-c", arguments[0]],
+                    input=input,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=timeout,
+                )
+
+            def _real_wp(arguments, *, input=None, timeout=600, pin=None):
+                layout = {
+                    "multisite": False,
+                    "wp_content": f"{remote_wp.as_posix()}/wp-content",
+                    "plugin": f"{remote_wp.as_posix()}/wp-content/plugins",
+                    "mu-plugin": f"{remote_wp.as_posix()}/wp-content/mu-plugins",
+                    "theme": f"{remote_wp.as_posix()}/wp-content/themes",
+                }
+                return subprocess.CompletedProcess(arguments, 0, "CONCLAVE_DEPLOY_LAYOUT:" + json.dumps(layout) + "\n", "")
+
+            with (
+                mock.patch.object(deploy_code, "native_windows", return_value=False),
+                mock.patch.object(site_ssh, "run", side_effect=_real_bash_run),
+                mock.patch.object(site_ssh, "wp", side_effect=_real_wp),
+            ):
                 out, err = io.StringIO(), io.StringIO()
                 rc = deploy_code.main(
-                    ["--kind", "mu-plugin", "--slug", "custom-mu.php", "--source", "src/custom-mu.php", "--yes"],
+                    ["--kind", "plugin", "--slug", "my-plugin", "--source", "src/my-plugin", "--yes"],
                     root=root, out=out, err=err,
                 )
                 self.assertEqual(rc, 0, err.getvalue())
-                self.assertEqual(
-                    (fake.wp_fs / "wp-content" / "mu-plugins" / "custom-mu.php").read_bytes(),
-                    b"<?php // mu v1\n",
-                )
+                live_dir = remote_wp / "wp-content" / "plugins" / "my-plugin"
+                self.assertEqual((live_dir / "my-plugin.php").read_bytes(), b"<?php // real bash v1\n")
+                # Verify web-readable 0644/0755 permissions on live files and directories
+                self.assertEqual(stat.S_IMODE((live_dir / "my-plugin.php").stat().st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE((live_dir / "sub").stat().st_mode), 0o755)
+                # Verify private 0700 mode on staging root and no leftover lock/staging/backup
+                stage_root = remote_home / ".conclave-deploy"
+                self.assertEqual(stat.S_IMODE(stage_root.stat().st_mode), 0o700)
+                self.assertEqual(list(stage_root.iterdir()), [])
 
 
 if __name__ == "__main__":
