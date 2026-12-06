@@ -6638,9 +6638,12 @@ class Adoption(Tree):
         # dangling symlinks at revoked destinations; and handles directory-swap TOCTOU without touching external files.
         self.build()
         tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
-        outside = self.root.parent / f"outside-sentinel-{os.getpid()}.txt"
+        ext_ctx = tempfile.TemporaryDirectory(dir=self.root.parent)
+        self.addCleanup(ext_ctx.cleanup)
+        ext_root = pathlib.Path(ext_ctx.name)
+        outside = ext_root / "outside-sentinel.txt"
         outside.write_text("KEEP ME\n", encoding="utf-8")
-        self.addCleanup(lambda: outside.unlink() if outside.exists() else None)
+        rel_outside = f"../{ext_root.name}/{outside.name}"
         reg_path = self.root / self.REGISTRY
         todo_path = self.root / "todo/00-workspace/TODO-01-a.md"
         plan_path = self.root / "todo/implementation-plan.md"
@@ -6665,8 +6668,8 @@ class Adoption(Tree):
         # 1. Traversal, absolute, empty, NUL, non-string, legacy-receipts self-target, non-regular directory
         (self.root / "docs/reviews/subdir").mkdir(parents=True, exist_ok=True)
         for bad in (
-            f"../{outside.name}",
-            f"docs/reviews/../../../{outside.name}",
+            rel_outside,
+            f"docs/reviews/../../{rel_outside}",
             str(outside),
             "",
             "docs/reviews/bad\x00.md",
@@ -6803,11 +6806,11 @@ class Adoption(Tree):
             self.setUp()
             self.build()
             tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
-            ext_dir = self.root.parent / f"ext-reg-{os.getpid()}"
-            ext_dir.mkdir(exist_ok=True)
+            ext_dir_ctx = tempfile.TemporaryDirectory(dir=self.root.parent)
+            self.addCleanup(ext_dir_ctx.cleanup)
+            ext_dir = pathlib.Path(ext_dir_ctx.name)
             ext_reg = ext_dir / "legacy-receipts.json"
             ext_reg.write_text('{"external": true}\n', encoding="utf-8")
-            self.addCleanup(lambda: shutil.rmtree(ext_dir, ignore_errors=True))
             reviews_dir = self.root / "docs/reviews"
             reviews_bak = self.root / "docs/reviews-bak"
             todo_p = self.root / "todo/00-workspace/TODO-01-a.md"
@@ -6841,11 +6844,12 @@ class Adoption(Tree):
             self.setUp()
             self.build()
             tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
-            ext_tree = self.root.parent / f"ext-docs-{os.getpid()}"
+            ext_tree_ctx = tempfile.TemporaryDirectory(dir=self.root.parent)
+            self.addCleanup(ext_tree_ctx.cleanup)
+            ext_tree = pathlib.Path(ext_tree_ctx.name)
             (ext_tree / "reviews/rf").mkdir(parents=True, exist_ok=True)
             ext_leaf = ext_tree / "reviews/rf/d00-t01-s1.md"
             ext_leaf.write_text("EXTERNAL LEAF\n", encoding="utf-8")
-            self.addCleanup(lambda: shutil.rmtree(ext_tree, ignore_errors=True))
             docs_dir = self.root / "docs"
             docs_bak = self.root / "docs-bak"
             real_open_chain = tg._open_dir_chain_nofollow
@@ -6884,14 +6888,17 @@ class Adoption(Tree):
         # graph/adopted_unchanged faults on unsafe persisted review without reading external target;
         # valid nested receipts under configured layout.receipts and genuine null review pass.
         self.build()
-        outside = self.root.parent / f"outside-adopt-{os.getpid()}.txt"
+        ext_ctx = tempfile.TemporaryDirectory(dir=self.root.parent)
+        self.addCleanup(ext_ctx.cleanup)
+        ext_root = pathlib.Path(ext_ctx.name)
+        outside = ext_root / "outside-adopt.txt"
         outside.write_text("SECRET OUTSIDE\n", encoding="utf-8")
-        self.addCleanup(lambda: outside.unlink() if outside.exists() else None)
+        rel_outside = f"../{ext_root.name}/{outside.name}"
 
         # 1. adopt_stamps refuses unsafe or empty Review: path BEFORE creating legacy-receipts.json
         todo_a = self.root / "todo/00-workspace/TODO-01-a.md"
         orig_a = todo_a.read_text(encoding="utf-8")
-        for bad_rev in (f"../{outside.name}", str(outside), "docs/reviews/legacy-receipts.json", ""):
+        for bad_rev in (rel_outside, str(outside), "docs/reviews/legacy-receipts.json", ""):
             with self.subTest(adopt_bad=bad_rev):
                 todo_a.write_text(orig_a.replace("docs/reviews/rf/d00-t01-s1.md", bad_rev), encoding="utf-8")
                 with self.assertRaises(tg.Refused) as ctx:
@@ -6923,7 +6930,7 @@ class Adoption(Tree):
         self.assertEqual(faults, [])
 
         # 3. graph / adopted_unchanged faults on unsafe persisted review WITHOUT reading/opening the external target
-        reg["adopted"]["D00 T01 §1"]["review"] = f"../{outside.name}"
+        reg["adopted"]["D00 T01 §1"]["review"] = rel_outside
         reg["adopted"]["D00 T01 §1"]["receipt"] = tg._digest(outside.read_bytes())
         (self.root / "custom/receipts/legacy-receipts.json").write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
         real_open = os.open
