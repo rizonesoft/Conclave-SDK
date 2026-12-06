@@ -1254,44 +1254,54 @@ def install_trusted_hook(git_exe, root):
     return target_dir, None
 
 
+def _repo_sha_len(git_exe, root, env):
+    """Return (hex_len, error) for the repository's object format (40 for sha1, 64 for sha256)."""
+    res = _run([git_exe, "rev-parse", "--show-object-format"], cwd=root, env=env)
+    if res.returncode != 0:
+        return None, "failed determining repository object format"
+    fmt = res.stdout.decode("utf-8", "replace").strip().lower()
+    if fmt == "sha1":
+        return 40, None
+    if fmt == "sha256":
+        return 64, None
+    return None, f"unsupported repository object format: {fmt}"
+
+
 def _resolve_push_ranges(git_exe, root, remote_name, stdin_text):
-    """Parse git pre-push stdin lines into (ranges, errors) with redacted ref#N identifiers."""
+    """Parse git pre-push stdin lines into (ranges, errors) with redacted ref#N identifiers.
+
+    Validates exact 4-field protocol lines and object-format hex IDs. Every newly created
+    destination ref (all-zero remote SHA) scans all commits reachable from local_sha so stale
+    local tracking refs on a repointed remote can never exclude outgoing ancestry; updates to
+    existing destination refs retain remote_sha..local_sha.
+    """
     ranges = []
     errors = []
     env = _clean_git_env()
+    sha_len, fmt_err = _repo_sha_len(git_exe, root, env)
+    if fmt_err:
+        return [], [fmt_err]
+    zero_sha = "0" * sha_len
+    hex_re = re.compile(rf"^[0-9a-f]{{{sha_len}}}$")
     ref_idx = 0
     for raw_line in stdin_text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        parts = line.split()
-        if len(parts) < 4:
-            errors.append(f"malformed pre-push input at ref#{ref_idx}")
-            ref_idx += 1
-            continue
-        _local_ref, local_sha, _remote_ref, remote_sha = parts[:4]
         ref_label = f"ref#{ref_idx}"
         ref_idx += 1
-        if local_sha == ZERO_SHA:
+        parts = line.split()
+        if len(parts) != 4:
+            errors.append(f"malformed pre-push input at {ref_label}")
             continue
-        if remote_sha == ZERO_SHA:
-            rev = _run(
-                [git_exe, "rev-list", local_sha, "--not", f"--remotes={remote_name}"],
-                cwd=root, env=env,
-            )
-            if rev.returncode != 0:
-                errors.append(f"git rev-list failed for {ref_label}")
-                continue
-            commits = [c.strip() for c in rev.stdout.decode("utf-8", "replace").splitlines() if c.strip()]
-            if not commits:
-                continue
-            oldest = commits[-1]
-            parent_res = _run([git_exe, "rev-parse", "--verify", f"{oldest}^"], cwd=root, env=env)
-            if parent_res.returncode == 0 and parent_res.stdout.strip():
-                parent = parent_res.stdout.decode("utf-8", "replace").strip()
-                ranges.append(f"{parent}..{local_sha}")
-            else:
-                ranges.append(local_sha)
+        _local_ref, local_sha, _remote_ref, remote_sha = parts
+        if not hex_re.match(local_sha) or not hex_re.match(remote_sha):
+            errors.append(f"malformed pre-push input at {ref_label}")
+            continue
+        if local_sha == zero_sha:
+            continue
+        if remote_sha == zero_sha:
+            ranges.append(local_sha)
         else:
             ranges.append(f"{remote_sha}..{local_sha}")
     return ranges, errors

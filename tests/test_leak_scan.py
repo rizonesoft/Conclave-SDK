@@ -1372,6 +1372,97 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertIn("deny-list", real_out)
             self.assertNotIn(marker, real_out)
 
+    def test_repointed_remote_still_scanned(self):
+        """Repointed remotes (set-url --push, set-url + new topic branch, direct path) scan reachable history,
+        existing-ref incremental updates skip already-published ancestors, and malformed stdin exits 2."""
+        sh_exe = self._find_sh()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_bare, clone = _make_bare_and_clone(tmp)
+            env = self._hook_env(tmp, sh_exe)
+            inst = subprocess.run(
+                [sys.executable, "-I", os.path.join(clone, "scripts", "leak_scan.py"),
+                 "--install-hook", "--root", clone],
+                capture_output=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(inst.returncode, 0, inst.stderr.decode("utf-8", "replace"))
+            hooks_dir = _git(clone, "config", "--get", "core.hooksPath").stdout.decode().strip()
+            hook_path = os.path.join(hooks_dir, "pre-push")
+
+            # Push a commit containing a marker BEFORE seeding the deny list (simulating an old remote)
+            marker = "FORBIDDEN_" + "REPOINT_ANCESTOR_TOKEN"
+            with open(os.path.join(clone, "legacy.txt"), "w", encoding="utf-8") as f:
+                f.write(f"legacy = {marker}\n")
+            _git(clone, "add", "legacy.txt")
+            _git(clone, "commit", "-m", "historical marked commit")
+            marked_sha = _git(clone, "rev-parse", "HEAD").stdout.decode().strip()
+            self.assertEqual(_git(clone, "push", "origin", "main", env=env).returncode, 0)
+
+            # Now seed deny list
+            priv_dir = os.path.join(clone, ".private")
+            os.makedirs(priv_dir, exist_ok=True)
+            with open(os.path.join(priv_dir, "deny-list.txt"), "w", encoding="utf-8") as f:
+                f.write(marker + "\n")
+
+            # (d) Control: incremental update to existing ref on original remote succeeds without rescanning ancestor
+            with open(os.path.join(clone, "inc.txt"), "w", encoding="utf-8") as f:
+                f.write("clean incremental commit\n")
+            _git(clone, "add", "inc.txt")
+            _git(clone, "commit", "-m", "clean incremental")
+            p_inc = _git(clone, "push", "origin", "main", env=env)
+            self.assertEqual(p_inc.returncode, 0, p_inc.stderr.decode("utf-8", "replace"))
+
+            # Create a fresh empty bare remote
+            new_bare = os.path.join(tmp, "new_remote.git")
+            os.makedirs(new_bare)
+            _git(new_bare, "init", "--bare", "-b", "main")
+
+            # (a) Repoint push URL only (set-url --push) -> pushing main refused, new_bare stays empty
+            _git(clone, "remote", "set-url", "--push", "origin", new_bare)
+            p_push_url = _git(clone, "push", "origin", "main", env=env)
+            self.assertNotEqual(p_push_url.returncode, 0)
+            out_a = (p_push_url.stdout + p_push_url.stderr).decode("utf-8", "replace")
+            self.assertIn(marked_sha[:12], out_a)
+            self.assertIn("deny-list", out_a)
+            self.assertNotIn(marker, out_a)
+            self.assertEqual(_git(new_bare, "for-each-ref").stdout.strip(), b"")
+
+            # (b) Repoint both fetch+push URL (set-url) and push a brand-new clean topic branch above marked ancestor
+            _git(clone, "remote", "set-url", "origin", new_bare)
+            _git(clone, "checkout", "-b", "topic-clean")
+            with open(os.path.join(clone, "topic.txt"), "w", encoding="utf-8") as f:
+                f.write("clean topic commit\n")
+            _git(clone, "add", "topic.txt")
+            _git(clone, "commit", "-m", "clean topic commit")
+            p_topic = _git(clone, "push", "origin", "topic-clean", env=env)
+            self.assertNotEqual(p_topic.returncode, 0)
+            out_b = (p_topic.stdout + p_topic.stderr).decode("utf-8", "replace")
+            self.assertIn(marked_sha[:12], out_b)
+            self.assertIn("deny-list", out_b)
+            self.assertNotIn(marker, out_b)
+            self.assertNotEqual(_git(new_bare, "rev-parse", "--verify", "refs/heads/topic-clean").returncode, 0)
+
+            # (c) Direct push to destination path without named remote -> refused
+            p_direct = _git(clone, "push", new_bare, "topic-clean", env=env)
+            self.assertNotEqual(p_direct.returncode, 0)
+            self.assertEqual(_git(new_bare, "for-each-ref").stdout.strip(), b"")
+
+            # (e) Malformed stdin (option-shaped SHA and extra 5th field) -> hook exits 2 with redacted diagnostic
+            zero = "0" * 40
+            for bad_input, needle in (
+                (f"refs/heads/main --all refs/heads/main {zero}\n".encode("utf-8"), "--all"),
+                (f"refs/heads/main {marked_sha} refs/heads/main {zero} EXTRA_SECRET\n".encode("utf-8"), "EXTRA_SECRET"),
+            ):
+                res_bad = subprocess.run(
+                    [sh_exe, hook_path, "origin", new_bare],
+                    cwd=clone, input=bad_input, capture_output=True, env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(res_bad.returncode, 2, res_bad.stderr.decode("utf-8", "replace"))
+                err_txt = (res_bad.stdout + res_bad.stderr).decode("utf-8", "replace")
+                self.assertIn("malformed pre-push input at ref#0", err_txt)
+                self.assertNotIn(needle, err_txt)
+
 
 class CISecretsScanTests(unittest.TestCase):
     """Behavioral and policy regression tests for D06 T03 §5 full-history CI secret scan."""
