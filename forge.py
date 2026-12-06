@@ -6325,17 +6325,14 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
                     continue
                 visited_real.add(real_cur)
                 try:
-                    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
-                        dir_fd = os.open(cur_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW)
-                        try:
-                            entries = [cur_path / name for name in sorted(os.listdir(dir_fd))]
-                        finally:
-                            os.close(dir_fd)
-                    else:
-                        entries = sorted(cur_path.iterdir(), key=lambda p: p.name)
+                    entries = sorted(cur_path.iterdir(), key=lambda p: p.name)
                 except OSError as exc:
                     rel = _rel_display(cur_path, target_root, real_root)
                     problems.append(f"{rel}: cannot enumerate directory ({exc})")
+                    continue
+                if os.path.realpath(str(cur_path)) != real_cur or _path_escapes_root(target_root, cur_path):
+                    rel = _rel_display(cur_path, target_root, real_root)
+                    problems.append(f"{rel}: directory escapes repository root")
                     continue
                 for entry in entries:
                     if _path_escapes_root(target_root, entry):

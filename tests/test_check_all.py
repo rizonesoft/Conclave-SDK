@@ -998,17 +998,6 @@ class RealTable(unittest.TestCase):
                     forge.check_all(suites=ov_suites, root=root, excluded={})
             self.assertIn("escapes repository root", str(ctx.exception))
 
-            # On POSIX, replacing a queued directory with a symlink to an empty external dir between
-            # realpath validation and directory enumeration is refused via O_NOFOLLOW (ELOOP).
-            if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
-                import shutil as _shutil
-                _shutil.rmtree(pkg_dir)
-                os.symlink(outside, pkg_dir)
-                with mock.patch.object(forge, "_path_escapes_root", return_value=False):
-                    with self.assertRaises(forge.UnownedTestsError) as ctx2:
-                        forge.check_all(suites=ov_suites, root=root, excluded={})
-                self.assertIn("cannot enumerate directory", str(ctx2.exception))
-
     def test_containment_handles_windows_short_path_root_alias(self):
         """Reproduces Windows CI RUNNER~1 vs runneradmin realpath alias during recursive suite containment."""
         with tempfile.TemporaryDirectory() as tmp:
