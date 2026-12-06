@@ -858,11 +858,22 @@ class ForgeProvisionTests(unittest.TestCase):
         self.assertEqual(row["status"], "setup_required")
         self.assertIn("unreachable", row["detail"])
 
-        # 2f. Swallowed failure (|| true) and bare call followed by exit 0 without set -e -> setup_required
+        # 2f. Swallowed failure (|| true, || exit 0), echo-only reference, and bare call followed by exit 0 -> setup_required
         _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || true\n")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 0\n")
+        self.assertEqual(_hook_row(site)["status"], "setup_required")
+        _write_hook(default_pre_push, "#!/usr/bin/env bash\necho scripts/hooks/wordpress-phpcs-pre-push.sh\n")
         self.assertEqual(_hook_row(site)["status"], "setup_required")
         _write_hook(default_pre_push, "#!/usr/bin/env bash\nbash scripts/hooks/wordpress-phpcs-pre-push.sh\nexit 0\n")
         self.assertEqual(_hook_row(site)["status"], "setup_required")
+
+        # 2f2. Multiline conditional guard containing exit 1 followed by top-level PHPCS invocation -> ok
+        _write_hook(
+            default_pre_push,
+            "#!/usr/bin/env bash\nif false; then\n  exit 1\nfi\nbash scripts/hooks/wordpress-phpcs-pre-push.sh || exit 1\n",
+        )
+        self.assertEqual(_hook_row(site)["status"], "ok")
 
         # 2g. Wired default .git/hooks/pre-push -> ok (and POSIX 0o644 -> setup_required chmod +x)
         if os.name != "nt":
@@ -901,11 +912,12 @@ class ForgeProvisionTests(unittest.TestCase):
         _write_hook(custom_pre_push, wired_cmd + "exec echo custom-hook\n")
         self.assertEqual(_hook_row(site)["status"], "ok")
 
-        # 2k. Empty core.hooksPath = "" -> setup_required even though decoy .git/hooks/pre-push is wired
+        # 2k. Empty core.hooksPath = "" -> setup_required naming unset/path even though decoy .git/hooks/pre-push is wired
         _git_run(site, "config", "core.hooksPath", "")
         row = _hook_row(site)
         self.assertEqual(row["status"], "setup_required")
         self.assertIn("empty", row["detail"])
+        self.assertIn("git config --unset core.hooksPath", row["detail"])
         _git_run(site, "config", "--unset", "core.hooksPath")
 
         # 2l. Linked worktree reads common git dir's hooks/pre-push
@@ -918,7 +930,7 @@ class ForgeProvisionTests(unittest.TestCase):
         finally:
             _git_run(site, "worktree", "remove", "--force", str(wt_dir))
 
-        # 2m. Non-regular pre-push (directory on all OSes, FIFO on POSIX) returns setup_required promptly
+        # 2m. Non-regular pre-push (directory on all OSes, FIFO on POSIX under bounded subprocess timeout) -> setup_required
         default_pre_push.mkdir()
         row = _hook_row(site)
         self.assertEqual(row["status"], "setup_required")
@@ -926,10 +938,37 @@ class ForgeProvisionTests(unittest.TestCase):
         if os.name != "nt" and hasattr(os, "mkfifo"):
             os.mkfifo(default_pre_push)
             try:
-                row = _hook_row(site)
-                self.assertEqual(row["status"], "setup_required")
+                proc = subprocess.Popen(
+                    [
+                        sys.executable, "-c",
+                        "import json, pathlib, sys; sys.path.insert(0, sys.argv[1]); import forge; "
+                        "checks = {c['name']: c for c in forge.doctor_repo(pathlib.Path(sys.argv[2]), 'wordpress')['checks']}; "
+                        "print(json.dumps(checks['wordpress-phpcs-hook']))",
+                        str(REPO), str(site),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+                    self.fail("doctor blocked on FIFO pre-push hook")
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(json.loads(out)["status"], "setup_required")
             finally:
                 default_pre_push.unlink()
+
+        # 2m2. Damaged git worktree (.git pointer to missing gitdir) -> setup_required, never ok
+        broken_wt = self.target / "wp-broken-wt"
+        broken_wt.mkdir()
+        forge.apply_kit(broken_wt, "wordpress", host="wpcom")
+        (broken_wt / ".git").write_text("gitdir: /nonexistent-conclave-gitdir-missing\n", encoding="utf-8")
+        row = _hook_row(broken_wt)
+        self.assertEqual(row["status"], "setup_required")
 
         # 2n. Nested project (subfolder of a git repo) -> setup_required
         nested = site / "sub-wp"
