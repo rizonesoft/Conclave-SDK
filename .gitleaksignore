@@ -5,3 +5,30 @@ bd2f6952ab2fe838f9245e55bef3f33f53e92c37:tests/test_leak_scan.py:generic-api-key
 
 # Proven false positive: TODO prose triggered generic-api-key in replan commit 5a49e3f2.
 5a49e3f22d7d35799c6a98a56977424f432c3640:todo/06-global/TODO-03-private-overlay.md:generic-api-key:160
+
+# Proven false positive: synthetic hex test token ("fedcba9876543210" * 4) in WordPress ticket login unit test.
+0d6ea8b9986d02c6de7900013b4ad9a21a614436:kits/wordpress/templates/scripts/tests/test_ticket_login.py:generic-api-key:209
+
+# Proven false positive: synthetic hex test token ("fedcba9876543210" * 4) in WordPress ticket login unit test.
+826486c51e7173e3fd930d3f44f812283727122d:kits/wordpress/templates/scripts/tests/test_ticket_login.py:generic-api-key:208
+
+# Proven false positive: synthetic hex test token ("0123456789abcdef" * 4) in WordPress ticket login unit test.
+171bb7388bf225af4350172a392e492fd7ef3656:kits/wordpress/templates/scripts/tests/test_ticket_login.py:generic-api-key:26
+
+# Proven false positive: RFC 6238 public SHA-1 TOTP test vector (base32 of "12345678901234567890") in Claude plugin test.
+f06262c34d891f9e82eda464c3bf0d4f7fae3fd1:plugins/claude/domains-co-za/tests/totp.test.js:generic-api-key:5
+
+# Proven false positive: RFC 6238 public SHA-1 TOTP test vector URI in Claude plugin test.
+f06262c34d891f9e82eda464c3bf0d4f7fae3fd1:plugins/claude/domains-co-za/tests/totp.test.js:generic-api-key:9
+
+# Proven false positive: RFC 6238 public SHA-1 TOTP test vector (base32 of "12345678901234567890") in Codex plugin test.
+f06262c34d891f9e82eda464c3bf0d4f7fae3fd1:plugins/codex/domains-co-za/tests/totp.test.js:generic-api-key:5
+
+# Proven false positive: RFC 6238 public SHA-1 TOTP test vector URI in Codex plugin test.
+f06262c34d891f9e82eda464c3bf0d4f7fae3fd1:plugins/codex/domains-co-za/tests/totp.test.js:generic-api-key:9
+
+# Proven false positive: synthetic application_password_uuid fixture in forge unit test.
+753d8c3de74dbe2791ede0deae067d1e81a810ad:tests/test_forge.py:generic-api-key:342
+
+# Proven false positive: bundled ssh2 library EdDSA capability probe key in website-router bundle.
+dbf6373e4580e73358f42550f3975c8fa24ca84b:plugins/codex/website-router/dist/server.mjs:private-key:12132

@@ -1187,5 +1187,145 @@ class TestPrePushHookAndEndToEndPush(unittest.TestCase):
             self.assertEqual(Path(target_dir, "pre-push").read_bytes(), orig_hook)
 
 
+class CISecretsScanTests(unittest.TestCase):
+    """Behavioral and policy regression tests for D06 T03 §5 full-history CI secret scan."""
+
+    APPROVED_GITLEAKS_IGNORES = {
+        "bd2f6952ab2fe838f9245e55bef3f33f53e92c37:tests/test_leak_scan.py:generic-api-key:316",
+        "5a49e3f22d7d35799c6a98a56977424f432c3640:todo/06-global/TODO-03-private-overlay.md:generic-api-key:160",
+        "0d6ea8b9986d02c6de7900013b4ad9a21a614436:kits/wordpress/templates/scripts/tests/test_ticket_login.py:generic-api-key:209",
+        "826486c51e7173e3fd930d3f44f812283727122d:kits/wordpress/templates/scripts/tests/test_ticket_login.py:generic-api-key:208",
+        "171bb7388bf225af4350172a392e492fd7ef3656:kits/wordpress/templates/scripts/tests/test_ticket_login.py:generic-api-key:26",
+        "f06262c34d891f9e82eda464c3bf0d4f7fae3fd1:plugins/claude/domains-co-za/tests/totp.test.js:generic-api-key:5",
+        "f06262c34d891f9e82eda464c3bf0d4f7fae3fd1:plugins/claude/domains-co-za/tests/totp.test.js:generic-api-key:9",
+        "f06262c34d891f9e82eda464c3bf0d4f7fae3fd1:plugins/codex/domains-co-za/tests/totp.test.js:generic-api-key:5",
+        "f06262c34d891f9e82eda464c3bf0d4f7fae3fd1:plugins/codex/domains-co-za/tests/totp.test.js:generic-api-key:9",
+        "753d8c3de74dbe2791ede0deae067d1e81a810ad:tests/test_forge.py:generic-api-key:342",
+        "dbf6373e4580e73358f42550f3975c8fa24ca84b:plugins/codex/website-router/dist/server.mjs:private-key:12132",
+    }
+
+    def test_full_history_no_deny_list_resists_target_ignore_and_deleted_secret(self):
+        """CI mode catches a deleted historical secret even when target .gitleaksignore suppresses it
+        and target .private/deny-list.txt is a hostile directory."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            trusted_ignore = os.path.join(tmp, "trusted.gitleaksignore")
+            with open(trusted_ignore, "w", encoding="utf-8") as f:
+                f.write("# Empty trusted ignore policy\n")
+
+            # Commit 1: plant inert secret
+            secret = _fake_secret()
+            with open(os.path.join(repo, "leak.txt"), "w", encoding="utf-8") as f:
+                f.write(f'api_key = "{secret}"\n')
+            _git(repo, "add", "leak.txt")
+            _git(repo, "commit", "-m", "plant historical secret")
+            leak_sha = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+
+            # Commit 2: remove secret and tamper with target-side .gitleaksignore + hostile .private/deny-list.txt
+            os.remove(os.path.join(repo, "leak.txt"))
+            with open(os.path.join(repo, ".gitleaksignore"), "w", encoding="utf-8") as f:
+                f.write(f"# attacker-added ignore\n{leak_sha}:leak.txt:generic-api-key:1\n")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "remove leak and tamper with ignore")
+            os.makedirs(os.path.join(repo, ".private", "deny-list.txt"), exist_ok=True)
+
+            res = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--full-history", "--no-deny-list", "--root", repo,
+                 "--ignore-file", trusted_ignore],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res.returncode, 1, res.stderr.decode("utf-8", "replace"))
+            out = res.stdout.decode("utf-8", "replace")
+            self.assertIn(leak_sha[:12], out)
+            self.assertNotIn(secret, out)
+
+    def test_full_history_no_deny_list_catches_commit_message_secret(self):
+        """CI mode catches a secret present only in an earlier commit message."""
+        _require_or_skip_gitleaks(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            trusted_ignore = os.path.join(tmp, "trusted.gitleaksignore")
+            with open(trusted_ignore, "w", encoding="utf-8") as f:
+                f.write("# Empty trusted ignore policy\n")
+
+            secret = _fake_secret()
+            with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as f:
+                f.write("clean content\n")
+            _git(repo, "add", "a.txt")
+            _git(repo, "commit", "-m", f'note api_key = "{secret}"')
+            msg_sha = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            with open(os.path.join(repo, "b.txt"), "w", encoding="utf-8") as f:
+                f.write("still clean\n")
+            _git(repo, "add", "b.txt")
+            _git(repo, "commit", "-m", "clean follow-up")
+
+            res = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "leak_scan.py"),
+                 "--full-history", "--no-deny-list", "--root", repo,
+                 "--ignore-file", trusted_ignore],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res.returncode, 1, res.stderr.decode("utf-8", "replace"))
+            out = res.stdout.decode("utf-8", "replace")
+            self.assertIn(msg_sha[:12], out)
+            self.assertIn("message", out)
+            self.assertNotIn(secret, out)
+
+    def test_gitleaksignore_entries_commented_and_exact_approved_set(self):
+        """Every active .gitleaksignore entry must have an explanatory comment and match the approved set."""
+        import re
+        ignore_path = ROOT / ".gitleaksignore"
+        self.assertTrue(ignore_path.is_file(), ".gitleaksignore missing")
+        lines = ignore_path.read_text(encoding="utf-8").splitlines()
+        fp_re = re.compile(r"^[0-9a-f]{40}:[^:\s]+:[a-z0-9-]+:[1-9][0-9]*$")
+        active = set()
+        saw_comment = False
+        for idx, raw in enumerate(lines, 1):
+            stripped = raw.strip()
+            if not stripped:
+                saw_comment = False
+                continue
+            if stripped.startswith("#"):
+                if len(stripped.lstrip("#").strip()) >= 8:
+                    saw_comment = True
+                continue
+            self.assertTrue(saw_comment, f".gitleaksignore:{idx} has no preceding explanatory comment")
+            self.assertRegex(stripped, fp_re, f".gitleaksignore:{idx} invalid fingerprint format: {stripped}")
+            self.assertNotIn(stripped, active, f".gitleaksignore:{idx} duplicate entry: {stripped}")
+            active.add(stripped)
+        self.assertEqual(active, self.APPROVED_GITLEAKS_IGNORES)
+
+    def test_ci_workflow_secrets_job_policy(self):
+        """The tests.yml secrets job must pin gitleaks by SHA-256 and run trusted policy over full history."""
+        import re
+        wf_path = ROOT / ".github" / "workflows" / "tests.yml"
+        text = wf_path.read_text(encoding="utf-8")
+        m = re.search(r"(?ms)^  secrets:\n(.*?)(?:^\S|\Z)", text)
+        self.assertIsNotNone(m, "secrets job missing from .github/workflows/tests.yml")
+        job = m.group(1)
+        self.assertIn("name: full-history secret scan", job)
+        self.assertIn("runs-on: ubuntu-latest", job)
+        self.assertIn("fetch-depth: 0", job)
+        self.assertIn("path: target", job)
+        self.assertIn("path: trusted-policy", job)
+        self.assertIn("github.event.pull_request.base.sha", job)
+        self.assertIn("name: Install pinned gitleaks", job)
+        self.assertIn("name: Scan full public history", job)
+        self.assertRegex(job, r'GITLEAKS_SHA256="[0-9a-f]{64}"')
+        sha_pos = job.find("sha256sum -c -")
+        tar_pos = job.find("tar -xzf")
+        self.assertGreater(sha_pos, 0, "sha256sum verification missing")
+        self.assertGreater(tar_pos, sha_pos, "sha256sum verification must run before tar extraction")
+        self.assertIn("trusted-policy/scripts/leak_scan.py", job)
+        self.assertIn("--full-history", job)
+        self.assertIn("--no-deny-list", job)
+        self.assertIn("--root target", job)
+        self.assertIn("--ignore-file trusted-policy/.gitleaksignore", job)
+
+
 if __name__ == "__main__":
     unittest.main()

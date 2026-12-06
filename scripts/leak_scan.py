@@ -536,9 +536,11 @@ def _looks_high_entropy_token(value):
     """True when value has the length, mixed character classes, and Shannon entropy of an opaque token."""
     if len(value) < 24:
         return False
+    if any(ch in value for ch in (".", "/", "\\", " ", "\t")):
+        return False
     if not (any(c.isdigit() for c in value) and any(c.isalpha() for c in value)):
         return False
-    if re.match(r"^\d{4}-\d{2}-\d{2}-", value):
+    if re.search(r"\d{4}-\d{2}-\d{2}", value):
         return False
     counts = {}
     for ch in value:
@@ -546,6 +548,185 @@ def _looks_high_entropy_token(value):
     n = len(value)
     entropy = -sum((cnt / n) * math.log2(cnt / n) for cnt in counts.values())
     return entropy >= 3.8
+
+
+_COMMIT_MARKER = "\x1e__CONCLAVE_COMMIT__"
+_COMMIT_HEADER_RE = re.compile(r"^\n?" + re.escape(_COMMIT_MARKER) + r"([0-9a-f]{40})$")
+_STDIN_BATCH_MAX_BYTES = 512 * 1024
+
+
+def _run_gitleaks_stdin_batched(gitleaks_exe, cfg_path, ign_path, report_path, lines, meta, tmp_dir):
+    """Run _run_gitleaks_stdin in bounded byte chunks, returning ([(meta_item, rule), ...], errors)."""
+    results = []
+    errors = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        chunk_lines = []
+        chunk_meta = []
+        chunk_bytes = 0
+        while idx < total:
+            line = lines[idx]
+            line_len = len(line.encode("utf-8", "replace")) + 1
+            if chunk_lines and chunk_bytes + line_len > _STDIN_BATCH_MAX_BYTES:
+                break
+            chunk_lines.append(line)
+            chunk_meta.append(meta[idx])
+            chunk_bytes += line_len
+            idx += 1
+        payload = ("\n".join(chunk_lines) + "\n").encode("utf-8", "replace")
+        items, err = _run_gitleaks_stdin(
+            gitleaks_exe, cfg_path, ign_path, report_path, payload, tmp_dir,
+        )
+        if err:
+            errors.append(err)
+        else:
+            for item in items:
+                rule = item.get("RuleID", "unknown")
+                line_no = item.get("StartLine", 1)
+                pos = max(0, min(len(chunk_meta) - 1, int(line_no) - 1))
+                results.append((chunk_meta[pos], rule))
+    return results, errors
+
+
+def _bulk_commit_messages(git_exe, root, range_spec, env):
+    """Return ({commit: message_text}, error) for all commits in range_spec."""
+    res = _run(
+        [git_exe, "log", "-z", f"--format={_COMMIT_MARKER}%H%n%B", range_spec],
+        cwd=root, env=env,
+    )
+    if res.returncode != 0:
+        return {}, "message read failed"
+    messages = {}
+    for rec in res.stdout.split(b"\x00"):
+        if not rec:
+            continue
+        text = rec.decode("utf-8", "replace")
+        first_nl = text.find("\n")
+        if first_nl < 0:
+            header, body = text, ""
+        else:
+            header, body = text[:first_nl], text[first_nl + 1:]
+        m = _COMMIT_HEADER_RE.match(header)
+        if m:
+            messages[m.group(1)] = body
+    return messages, None
+
+
+def _bulk_merge_commits(git_exe, root, range_spec, env):
+    """Return (set_of_merge_commits, error) for range_spec."""
+    res = _run([git_exe, "rev-list", "--parents", range_spec], cwd=root, env=env)
+    if res.returncode != 0:
+        return set(), "parent lookup failed"
+    merges = set()
+    for line in res.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.strip().split()
+        if len(parts) > 2:
+            merges.add(parts[0])
+    return merges, None
+
+
+def _bulk_dest_files(git_exe, root, range_spec, env):
+    """Return ({commit: [(code, path), ...]}, error) for outgoing AMCRT files in range_spec."""
+    res = _run(
+        [git_exe, "log", "-m", "--root", "--name-status", "-z",
+         "--diff-filter=AMCRT", f"--format={_COMMIT_MARKER}%H", range_spec],
+        cwd=root, env=env,
+    )
+    if res.returncode != 0:
+        return {}, "file enumeration failed"
+    tokens = res.stdout.split(b"\x00")
+    by_commit = {}
+    seen_per_commit = {}
+    cur = None
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i].decode("utf-8", "replace")
+        if not tok:
+            i += 1
+            continue
+        m = _COMMIT_HEADER_RE.match(tok)
+        if m:
+            cur = m.group(1)
+            by_commit.setdefault(cur, [])
+            seen_per_commit.setdefault(cur, set())
+            i += 1
+            continue
+        if cur is None:
+            i += 1
+            continue
+        status = tok.lstrip("\r\n")
+        if not status:
+            i += 1
+            continue
+        code = status[:1]
+        if code in ("R", "C"):
+            if i + 2 < n:
+                dest = tokens[i + 2].decode("utf-8", "replace")
+                if dest and (code, dest) not in seen_per_commit[cur]:
+                    seen_per_commit[cur].add((code, dest))
+                    by_commit[cur].append((code, dest))
+                i += 3
+            else:
+                i += 1
+        elif code in ("A", "M", "T"):
+            if i + 1 < n:
+                dest = tokens[i + 1].decode("utf-8", "replace")
+                if dest and (code, dest) not in seen_per_commit[cur]:
+                    seen_per_commit[cur].add((code, dest))
+                    by_commit[cur].append((code, dest))
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+    return by_commit, None
+
+
+def _bulk_binary_files(git_exe, root, range_spec, env):
+    """Return ({commit: set_of_binary_paths}, error) from git log --numstat -z."""
+    res = _run(
+        [git_exe, "log", "-m", "--root", "--numstat", "-z",
+         f"--format={_COMMIT_MARKER}%H", range_spec],
+        cwd=root, env=env,
+    )
+    if res.returncode != 0:
+        return None, "numstat lookup failed"
+    tokens = res.stdout.split(b"\x00")
+    by_commit = {}
+    cur = None
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i].decode("utf-8", "replace")
+        if not tok:
+            i += 1
+            continue
+        m = _COMMIT_HEADER_RE.match(tok)
+        if m:
+            cur = m.group(1)
+            by_commit.setdefault(cur, set())
+            i += 1
+            continue
+        if cur is None:
+            i += 1
+            continue
+        entry = tok.lstrip("\r\n")
+        parts = entry.split("\t", 2)
+        if len(parts) == 3:
+            ins, dels, fpath = parts
+            if fpath == "":
+                # Rename/copy in --numstat -z: empty path followed by old_path, new_path
+                dest = tokens[i + 2].decode("utf-8", "replace") if i + 2 < n else ""
+                if ins == "-" and dels == "-" and dest:
+                    by_commit[cur].add(dest)
+                i += 3
+                continue
+            if ins == "-" and dels == "-":
+                by_commit[cur].add(fpath)
+        i += 1
+    return by_commit, None
 
 
 def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=None):
@@ -574,34 +755,42 @@ def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=No
     env = _clean_git_env()
 
     try:
-        for commit in commits:
-            short = commit[:12]
-
-            # 1. Commit message secret scan
-            msg_res = _run([git_exe, "log", "-1", "--format=%B", commit], cwd=root, env=env)
-            if msg_res.returncode != 0:
-                errors.append(f"commit {short}: message read failed")
-            elif msg_res.stdout:
-                items, err = _run_gitleaks_stdin(
-                    gitleaks_exe, cfg_path, ign_path, report_path, msg_res.stdout, tmp_dir,
+        # 1. Batched commit message secret scan
+        messages, msg_err = _bulk_commit_messages(git_exe, root, range_spec, env)
+        if msg_err:
+            errors.append(msg_err)
+        else:
+            msg_lines = []
+            msg_meta = []
+            for commit in commits:
+                body = messages.get(commit, "")
+                if not body:
+                    continue
+                short = commit[:12]
+                for ln in body.splitlines():
+                    msg_lines.append(ln)
+                    msg_meta.append(short)
+            if msg_lines:
+                hits, b_errs = _run_gitleaks_stdin_batched(
+                    gitleaks_exe, cfg_path, ign_path, report_path, msg_lines, msg_meta, tmp_dir,
                 )
-                if err:
-                    errors.append(f"commit {short}: {err}")
-                else:
-                    for item in items:
-                        rule = item.get("RuleID", "unknown")
-                        findings.append((short, "message", f"secret: {rule}"))
+                errors.extend(b_errs)
+                for short, rule in hits:
+                    findings.append((short, "message", f"secret: {rule}"))
 
-            # 2. Outgoing destination filenames secret scan (covers empty files & pure renames)
-            file_entries, f_err = _commit_dest_files(git_exe, root, commit)
-            if f_err:
-                errors.append(f"commit {short}: {f_err}")
-                continue
-
-            unique_paths = list(dict.fromkeys(p for _, p in file_entries))
-            if unique_paths:
-                line_to_path = []
-                payload_lines = []
+        # 2. Batched outgoing destination filenames secret scan (covers empty files & pure renames)
+        dest_by_commit, f_err = _bulk_dest_files(git_exe, root, range_spec, env)
+        if f_err:
+            errors.append(f_err)
+        else:
+            path_lines = []
+            path_meta = []
+            all_unique_paths = set()
+            for commit in commits:
+                short = commit[:12]
+                file_entries = dest_by_commit.get(commit, [])
+                unique_paths = list(dict.fromkeys(p for _, p in file_entries))
+                all_unique_paths.update(unique_paths)
                 for p in unique_paths:
                     cands = [p]
                     for seg in re.split(r"[/\\]", p):
@@ -616,57 +805,66 @@ def scan_gitleaks_extras(gitleaks_exe, git_exe, root, range_spec, ignore_file=No
                                 if len(tail) >= 16 and tail not in cands:
                                     cands.append(tail)
                     for c in cands:
-                        payload_lines.append(c)
-                        line_to_path.append(p)
+                        path_lines.append(c)
+                        path_meta.append((short, p))
                         if _looks_high_entropy_token(c):
-                            payload_lines.append(f'api_key = "{c}"')
-                            line_to_path.append(p)
-                payload = ("\n".join(payload_lines) + "\n").encode("utf-8")
-                items, err = _run_gitleaks_stdin(
-                    gitleaks_exe, cfg_path, ign_path, report_path, payload, tmp_dir,
+                            path_lines.append(f'api_key = "{c}"')
+                            path_meta.append((short, p))
+            if path_lines:
+                hits, b_errs = _run_gitleaks_stdin_batched(
+                    gitleaks_exe, cfg_path, ign_path, report_path, path_lines, path_meta, tmp_dir,
                 )
-                if err:
-                    errors.append(f"commit {short}: {err}")
-                else:
-                    for item in items:
-                        rule = item.get("RuleID", "unknown")
-                        line_no = item.get("StartLine", 1)
-                        idx = max(0, min(len(line_to_path) - 1, int(line_no) - 1))
-                        findings.append((short, line_to_path[idx], f"secret: {rule}"))
+                errors.extend(b_errs)
+                for (short, fpath), rule in hits:
+                    findings.append((short, fpath, f"secret: {rule}"))
 
             # 3. Merge resolutions, type changes (T), and binary/custom-diff-driver files
-            is_merge, m_err = _commit_is_merge(git_exe, root, commit)
+            merge_commits, m_err = _bulk_merge_commits(git_exe, root, range_spec, env)
             if m_err:
-                errors.append(f"commit {short}: {m_err}")
-                continue
-            type_changed = {p for code, p in file_entries if code == "T"}
-            nondefault_diff = _files_with_nondefault_diff(git_exe, root, unique_paths)
-            git_binary = _files_git_marks_binary(git_exe, root, commit)
-            if git_binary is None:
-                git_binary = set(unique_paths)
-            target_files = unique_paths if is_merge else sorted(type_changed | nondefault_diff | git_binary)
-            if target_files:
-                by_file, d_err = _extract_added_lines_by_file(
-                    git_exe, root, commit, pathspecs=None if is_merge else target_files,
-                )
-                if d_err:
-                    errors.append(f"commit {short}: {d_err}")
-                else:
-                    for fpath, lines in by_file.items():
-                        if not lines:
-                            continue
-                        # Replace NUL bytes with newlines so binary blobs do not truncate gitleaks stdin scanning
-                        cleaned = [ln.replace("\x00", "\n") for ln in lines]
-                        payload = ("\n".join(cleaned) + "\n").encode("utf-8")
-                        items, err = _run_gitleaks_stdin(
-                            gitleaks_exe, cfg_path, ign_path, report_path, payload, tmp_dir,
-                        )
-                        if err:
-                            errors.append(f"commit {short}: {err}")
-                        else:
-                            for item in items:
-                                rule = item.get("RuleID", "unknown")
-                                findings.append((short, fpath, f"secret: {rule}"))
+                errors.append(m_err)
+            else:
+                nondefault_diff_all = _files_with_nondefault_diff(git_exe, root, sorted(all_unique_paths))
+                binary_by_commit, _b_err = _bulk_binary_files(git_exe, root, range_spec, env)
+                extra_lines = []
+                extra_meta = []
+                for commit in commits:
+                    short = commit[:12]
+                    file_entries = dest_by_commit.get(commit, [])
+                    unique_paths = list(dict.fromkeys(p for _, p in file_entries))
+                    if not unique_paths:
+                        continue
+                    is_merge = commit in merge_commits
+                    type_changed = {p for code, p in file_entries if code == "T"}
+                    nondefault_diff = {p for p in unique_paths if p in nondefault_diff_all}
+                    if binary_by_commit is None:
+                        git_binary = set(unique_paths)
+                    else:
+                        git_binary = binary_by_commit.get(commit, set())
+                    target_files = unique_paths if is_merge else sorted(type_changed | nondefault_diff | git_binary)
+                    if not target_files:
+                        continue
+                    by_file, d_err = _extract_added_lines_by_file(
+                        git_exe, root, commit, pathspecs=None if is_merge else target_files,
+                    )
+                    if d_err:
+                        errors.append(f"commit {short}: {d_err}")
+                    else:
+                        for fpath, lines in by_file.items():
+                            if not lines:
+                                continue
+                            # Replace NUL bytes with newlines so binary blobs do not truncate gitleaks stdin scanning
+                            for ln in lines:
+                                for piece in ln.split("\x00"):
+                                    if piece:
+                                        extra_lines.append(piece)
+                                        extra_meta.append((short, fpath))
+                if extra_lines:
+                    hits, b_errs = _run_gitleaks_stdin_batched(
+                        gitleaks_exe, cfg_path, ign_path, report_path, extra_lines, extra_meta, tmp_dir,
+                    )
+                    errors.extend(b_errs)
+                    for (short, fpath), rule in hits:
+                        findings.append((short, fpath, f"secret: {rule}"))
     finally:
         cleanup_err = _cleanup_temp_dir(tmp_dir)
         if cleanup_err:
@@ -1106,6 +1304,8 @@ def main():
                         help="Install trusted hooks and scanner into <git-common-dir>/conclave-hooks")
     parser.add_argument("--deny-list", dest="deny_list",
                         help="Path to deny-list file (default: .private/deny-list.txt)")
+    parser.add_argument("--no-deny-list", action="store_true",
+                        help="Skip the overlay deny-list pass (for CI scanning public history)")
     parser.add_argument("--ignore-file", dest="ignore_file", default=None,
                         help="Explicit trusted .gitleaksignore path")
     parser.add_argument("--root", default=None, help="Repository root (default: git rev-parse)")
@@ -1162,7 +1362,7 @@ def main():
     all_findings = []
     entries = []
 
-    if args.range_spec or args.pre_push or args.full_history:
+    if not args.no_deny_list and (args.range_spec or args.pre_push or args.full_history):
         entries, dl_error = load_deny_list(deny_path, root=root if args.deny_list is None else None)
         if dl_error and dl_error != "absent":
             print(f"leak_scan: {dl_error}", file=sys.stderr)
@@ -1183,10 +1383,11 @@ def main():
         if ex_error:
             errors.append(f"gitleaks-extras: {ex_error}")
 
-        dl_findings, dl_scan_error = scan_deny_list(git_exe, root, "--all", entries)
-        all_findings.extend(dl_findings)
-        if dl_scan_error:
-            errors.append(f"deny-list scan: {dl_scan_error}")
+        if not args.no_deny_list:
+            dl_findings, dl_scan_error = scan_deny_list(git_exe, root, "--all", entries)
+            all_findings.extend(dl_findings)
+            if dl_scan_error:
+                errors.append(f"deny-list scan: {dl_scan_error}")
     else:
         if args.pre_push:
             remote_name, _remote_url = args.pre_push
@@ -1211,10 +1412,11 @@ def main():
             if ex_error:
                 errors.append(f"gitleaks-extras: {ex_error}")
 
-            dl_findings, dl_scan_error = scan_deny_list(git_exe, root, rspec, entries)
-            all_findings.extend(dl_findings)
-            if dl_scan_error:
-                errors.append(f"deny-list scan: {dl_scan_error}")
+            if not args.no_deny_list:
+                dl_findings, dl_scan_error = scan_deny_list(git_exe, root, rspec, entries)
+                all_findings.extend(dl_findings)
+                if dl_scan_error:
+                    errors.append(f"deny-list scan: {dl_scan_error}")
 
     if errors:
         for e in errors:
