@@ -17,7 +17,7 @@ ITEM = "abcdefghijklmnopqrstuvwxyz"
 def pin(**overrides):
     base = {
         "host": "wpcom",
-        "site_id": 257780254,
+        "site_id": 100000001,
         "url": "https://example.wpcomstaging.com",
         "environment": "production",
         "ssh": {"item": ITEM, "ssh_host": "ssh.wp.com", "sftp_host": "sftp.wp.com", "port": "22",
@@ -36,7 +36,7 @@ def vault_item(item_id=ITEM, **fields):
 
 
 def good_fields(**overrides):
-    return {"hostname": "sftp.wp.com", "ssh_hostname": "ssh.wp.com", "port": "22", "username": "example.wordpress.com", "site_id": "257780254",
+    return {"hostname": "sftp.wp.com", "ssh_hostname": "ssh.wp.com", "port": "22", "username": "example.wordpress.com", "site_id": "100000001",
             "site_url": "https://example.wpcomstaging.com", "environment": "production", "password": "s3cret-pass", **overrides}
 
 
@@ -60,7 +60,7 @@ class Pin(unittest.TestCase):
 
     def test_bad_values_are_refused(self):
         cases = {
-            "host": "kinsta", "environment": "dev", "url": "http://example.com", "site_id": "257780254",
+            "host": "kinsta", "environment": "dev", "url": "http://example.com", "site_id": "100000001",
             "wp_path": "/srv/htdocs; rm -rf ~", "ssh_host": "ssh.wp.com -oProxyCommand=x", "username": "a b",
             "item": "not-an-item", "port": "22x",
         }

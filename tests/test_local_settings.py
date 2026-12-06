@@ -1596,6 +1596,73 @@ class ConsumerIntegrationTests(unittest.TestCase):
         ls_test_text = (REPO / "tests" / "test_local_settings.py").read_text(encoding="utf-8")
         self.assertNotIn('name = "Con' + 'clave"', ls_test_text)
 
+        # When the private overlay deny list is present locally, verify every tracked public file
+        # outside historical exemptions (stamped todo/, docs/phase-runs/, docs/reviews/) has zero hits.
+        deny_list_path = REPO / ".private" / "deny-list.txt"
+        if deny_list_path.is_file():
+            import scripts.leak_scan as leak_scan
+
+            loaded = leak_scan.load_overlay_deny_list(REPO)
+            terms = loaded[0] if isinstance(loaded, tuple) else loaded
+            overlay_hits = self._scan_tracked_files_for_overlay_deny_list(REPO, terms)
+            self.assertEqual(
+                overlay_hits,
+                [],
+                f"live public files match overlay deny list (indices only): {overlay_hits}",
+            )
+
+    @staticmethod
+    def _scan_tracked_files_for_overlay_deny_list(repo_root: Path, terms: list[str]) -> list[str]:
+        """Scan tracked files outside historical exemptions against overlay deny-list terms.
+        Returns file:line (term#idx) markers without ever printing raw deny-list values."""
+        res = subprocess.run(
+            ["git", "ls-files"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+            timeout=30,
+        )
+        exempt_prefixes = ("docs/phase-runs/", "docs/reviews/", "todo/")
+        lowered = [(idx, (t.pattern if hasattr(t, "pattern") else str(t)).lower()) for idx, t in enumerate(terms)]
+        hits: list[str] = []
+        for rel in res.stdout.splitlines():
+            if rel.startswith(exempt_prefixes):
+                continue
+            p = repo_root / rel
+            if not p.is_file():
+                continue
+            try:
+                text = p.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                low = line.lower()
+                for idx, term_low in lowered:
+                    if term_low and term_low in low:
+                        hits.append(f"{rel}:{lineno} (term#{idx})")
+        return hits
+
+    def test_overlay_deny_list_catches_planted_term_in_kit_file(self):
+        """Planting an overlay deny-list term in a tracked kit file must be caught without printing the term."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+            kit_file = root / "kits" / "sample" / "README.md"
+            kit_file.parent.mkdir(parents=True, exist_ok=True)
+            planted = "synthetic-client-token-99"
+            kit_file.write_text(f"Example mentioning {planted} in a kit template.\n", encoding="utf-8")
+            subprocess.run(["git", "add", "kits/sample/README.md"], cwd=str(root), check=True)
+
+            hits = self._scan_tracked_files_for_overlay_deny_list(root, [planted])
+            self.assertEqual(hits, ["kits/sample/README.md:1 (term#0)"])
+            for h in hits:
+                self.assertNotIn(planted, h)
+
+            kit_file.write_text("Example mentioning example.com in a kit template.\n", encoding="utf-8")
+            self.assertEqual(self._scan_tracked_files_for_overlay_deny_list(root, [planted]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,7 +34,7 @@ Then add the SSH host key once (`ssh-keyscan -t ed25519 <ssh_host> >> ~/.ssh/kno
   With approval, enable the adapter with Pressable `toggle_site_wordpress_mcp` (Pressable installs and updates `mcp-adapter`). If Elementor 4.3+ is active and `bin/wp-remote option get elementor_mcp_enabled` is missing or false, Elementor removes the adapter's default server: set the option to `1` after a backup (the reference project's "The Elementor 4.3 trap"). With approval, run `python3 scripts/create-application-password.py <site>-wordpress --title "<Site> Production WordPress MCP"` and put the printed UUID into `application_password_uuid` and the item id into `item`. Prove both with `python3 scripts/check-mcp.py`.
 - **WordPress.com:** the WordPress.com connector (user scope) is the WordPress MCP. Confirm `wpcom-user-sites` reports `mcp_access: available` for the site. Add nothing to `.mcp.json` and never install `mcp-adapter`, unless the owner asks for the site's own MCP servers (the MCP Adapter or Elementor MCP) beside the connector: then pin each as a `basic` entry whose url is on the pinned site under `/wp-json/`, with its Application Password in a new vault item, and port `mcp-headers.py`, `check-mcp.py`, `create-application-password.py` and `lib/mcp_http.py` from `hosts/pressable/templates/scripts/`. `wp_site.py` refuses any other url and every `bearer` entry on a WordPress.com pin.
 
-If the site still has Novamira, ask before removing it and follow the port source's "Novamira removal" recipe; never install it.
+If the site still has a discontinued third-party WordPress MCP plugin, ask before removing it and follow the site's removal recipe; never install it.
 
 ## 4. Local DDEV (Pressable; WordPress.com Atomic on request)
 

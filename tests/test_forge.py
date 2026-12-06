@@ -700,7 +700,7 @@ class ForgeProvisionTests(unittest.TestCase):
 
         pin_path = site / ".conclave/wordpress-site.json"
         pin = json.loads(pin_path.read_text())
-        pin.update(site_id=257780254, url="https://example.wpcomstaging.com")
+        pin.update(site_id=100000001, url="https://example.wpcomstaging.com")
         pin_path.write_text(json.dumps(pin))
         by_name = {c["name"]: c["status"] for c in forge.doctor_repo(site)["checks"]}
         self.assertEqual(by_name["site-identity"], "ok")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a language server over a set of files and report its diagnostics.
 
-Ported from jmr-online (laravel, tailwind and php clients) into
+Ported from a reference Laravel project (laravel, tailwind and php clients) into
 `kits/laravel`. Stdlib only. Read-only: it opens documents in the
 server's memory and never writes to the repository.
 

@@ -28,7 +28,7 @@ Locally, WP-CLI is user-scoped (`wp --info`) or DDEV's (`bin/wp`). Do not drop a
 
 On Pressable, `.mcp.json` names two servers (see `mcp.wordpress.example.json`): the site's `mcp-adapter` (enabled with Pressable `toggle_site_wordpress_mcp`, Basic auth with a dedicated Application Password) and the Pressable control plane (`https://mcp.pressable.com`, the account's bearer token, which the pin allows to go nowhere else). Both use `scripts/mcp-headers.py` as `headersHelper`; its stdout is the client's private pipe, so never run it in a terminal. `python3 scripts/check-mcp.py` proves identity, reads and 401 refusals.
 
-A WordPress.com site uses the WordPress.com connector instead and gets no `mcp-adapter` unless the owner asks for the site's own servers (the MCP Adapter or Elementor MCP) beside it: then each is a `basic` pin entry on the pinned site under `/wp-json/` and an `.mcp.json` server with the same `headersHelper` (`wordpress-connect` step 3). It never carries the Pressable bearer token. Novamira is discontinued: never install it, and ask before removing it from a site that still has it.
+A WordPress.com site uses the WordPress.com connector instead and gets no `mcp-adapter` unless the owner asks for the site's own servers (the MCP Adapter or Elementor MCP) beside it: then each is a `basic` pin entry on the pinned site under `/wp-json/` and an `.mcp.json` server with the same `headersHelper` (`wordpress-connect` step 3). It never carries the Pressable bearer token. Discontinued third-party WordPress MCP plugins are never installed; ask before removing one from a site that still has it.
 
 ## DDEV (Pressable; WordPress.com Atomic on request)
 
