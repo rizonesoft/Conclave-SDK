@@ -20,12 +20,16 @@ _MACHINE_PATH_RE = re.compile(
 )
 _CLAUDE_IMPORT_RE = re.compile(r"(?m)^@\.private/AGENTS\.md[ \t]*$")
 _AGENTS_POINTER_RE = re.compile(r"\.private/AGENTS\.md")
-_AGENTS_POSITIVE_RE = re.compile(
-    r"(?i)^when\s+`?\.private/AGENTS\.md`?\s+exists,\s+"
-    r"(?:both\s+)?(?:codex\s+and\s+antigravity|antigravity\s+and\s+codex)\s+"
-    r"(?:must\s+)?read\b"
+_AGENTS_DIRECTIVE_RE = re.compile(
+    r"^When `\.private/AGENTS\.md` exists, "
+    r"(?:Codex and Antigravity|Antigravity and Codex) "
+    r"read (?:and follow )?it(?: alongside these rules)?"
+    r"(?:\s*\((?P<note>[^)]*)\))?\.?$"
 )
-_LINE_NEGATION_RE = re.compile(r"(?i)\b(?:only|exempt|except|ignore|skip|never|not|avoid|refuse|forbid)\b")
+_NOTE_EXEMPTION_RE = re.compile(
+    r"(?i)(?:\b(?:codex|antigravity)\b[^)]*\b(?:exempt|except|ignore|skip|never|not)\b"
+    r"|\b(?:exempt|except|ignore|skip|never|not)\b[^)]*\b(?:codex|antigravity)\b)"
+)
 _SECONDARY_REF_RE = re.compile(r"(?i)(?:see|live\s+in|shared\s+working\s+rules)[^\n]*`?AGENTS\.md`?")
 
 
@@ -99,10 +103,12 @@ def check_agent_rules(root: Path) -> list[str]:
         if len(hits) != 1:
             errors.append(f"AGENTS.md: expected exactly 1 active '.private/AGENTS.md' pointer, found {len(hits)}")
         pointer_lines = [ln.strip() for ln in active_agents.splitlines() if _AGENTS_POINTER_RE.search(ln)]
-        has_valid_directive = any(
-            _AGENTS_POSITIVE_RE.search(ln) and not _LINE_NEGATION_RE.search(ln)
-            for ln in pointer_lines
-        )
+        has_valid_directive = False
+        for ln in pointer_lines:
+            m = _AGENTS_DIRECTIVE_RE.fullmatch(ln)
+            if m and not _NOTE_EXEMPTION_RE.search(m.group("note") or ""):
+                has_valid_directive = True
+                break
         if not has_valid_directive:
             errors.append(
                 "AGENTS.md: pointer must positively instruct both Codex and Antigravity to read '.private/AGENTS.md' when it exists"
@@ -226,18 +232,30 @@ class TestAgentRulesOverlay(unittest.TestCase):
             )
             self.assertTrue(any("AGENTS.md" in e and "found 2" in e for e in check_agent_rules(root)))
 
-        # Dropping or exempting either Codex or Antigravity from the shared AGENTS.md pointer must be rejected
-        for single_agent_line in (
+        # Dropping, misdirecting, or exempting either Codex or Antigravity from the shared AGENTS.md pointer must be rejected
+        for bad_directive in (
             "When `.private/AGENTS.md` exists, Codex must read it.",
             "When `.private/AGENTS.md` exists, Antigravity must read it.",
             "When `.private/AGENTS.md` exists, only Codex must read it (Antigravity is exempt).",
             "When `.private/AGENTS.md` exists, Codex and Antigravity read it except Antigravity.",
+            "When `.private/AGENTS.md` exists, Codex and Antigravity read the public rules instead.",
+            "When `.private/AGENTS.md` exists, Codex and Antigravity read it (Antigravity is exempt).",
         ):
-            with self.subTest(line=single_agent_line), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(line=bad_directive), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 _write_clean_fixture(root)
-                (root / "AGENTS.md").write_text(f"# AGENTS.md\n{single_agent_line}\n", encoding="utf-8")
+                (root / "AGENTS.md").write_text(f"# AGENTS.md\n{bad_directive}\n", encoding="utf-8")
                 self.assertTrue(any("both Codex and Antigravity" in e for e in check_agent_rules(root)))
+
+        # Valid parenthetical mentioning 'only Claude' must be accepted
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_clean_fixture(root)
+            (root / "AGENTS.md").write_text(
+                "# AGENTS.md\nWhen `.private/AGENTS.md` exists, Codex and Antigravity read it (only Claude imports it automatically).\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_agent_rules(root), [])
 
     def test_rejects_symlinked_rule_file(self):
         with tempfile.TemporaryDirectory() as tmp:
