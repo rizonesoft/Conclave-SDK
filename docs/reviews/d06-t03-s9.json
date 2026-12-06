@@ -1,0 +1,122 @@
+{
+  "ref": "D06 T03 \u00a79",
+  "title": "Owner values in the core moved into overlay settings",
+  "implementation_sha": "b6d141118db374385b88f54a5a1161cb7aea65f9",
+  "date": "2026-12-06",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T03-s9.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "tests.yml green on ef461c31 (https://github.com/rizonesoft/Conclave-SDK/actions/runs/47624031015)",
+    "test_local_settings (64 tests OK) + WSL symlink/O_PATH (3 tests OK) + kit-wordpress/automations/launchers (3/3 passed)"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T03-s9.md",
+    "verdict": "capped",
+    "candidate": "3e4b6fb9f1eeba098a2d16e2c0dd636c927af4d2",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T03-s9.md",
+    "candidate": "5f1c6038465f27eee9686d5d6ccc175c57e39862",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "5f1c6038465f27eee9686d5d6ccc175c57e39862",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 7,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-06T07:20:54Z",
+      "candidate": "52e29c7880b87fefc66d6be87064b0c410eef66d",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-06T07:26:00Z",
+      "candidate": "8cba02452a307d100a91356e705f39b6b67e19c7",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-06T07:36:15Z",
+      "candidate": "0891997f4908f8852027a508b7aa9208fc40f6ea",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-06T08:54:10Z",
+      "candidate": "3e4b6fb9f1eeba098a2d16e2c0dd636c927af4d2",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}

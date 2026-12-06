@@ -40,14 +40,14 @@ title: "TODO-03 -- Public core and private overlay"
 | 3 | §3 | One sync command for both repositories | §2 | [x] |
 | 4 | §4 | Pre-push leak guard over commits and messages | §1 | [x] |
 | 5 | §5 | Full-history secret scan in CI | §4 | [x] |
-| 6 | §6 | Machine-wide rules and skills moved into the overlay | §2 | [ ] |
+| 6 | §6 | Machine-wide rules and skills moved into the overlay | §2 | [x] |
 | 7 | §7 | Connection plugins moved into the overlay | §6 | [ ] |
 | 8 | §8 | Agent rules split into public and overlay halves | §1 | [x] |
-| 9 | §9 | Owner values in the core moved into overlay settings | §1, §8 | [ ] |
+| 9 | §9 | Owner values in the core moved into overlay settings | §1, §8 | [x] |
 | 10 | §10 | Live documents and plans scrubbed, deny list seeded | §4, §7, §9 | [ ] |
-| 11 | §11 | Outgoing-ref coverage for repointed remotes | -- | [ ] |
-| 12 | §12 | Deny-list atomic snapshot | -- | [ ] |
-| 13 | §13 | Pre-push hook outcome tests | -- | [ ] |
+| 11 | §11 | Outgoing-ref coverage for repointed remotes | -- | [x] |
+| 12 | §12 | Deny-list atomic snapshot | -- | [x] |
+| 13 | §13 | Pre-push hook outcome tests | -- | [x] |
 
 ## 1. Overlay folder and the settings reader that falls back to it
 
@@ -224,9 +224,12 @@ The local guard covers pushes from the owner's machine; CI covers everything els
 - [x] Update `plugins/agy/powertools/hooks/powertools_hook.py` to resolve `deploy.py` and `mechanics/judge.py` under `.private/global/` first (falling back to `global/`), update `kits/unattended/templates/scripts/unattended-run.py` and `kits/unattended/templates/docs/unattended-run.md` to name `.private/global/deploy.py`, and redeploy `--agent agy` so the live Antigravity plugin uses the updated hook. Done when: `powertools_hook._judge_path()` and drift notice resolve existing `.private/global/` paths after public `global/` is removed, and `tests.test_agy_plugins` + `tests.test_agy_design_watch` + `kit-unattended` pass. Cheaper substitute: leaving stale `global/` paths in `powertools_hook.py` or `unattended-run.py`. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Move the five `global-*` entries in `forge.py` `SUITES` (`global-claude-hooks`, `global-codex-hooks`, `global-tests`, `global-claude-ticktick`, `global-codex-ticktick`) to `.private/global/...` marked `"overlay": True`, updating `forge.py` `check_all` to detect overlay presence once (`(target_root / ".private").is_dir()`, failing if present but missing any overlay suite in ordinary or sharded runs, skipping all five when absent) and enforce symlink/junction containment inside `target_root` before inventory, discovery, or execution; add regression tests in `tests/test_check_all.py` (present, absent, incomplete overlay, escaping link sentinel) and update `tests/test_forge.py` (`IMPORTED`, `BosunPageTests.test_the_global_readme_links_the_page`). Done when: `python forge.py check-all --only global-tests` passes with `.private/` present, absent overlay skips cleanly, incomplete overlay and escaping link fail cleanly, and `tests.test_check_all` + `tests.test_forge` pass. Cheaper substitute: deleting the five `global-*` suites or skipping missing suites inside a present overlay. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Remove `global/` from the public tree with `git rm -r global`, and update `README.md` and the `AGENTS.md` "Imported material" rule to state that `global/` lives in `.private/global/`. Done when: `git ls-files global` prints nothing and `git grep -n "global/" -- README.md AGENTS.md` names only `.private/global/`. Cheaper substitute: leaving stale `global/` references in `README.md` or `AGENTS.md`. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
-- [ ] Commit: `overlay: machine-wide rules and skills live in the private overlay`
+- [x] Commit: `overlay: machine-wide rules and skills live in the private overlay`
 
 **Test checkpoint:** `python forge.py check-all --only global-tests` passes with the overlay present and reports skipped without it, `git ls-files global` is empty, and `python .private/global/deploy.py --check` exits 0.
+
+> **Verified:** 2026-12-06 | §6 | 299ed03cfff254e2316b887a2bab0e572b7e3542
+> **Review:** `docs/reviews/d06-t03-s6.json`
 
 ## 7. Connection plugins moved into the overlay
 
@@ -303,9 +306,12 @@ With `global/` moved to `.private/global/` and `.conclave/local_settings.py` res
 - [x] Replace non-neutral test samples in `tests/test_local_settings.py` (`op://Conclave/item1` -> `op://Vault/item1`, `name = "Conclave"` -> `name = "Vault"`) and `tests/test_todo_graph.py` (`novamira` -> `custom-tool`), add `test_owner_overlay_migration_value_and_origin_parity` and `test_public_core_has_no_owner_or_client_literals` to `tests/test_local_settings.py`, and verify `forge.py`, `scripts/tests`, and `.conclave/local.example.toml` carry only neutral samples (keeping `DEFAULT_OVERLAY_REPO` and documented `conclave-op`/`Conclave` kit defaults). Done when: `python -m unittest tests.test_local_settings tests.test_todo_graph` and `test_the_sdk_uses_the_agent_setup_its_kits_ship` pass. Cheaper substitute: skipping test fixture neutralization. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Run `python forge.py skill-copies` and `python forge.py self-sync` so `.claude/skills`, `.codex/skills`, `.agents/skills`, and installed kit files match the kits. Done when: `python forge.py skill-copies --check` and `python -m unittest tests.test_forge.ForgeProvisionTests.test_the_sdk_uses_the_agent_setup_its_kits_ship` both pass. Source: `AGENTS.md`.
 - [x] Verify `.private/AGENTS.md` exists on `origin/main` holding owner-only agent rules and verify `AGENTS.md` contains no vault name, account name, or owner-only rule (retaining only the documented `rizonetech/Conclave-SDK-private` overlay pointer at line 58) while passing `tests/test_agent_rules_overlay.py`. Done when: `python -m unittest tests.test_agent_rules_overlay` passes and `git -C .private status --short` is clean. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
-- [ ] Commit: `overlay: owner values in the core read from overlay settings`
+- [x] Commit: `overlay: owner values in the core read from overlay settings`
 
 **Test checkpoint:** `python -m unittest tests.test_local_settings tests.test_agent_rules_overlay` and `python forge.py skill-copies --check` and `python -m unittest tests.test_forge.ForgeProvisionTests.test_the_sdk_uses_the_agent_setup_its_kits_ship` all pass, and CI is green on the commit.
+
+> **Verified:** 2026-12-06 | §9 | b6d141118db374385b88f54a5a1161cb7aea65f9
+> **Review:** `docs/reviews/d06-t03-s9.json`
 
 ## 10. Live documents and plans scrubbed, deny list seeded
 
@@ -349,9 +355,12 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). `_res
 
 - [x] Update `_resolve_push_ranges` in `scripts/leak_scan.py` to query repository object format (`git rev-parse --show-object-format`, 40 hex for SHA-1, 64 hex for SHA-256), require exactly 4 fields per stdin line, validate both `local_sha` and `remote_sha` as exact-length lowercase hex (rejecting option-shaped or extra-field lines with redacted `malformed pre-push input at ref#N` -> exit 2), scan `local_sha` (all reachable commits) whenever `remote_sha == zero_sha`, and retain `f"{remote_sha}..{local_sha}"` for updates to existing destination refs. Done when: newly created destination refs always scan full reachable history regardless of stale local tracking refs, existing-ref updates scan only `remote_sha..local_sha`, and malformed input exits 2. Cheaper substitute: keeping `--not --remotes=<name>` heuristics that miss a new topic branch pushed after `git remote set-url`. Source: `D06 T03 §4` and `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Add `test_repointed_remote_still_scanned` to `TestPrePushHookAndEndToEndPush` in `tests/test_leak_scan.py` covering: (a) `git remote set-url --push` to an empty bare remote refuses pushing `main` and leaves destination empty; (b) `git remote set-url` to an empty bare remote refuses pushing a clean-tip topic branch above a marked ancestor and never creates `refs/heads/topic`; (c) direct push to an empty bare path without a named remote is refused; (d) incremental push to an existing ref on the original remote succeeds (exit 0) even though its already-published ancestor holds the marker; and (e) malformed stdin (5 fields or option-shaped `--all` local SHA) causes the installed hook to exit 2 with redacted error. Done when: `python -B -m unittest -v tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_repointed_remote_still_scanned` passes with 0 skips. Cheaper substitute: testing only same-branch repointing or skipping the existing-ref incremental control. Source: `D06 T03 §4` and `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
-- [ ] Commit: `overlay: scan repointed-remote pushes in pre-push hook`
+- [x] Commit: `overlay: scan repointed-remote pushes in pre-push hook`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_repointed_remote_still_scanned` runs and passes with 0 skips.
+
+> **Verified:** 2026-12-06 | §11 | e9fd87390c0204089a8903e1fb0511b53c8edf72
+> **Review:** `docs/reviews/d06-t03-s11.json`
 
 ## 12. Deny-list atomic snapshot
 
@@ -369,9 +378,12 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). `_res
 1. POSIX atomic-replace race test. Done when: `TestLoadDenyList.test_deny_list_atomic_replace_posix` verifies `load_deny_list` reads the original inode across an atomic `os.replace` between open and read without error or partial mix on Linux/WSL and skips cleanly on Windows.
 
 - [x] Add `test_deny_list_atomic_replace_posix` to `TestLoadDenyList` in `tests/test_leak_scan.py` performing a deterministic real `os.replace` between `os.open` and `_read_fd_all` on POSIX against `load_deny_list` and verifying the returned entries match the exact original inode (`error is None`) while the pathname holds the new version. Done when: `python -B -m unittest -v tests.test_leak_scan.TestLoadDenyList.test_deny_list_atomic_replace_posix` executes and passes on Linux/WSL and skips cleanly on non-POSIX. Cheaper substitute: only testing sequential reads or allowing either version. Source: `D06 T03 §4` and `D06-T03-s4.md` #10.
-- [ ] Commit: `overlay: add POSIX atomic-replace deny-list snapshot regression test`
+- [x] Commit: `overlay: add POSIX atomic-replace deny-list snapshot regression test`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_leak_scan.TestLoadDenyList.test_deny_list_atomic_replace_posix` passes on Linux/WSL (1 executed test, 0 skipped) and skips cleanly on Windows.
+
+> **Verified:** 2026-12-06 | §12 | f712b5891105d7a6ca8c7310f23db57d67b0ee24
+> **Review:** `docs/reviews/d06-t03-s12.json`
 
 ## 13. Pre-push hook outcome tests
 
@@ -389,9 +401,12 @@ Filed from D06 T03 §4 reconciliation 3 gap 1 (outgoing-ref-coverage, P1). `_res
 1. Hook-protocol edge outcome tests. Done when: mixed delete+clean (exit 0), mixed delete+planted (exit 1 with redacted commit finding), and empty stdin on a planted checkout (exit 0) are tested end to end through the installed `pre-push` hook in `TestPrePushHookAndEndToEndPush`.
 
 - [x] Add `test_hook_mixed_delete_and_planted_ref` and `test_hook_empty_stdin_exits_0` to `TestPrePushHookAndEndToEndPush` in `tests/test_leak_scan.py`. Done when: `python -B -m unittest -v tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_hook_mixed_delete_and_planted_ref tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_hook_empty_stdin_exits_0` runs both tests with 0 skips and passes. Cheaper substitute: testing only single non-delete refs or running empty stdin on a clean checkout. Source: `D06 T03 §4` and `D06-T03-s4.md` #10.
-- [ ] Commit: `overlay: add pre-push hook delete-ref and empty-stdin outcome tests`
+- [x] Commit: `overlay: add pre-push hook delete-ref and empty-stdin outcome tests`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_hook_mixed_delete_and_planted_ref tests.test_leak_scan.TestPrePushHookAndEndToEndPush.test_hook_empty_stdin_exits_0` runs both tests with 0 skips and passes.
+
+> **Verified:** 2026-12-06 | §13 | ed84c66d0b0ff17e090096bc57c0c2328b629af2
+> **Review:** `docs/reviews/d06-t03-s13.json`
 
 ## Verification
 
