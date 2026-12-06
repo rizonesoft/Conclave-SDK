@@ -238,7 +238,7 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 32 | Checklist items: 178
+Sections: 32 | Checklist items: 175
 
 | Status | Reference   | Deliverable                                                          | Needs       | Items |
 | ------ | ----------- | -------------------------------------------------------------------- | ----------- | ----- |
@@ -258,8 +258,8 @@ Sections: 32 | Checklist items: 178
 | [ ]    | D06 T03 §9  | Owner values in the core moved into overlay settings                 | none        | 6     |
 | [ ]    | D06 T03 §10 | Live documents and plans scrubbed, deny list seeded                  | none        | 6     |
 | [ ]    | D06 T03 §11 | Outgoing-ref coverage for repointed remotes                          | none        | 3     |
-| [ ]    | D06 T03 §12 | Deny-list atomic snapshot                                            | none        | 4     |
-| [ ]    | D06 T03 §13 | Pre-push hook outcome tests                                          | none        | 3     |
+| [ ]    | D06 T03 §12 | Deny-list atomic snapshot                                            | none        | 2     |
+| [ ]    | D06 T03 §13 | Pre-push hook outcome tests                                          | none        | 2     |
 | [ ]    | D06 T04 §1  | Every open finding scheduled, fixed or closed                        | none        | 5     |
 | [ ]    | D06 T05 §1  | Optional mechanics kit with the shared report-only caller            | third-party | 9     |
 | [ ]    | D06 T05 §7  | Call and spend budget in the shared caller                           | third-party | 8     |
@@ -288,4 +288,4 @@ Sections: 4 | Checklist items: 33
 
 Progress: 165/196 verified sections, 8 ready to run now.
 
-Checklist: 1246/1416 items completed (includes Commit items).
+Checklist: 1246/1413 items completed (includes Commit items).
