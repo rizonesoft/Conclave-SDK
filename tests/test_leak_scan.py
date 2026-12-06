@@ -286,8 +286,12 @@ class TestLoadDenyList(unittest.TestCase):
             def open_then_replace(path, flags, *args, **kwargs):
                 fd = real_open(path, flags, *args, **kwargs)
                 if not replaced["done"] and os.path.abspath(str(path)) == os.path.abspath(deny_path):
-                    os.replace(v2_tmp, deny_path)
-                    replaced["done"] = True
+                    try:
+                        os.replace(v2_tmp, deny_path)
+                        replaced["done"] = True
+                    except BaseException:
+                        os.close(fd)
+                        raise
                 return fd
 
             with mock.patch.object(os, "open", side_effect=open_then_replace):
