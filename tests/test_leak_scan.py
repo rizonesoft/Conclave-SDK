@@ -27,6 +27,38 @@ def _git(repo, *args, **kwargs):
     )
 
 
+def _make_fake_gitleaks(tmp):
+    """Create a fake gitleaks executable in a temp bin directory for tests without gitleaks."""
+    bin_dir = os.path.join(tmp, "fake_gitleaks_bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    if os.name == "nt":
+        exe = os.path.join(bin_dir, "gitleaks.cmd")
+        with open(exe, "w", encoding="utf-8", newline="\r\n") as f:
+            f.write("@echo off\r\n")
+            f.write('if "%1"=="version" (\r\n')
+            f.write("  echo 8.30.1\r\n")
+            f.write("  exit /b 0\r\n")
+            f.write(")\r\n")
+            f.write("exit /b 0\r\n")
+    else:
+        exe = os.path.join(bin_dir, "gitleaks")
+        with open(exe, "w", encoding="utf-8", newline="\n") as f:
+            f.write("#!/bin/sh\n")
+            f.write('if [ "$1" = "version" ]; then echo "8.30.1"; exit 0; fi\n')
+            f.write("exit 0\n")
+        os.chmod(exe, 0o755)
+    return bin_dir
+
+
+def _env_with_gitleaks(tmp):
+    """Return an env dict that guarantees a gitleaks executable is on PATH."""
+    env = dict(os.environ)
+    if not shutil.which("gitleaks"):
+        fake_dir = _make_fake_gitleaks(tmp)
+        env["PATH"] = fake_dir + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def _make_repo(tmp):
     """Create a bare-minimum git repo with one initial commit."""
     repo = os.path.join(tmp, "repo")
@@ -265,6 +297,7 @@ class TestOutputRedaction(unittest.TestCase):
                  "--deny-list", deny_file,
                  "--root", repo],
                 capture_output=True,
+                env=_env_with_gitleaks(tmp),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             self.assertEqual(result.returncode, 1, "should report findings")
@@ -295,6 +328,7 @@ class TestOutputRedaction(unittest.TestCase):
                  "--deny-list", deny_file,
                  "--root", repo],
                 capture_output=True,
+                env=_env_with_gitleaks(tmp),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             self.assertEqual(result.returncode, 1, "should report findings")
@@ -440,21 +474,31 @@ class TestPrePushHook(unittest.TestCase):
         sh_exe = shutil.which("sh")
         if not sh_exe:
             self.skipTest("sh not found")
-        sh_dir = os.path.dirname(sh_exe)
         git_exe = leak_scan._find_git()
         if not git_exe:
             self.skipTest("git not found")
-        git_dir = os.path.dirname(git_exe)
         hook = SCRIPTS / "hooks" / "pre-push"
-        path_val = os.pathsep.join([sh_dir, git_dir])
-        result = subprocess.run(
-            [str(sh_exe), str(hook), "origin", "https://example.com/repo.git"],
-            capture_output=True, input=b"refs/heads/main abc123 refs/heads/main 000000\n",
-            env={**os.environ, "PATH": path_val},
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(b"python unavailable", result.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            if os.name == "nt":
+                path_val = os.pathsep.join([os.path.dirname(sh_exe), os.path.dirname(git_exe)])
+            else:
+                bin_dir = os.path.join(tmp, "no_python_bin")
+                os.makedirs(bin_dir)
+                for tool_name, tool_path in [("sh", sh_exe), ("git", git_exe)]:
+                    os.symlink(tool_path, os.path.join(bin_dir, tool_name))
+                for extra in ("dirname", "head", "tail", "printf"):
+                    found = shutil.which(extra)
+                    if found:
+                        os.symlink(found, os.path.join(bin_dir, extra))
+                path_val = bin_dir
+            result = subprocess.run(
+                [str(sh_exe), str(hook), "origin", "https://example.com/repo.git"],
+                capture_output=True, input=b"refs/heads/main abc123 refs/heads/main 000000\n",
+                env={**os.environ, "PATH": path_val},
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"python unavailable", result.stderr)
 
     def test_hook_allows_clean_push(self):
         """A push with clean content should exit 0 (allow)."""
@@ -472,6 +516,7 @@ class TestPrePushHook(unittest.TestCase):
             result = subprocess.run(
                 ["sh", str(hook), "origin", "https://example.com/repo.git"],
                 capture_output=True, input=stdin_line, cwd=repo,
+                env=_env_with_gitleaks(tmp),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             self.assertEqual(result.returncode, 0,
