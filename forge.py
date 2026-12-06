@@ -6299,24 +6299,30 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
             problems.append(f"{suite['path']}: overlay suite missing while .private/ is present")
             continue
         if suite.get("kind") == "unittest" and suite_path.is_dir():
-            for cur_dir, dirnames, filenames in os.walk(suite_path, followlinks=False):
-                cur_path = Path(cur_dir)
-                keep_dirs = []
-                for dname in sorted(dirnames):
-                    sub = cur_path / dname
-                    if _path_escapes_root(target_root, sub):
-                        rel = sub.relative_to(target_root).as_posix()
-                        problems.append(f"{rel}: directory escapes repository root")
-                    else:
-                        keep_dirs.append(dname)
-                dirnames[:] = keep_dirs
-                for fname in sorted(filenames):
-                    if not fname.endswith(".py"):
+            # Traverse with cycle detection, following in-root directory links so a descendant link
+            # reachable by unittest discover cannot hide behind an internal symlink or junction.
+            visited_real: set[str] = set()
+            stack: list[Path] = [suite_path]
+            while stack:
+                cur_path = stack.pop()
+                real_cur = os.path.realpath(str(cur_path))
+                if real_cur in visited_real:
+                    continue
+                visited_real.add(real_cur)
+                try:
+                    entries = sorted(cur_path.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    continue
+                for entry in entries:
+                    if entry.name == "__pycache__":
                         continue
-                    fpath = cur_path / fname
-                    if _path_escapes_root(target_root, fpath):
-                        rel = fpath.relative_to(target_root).as_posix()
-                        problems.append(f"{rel}: test file escapes repository root")
+                    if _path_escapes_root(target_root, entry):
+                        rel = entry.relative_to(target_root).as_posix()
+                        kind = "directory" if entry.is_dir() else "test file"
+                        problems.append(f"{rel}: {kind} escapes repository root")
+                        continue
+                    if entry.is_dir():
+                        stack.append(entry)
     return problems
 
 

@@ -887,6 +887,42 @@ class RealTable(unittest.TestCase):
             self.assertIn("escapes repository root", str(ctx.exception))
             self.assertFalse(sentinel.exists(), "nested external module must never be imported")
 
+    def test_in_repo_dir_link_with_escaping_descendant_refused_without_importing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            outside = Path(tmp) / "outside_leaf"
+            sentinel = Path(tmp) / "indirect_sentinel.txt"
+            root.mkdir()
+            outside.mkdir()
+            self._init_git_root(root)
+            (outside / "__init__.py").write_text("", encoding="utf-8")
+            (outside / "test_indirect.py").write_text(
+                f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('RAN', encoding='utf-8')\n"
+                "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n",
+                encoding="utf-8",
+            )
+            shared = root / "shared_pkg"
+            shared.mkdir()
+            (shared / "__init__.py").write_text("", encoding="utf-8")
+            suite_dir = root / ".private" / "global" / "indirect_suite"
+            suite_dir.mkdir(parents=True)
+            link_to_shared = suite_dir / "linked_pkg"
+            link_to_outside = shared / "ext_leaf"
+            no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link_to_shared), str(shared)],
+                               check=True, capture_output=True, creationflags=no_window)
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link_to_outside), str(outside)],
+                               check=True, capture_output=True, creationflags=no_window)
+            else:
+                os.symlink(shared, link_to_shared)
+                os.symlink(outside, link_to_outside)
+            ov_suites = [{**forge._unittest_suite("ov-ind", ".private/global/indirect_suite", 60), "overlay": True}]
+            with self.assertRaises(forge.UnownedTestsError) as ctx:
+                forge.check_all(suites=ov_suites, root=root, excluded={})
+            self.assertIn("escapes repository root", str(ctx.exception))
+            self.assertFalse(sentinel.exists(), "indirect external module must never be imported")
+
     def test_every_repository_test_file_is_owned_or_explicitly_excluded(self):
         self.assertEqual(forge.unowned_tests(), [])
         self.assertEqual(forge._inventory_problems(ROOT, forge.SUITES, forge.EXCLUDED_TESTS), [])
