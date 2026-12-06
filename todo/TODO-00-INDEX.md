@@ -12,7 +12,6 @@ Governing plans: [docs/plans/2026-11-11-sdk-audit-and-roadmap.md](../docs/plans/
 | 00 | 00-reviewer/TODO-05-review-convergence.md | Review chains that converge, at the source and in every repository |
 | 02 | 02-unattended/TODO-02-unattended-kit.md | Unattended kit (§12 reopened it: the run's windows and links) |
 | 07 | 07-launchers/TODO-02-wordpress-dashboard-login.md | One-use ticket login: plugin, opener, install, removal |
-| 06 | 06-global/TODO-03-private-overlay.md | Public core, private overlay, and the owner material moved into it |
 | 06 | 06-global/TODO-04-findings-triage.md | Every open finding scheduled, fixed or closed with its reason |
 | 06 | 06-global/TODO-05-smart-mechanics-kits.md | Oliver Grant mechanics: optional kit, budgeted, opt-in rollout |
 | 06 | 06-global/TODO-06-mechanics-judge.md | Mechanics judge daily cap, named keys and provider routing |
@@ -34,4 +33,5 @@ Governing plans: [docs/plans/2026-11-11-sdk-audit-and-roadmap.md](../docs/plans/
 | 05 | 05-base/TODO-01-operating-directive.md | Operating directive, git rules, init --goal, --acceptance | 2026-11-15 |
 | 06 | 06-global/TODO-01-imported-material.md | Plugins from plugins/, retired copies removed | 2026-11-16 |
 | 06 | 06-global/TODO-02-bosun-guidance.md | Bosun reference page and queue rule parity | 2026-11-15 |
+| 06 | 06-global/TODO-03-private-overlay.md | Public core, private overlay, and owner material moved | 2026-12-06 |
 | 07 | 07-launchers/TODO-01-project-launchers.md | Launchers kit: profile, icons, agent and site links | 2026-11-25 |
