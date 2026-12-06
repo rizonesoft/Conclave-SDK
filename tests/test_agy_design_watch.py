@@ -12,17 +12,38 @@ import unittest
 from pathlib import Path
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
-HOOKS = SDK_ROOT / "plugins" / "agy" / "powertools" / "hooks"
+OVERLAY_ROOT = SDK_ROOT / ".private"
+HOOKS = OVERLAY_ROOT / "plugins" / "agy" / "powertools" / "hooks"
+
+
+def _assert_contained(target: Path) -> None:
+    real_root = os.path.realpath(str(SDK_ROOT))
+    real_target = os.path.realpath(str(target))
+    if os.path.commonpath([real_root, real_target]) != real_root:
+        raise AssertionError(f"{target} escapes repository root {SDK_ROOT}")
 
 
 def _load(name, path):
+    _assert_contained(path)
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-watch = _load("design_watch_under_test", HOOKS / "design_watch.py")
+watch = None
+
+
+def setUpModule() -> None:
+    global watch
+    if not OVERLAY_ROOT.exists() and not OVERLAY_ROOT.is_symlink():
+        raise unittest.SkipTest("private overlay not present")
+    _assert_contained(OVERLAY_ROOT)
+    _assert_contained(HOOKS)
+    script = HOOKS / "design_watch.py"
+    if not script.is_file():
+        raise AssertionError(f"incomplete private overlay: missing {script}")
+    watch = _load("design_watch_under_test", script)
 
 DESIGN = "# Plan: replace run-all.sh with run_all.py for section 74\n\nA bounded job pool, a thin wrapper, tests."
 FIX_PLAN = "Fix all 4 Codex Round 27 findings in run-all.sh, verify, commit."

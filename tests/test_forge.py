@@ -40,10 +40,8 @@ def repository_files():
     return [FORGE_ROOT / name for name in listed.stdout.decode("utf-8").split("\0") if name]
 
 
-# Imported material, copied byte for byte from the owner's retired configuration repositories: account-bound
-# plugins and machine-level rules, hooks and skills. forge.py never installs it, and it is not held to the SDK's
-# writing rules (its rules files quote the very characters those rules forbid).
-IMPORTED = ("plugins/",)
+# Imported material moved into the private overlay (.private/global/ and .private/plugins/).
+IMPORTED: tuple[str, ...] = ()
 # Captured content: a reviewer's reply is recorded byte for byte under a digest, so its own punctuation stays.
 CAPTURED = ("docs/reviews/",)
 
@@ -52,8 +50,7 @@ def written_files():
     """`repository_files` without the imported folders and the recorded reviews: what the SDK's writing rules
     apply to."""
     return [path for path in repository_files()
-            if not path.relative_to(FORGE_ROOT).as_posix().startswith(IMPORTED + CAPTURED)
-            or path.relative_to(FORGE_ROOT).as_posix() == "plugins/README.md"]
+            if not path.relative_to(FORGE_ROOT).as_posix().startswith(IMPORTED + CAPTURED)]
 
 
 def run_kit_suite(target, timeout):

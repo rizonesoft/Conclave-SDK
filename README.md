@@ -268,7 +268,7 @@ On Windows, `pwsh scripts/start-run.ps1` starts a Claude Code session in this ch
 | `kits/toolchain-web/` | Tool pins and their check for PHP and Node (not in the SDK itself). |
 | `kits/laravel/`, `kits/wordpress/` | Stack kits. |
 | `prompts/` | Copy-pasteable prompts to import Conclave-SDK from Gemini, Claude, or Codex. |
-| `plugins/` | Account-bound Codex and Claude plugins that belong to no kit (never installed). |
+| `.private/plugins/` | Account-bound connection plugins in the private overlay (never installed). |
 | `.private/global/` | Machine-level rules, hooks, skills, and judge in the private overlay (never installed). |
 | `assets/brand/` | The banner, the icon, their renders, and the social preview. |
 | `docs/` | Review prompts, the TODO workflow, specs, plans and reviews ([index](docs/README.md)). |

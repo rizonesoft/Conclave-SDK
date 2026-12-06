@@ -19,10 +19,28 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 SDK_ROOT = pathlib.Path(__file__).resolve().parents[1]
-AGY_PLUGINS = SDK_ROOT / "plugins" / "agy"
+OVERLAY_ROOT = SDK_ROOT / ".private"
+AGY_PLUGINS = OVERLAY_ROOT / "plugins" / "agy"
 POWERTOOLS_DIR = AGY_PLUGINS / "powertools"
 CRAFT_DIR = AGY_PLUGINS / "craft"
 HOOK_SCRIPT = POWERTOOLS_DIR / "hooks" / "powertools_hook.py"
+
+
+def _assert_contained(target: pathlib.Path) -> None:
+    real_root = os.path.realpath(str(SDK_ROOT))
+    real_target = os.path.realpath(str(target))
+    if os.path.commonpath([real_root, real_target]) != real_root:
+        raise AssertionError(f"{target} escapes repository root {SDK_ROOT}")
+
+
+def setUpModule() -> None:
+    if not OVERLAY_ROOT.exists() and not OVERLAY_ROOT.is_symlink():
+        raise unittest.SkipTest("private overlay not present")
+    _assert_contained(OVERLAY_ROOT)
+    _assert_contained(AGY_PLUGINS)
+    if not AGY_PLUGINS.is_dir():
+        raise AssertionError(f"incomplete private overlay: missing {AGY_PLUGINS}")
+    _assert_contained(HOOK_SCRIPT)
 
 ALLOWED_MANIFEST_KEYS = {
     "name",

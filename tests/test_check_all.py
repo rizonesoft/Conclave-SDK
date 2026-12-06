@@ -770,11 +770,11 @@ class RealTable(unittest.TestCase):
                         self.assertTrue((ROOT / arg).is_file(), f"{suite['name']}: missing {arg}")
 
     def test_every_folder_of_script_tests_in_the_repository_is_a_suite(self):
-        listed = subprocess.run(["git", "ls-files", "tests", "scripts/tests", "kits", "plugins/claude"],
+        listed = subprocess.run(["git", "ls-files", "tests", "scripts/tests", "kits"],
                                 cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
         folders = {str(Path(name).parent.as_posix()) for name in listed
                    if Path(name).name.startswith("test_") and name.endswith(".py")
-                   and (name.startswith(("tests/", "scripts/tests/", "plugins/claude/"))
+                   and (name.startswith(("tests/", "scripts/tests/"))
                         or "/templates/scripts/tests/" in name)}
         top = {folder for folder in folders if not any(folder.startswith(other + "/") for other in folders)}
         self.assertEqual(top, {suite["path"] for suite in forge.SUITES
@@ -783,6 +783,10 @@ class RealTable(unittest.TestCase):
         self.assertEqual(overlay_suites, {
             "global-claude-hooks", "global-codex-hooks", "global-tests",
             "global-claude-ticktick", "global-codex-ticktick",
+            "plugin-claude-scripts", "plugin-codex-scripts",
+            "plugin-claude-bunny-net", "plugin-claude-domains-co-za",
+            "plugin-codex-atera", "plugin-codex-conclave",
+            "plugin-codex-domains-co-za", "plugin-codex-outlook-graph",
         })
 
     def _init_git_root(self, folder: Path) -> None:
@@ -1047,10 +1051,66 @@ class RealTable(unittest.TestCase):
     def test_every_repository_test_file_is_owned_or_explicitly_excluded(self):
         self.assertEqual(forge.unowned_tests(), [])
         self.assertEqual(forge._inventory_problems(ROOT, forge.SUITES, forge.EXCLUDED_TESTS), [])
-        self.assertEqual(len(forge.EXCLUDED_TESTS), 20)
-        for path, reason in forge.EXCLUDED_TESTS.items():
-            self.assertTrue((ROOT / path).is_file(), path)
-            self.assertIn("requires npm package '", reason, path)
+        self.assertEqual(len(forge.EXCLUDED_TESTS), 0)
+
+    def test_real_plugin_suites_skip_without_overlay_and_command_symlink_escape_refused(self):
+        """All 8 real plugin-* suites skip cleanly when .private/ is absent, fail when .private/ is
+        incomplete, and refuse an escaping symlinked command test file before Node executes it."""
+        real_plugin_suites = [s for s in forge.SUITES if s["name"].startswith("plugin-")]
+        self.assertEqual(len(real_plugin_suites), 8)
+        for s in real_plugin_suites:
+            self.assertTrue(s.get("overlay"), s["name"])
+            self.assertTrue(s["path"].startswith(".private/plugins/"), s["name"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            self._init_git_root(root)
+
+            # 1. Absent .private/ -> all 8 real plugin-* suites report skipped
+            res = forge.check_all(suites=real_plugin_suites, root=root, excluded={})
+            self.assertEqual(len(res), 8)
+            self.assertTrue(all(r["skipped"] and not r["passed"] for r in res))
+
+            # 2. Incomplete .private/ -> fails closed naming missing overlay suite
+            (root / ".private").mkdir()
+            with self.assertRaises(forge.UnownedTestsError) as ctx:
+                forge.check_all(suites=real_plugin_suites, root=root, excluded={})
+            self.assertIn("overlay suite missing", str(ctx.exception))
+
+            # 3. Symlinked/escaping Node test file inside a command suite is refused before execution
+            sentinel = outside / "executed.txt"
+            ext_test = outside / "evil.test.js"
+            ext_test.write_text(
+                f"import fs from 'node:fs'; fs.writeFileSync({str(sentinel)!r}, 'ran');\n",
+                encoding="utf-8",
+            )
+            suite_dir = root / ".private" / "plugins" / "cmd_suite"
+            suite_dir.mkdir(parents=True)
+            link_file = suite_dir / "evil.test.js"
+            try:
+                os.symlink(ext_test, link_file)
+            except OSError:
+                # Fallback on unprivileged Windows: directory junction for the suite subfolder
+                sub = suite_dir / "sub"
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(sub), str(outside)],
+                    check=True, capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                arg_rel = ".private/plugins/cmd_suite/sub/evil.test.js"
+            else:
+                arg_rel = ".private/plugins/cmd_suite/evil.test.js"
+            cmd_suites = [{
+                "name": "ov-cmd-escape", "kind": "command", "path": ".private/plugins/cmd_suite",
+                "timeout": 30, "argv": ["node", "--test", arg_rel], "overlay": True,
+            }]
+            with self.assertRaises(forge.UnownedTestsError) as ctx2:
+                forge.check_all(suites=cmd_suites, root=root, excluded={})
+            self.assertIn("escapes repository root", str(ctx2.exception))
+            self.assertFalse(sentinel.exists(), "escaping command test file must never execute")
 
     @staticmethod
     def kit_shell_scripts(root):

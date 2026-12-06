@@ -5897,77 +5897,35 @@ SUITES: list[dict] = [
     {**_unittest_suite("global-tests", ".private/global/tests", 300), "overlay": True},
     {**_unittest_suite("global-claude-ticktick", ".private/global/claude/skills/process-ticktick-task/scripts", 300), "overlay": True},
     {**_unittest_suite("global-codex-ticktick", ".private/global/codex/skills/process-ticktick-task/scripts", 300), "overlay": True},
-    _unittest_suite("plugin-claude-scripts", "plugins/claude/scripts", 300),
-    {"name": "plugin-codex-scripts", "kind": "command", "path": "plugins/codex/scripts", "timeout": 30,
-     "argv": ["node", "--test", "plugins/codex/scripts/check-approval-policy.test.mjs"]},
-    # Offline plugin suites under plugins/ (explicit test files run without external npm dependencies).
-    {"name": "plugin-claude-bunny-net", "kind": "command", "path": "plugins/claude/bunny-net/tests", "timeout": 300,
-     "argv": ["node", "--test", "plugins/claude/bunny-net/tests/client.test.js"]},
-    {"name": "plugin-claude-domains-co-za", "kind": "command", "path": "plugins/claude/domains-co-za/tests", "timeout": 300,
-     "argv": ["node", "--test", "plugins/claude/domains-co-za/tests/client.test.js",
-              "plugins/claude/domains-co-za/tests/totp.test.js"]},
-    {"name": "plugin-codex-atera", "kind": "command", "path": "plugins/codex/atera/tests", "timeout": 300,
-     "argv": ["node", "--test", "plugins/codex/atera/tests/client.test.js",
-              "plugins/codex/atera/tests/credentials.test.js",
-              "plugins/codex/atera/tests/linux-credentials.test.js"]},
-    {"name": "plugin-codex-conclave", "kind": "command", "path": "plugins/codex/conclave/tests", "timeout": 300,
-     "argv": ["node", "--test", "plugins/codex/conclave/tests/approval.test.mjs",
-              "plugins/codex/conclave/tests/launch-wsl.test.mjs",
-              "plugins/codex/conclave/tests/launcher.test.mjs",
-              "plugins/codex/conclave/tests/run-hidden.test.mjs"]},
-    {"name": "plugin-codex-domains-co-za", "kind": "command", "path": "plugins/codex/domains-co-za/tests", "timeout": 300,
-     "argv": ["node", "--test", "plugins/codex/domains-co-za/tests/client.test.js",
-              "plugins/codex/domains-co-za/tests/linux-credentials.test.js",
-              "plugins/codex/domains-co-za/tests/totp.test.js"]},
-    {"name": "plugin-codex-outlook-graph", "kind": "command", "path": "plugins/codex/outlook-graph/tests", "timeout": 300,
-     "argv": ["node", "--test", "plugins/codex/outlook-graph/tests/client.test.js",
-              "plugins/codex/outlook-graph/tests/store.test.js"]},
+    {**_unittest_suite("plugin-claude-scripts", ".private/plugins/claude/scripts", 300), "overlay": True},
+    {"name": "plugin-codex-scripts", "kind": "command", "path": ".private/plugins/codex/scripts", "timeout": 120,
+     "argv": ["node", "--test", ".private/plugins/codex/scripts/check-approval-policy.test.mjs"], "overlay": True},
+    # Offline plugin suites under .private/plugins/ (explicit test files run without external npm dependencies).
+    {"name": "plugin-claude-bunny-net", "kind": "command", "path": ".private/plugins/claude/bunny-net/tests", "timeout": 300,
+     "argv": ["node", "--test", ".private/plugins/claude/bunny-net/tests/client.test.js"], "overlay": True},
+    {"name": "plugin-claude-domains-co-za", "kind": "command", "path": ".private/plugins/claude/domains-co-za/tests", "timeout": 300,
+     "argv": ["node", "--test", ".private/plugins/claude/domains-co-za/tests/client.test.js",
+              ".private/plugins/claude/domains-co-za/tests/totp.test.js"], "overlay": True},
+    {"name": "plugin-codex-atera", "kind": "command", "path": ".private/plugins/codex/atera/tests", "timeout": 300,
+     "argv": ["node", "--test", ".private/plugins/codex/atera/tests/client.test.js",
+              ".private/plugins/codex/atera/tests/credentials.test.js",
+              ".private/plugins/codex/atera/tests/linux-credentials.test.js"], "overlay": True},
+    {"name": "plugin-codex-conclave", "kind": "command", "path": ".private/plugins/codex/conclave/tests", "timeout": 300,
+     "argv": ["node", "--test", ".private/plugins/codex/conclave/tests/approval.test.mjs",
+              ".private/plugins/codex/conclave/tests/launch-wsl.test.mjs",
+              ".private/plugins/codex/conclave/tests/launcher.test.mjs",
+              ".private/plugins/codex/conclave/tests/run-hidden.test.mjs"], "overlay": True},
+    {"name": "plugin-codex-domains-co-za", "kind": "command", "path": ".private/plugins/codex/domains-co-za/tests", "timeout": 300,
+     "argv": ["node", "--test", ".private/plugins/codex/domains-co-za/tests/client.test.js",
+              ".private/plugins/codex/domains-co-za/tests/linux-credentials.test.js",
+              ".private/plugins/codex/domains-co-za/tests/totp.test.js"], "overlay": True},
+    {"name": "plugin-codex-outlook-graph", "kind": "command", "path": ".private/plugins/codex/outlook-graph/tests", "timeout": 300,
+     "argv": ["node", "--test", ".private/plugins/codex/outlook-graph/tests/client.test.js",
+              ".private/plugins/codex/outlook-graph/tests/store.test.js"], "overlay": True},
 ]
 TEST_FILE_PATTERNS = ("test_*.py", "*_test.py", "*.test.mjs", "*.test.js", "test-*.sh")
-# Plugin tests that require third-party npm packages unavailable in this zero-dependency repository.
-# Listed file by file so a new offline test file under plugins/ is caught until added to SUITES.
-EXCLUDED_TESTS: dict[str, str] = {
-    "plugins/claude/bunny-net/tests/changes.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/claude/bunny-net/tests/protocol.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/claude/domains-co-za/tests/changes.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/claude/domains-co-za/tests/protocol.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/codex/atera/tests/protocol.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/codex/atera/tests/tools.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/codex/bunny-net/tests/safety.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/codex/domains-co-za/tests/changes.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/codex/domains-co-za/tests/protocol.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/codex/outlook-graph/tests/attachment-references.test.js":
-        "requires npm package 'parse5' (not installed in zero-dependency repo)",
-    "plugins/codex/outlook-graph/tests/auth.test.js":
-        "requires npm package '@azure/msal-node' (not installed in zero-dependency repo)",
-    "plugins/codex/outlook-graph/tests/changes.test.js":
-        "requires npm package 'zod' (not installed in zero-dependency repo)",
-    "plugins/codex/outlook-graph/tests/html-drafts.test.js":
-        "requires npm package 'zod' (not installed in zero-dependency repo)",
-    "plugins/codex/outlook-graph/tests/protocol.test.js":
-        "requires npm package '@modelcontextprotocol/sdk' (not installed in zero-dependency repo)",
-    "plugins/codex/pressable/tests/safety.test.js":
-        "requires npm package 'ajv' (not installed in zero-dependency repo)",
-    "plugins/codex/pressable/tests/wpcli.test.js":
-        "requires npm package 'ajv' (not installed in zero-dependency repo)",
-    "plugins/codex/website-router/tests/files.test.js":
-        "requires npm package 'ssh2' (not installed in zero-dependency repo)",
-    "plugins/codex/website-router/tests/policy.test.js":
-        "requires npm package 'ajv' (not installed in zero-dependency repo)",
-    "plugins/codex/website-router/tests/router.test.js":
-        "requires npm package 'ajv' (not installed in zero-dependency repo)",
-    "plugins/codex/website-router/tests/security.test.js":
-        "requires npm package 'ipaddr.js' (not installed in zero-dependency repo)",
-}
+# Public test files excluded from SUITES with an explicit reason (empty since connection plugins moved to .private/).
+EXCLUDED_TESTS: dict[str, str] = {}
 TAIL_LINES = 40         # what is kept of a suite's output, however much it prints
 TAIL_BYTES = 64 * 1024
 RAN_TESTS = re.compile(rb"^Ran (\d+) tests? in ", re.M)
@@ -6309,6 +6267,15 @@ def _suite_containment_problems(target_root: Path, table: list[dict], overlay_pr
         if suite.get("overlay") and not suite_path.exists():
             problems.append(f"{suite['path']}: overlay suite missing while .private/ is present")
             continue
+        if suite.get("kind") == "command":
+            prefix = suite["path"].rstrip("/") + "/"
+            for arg in suite.get("argv", ()):
+                if isinstance(arg, str) and (arg.startswith(prefix) or arg == suite["path"]):
+                    arg_path = Path(target_root) / arg
+                    if _path_escapes_root(target_root, arg_path):
+                        problems.append(f"{arg}: test file escapes repository root")
+                    elif suite.get("overlay") and not arg_path.exists():
+                        problems.append(f"{arg}: overlay suite file missing while .private/ is present")
         if suite.get("kind") == "unittest" and suite_path.is_dir():
             # Traverse with cycle detection, following in-root directory links so a descendant link
             # reachable by unittest discover cannot hide behind an internal symlink or junction.
