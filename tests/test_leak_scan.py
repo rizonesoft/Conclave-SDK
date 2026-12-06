@@ -1827,10 +1827,13 @@ class LiveDocsScrubTests(unittest.TestCase):
     @classmethod
     def _scan_paths_and_op(cls, root):
         hits = []
+        redacted_ids = {}
         for rel, lineno, line in cls._iter_live_doc_lines(root):
             for name, rx in cls._PATH_PATTERNS:
                 if rx.search(line):
-                    hits.append(f"{rel}:{lineno} [{name}]")
+                    if rel not in redacted_ids:
+                        redacted_ids[rel] = f"doc#{len(redacted_ids)}"
+                    hits.append(f"{redacted_ids[rel]}:{lineno} [{name}]")
         return hits
 
     @classmethod
@@ -2083,15 +2086,21 @@ class LiveDocsScrubTests(unittest.TestCase):
             self.assertIn("symlink/reparse point", err)
 
     def test_live_docs_have_no_machine_paths_or_private_op_uris(self):
-        """Live public docs carry zero owner machine paths or non-neutral op:// URIs (with planted-hit negative proof)."""
+        """Live public docs carry zero owner machine paths or non-neutral op:// URIs and never disclose sensitive filenames."""
         self.assertEqual(self._scan_paths_and_op(ROOT), [])
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
+            client_slug = "SYNTHETIC_CLIENT_PLAN_7744"
             planted = "D:\\" + "GitHub\\sample"
-            (t / "README.md").write_text(f"path: {planted}\n", encoding="utf-8")
+            (t / "docs" / "plans").mkdir(parents=True)
+            (t / "docs" / "plans" / f"{client_slug}.md").write_text(f"path: {planted}\n", encoding="utf-8")
             hits = self._scan_paths_and_op(t)
-            self.assertEqual(hits, ["README.md:1 [win_path]"])
+            self.assertEqual(hits, ["doc#0:1 [win_path]"])
+            with self.assertRaises(AssertionError) as caught:
+                self.assertEqual(hits, [])
+            self.assertNotIn(client_slug, str(caught.exception))
+            self.assertNotIn(planted, str(caught.exception))
 
     def test_live_docs_have_no_overlay_deny_list_hits(self):
         """When .private/ is present, live public docs carry zero deny-list hits and never print matched entries or sensitive filenames."""
