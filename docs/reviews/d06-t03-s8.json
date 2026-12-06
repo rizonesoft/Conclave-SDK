@@ -1,0 +1,116 @@
+{
+  "ref": "D06 T03 \u00a78",
+  "title": "Agent rules split into public and overlay halves",
+  "implementation_sha": "a5eec3c0e61a48b74bab8a0c9caba5e370b6d780",
+  "date": "2026-12-06",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T03-s8.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "python -m unittest tests.test_agent_rules_overlay -v -> Ran 6 tests, OK; CI tests.yml green at https://github.com/rizonesoft/Conclave-SDK/actions/runs/47601277242"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T03-s8.md",
+    "verdict": "capped",
+    "candidate": "4ff4d34362aefc2753f8014ada1e080417993fec",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T03-s8.md",
+    "candidate": "53f2bf225e011d933b9108a70117e3e76c0366c6",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "53f2bf225e011d933b9108a70117e3e76c0366c6",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 6,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-06T02:56:49Z",
+      "candidate": "22079b0d44c1c72588f999d2b9eef7f631a55e76",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-06T02:59:23Z",
+      "candidate": "4ea892efe8c8035f8188e52aa88e778b28fc73fa",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-06T03:02:33Z",
+      "candidate": "4ff4d34362aefc2753f8014ada1e080417993fec",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}

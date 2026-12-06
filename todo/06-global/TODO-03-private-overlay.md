@@ -42,7 +42,7 @@ title: "TODO-03 -- Public core and private overlay"
 | 5 | §5 | Full-history secret scan in CI | §4 | [ ] |
 | 6 | §6 | Machine-wide rules and skills moved into the overlay | §2 | [ ] |
 | 7 | §7 | Connection plugins moved into the overlay | §6 | [ ] |
-| 8 | §8 | Agent rules split into public and overlay halves | §1 | [ ] |
+| 8 | §8 | Agent rules split into public and overlay halves | §1 | [x] |
 | 9 | §9 | Owner values in the core moved into overlay settings | §1, §8 | [ ] |
 | 10 | §10 | Live documents and plans scrubbed, deny list seeded | §4, §7, §9 | [ ] |
 | 11 | §11 | Outgoing-ref coverage for repointed remotes | -- | [ ] |
@@ -265,9 +265,12 @@ Agents need the owner's rules on the owner's machine and nowhere else. The publi
 - [x] Add `@.private/AGENTS.md` to `CLAUDE.md` since missing `@` imports are silent in Claude Code. Done when: `CLAUDE.md` contains `@.private/AGENTS.md` exactly once and `claude -p` in a scratch copy without `.private/` exits 0 silently. Cheaper substitute: copying owner rules into `CLAUDE.md` or adding a duplicate `CLAUDE.local.md` when `@` is already silent. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Add one line to `AGENTS.md` telling Codex and Antigravity to read `.private/AGENTS.md` when it exists. Done when: the pointer to `.private/AGENTS.md` appears once in `AGENTS.md` and zero times in `CODEX.md` and `GEMINI.md`, and Markdown table/prose rules pass. Cheaper substitute: repeating the pointer in `CODEX.md` or `GEMINI.md`. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Add `tests/test_agent_rules_overlay.py` with a reusable checker (`check_agent_rules(root)`) asserting `CLAUDE.md` carries an active `@.private/AGENTS.md` import once, `AGENTS.md` carries an active positive `.private/AGENTS.md` read pointer once, `CODEX.md` and `GEMINI.md` actively reference `AGENTS.md` and carry `.private/AGENTS.md` zero times, none of the four files is a symlink, and none contains `op://` or owner machine paths (`C:\Users\`, `C:/Users/`, `D:\GitHub\`, `/home/<user>`, `/mnt/[a-z]/Users/`) while allowing neutral examples like `C:\work` (literal private vault and owner names are enforced by `scripts/leak_scan.py` + `.private/deny-list.txt` in `D06 T03 §10`). Done when: `python -m unittest tests.test_agent_rules_overlay` passes on the real repo and fixture tests prove failure on `op://`, bare and nested machine paths, fenced/missing/negated/duplicate pointers, heading-only secondary entrypoints, and symlinked rule files. Cheaper substitute: regex check that only passes on the repo without failing on planted violations. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
-- [ ] Commit: `overlay: agent rules load the overlay's half when present`
+- [x] Commit: `overlay: agent rules load the overlay's half when present`
 
 **Test checkpoint:** `python -m unittest tests.test_agent_rules_overlay` ends `OK`, and fails when an `op://` line is added to `AGENTS.md`.
+
+> **Verified:** 2026-12-06 | §8 | a5eec3c0e61a48b74bab8a0c9caba5e370b6d780
+> **Review:** `docs/reviews/d06-t03-s8.json`
 
 ## 9. Owner values in the core moved into overlay settings
 
