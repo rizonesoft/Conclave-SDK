@@ -253,7 +253,7 @@ Sections: 32 | Checklist items: 177
 | [x]    | D06 T03 §4  | Pre-push leak guard over commits and messages                        | none        | 7     |
 | [x]    | D06 T03 §5  | Full-history secret scan in CI                                       | none        | 6     |
 | [x]    | D06 T03 §6  | Machine-wide rules and skills moved into the overlay                 | none        | 6     |
-| [ ]    | D06 T03 §7  | Connection plugins moved into the overlay                            | none        | 7     |
+| [x]    | D06 T03 §7  | Connection plugins moved into the overlay                            | none        | 7     |
 | [x]    | D06 T03 §8  | Agent rules split into public and overlay halves                     | none        | 5     |
 | [x]    | D06 T03 §9  | Owner values in the core moved into overlay settings                 | none        | 6     |
 | [ ]    | D06 T03 §10 | Live documents and plans scrubbed, deny list seeded                  | none        | 6     |
@@ -286,6 +286,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 173/196 verified sections, 3 ready to run now.
+Progress: 174/196 verified sections, 3 ready to run now.
 
-Checklist: 1288/1415 items completed (includes Commit items).
+Checklist: 1289/1415 items completed (includes Commit items).

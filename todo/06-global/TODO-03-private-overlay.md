@@ -41,7 +41,7 @@ title: "TODO-03 -- Public core and private overlay"
 | 4 | §4 | Pre-push leak guard over commits and messages | §1 | [x] |
 | 5 | §5 | Full-history secret scan in CI | §4 | [x] |
 | 6 | §6 | Machine-wide rules and skills moved into the overlay | §2 | [x] |
-| 7 | §7 | Connection plugins moved into the overlay | §6 | [ ] |
+| 7 | §7 | Connection plugins moved into the overlay | §6 | [x] |
 | 8 | §8 | Agent rules split into public and overlay halves | §1 | [x] |
 | 9 | §9 | Owner values in the core moved into overlay settings | §1, §8 | [x] |
 | 10 | §10 | Live documents and plans scrubbed, deny list seeded | §4, §7, §9 | [ ] |
@@ -255,9 +255,12 @@ The local guard covers pushes from the owner's machine; CI covers everything els
 - [x] Move all eight `plugin-*` entries in `forge.py` `SUITES` (`plugin-claude-scripts`, `plugin-codex-scripts`, `plugin-claude-bunny-net`, `plugin-claude-domains-co-za`, `plugin-codex-atera`, `plugin-codex-conclave`, `plugin-codex-domains-co-za`, `plugin-codex-outlook-graph`) to `.private/plugins/...` with `"overlay": True`, clear public `EXCLUDED_TESTS`, and update `tests/test_agy_plugins.py`, `tests/test_agy_design_watch.py`, `tests/test_check_all.py`, and `tests/test_forge.py` to overlay-aware `.private/plugins/` paths that skip cleanly without `.private/` and pass with it. Done when: `python forge.py check-all --only plugin-codex-atera` passes with `.private/` and skips cleanly in a temp root without `.private/`, and `tests/test_check_all.py`, `tests/test_agy_plugins.py`, and `tests/test_agy_design_watch.py` pass. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Remove `plugins/` from the public tree with `git rm -r plugins`, and update `README.md` and `AGENTS.md` (confirming `.github/ISSUE_TEMPLATE/config.yml` already has no `plugins/` reference). Done when: `git ls-files plugins` prints nothing and `git grep -n "plugins/" -- README.md AGENTS.md .github` names only `.private/plugins/`. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
 - [x] Confirm the MCP servers still connect after re-registration (`claude mcp list` shows `bunny-net` and `domains-co-za` connected from `.private/plugins/claude/`). Done when: both read Connected from `.private/plugins/claude/`. Source: `docs/specs/2026-11-21-public-core-private-overlay-design.md`.
-- [ ] Commit: `overlay: connection plugins live in the private overlay`
+- [x] Commit: `overlay: connection plugins live in the private overlay`
 
 **Test checkpoint:** `python forge.py check-all --only plugin-codex-atera` passes with the overlay present and reports skipped without it, `tests/test_check_all.py`, `tests/test_agy_plugins.py`, and `tests/test_agy_design_watch.py` pass, and `claude mcp list` shows `bunny-net` and `domains-co-za` connected from `.private/plugins/claude/`.
+
+> **Verified:** 2026-12-06 | §7 | 7c78e14919a88148846d45b8488571b1cec93dad
+> **Review:** `docs/reviews/d06-t03-s7.json`
 
 ## 8. Agent rules split into public and overlay halves
 
