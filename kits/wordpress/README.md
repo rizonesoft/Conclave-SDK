@@ -18,6 +18,7 @@ Every host (`templates/`):
 | `tools/ticket-login/conclave-ticket-login.php` | Plugin that logs the admin in from a one-use ticket; holds no key |
 | `tools/elementor-cache-purge/` | Plugin that purges the page cache when Elementor deletes its CSS |
 | `scripts/elementor-cache.py`, `scripts/tests/test_elementor_cache.py` | Its check, status and install, and tests |
+| `scripts/deploy-code.py`, `scripts/tests/test_deploy_code.py` | Theme/plugin/MU deploy with SHA-256 read-back |
 | `scripts/tests/test_ticket_login.py`, `ticket_login_harness.php` | The plugin's text and behaviour tests (PHP CLI) |
 | `.{agents,claude,codex}/skills/wordpress-site-safety/` | Site-safety rules |
 | `.{agents,claude,codex}/skills/wordpress-connect/` | The setup runbook |
