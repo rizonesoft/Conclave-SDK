@@ -71,14 +71,54 @@ class PngAndIcoTest(unittest.TestCase):
 
     def test_read_png_rejects_decompressed_data_exceeding_declared_dimensions(self):
         bomb_png = self._raw_png(1, 1, 2, b"\x00" * 65536)
-        with self.assertRaisesRegex(ValueError, "exceeds declared dimensions"):
-            icon.read_png(bomb_png)
+        real_decompressobj = zlib.decompressobj
+        observed_bounds = []
+
+        class BoundSpy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def decompress(self, data, max_length=0):
+                observed_bounds.append(max_length)
+                return self._inner.decompress(data, max_length)
+
+            def flush(self, length=0):
+                return self._inner.flush(length) if length else self._inner.flush()
+
+            @property
+            def unconsumed_tail(self):
+                return self._inner.unconsumed_tail
+
+            @property
+            def eof(self):
+                return self._inner.eof
+
+        with unittest.mock.patch.object(icon.zlib, "decompressobj", side_effect=lambda: BoundSpy(real_decompressobj())):
+            with self.assertRaisesRegex(ValueError, "exceeds declared dimensions"):
+                icon.read_png(bomb_png)
+        self.assertEqual(observed_bounds, [5], "read_png must pass max_length=expected+1 to decomp.decompress")
         bomb_ico = icon.pack_ico([(16, bomb_png)])
         with self.assertRaisesRegex(ValueError, "exceeds declared dimensions"):
             icon.read_ico(bomb_ico)
         oversized_png = self._raw_png(5000, 1, 2, b"\x00")
         with self.assertRaisesRegex(ValueError, "dimensions"):
             icon.read_png(oversized_png)
+
+    def test_read_png_rejects_truncated_png_missing_iend(self):
+        truncated = icon.write_png(1, 1, bytes(4))[:-12]
+        with self.assertRaisesRegex(ValueError, "missing IEND"):
+            icon.read_png(truncated)
+
+    def test_read_ico_enforces_aggregate_pixel_budget_before_allocating(self):
+        # Craft a 64x64 PNG once, then pack 5 directory entries pointing to the same blob while lowering MAX_ICO_PIXELS.
+        blob = icon.write_png(64, 64, solid(64))
+        count = 5
+        head = struct.pack("<HHH", 0, 1, count)
+        offset = 6 + 16 * count
+        entries = b"".join(struct.pack("<BBBBHHII", 64, 64, 0, 0, 1, 32, len(blob), offset) for _ in range(count))
+        with unittest.mock.patch.object(icon, "MAX_ICO_PIXELS", 64 * 64 * 4):
+            with self.assertRaisesRegex(ValueError, "pixel budget exceeded"):
+                icon.read_ico(head + entries + blob)
 
     def test_read_png_honours_trns_transparency_for_rgb_and_greyscale(self):
         rgb_trns = self._png_chunk(b"tRNS", struct.pack(">HHH", 0, 0, 0))

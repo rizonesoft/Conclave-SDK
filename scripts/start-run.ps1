@@ -115,7 +115,7 @@ if ($InstallShortcut) {
       if ($LASTEXITCODE -ne 0) { throw "the icon for $($s.Name) could not be rendered" }
       $link = Join-Path $ShortcutDir "$($s.Name).lnk"
       $tempLink = Join-Path $ShortcutDir ".$($s.Name).$PID.tmp.lnk"
-      $item = @{ Link = $link; TempLink = $tempLink; Backup = "$link.$PID.bak"; HadOriginal = $false; Replaced = $false }
+      $item = @{ Name = $s.Name; Link = $link; TempLink = $tempLink; Backup = "$link.$PID.bak"; HadOriginal = $false; Replaced = $false }
       $staged += $item
       $pwshArgs = "-NoLogo -NoExit -NoProfile -File `"$PSCommandPath`" -Runner $($s.Runner)"
       $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($tempLink)
@@ -141,21 +141,33 @@ if ($InstallShortcut) {
     }
     foreach ($item in $staged) {
       if (Test-Path -LiteralPath $item.Backup) { Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Ignore }
+      Get-ChildItem -LiteralPath $ShortcutDir -File -ErrorAction Ignore |
+        Where-Object { $_.Name -like ".$($item.Name).*.tmp.lnk" -or $_.Name -like "$($item.Name).lnk.*.bak" } |
+        Remove-Item -Force -ErrorAction Ignore
       "shortcut written: $($item.Link)"
     }
   } catch {
+    $errMsg = $_.Exception.Message
     foreach ($item in $staged) {
+      $keepBackup = $false
       if ($item.Replaced) {
         if ($item.HadOriginal -and (Test-Path -LiteralPath $item.Backup)) {
-          try { [System.IO.File]::Move($item.Backup, $item.Link, $true) } catch { }
+          try {
+            [System.IO.File]::Move($item.Backup, $item.Link, $true)
+          } catch {
+            $keepBackup = $true
+            "shortcut rollback failed for $($item.Link): backup preserved at $($item.Backup) ($($_.Exception.Message))"
+          }
         } else {
           Remove-Item -LiteralPath $item.Link -Force -ErrorAction Ignore
         }
       }
       if (Test-Path -LiteralPath $item.TempLink) { Remove-Item -LiteralPath $item.TempLink -Force -ErrorAction Ignore }
-      if (Test-Path -LiteralPath $item.Backup) { Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Ignore }
+      if (-not $keepBackup -and (Test-Path -LiteralPath $item.Backup)) {
+        Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Ignore
+      }
     }
-    "shortcut install failed: $($_.Exception.Message)"
+    "shortcut install failed: $errMsg"
     exit 1
   }
   foreach ($link in $retired) {

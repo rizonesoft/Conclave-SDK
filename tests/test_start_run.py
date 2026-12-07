@@ -301,6 +301,13 @@ class StartRunTests(unittest.TestCase):
 
         # Hold the second shortcut open with FILE_SHARE_READ only (denying write/delete) to force a write failure.
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
         GENERIC_READ = 0x80000000
         FILE_SHARE_READ = 0x00000001
         OPEN_EXISTING = 3
@@ -322,11 +329,19 @@ class StartRunTests(unittest.TestCase):
         finally:
             kernel32.CloseHandle(handle)
 
-        # After releasing the lock, rerunning -InstallShortcut updates both shortcuts cleanly and retires old links.
+        # Simulate stale temp/backup files left behind by an abruptly killed earlier refresh.
+        stale_tmp = shortcut_dir / ".Conclave-SDK Claude campaign.99999.tmp.lnk"
+        stale_bak = shortcut_dir / "Conclave-SDK Claude campaign.lnk.99999.bak"
+        stale_tmp.write_bytes(b"stale temp")
+        stale_bak.write_bytes(b"stale backup")
+
+        # After releasing the lock, rerunning -InstallShortcut updates both shortcuts, retires old links, and sweeps stale files.
         retry = run("-InstallShortcut", "-ShortcutDir", str(shortcut_dir), "-IconDir", str(icons),
                     "-WtPath", str(fake_wt))
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertFalse(retired.exists(), "retired link was not removed on successful retry")
+        self.assertFalse(stale_tmp.exists(), "stale .tmp.lnk was not cleaned up on retry")
+        self.assertFalse(stale_bak.exists(), "stale .bak was not cleaned up on retry")
         for link in (claude_link, gemini_link):
             target, _, _, _ = self._read_shortcut(link)
             self.assertEqual(pathlib.Path(target).resolve(), fake_wt.resolve())

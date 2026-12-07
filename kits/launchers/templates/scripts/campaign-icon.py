@@ -39,6 +39,7 @@ USAGE = ("usage: campaign-icon.py badge <base.png or .ico> <claude|agy|codex|wat
          "       campaign-icon.py frames <large.png> <small.png> <target.ico>")
 SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 MAX_DIMENSION = 4096
+MAX_ICO_PIXELS = 4096 * 4096
 SMALL_UP_TO = 64  # frames up to this size come from the heavier small drawing, where thin lines would close up
 MARK_FROM = 32  # below this a mark is a smudge: the colour alone tells the runners apart
 OVERSAMPLE = 4
@@ -103,6 +104,7 @@ def read_png(data: bytes) -> tuple[int, int, bytearray]:
     pos, idat, palette, alpha_table = 8, bytearray(), None, None
     width = height = depth = colour = interlace = 0
     seen_ihdr = False
+    seen_iend = False
     while pos < len(data):
         if pos + 8 > len(data):
             raise ValueError("truncated PNG chunk")
@@ -123,7 +125,10 @@ def read_png(data: bytes) -> tuple[int, int, bytearray]:
         elif kind == b"IDAT":
             idat += body
         elif kind == b"IEND":
+            seen_iend = True
             break
+    if not seen_iend:
+        raise ValueError("truncated PNG: missing IEND chunk")
     if not seen_ihdr or width <= 0 or height <= 0:
         raise ValueError("invalid PNG dimensions")
     if width > MAX_DIMENSION or height > MAX_DIMENSION:
@@ -255,6 +260,19 @@ def pack_ico(frames: list[tuple[int, bytes]]) -> bytes:
     return head + entries + blobs
 
 
+def _png_dimensions(data: bytes) -> tuple[int, int]:
+    """Read PNG (width, height) from IHDR before allocating any pixel buffer."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 33:
+        raise ValueError("truncated PNG header")
+    length, kind = struct.unpack_from(">I4s", data, 8)
+    if kind != b"IHDR" or length != 13:
+        raise ValueError("invalid PNG IHDR chunk")
+    width, height = struct.unpack_from(">II", data, 16)
+    if width <= 0 or height <= 0 or width > MAX_DIMENSION or height > MAX_DIMENSION:
+        raise ValueError(f"PNG dimensions exceed {MAX_DIMENSION}x{MAX_DIMENSION}")
+    return width, height
+
+
 def read_ico(data: bytes) -> dict[int, tuple[int, int, bytearray]]:
     """The PNG frames of a Windows icon, by size."""
     if len(data) < 6:
@@ -263,12 +281,17 @@ def read_ico(data: bytes) -> dict[int, tuple[int, int, bytearray]]:
     if 6 + 16 * count > len(data):
         raise ValueError("truncated ICO directory")
     frames = {}
+    total_pixels = 0
     for i in range(count):
         w, _, _, _, _, _, length, offset = struct.unpack_from("<BBBBHHII", data, 6 + 16 * i)
         if offset + length > len(data):
             raise ValueError("truncated ICO frame")
         blob = data[offset:offset + length]
         if blob[:8] == b"\x89PNG\r\n\x1a\n":
+            pw, ph = _png_dimensions(blob)
+            total_pixels += pw * ph
+            if total_pixels > MAX_ICO_PIXELS:
+                raise ValueError("ICO total pixel budget exceeded")
             frames[w or 256] = read_png(blob)
     if not frames:
         raise ValueError("the icon holds no PNG frame")
