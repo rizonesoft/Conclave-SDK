@@ -46,7 +46,7 @@ param(
   [string]$Model = '',
   [ValidateSet('low', 'medium', 'high', 'xhigh', 'max')]
   [string]$Effort = 'medium',
-  [string]$IconDir = (Join-Path $env:LOCALAPPDATA 'Conclave-SDK'),
+  [string]$IconDir = '',
   [string]$UserEnvKey = 'HKCU:\Environment',
   [string]$Goal = '',
   # The four below exist for the tests: stand-ins for claude, agy and wt.exe ('none' forces the pwsh fallback),
@@ -77,6 +77,10 @@ $shortcuts = @(
 $title = ($shortcuts | Where-Object { $_.Runner -eq $Runner }).Name
 
 if ($InstallShortcut) {
+  if (-not $IconDir) {
+    if (-not $env:LOCALAPPDATA) { 'LOCALAPPDATA is not set: pass -IconDir to choose where icons are written'; exit 1 }
+    $IconDir = Join-Path $env:LOCALAPPDATA 'Conclave-SDK'
+  }
   $pwsh = (Get-Process -Id $PID).Path
   # Launch through Windows Terminal when installed so --title and --suppressApplicationTitle lock the tab and window
   # title to the campaign name; agy.exe otherwise overwrites the tab title with the workspace directory path.
@@ -103,25 +107,56 @@ if ($InstallShortcut) {
   $python = (Get-Command python -CommandType Application -ErrorAction Ignore | Select-Object -First 1).Source
   if (-not $python) { 'python is not on PATH: install Python 3, then write the shortcuts again'; exit 1 }
   New-Item -ItemType Directory -Force $IconDir | Out-Null
-  foreach ($s in $shortcuts) {
-    $icon = Join-Path $IconDir $s.Icon
-    & $python $renderer badge $brand $s.Runner $icon
-    if ($LASTEXITCODE -ne 0) { "the icon for $($s.Name) could not be rendered"; exit 1 }
-    $link = Join-Path $ShortcutDir "$($s.Name).lnk"
-    $pwshArgs = "-NoLogo -NoExit -NoProfile -File `"$PSCommandPath`" -Runner $($s.Runner)"
-    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-    if ($wt) {
-      $shortcut.TargetPath = $wt
-      $shortcut.Arguments = "new-tab --title `"$($s.Name)`" --suppressApplicationTitle -d `"$repo`" `"$pwsh`" $pwshArgs"
-    } else {
-      $shortcut.TargetPath = $pwsh
-      $shortcut.Arguments = $pwshArgs
+  $staged = @()
+  try {
+    foreach ($s in $shortcuts) {
+      $icon = Join-Path $IconDir $s.Icon
+      & $python $renderer badge $brand $s.Runner $icon
+      if ($LASTEXITCODE -ne 0) { throw "the icon for $($s.Name) could not be rendered" }
+      $link = Join-Path $ShortcutDir "$($s.Name).lnk"
+      $tempLink = Join-Path $ShortcutDir ".$($s.Name).$PID.tmp.lnk"
+      $item = @{ Link = $link; TempLink = $tempLink; Backup = "$link.$PID.bak"; HadOriginal = $false; Replaced = $false }
+      $staged += $item
+      $pwshArgs = "-NoLogo -NoExit -NoProfile -File `"$PSCommandPath`" -Runner $($s.Runner)"
+      $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($tempLink)
+      if ($wt) {
+        $shortcut.TargetPath = $wt
+        $shortcut.Arguments = "new-tab --title `"$($s.Name)`" --suppressApplicationTitle -d `"$repo`" `"$pwsh`" $pwshArgs"
+      } else {
+        $shortcut.TargetPath = $pwsh
+        $shortcut.Arguments = $pwshArgs
+      }
+      $shortcut.WorkingDirectory = $repo
+      $shortcut.Description = $s.Description
+      $shortcut.IconLocation = "$icon,0"
+      $shortcut.Save()
     }
-    $shortcut.WorkingDirectory = $repo
-    $shortcut.Description = $s.Description
-    $shortcut.IconLocation = "$icon,0"
-    $shortcut.Save()
-    "shortcut written: $link"
+    foreach ($item in $staged) {
+      if (Test-Path -LiteralPath $item.Link) {
+        [System.IO.File]::Copy($item.Link, $item.Backup, $true)
+        $item.HadOriginal = $true
+      }
+      [System.IO.File]::Move($item.TempLink, $item.Link, $true)
+      $item.Replaced = $true
+    }
+    foreach ($item in $staged) {
+      if (Test-Path -LiteralPath $item.Backup) { Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Ignore }
+      "shortcut written: $($item.Link)"
+    }
+  } catch {
+    foreach ($item in $staged) {
+      if ($item.Replaced) {
+        if ($item.HadOriginal -and (Test-Path -LiteralPath $item.Backup)) {
+          try { [System.IO.File]::Move($item.Backup, $item.Link, $true) } catch { }
+        } else {
+          Remove-Item -LiteralPath $item.Link -Force -ErrorAction Ignore
+        }
+      }
+      if (Test-Path -LiteralPath $item.TempLink) { Remove-Item -LiteralPath $item.TempLink -Force -ErrorAction Ignore }
+      if (Test-Path -LiteralPath $item.Backup) { Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Ignore }
+    }
+    "shortcut install failed: $($_.Exception.Message)"
+    exit 1
   }
   foreach ($link in $retired) {
     if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link; "shortcut removed: $link" }

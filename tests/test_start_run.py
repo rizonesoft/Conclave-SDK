@@ -1,5 +1,6 @@
 """Tests for scripts/start-run.ps1, the launcher of the SDK's own unattended run."""
 import ast
+import ctypes
 import json
 import os
 import pathlib
@@ -196,21 +197,28 @@ class StartRunTests(unittest.TestCase):
         finally:
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, f"Software\\{name}")
 
+    def test_ordinary_launch_and_dry_run_do_not_require_localappdata(self):
+        dry = self.launch("-DryRun", drop=("LOCALAPPDATA",))
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        proc = self.launch(drop=("LOCALAPPDATA",))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.received()["writer_model"], "claude-opus-4-6")
+
+    def _read_shortcut(self, link):
+        quoted = str(link).replace("'", "''")
+        read = subprocess.run(
+            [PWSH or "pwsh", "-NoProfile", "-NonInteractive", "-Command",
+             f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{quoted}'); "
+             "$s.TargetPath; $s.Arguments; $s.WorkingDirectory; $s.IconLocation"],
+            capture_output=True, text=True, timeout=120, creationflags=windowless())
+        self.assertEqual(read.returncode, 0, read.stderr)
+        return read.stdout.strip().splitlines()
+
     @unittest.skipUnless(os.name == "nt", "a .lnk shortcut is a Windows file")
     def test_the_two_campaign_shortcuts_start_this_script_for_their_runner_with_a_badged_icon(self):
         # Standard launcher shape (2026-11-12): "<project> Claude campaign" and
         # "<project> Gemini campaign", each with the project's mark and its runner's badge, locking the Windows
         # Terminal tab title with --title and --suppressApplicationTitle when wt.exe is available.
-        def read_shortcut(link):
-            quoted = str(link).replace("'", "''")
-            read = subprocess.run(
-                [PWSH or "pwsh", "-NoProfile", "-NonInteractive", "-Command",
-                 f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{quoted}'); "
-                 "$s.TargetPath; $s.Arguments; $s.WorkingDirectory; $s.IconLocation"],
-                capture_output=True, text=True, timeout=120, creationflags=windowless())
-            self.assertEqual(read.returncode, 0, read.stderr)
-            return read.stdout.strip().splitlines()
-
         icons = self.folder / "icons"
         retired = self.folder / "Conclave-SDK unattended run.lnk"
         retired.write_bytes(b"the shortcut written before the runners split")
@@ -218,6 +226,11 @@ class StartRunTests(unittest.TestCase):
         codex_link.write_bytes(b"retired Codex writer shortcut")
         fake_wt = self.folder / "wt.exe"
         fake_wt.write_bytes(b"")
+        assets_dir = ROOT / "assets"
+        assets_before = {
+            p.relative_to(assets_dir): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in assets_dir.rglob("*") if p.is_file()
+        }
         dry = run("-InstallShortcut", "-DryRun", "-ShortcutDir", str(self.folder), "-IconDir", str(icons),
                   "-WtPath", str(fake_wt))
         self.assertEqual(dry.returncode, 0, dry.stderr)
@@ -236,7 +249,7 @@ class StartRunTests(unittest.TestCase):
             with self.subTest(mode="wt", runner=runner):
                 link = self.folder / f"{name}.lnk"
                 self.assertTrue(link.is_file(), proc.stdout)
-                target, arguments, folder_set, icon = read_shortcut(link)
+                target, arguments, folder_set, icon = self._read_shortcut(link)
                 self.assertEqual(pathlib.Path(target).resolve(), fake_wt.resolve())
                 prefix = f'new-tab --title "{name}" --suppressApplicationTitle -d "{ROOT}" "'
                 suffix = f'" -NoLogo -NoExit -NoProfile -File "{SCRIPT}" -Runner {runner}'
@@ -249,7 +262,13 @@ class StartRunTests(unittest.TestCase):
                 data = (icons / ico).read_bytes()
                 self.assertEqual(data[:4], b"\x00\x00\x01\x00", "not a Windows icon")
                 self.assertEqual(int.from_bytes(data[4:6], "little"), 10, "the icon lacks a size")
-        self.assertNotIn(str(ROOT / "assets"), str(list(icons.iterdir())), "an icon was written into the repository")
+        assets_after = {
+            p.relative_to(assets_dir): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in assets_dir.rglob("*") if p.is_file()
+        }
+        self.assertEqual(assets_after, assets_before, "shortcut installation modified files under assets/")
+        self.assertEqual(sorted(p.name for p in icons.iterdir()),
+                         ["conclave-sdk-campaign-claude.ico", "conclave-sdk-campaign-gemini.ico"])
 
         # Without Windows Terminal (-WtPath none), the shortcut falls back to launching pwsh.exe directly.
         fallback_dir = self.folder / "fallback"
@@ -259,10 +278,60 @@ class StartRunTests(unittest.TestCase):
         for name, runner in (("Conclave-SDK Claude campaign", "claude"),
                              ("Conclave-SDK Gemini campaign", "agy")):
             with self.subTest(mode="fallback", runner=runner):
-                target, arguments, folder_set, _ = read_shortcut(fallback_dir / f"{name}.lnk")
+                target, arguments, folder_set, _ = self._read_shortcut(fallback_dir / f"{name}.lnk")
                 self.assertEqual(pathlib.Path(target).name.lower(), "pwsh.exe")
                 self.assertEqual(arguments, f'-NoLogo -NoExit -NoProfile -File "{SCRIPT}" -Runner {runner}')
                 self.assertEqual(pathlib.Path(folder_set).resolve(), ROOT)
+
+    @unittest.skipUnless(os.name == "nt", "a .lnk shortcut is a Windows file")
+    def test_a_failed_shortcut_refresh_preserves_existing_links_and_allows_retry(self):
+        icons = self.folder / "icons"
+        shortcut_dir = self.folder / "desktop"
+        shortcut_dir.mkdir()
+        fake_wt = self.folder / "wt.exe"
+        fake_wt.write_bytes(b"")
+
+        # Install two usable initial shortcuts (fallback mode pointing to pwsh.exe).
+        initial = run("-InstallShortcut", "-ShortcutDir", str(shortcut_dir), "-IconDir", str(icons), "-WtPath", "none")
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        claude_link = shortcut_dir / "Conclave-SDK Claude campaign.lnk"
+        gemini_link = shortcut_dir / "Conclave-SDK Gemini campaign.lnk"
+        retired = shortcut_dir / "Conclave-SDK unattended run.lnk"
+        retired.write_bytes(b"legacy link")
+
+        # Hold the second shortcut open with FILE_SHARE_READ only (denying write/delete) to force a write failure.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        GENERIC_READ = 0x80000000
+        FILE_SHARE_READ = 0x00000001
+        OPEN_EXISTING = 3
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(str(gemini_link), GENERIC_READ, FILE_SHARE_READ, None, OPEN_EXISTING, 0, None)
+        self.assertNotEqual(handle, INVALID_HANDLE_VALUE, f"CreateFileW failed: {ctypes.get_last_error()}")
+        try:
+            failed = run("-InstallShortcut", "-ShortcutDir", str(shortcut_dir), "-IconDir", str(icons),
+                         "-WtPath", str(fake_wt))
+            self.assertNotEqual(failed.returncode, 0, "expected failure when second shortcut is locked")
+            self.assertTrue(retired.exists(), "retired link was removed despite failed shortcut install")
+            # Both pre-existing shortcuts remain intact and readable with their original pwsh.exe targets.
+            for link in (claude_link, gemini_link):
+                target, _, _, _ = self._read_shortcut(link)
+                self.assertEqual(pathlib.Path(target).name.lower(), "pwsh.exe",
+                                 f"{link.name} was altered or damaged on failed refresh")
+            leftover = [p.name for p in shortcut_dir.iterdir() if p.name.endswith((".tmp.lnk", ".bak"))]
+            self.assertEqual(leftover, [], f"temporary files left behind: {leftover}")
+        finally:
+            kernel32.CloseHandle(handle)
+
+        # After releasing the lock, rerunning -InstallShortcut updates both shortcuts cleanly and retires old links.
+        retry = run("-InstallShortcut", "-ShortcutDir", str(shortcut_dir), "-IconDir", str(icons),
+                    "-WtPath", str(fake_wt))
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse(retired.exists(), "retired link was not removed on successful retry")
+        for link in (claude_link, gemini_link):
+            target, _, _, _ = self._read_shortcut(link)
+            self.assertEqual(pathlib.Path(target).resolve(), fake_wt.resolve())
+        leftover = [p.name for p in shortcut_dir.iterdir() if p.name.endswith((".tmp.lnk", ".bak"))]
+        self.assertEqual(leftover, [], f"temporary files left behind after retry: {leftover}")
 
 
 @unittest.skipUnless(PWSH and os.name == "nt", "start-run.ps1 is the SDK's Windows launcher: PowerShell 7 on Windows")
