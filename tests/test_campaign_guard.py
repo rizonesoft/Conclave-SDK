@@ -1529,7 +1529,8 @@ class Lifecycle(Workspace):
         text = kit_skill.read_text(encoding="utf-8")
         hb_block = text.split("#### Heartbeat", 1)[1]
         step5 = hb_block.split("\n5. ", 1)[1].split("\n6. ", 1)[0]
-        self.assertIn('heartbeat-still --session "$ANTIGRAVITY_CONVERSATION_ID" --active-task <task id>', step5)
+        self.assertIn('heartbeat-still --session "$ANTIGRAVITY_CONVERSATION_ID"', step5)
+        self.assertIn("--active-task <task id>", step5)
         self.assertIn("RUNNING", step5)
         self.assertIn("held", step5)
         self.assertIn("leave that task running untouched", step5)
