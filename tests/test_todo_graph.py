@@ -8247,27 +8247,31 @@ class StampCandidateContractParity(Tree):
         self.assertEqual(ok_ab.returncode, 0, ok_ab.stderr)
         self.assertTrue(receipt_path.is_file())
 
-        # Pre-upgrade unstamp (no git-dir provenance ledger): retrying against original reviewed SHA with genuine
-        # revoked receipt matching (ref, implementation_sha, date) succeeds, while a mismatched-SHA receipt fails.
+        # Replay attack: duplicating one genuine Unstamped note must fail parity (each revoked receipt counts once).
+        receipt_path.unlink()
+        m_note = re.search(r"\n\n> \*\*Unstamped:\*\* [^\n]+", genuine_todo.decode("utf-8"))
+        self.assertIsNotNone(m_note)
+        replayed_todo = (genuine_todo.decode("utf-8").replace(m_note[0], m_note[0] + m_note[0], 1)).encode("utf-8")
+        todo_path.write_bytes(replayed_todo)
+        replay_res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        self.assertNotEqual(replay_res.returncode, 0, "duplicating one genuine Unstamped note must fail parity")
+        self.assertIn("candidate contract parity failed", replay_res.stderr)
+        self.assertFalse(receipt_path.exists())
+
+        # Ledgerless unstamp: uncommitted note without a ledger fails closed (preventing unauthenticated reason edits),
+        # while a committed Unstamped note matches the reviewed SHA directly.
         log_path = tg._unstamp_log_path(self.root)
         if log_path is not None and log_path.exists():
             log_path.unlink()
-        receipt_path.unlink()
-        todo_path.write_bytes(genuine_todo)
-        legacy_orig = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(legacy_orig.returncode, 0, legacy_orig.stderr)
-        self.assertTrue(receipt_path.is_file())
-        # Mismatched implementation_sha in revoked receipt (no ledger) must be refused.
-        receipt_path.unlink()
-        revoked_file = self.root / "docs/reviews/d00-t01-s1.revoked-2026-12-07.json"
-        rec_data = json.loads(revoked_file.read_text(encoding="utf-8"))
-        rec_data["implementation_sha"] = "0" * 40
-        revoked_file.write_text(json.dumps(rec_data) + "\n", encoding="utf-8")
         todo_path.write_bytes(genuine_todo)
         bad_legacy = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-        self.assertNotEqual(bad_legacy.returncode, 0, "mismatched-SHA pre-upgrade revoked receipt must be refused")
+        self.assertNotEqual(bad_legacy.returncode, 0, "uncommitted ledgerless Unstamped note must fail closed")
         self.assertIn("candidate contract parity failed", bad_legacy.stderr)
         self.assertFalse(receipt_path.exists())
+        todo_path.write_text(with_unstamp_text, encoding="utf-8")
+        ok_committed = subprocess.run(cmd_unstamp_sha, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(ok_committed.returncode, 0, ok_committed.stderr)
+        self.assertTrue(receipt_path.is_file())
 
     def test_stamp_contract_parity_refuses_every_post_review_drift_vector(self):
         cases = [

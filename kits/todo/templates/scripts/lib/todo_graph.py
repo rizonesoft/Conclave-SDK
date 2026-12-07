@@ -1325,32 +1325,25 @@ def _unstamp_log_path(root):
     return p / "conclave-unstamps.json"
 
 
-def _is_verified_unstamp_tail(root, ref, sha, revoked_prefix, note_date, revoked_rel, note_line):
-    """True when a trailing Unstamped note is backed by a genuine revoked receipt for `(ref, sha)`:
-    - Once the checkout's git-dir provenance ledger exists, the exact SHA-256 digest of `note_line` must match.
-    - On a pre-upgrade checkout with no ledger yet, the revoked receipt file must exist at `<revoked_prefix><note_date>*.json`
-      and contain valid JSON whose `ref` and `implementation_sha` match `(ref, sha)`."""
+def _is_verified_unstamp_tail(root, revoked_prefix, note_date, revoked_rel, note_line):
+    """True only when a trailing Unstamped note is backed by an existing revoked receipt file and its exact
+    SHA-256 digest is recorded in the checkout's git-dir provenance ledger (`conclave-unstamps.json`)."""
     if not (revoked_rel.startswith(f"{revoked_prefix}{note_date}") and revoked_rel.endswith(".json")):
         return False
     revoked_path = Path(root) / revoked_rel
     if not revoked_path.is_file():
         return False
     log_path = _unstamp_log_path(root)
-    if log_path is not None and log_path.is_file():
-        try:
-            data = json.loads(log_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        if not isinstance(data, dict):
-            return False
-        want = hashlib.sha256(note_line.encode("utf-8")).hexdigest()
-        return data.get(revoked_rel) == want
-    # Pre-upgrade checkout without a provenance ledger: bind to the revoked receipt's own ref and implementation_sha.
+    if log_path is None or not log_path.is_file():
+        return False
     try:
-        rec = json.loads(revoked_path.read_text(encoding="utf-8"))
+        data = json.loads(log_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(rec, dict) and rec.get("ref") == ref and rec.get("implementation_sha") == sha
+    if not isinstance(data, dict):
+        return False
+    want = hashlib.sha256(note_line.encode("utf-8")).hexdigest()
+    return data.get(revoked_rel) == want
 
 
 def _section_table_depends(text, number):
@@ -1410,6 +1403,7 @@ def _verify_candidate_contract(root, sha, rel, number, ref, working_text):
     # Never strip Unstamped notes from the candidate commit: deleting a reviewed revocation note must fail parity.
     cand_norm = _stamp_contract_text(cand_sec, expected_receipt=expected_receipt)
     cur = _stamp_contract_text(work_sec, expected_receipt=expected_receipt)
+    seen_revoked = set()
     while True:
         if cur == cand_norm:
             return
@@ -1417,8 +1411,11 @@ def _verify_candidate_contract(root, sha, rel, number, ref, working_text):
         if not um:
             break
         note_line, note_date, revoked_rel = um[1], um[2], um[3]
-        if not _is_verified_unstamp_tail(root, ref, sha, revoked_prefix, note_date, revoked_rel, note_line):
+        if revoked_rel in seen_revoked:
             break
+        if not _is_verified_unstamp_tail(root, revoked_prefix, note_date, revoked_rel, note_line):
+            break
+        seen_revoked.add(revoked_rel)
         cur = cur[:um.start()].rstrip()
     require(False,
             f"candidate contract parity failed: {ref} in {rel} differs from candidate {sha} "
