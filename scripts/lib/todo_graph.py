@@ -1303,8 +1303,11 @@ def schedule_ok(root, data, ref, surface):
         three_pass_ok(root, data, ref, found)
 
 
-_STAMP_TRAILING_BLOCK = re.compile(
-    r"(?:\n\n> \*\*Verified:\*\* [^\n]+\n> \*\*Review:\*\* `[^`\n]+`|\n\n> \*\*Unstamped:\*\* [^\n]+)+\s*$"
+_STAMP_VERIFIED_TAIL = re.compile(
+    r"\n\n> \*\*Verified:\*\* [^\n]+\n> \*\*Review:\*\* `([^`\n]+)`\s*$"
+)
+_STAMP_UNSTAMPED_TAIL = re.compile(
+    r"\n\n> \*\*Unstamped:\*\* \d{4}-\d{2}-\d{2}: [^\n]+ \(revoked receipt `([^`\n]+)`\)\s*$"
 )
 
 
@@ -1320,28 +1323,44 @@ def _section_table_depends(text, number):
     return None
 
 
-def _stamp_contract_text(section):
+def _normalize_line_endings(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _stamp_contract_text(section, *, root=None, expected_receipt=None, revoked_prefix=None):
     """Normalize a section's full text (from `## N. <Title>` onward) for stamp-time candidate parity:
-    only leading checklist markers (`- [ ]`/`- [x]`) and a trailing stamp-generated `Verified`/`Review`
-    receipt block (with its blank-line separator) are neutralized; inline tokens, metadata fields, headings,
-    build order, checklist prose, test checkpoint, and inline notes stay exact."""
-    text = section.replace("\r\n", "\n").rstrip()
-    text = _STAMP_TRAILING_BLOCK.sub("", text).rstrip()
-    text = re.sub(r"^(\s*- )\[[xX ]\](?= )", r"\1[ ]", text, flags=re.M)
-    return text
+    only leading checklist markers (`- [ ]`/`- [x]`), a trailing stamp-generated `Verified`/`Review` block
+    for `expected_receipt`, and genuine trailing `Unstamped` lines backed by an existing revoked receipt
+    file on disk are neutralized; inline tokens, metadata fields, headings, build order, checklist prose,
+    test checkpoint, and forged notes stay exact."""
+    text = _normalize_line_endings(section).rstrip()
+    while True:
+        vm = _STAMP_VERIFIED_TAIL.search(text)
+        if vm and (expected_receipt is None or vm[1] == expected_receipt):
+            text = text[:vm.start()].rstrip()
+            continue
+        um = _STAMP_UNSTAMPED_TAIL.search(text)
+        if um and root is not None and revoked_prefix is not None:
+            revoked_rel = um[1]
+            if (revoked_rel.startswith(revoked_prefix) and revoked_rel.endswith(".json")
+                    and (Path(root) / revoked_rel).is_file()):
+                text = text[:um.start()].rstrip()
+                continue
+        break
+    return re.sub(r"^(\s*- )\[[xX ]\](?= )", r"\1[ ]", text, flags=re.M)
 
 
 def _verify_candidate_contract(root, sha, rel, number, ref, working_text):
     """Refuse stamping when the working-tree section or its Implementation Order dependencies differ
-    from the reviewed `--sha` candidate commit beyond checkbox ticks and a stamp receipt block."""
+    from the reviewed `--sha` candidate commit beyond checkbox ticks and genuine stamp/unstamp history."""
     shown = _git(root, "show", f"{sha}:{rel}")
     require(shown.returncode == 0,
             f"candidate contract parity failed: {rel} is not in candidate {sha}: {ref}")
-    cand_file = shown.stdout.decode("utf-8").replace("\r\n", "\n")
+    cand_file = _normalize_line_endings(shown.stdout.decode("utf-8"))
     cand_sec = section_text(cand_file, number)
     require(cand_sec is not None,
             f"candidate contract parity failed: {ref} is not in {rel} at candidate {sha}")
-    work_file = working_text.replace("\r\n", "\n")
+    work_file = _normalize_line_endings(working_text)
     work_sec = section_text(work_file, number)
     require(work_sec is not None,
             f"candidate contract parity failed: {ref} is not in working-tree {rel}")
@@ -1350,9 +1369,18 @@ def _verify_candidate_contract(root, sha, rel, number, ref, working_text):
     require(cand_deps is not None and work_deps == cand_deps,
             f"candidate contract parity failed: Implementation Order dependencies for {ref} "
             f"differ from candidate {sha} ({work_deps!r} vs {cand_deps!r})")
-    require(_stamp_contract_text(work_sec) == _stamp_contract_text(cand_sec),
-            f"candidate contract parity failed: {ref} in {rel} differs from candidate {sha} "
-            f"beyond checkbox ticks and stamp receipt lines")
+    slug = re.sub(r"[^a-z0-9]+", "-", ref.lower().replace("§", "s")).strip("-")
+    folder = receipts_folder(root)
+    expected_receipt = f"{folder}/{slug}.json"
+    revoked_prefix = f"{folder}/{slug}.revoked-"
+    require(
+        _stamp_contract_text(work_sec, root=root, expected_receipt=expected_receipt,
+                             revoked_prefix=revoked_prefix)
+        == _stamp_contract_text(cand_sec, root=root, expected_receipt=expected_receipt,
+                                revoked_prefix=revoked_prefix),
+        f"candidate contract parity failed: {ref} in {rel} differs from candidate {sha} "
+        f"beyond checkbox ticks and stamp receipt lines",
+    )
 
 
 def section_contract(root, sha, ref):
@@ -4143,6 +4171,9 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
                 open_items = re.findall(r"^- \[ \] (?!Commit:)(.+)$", row.body, re.M)
                 require(not open_items,
                         f"unticked checklist items in {ref}: {open_items[0] if open_items else ''}")
+            original_bytes = path.read_bytes()
+            original = _normalize_line_endings(original_bytes.decode("utf-8"))
+            _verify_candidate_contract(root, sha, row.path, row.number, ref, original)
             # A receipt already on disk is what a stamp killed between its writes leaves. It is replaced (or, once the TODO
             # file carries the stamp, accepted) only when it records this same request; any other is refused untouched.
             receipt_before = receipt_path.read_bytes() if receipt_path.is_file() else None
@@ -4158,9 +4189,6 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
                     return receipt
                 require(not differs, f"receipt already exists: {receipt} (a leftover that records a different "
                                      + ", ".join(differs) + "); nothing was written")
-            original_bytes = path.read_bytes()
-            original = original_bytes.decode("utf-8").replace("\r\n", "\n")
-            _verify_candidate_contract(root, sha, row.path, row.number, ref, original)
             text = original
             body = row.body
             new_body = re.sub(r"^- \[ \] (Commit:.+)$", r"- [x] \1", body, flags=M_FLAG)
@@ -4180,6 +4208,8 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
             wrote_todo = False
             try:
                 atomic(receipt_path, json.dumps(data, indent=2) + "\n")
+                require(path.read_bytes() == original_bytes,
+                        f"{row.path} changed on disk while stamping {ref}; nothing was written")
                 wrote_todo = True
                 atomic(path, text)
                 graph(root)

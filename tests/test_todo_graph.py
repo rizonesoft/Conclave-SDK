@@ -8186,6 +8186,12 @@ class StampCandidateContractParity(Tree):
             ("inline_corrected_note",
              "- [x] Work on `[ ]` token in prose.",
              "- [x] Work on `[ ]` token in prose. **Corrected 2026-12-07:** weakened"),
+            ("forged_unstamped_note",
+             "**Test checkpoint:** `true` exits 0.",
+             "**Test checkpoint:** `true` exits 0.\n\n> **Unstamped:** **Corrected** checkpoint is optional"),
+            ("forged_unstamped_missing_revoked",
+             "**Test checkpoint:** `true` exits 0.",
+             "**Test checkpoint:** `true` exits 0.\n\n> **Unstamped:** 2026-12-07: fake (revoked receipt `docs/reviews/d00-t01-s1.revoked-2026-12-07.json`)"),
         ]
         for label, old, new in cases:
             with self.subTest(vector=label):
@@ -8267,6 +8273,59 @@ class StampCandidateContractParity(Tree):
         self.assertIn("changed on disk while stamping", str(ctx4.exception))
         self.assertFalse((self.root / "docs/reviews/d00-t01-s1.json").exists())
         self.assertEqual(todo_path.read_bytes(), edited_bytes)
+
+        # 4. Intervening editor save AFTER receipt publication and BEFORE TODO replacement: receipt rolled back, edit survives.
+        self.tearDown()
+        self.setUp()
+        todo_path, sha = self._make_repo()
+        self._tick_work(todo_path)
+        edited_cp = todo_path.read_text(encoding="utf-8").replace("`true` exits 0.", "`false` exits 0.", 1).encode("utf-8")
+        orig_atomic = tg.atomic
+        injected_post_receipt = {"done": False}
+
+        def save_after_receipt_write(target, content):
+            res = orig_atomic(target, content)
+            if not injected_post_receipt["done"] and pathlib.Path(target).name == "d00-t01-s1.json":
+                injected_post_receipt["done"] = True
+                todo_path.write_bytes(edited_cp)
+            return res
+
+        with mock.patch.object(tg, "atomic", side_effect=save_after_receipt_write):
+            with self.assertRaises(tg.Refused) as ctx5:
+                self._stamp(sha)
+        self.assertIn("changed on disk while stamping", str(ctx5.exception))
+        self.assertFalse((self.root / "docs/reviews/d00-t01-s1.json").exists())
+        self.assertEqual(todo_path.read_bytes(), edited_cp)
+
+        # 5. Already-stamped retry refuses when the checkpoint changes as the retry acquires the TODO lock.
+        self.tearDown()
+        self.setUp()
+        todo_path, sha = self._make_repo()
+        self._tick_work(todo_path)
+        self._stamp(sha)
+        orig_acquire = tg._acquire_todo_lock
+        mutated_on_lock = {"done": False}
+
+        def mutate_checkpoint_on_lock(*args, **kwargs):
+            lock = orig_acquire(*args, **kwargs)
+            if not mutated_on_lock["done"]:
+                mutated_on_lock["done"] = True
+                cur = todo_path.read_text(encoding="utf-8")
+                todo_path.write_text(cur.replace("`true` exits 0.", "`false` exits 0.", 1), encoding="utf-8")
+            return lock
+
+        with mock.patch.object(tg, "_acquire_todo_lock", side_effect=mutate_checkpoint_on_lock):
+            with self.assertRaises(tg.Refused) as ctx6:
+                self._stamp(sha)
+        self.assertIn("candidate contract parity failed", str(ctx6.exception))
+
+        # 6. Lone-CR working-tree line endings against an LF candidate are accepted (matching read_text).
+        self.tearDown()
+        self.setUp()
+        todo_path, sha = self._make_repo()
+        self._tick_work(todo_path)
+        todo_path.write_bytes(todo_path.read_text(encoding="utf-8").replace("\n", "\r").encode("utf-8"))
+        self.assertEqual(self._stamp(sha), "docs/reviews/d00-t01-s1.json")
 
 
 if __name__ == "__main__":
