@@ -8446,7 +8446,7 @@ class QueryRoundsAdoptedReceipts(Tree):
         cli = REPO / "scripts" / "todo-graph.py"
         return subprocess.run(
             [sys.executable, str(cli), "--root", str(self.root), "query", "rounds"],
-            cwd=self.root, capture_output=True, text=True,
+            cwd=self.root, capture_output=True, text=True, encoding="utf-8",
         )
 
     def _write_todo_file(self, sections_spec):
