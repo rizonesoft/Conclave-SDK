@@ -3845,10 +3845,9 @@ class StopCheckoutScope(unittest.TestCase):
             sessions_hb_fail = {}
             base_hb_fail, _ = self._fake_tmux(sessions_hb_fail)
 
-            def fake_launch_ref(_root, _rs, _argv, _sess, writer_model=None, *, out_ref=None):
+            def fake_launch_ref(_root, _rs, _argv, _sess, writer_model=None):
                 sessions_hb_fail["demo-run"] = {"id": "$40", "env": {run.ROOT_ENV: expected_b}}
-                if out_ref is not None:
-                    out_ref.append(("9001", "$40"))
+                run._LAST_LAUNCHED_REF[_sess] = ("9001", "$40")
                 return 7777
 
             def hb_new_fail(*args: str, check: bool = False):

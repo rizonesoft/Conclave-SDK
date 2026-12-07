@@ -737,8 +737,10 @@ def _without_menus(run_session: str) -> None:
     tmux("set-option", "-t", f"={run_session}:", "key-table", table, check=True)
 
 
-def _launch(root: Path, run_session: str, argv: list[str], session: str, writer_model: str | None = None,
-            *, out_ref: list[tuple[str, str]] | None = None) -> int:
+_LAST_LAUNCHED_REF: dict[str, tuple[str, str]] = {}
+
+
+def _launch(root: Path, run_session: str, argv: list[str], session: str, writer_model: str | None = None) -> int:
     """Start `argv` as the only window of the detached tmux session `run_session`, with a 50,000-line history (tmux
     applies history-limit to new windows only, so a placeholder window is replaced), inside the repository and with
     the inside-the-run variable set, and see that it stays up for the startup check. Returns the agent's pid, which
@@ -750,8 +752,10 @@ def _launch(root: Path, run_session: str, argv: list[str], session: str, writer_
                    "-e", f"{ROOT_ENV}={resolved}",
                    "-c", str(root), "sleep 30", check=True)
     created_ref = _parse_created_ref(created.stdout)
-    if out_ref is not None and created_ref is not None:
-        out_ref.append(created_ref)
+    if created_ref is not None:
+        _LAST_LAUNCHED_REF[session] = created_ref
+    else:
+        _LAST_LAUNCHED_REF.pop(session, None)
     pid = None
     try:
         # Pin session-level environment so any subsequent window created in run_session also inherits the sanitized
@@ -1015,7 +1019,6 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         except lib.ShipCountError as exc:
             raise RunError(f"the run's start commit cannot be read ({exc})") from None
         session = agent_session = pid = None
-        launched_refs: list[tuple[str, str]] = []
         if supervise:
             hb_state, _hb_ref, hb_reason = _check_session_ownership(heartbeat, root, marker=old, role="heartbeat")
             if hb_state == "refused":
@@ -1025,19 +1028,19 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if resume:
             try:
                 pid = _launch(root, run_session, agent_command(root, profile, old["session"], resume),
-                              old["session"], writer_model=profile["model"], out_ref=launched_refs)
+                              old["session"], writer_model=profile["model"])
                 session, agent_session = old["session"], resume
             except RunError as exc:
                 print(f"start: the resume of session {resume} did not stay up ({exc}); starting a fresh session",
                       file=out)
                 _end_old_guard(root, old, out)
-                launched_refs.clear()
+                _LAST_LAUNCHED_REF.pop(old["session"], None)
         if session is None:
             session = str(uuid.uuid4())
             agent_session = session if profile["agent"] == "claude" else None
             pid = _launch(root, run_session, agent_command(root, profile, session, None),
-                          session, writer_model=profile["model"], out_ref=launched_refs)
-        created_ref = launched_refs[-1] if launched_refs else None
+                          session, writer_model=profile["model"])
+        created_ref = _LAST_LAUNCHED_REF.pop(session, None)
         resumed = session == (old["session"] if old else None)
         marker = {"session": session, "agent_session": agent_session, "tmux_session": run_session,
                   "heartbeat_session": heartbeat, "agent": profile["agent"], "model": profile["model"],
