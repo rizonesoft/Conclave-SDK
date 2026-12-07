@@ -1,0 +1,101 @@
+{
+  "ref": "D06 T04 \u00a76",
+  "title": "Strip CR from Python output in pre-commit under Git Bash",
+  "implementation_sha": "da00dca8532e4c39eab558d899fa938184690f99",
+  "date": "2026-12-07",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T04-s6.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "python -B -m unittest -v tests.test_pre_commit_hook -> Ran 50 tests OK; PreCommitCrlfPythonOutput Ran 6 tests OK on WSL dash and Windows Git Bash; tests.test_forge -k self_sync Ran 1 test OK",
+    "CI tests.yml red at 35ab0c06 (https://github.com/rizonesoft/Conclave-SDK/actions/runs/47728154477, 7/8 test jobs green, full-history secret scan failed on pre-existing leak_scan.py stdin chunk-split bug) and green 8/8 at 2daf72c0 (https://github.com/rizonesoft/Conclave-SDK/actions/runs/47732911408, Astra-reviewed fix in docs/reviews/06-global/2026-12-07-leak-scan-chunk-split.md with D06 T04 s6 files unchanged)"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T04-s6.md",
+    "verdict": "completed",
+    "candidate": "35ab0c06a0757bd4dacb0ff801aa2f9acbfeb009",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T04-s6.md",
+    "candidate": "8f43c443034a1c50fc981d06f43a698e66f7b030",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "8f43c443034a1c50fc981d06f43a698e66f7b030",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": []
+}

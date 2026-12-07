@@ -265,7 +265,7 @@ Sections: 46 | Checklist items: 219
 | [x]    | D06 T04 §3  | General WordPress code deploy helper with read-back                  | none        | 3     |
 | [x]    | D06 T04 §4  | Contain adopted receipt paths in todo_graph unstamp                  | none        | 3     |
 | [x]    | D06 T04 §5  | Strip attended and production from unattended CONCLAVE_HAVE          | none        | 3     |
-| [ ]    | D06 T04 §6  | Strip CR from Python output in pre-commit under Git Bash             | none        | 3     |
+| [x]    | D06 T04 §6  | Strip CR from Python output in pre-commit under Git Bash             | none        | 3     |
 | [ ]    | D06 T04 §7  | Verify candidate contract parity in todo_graph stamp                 | none        | 3     |
 | [ ]    | D06 T04 §8  | Support adopted receipts in todo_graph query rounds                  | none        | 3     |
 | [ ]    | D06 T04 §9  | Scope unattended-run stop to this checkout's tmux session            | none        | 3     |
@@ -300,6 +300,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 180/210 verified sections, 12 ready to run now.
+Progress: 181/210 verified sections, 11 ready to run now.
 
-Checklist: 1314/1457 items completed (includes Commit items).
+Checklist: 1315/1457 items completed (includes Commit items).

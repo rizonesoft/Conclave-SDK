@@ -36,7 +36,7 @@ depends_on: ["private-overlay"]
 | 3 | §3 | General WordPress code deploy helper with read-back | §1 | [x] |
 | 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [x] |
 | 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [x] |
-| 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [ ] |
+| 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [x] |
 | 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [ ] |
 | 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [ ] |
 | 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [ ] |
@@ -204,9 +204,12 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 
 - [x] Strip only the trailing `\r` output terminator via POSIX `cr=$(printf '\r')` and `${var%"$cr"}` from every Python stdout read (`receipts`, `staged`, `plan`, `staged_plan`, `shell_pid`, `wt_name`, and per-line `run_classified_plan`) in `kits/todo/templates/scripts/hooks/pre-commit`, then run `python forge.py self-sync` so `scripts/hooks/pre-commit` matches. Done when: simulated CRLF-terminated Python stdout matches all four staged pathspecs and produces clean `wt_name`, PID file, and per-record `p_plan` in `--commit`/`--commit-range` under POSIX `sh`/Git Bash. Cheaper substitute: running `tr -d '\r'` across whole buffers or stripping only `receipts`. Source: `todo/findings.md:20`.
 - [x] Add regression tests in `tests/test_pre_commit_hook.py` exercising `pre-commit` with CRLF-terminated Python stdout across isolated working-tree and index `receipts` and relocated `plan` paths (asserting specific graph/unstaged diagnostics), plus `--commit` and 2-commit `--commit-range` observing clean `wt_name`, PID-file contents, and per-record `p_plan` arguments (and verifying `todo/plan.json` refuses CR in `layout.receipts`). Done when: the tests fail before the fix and pass after it. Cheaper substitute: asserting only on text grep of the hook file or testing only one capture. Source: `todo/findings.md:20`.
-- [ ] Commit: `todo: strip trailing CR from Python output in pre-commit hook (D06 T04 §6)`
+- [x] Commit: `todo: strip trailing CR from Python output in pre-commit hook (D06 T04 §6)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_pre_commit_hook` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+> **Verified:** 2026-12-07 | §6 | da00dca8532e4c39eab558d899fa938184690f99
+> **Review:** `docs/reviews/d06-t04-s6.json`
 
 ## 7. Verify candidate contract parity in todo_graph stamp
 
