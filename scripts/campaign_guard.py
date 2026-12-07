@@ -919,14 +919,14 @@ def stop_decision(root: str, session: str) -> dict | None:
                  "hb_still": int(old.get("hb_still", 0) or 0)}  # the heartbeat's count: one progress, two observers
         # An error the heartbeat has not acknowledged yet stays until it is (`hook-error --ack`).
         state.update({k: old[k] for k in ("hook_error", "hook_error_at") if old.get(k)})
-        for hold_key in ("bg_hold_mono_start", "bg_hold_mono_until"):
+        for hold_key in ("bg_hold_mono_start", "bg_hold_mono_until", "bg_hold_wall_until", "bg_hold_boot_id"):
             if hold_key in old:
                 state[hold_key] = old[hold_key]
         if state["fingerprint"] != print_:
             # The tree moved: real progress resets both observers' counts, the trips they share, and any active-task hold.
             state.update(fingerprint=print_, blocks=0, trips=0, hb_still=0)
-            state.pop("bg_hold_mono_start", None)
-            state.pop("bg_hold_mono_until", None)
+            for hold_key in ("bg_hold_mono_start", "bg_hold_mono_until", "bg_hold_wall_until", "bg_hold_boot_id"):
+                state.pop(hold_key, None)
         if state["blocks"] >= MAX_BLOCKS_WITHOUT_PROGRESS:
             # Repeated pushes with no change to the tree mean the session is stuck, not idle: let it stop.
             state.update(blocks=0, trips=state["trips"] + 1, stalled=True, stalled_at=_utc_now())
@@ -1004,6 +1004,24 @@ def _finite_float(value) -> float | None:
     return fval if math.isfinite(fval) else None
 
 
+def _elapsed_clock() -> float:
+    """Monotonic host elapsed clock: uses CLOCK_BOOTTIME on Linux so host suspend counts toward the ceiling,
+    falling back to time.monotonic() on platforms without CLOCK_BOOTTIME."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
+def _boot_id() -> str | None:
+    """Return a unique host boot identifier when available (Linux /proc/sys/kernel/random/boot_id)."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            val = fh.read().strip()
+        return val or None
+    except OSError:
+        return None
+
+
 def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
                     now: float | None = None, mono: float | None = None,
                     max_hold_minutes: int | None = None) -> str:
@@ -1013,8 +1031,8 @@ def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
     and any background-task hold expiry; MAX_HEARTBEAT_STILLS resumptions in a row with no change count one trip; the
     second trip ends the run with reason `stall` through `end`'s own path (checked before any progress reset so late
     output never rescues a twice-tripped run). When `active_task` is supplied for a session-owned RUNNING background
-    task, `hb_still` is held against the host monotonic clock (`time.monotonic()`, sampled inside the repo lock so
-    wall-clock rollbacks and overlapping ticks cannot extend or distort the deadline) until `bg_hold_mono_until`."""
+    task, `hb_still` is held against `_elapsed_clock()` (CLOCK_BOOTTIME on Linux so suspend counts, time.monotonic()
+    otherwise) plus wall-clock upper bound and boot ID, all sampled inside the repo lock."""
     active_task = _validate_active_task(active_task)
     limit_min, limit_s = _resolve_hold_minutes(max_hold_minutes)
     guard = read_guard(root)
@@ -1038,15 +1056,17 @@ def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
             still = None
         if not _same_run(still, guard):
             return "heartbeat-still: the guard changed while noting; nothing written"
-        mono_now = float(mono) if mono is not None else (float(now) if now is not None else time.monotonic())
+        mono_now = float(mono) if mono is not None else (float(now) if now is not None else _elapsed_clock())
+        wall_now = float(now) if now is not None else (float(mono) if mono is not None else time.time())
+        cur_boot = _boot_id()
         state = dict(_read_state_strict(root))
         if int(state.get("trips", 0) or 0) >= 2:
             # The Stop hook counted the second trip since this heartbeat last looked: the run is stalled already.
             return "heartbeat-still: second trip (recorded by the Stop hook); " + _end_locked(root, session, "stall", None)
         if str(state.get("fingerprint", "")) != print_:
             state.update(fingerprint=print_, blocks=0, hb_still=0, trips=0, stalled=False)
-            state.pop("bg_hold_mono_start", None)
-            state.pop("bg_hold_mono_until", None)
+            for hold_key in ("bg_hold_mono_start", "bg_hold_mono_until", "bg_hold_wall_until", "bg_hold_boot_id"):
+                state.pop(hold_key, None)
             _write_json(state_path, state)
             return "heartbeat-still: progress (still count and trips reset)"
         if active_task is not None:
@@ -1055,15 +1075,26 @@ def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
                 hold_until = mono_now + limit_s
                 state["bg_hold_mono_start"] = mono_now
                 state["bg_hold_mono_until"] = hold_until
+                state["bg_hold_wall_until"] = wall_now + limit_s
+                if cur_boot is not None:
+                    state["bg_hold_boot_id"] = cur_boot
                 dirty = True
             else:
                 f_until = _finite_float(state["bg_hold_mono_until"])
                 f_start = _finite_float(state.get("bg_hold_mono_start"))
-                if f_until is None or f_start is None or mono_now < f_start or f_until > mono_now + limit_s:
-                    # Corrupt value, host reboot (monotonic clock restarted), or smaller override: expire conservatively.
+                f_wall = _finite_float(state.get("bg_hold_wall_until"))
+                stored_boot = state.get("bg_hold_boot_id")
+                boot_changed = (stored_boot is not None and cur_boot is not None and stored_boot != cur_boot)
+                wall_expired = (f_wall is not None and wall_now >= f_wall)
+                if (f_until is None or f_start is None or mono_now < f_start
+                        or f_until > mono_now + limit_s or boot_changed or wall_expired):
+                    # Corrupt value, host reboot, overnight pause, or smaller override: expire conservatively.
                     hold_until = mono_now
                     state["bg_hold_mono_start"] = mono_now
                     state["bg_hold_mono_until"] = mono_now
+                    state["bg_hold_wall_until"] = wall_now
+                    if cur_boot is not None:
+                        state["bg_hold_boot_id"] = cur_boot
                     dirty = True
                 else:
                     hold_until = f_until

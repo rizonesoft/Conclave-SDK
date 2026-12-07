@@ -1395,13 +1395,13 @@ class Lifecycle(Workspace):
             self.assertIn("still 2 of", line_next, "expired deadline must not reactivate on a later tick")
 
         # 7b. Scheduled 5-minute ticks with a 30-minute wall-clock rollback between ticks (at elapsed minute 90
-        # of a 120-minute hold): monotonic clock is unaffected, so elapsed minute 120 expires cleanly.
+        # of a 120-minute hold): elapsed clock is unaffected, so elapsed minute 120 expires cleanly.
         self.write("rollback-reset.txt", "changed\n")
         self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=1000.0))
         wall_t = [1_700_000_000.0]
         mono_t = [1000.0]
         with mock.patch.object(guard.time, "time", side_effect=lambda: wall_t[0]), \
-                mock.patch.object(guard.time, "monotonic", side_effect=lambda: mono_t[0]):
+                mock.patch.object(guard, "_elapsed_clock", side_effect=lambda: mono_t[0]):
             for minute in range(0, 120, 5):
                 mono_t[0] = 1000.0 + minute * 60.0
                 wall_t[0] = 1_700_000_000.0 + (minute - (30 if minute >= 90 else 0)) * 60.0
@@ -1412,11 +1412,27 @@ class Lifecycle(Workspace):
             line_exp = guard.heartbeat_still(self.root, SESSION, active_task="task-rb", max_hold_minutes=120)
             self.assertIn("still 1 of", line_exp, "elapsed minute 120 must expire despite 30m wall-clock rollback")
 
-        # 7c. Host reboot (monotonic clock resets below bg_hold_mono_start) expires conservatively.
+        # 7c. Host suspend (CLOCK_BOOTTIME advances across 2h suspend after 30m -> 150m total elapsed -> expires).
+        self.write("suspend-reset.txt", "changed\n")
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=1000.0))
+        with mock.patch.object(guard.time, "CLOCK_BOOTTIME", 7, create=True), \
+                mock.patch.object(guard.time, "clock_gettime", side_effect=[1000.0, 1000.0 + 150 * 60.0], create=True), \
+                mock.patch.object(guard.time, "time", side_effect=[1_700_000_000.0, 1_700_000_000.0 + 150 * 60.0]):
+            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-susp", max_hold_minutes=120))
+            self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-susp", max_hold_minutes=120))
+
+        # 7d. Cross-boot epoch: even if post-reboot uptime (10m) falls inside [5m, 125m], both boot_id change
+        # (Linux) and overnight wall-clock advance (Windows/no boot_id) expire the hold conservatively.
         self.write("reboot-reset.txt", "changed\n")
-        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=5000.0))
-        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=5000.0, max_hold_minutes=120))
-        self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=10.0, max_hold_minutes=120))
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=300.0))
+        with mock.patch.object(guard, "_boot_id", side_effect=["boot-aaa", "boot-bbb"]):
+            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=300.0, now=1_700_000_000.0, max_hold_minutes=120))
+            self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=600.0, now=1_700_000_300.0, max_hold_minutes=120))
+        self.write("overnight-reset.txt", "changed\n")
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=300.0))
+        with mock.patch.object(guard, "_boot_id", return_value=None):
+            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb3", mono=300.0, now=1_700_000_000.0, max_hold_minutes=120))
+            self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb3", mono=600.0, now=1_700_030_000.0, max_hold_minutes=120))
 
         # 8. Unreadable/corrupt state file raises GuardError in heartbeat_still and fails open in stop_hook,
         # preserving the state file intact for retry in both observers.
