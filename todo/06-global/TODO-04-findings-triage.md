@@ -42,7 +42,7 @@ depends_on: ["private-overlay"]
 | 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [x] |
 | 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [x] |
 | 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [x] |
-| 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [ ] |
+| 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [x] |
 | 13 | §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup | §1 | [ ] |
 | 14 | §14 | Audit fleet kit adoption and close drift on lines 8 and 9 | §1 | [ ] |
 | 15 | §15 | Hold heartbeat stall count while background task is RUNNING | §1 | [x] |
@@ -367,9 +367,12 @@ Five open entries were added to `todo/findings.md` after `3435bbf9` (lines 28, 2
 
 - [x] Triage `todo/findings.md` lines 28, 29, and 31 (`design_watch.py` trust caching, smart-mechanics `--base fa89d842` round, and `--effort` removal from `scripts/start-run.ps1` / hand-written launchers): verify each against `HEAD`, fix small repo-local defects or schedule dedicated sections, and strike each line verbatim with its disposition. Done when: lines 28, 29, and 31 are struck with verified SHAs, section IDs, or rationales. Cheaper substitute: striking live repo defects without fixing or scheduling them. Source: `todo/findings.md` lines 28-31.
 - [x] Triage `todo/findings.md` lines 33 and 35 (`D00 T05 §3` three remaining P1 items in `review-dispatch.py` and `three_pass_ok` P1/P2 items in `todo_graph.py`): verify against `HEAD`, schedule each still-live P1/P2 defect in its own single-responsibility section in `todo/06-global/TODO-04-findings-triage.md`, and strike lines 33 and 35 verbatim with their section IDs. Done when: lines 33 and 35 are struck, every scheduled section resolves via `todo-graph.py resolve`, and `todo/findings.md` has 0 unstruck `- ` lines. Cheaper substitute: declining P1 review/stamp defects without scheduling them. Source: `todo/findings.md` lines 33-35.
-- [ ] Commit: `todo: triage findings lines 28 to 35 (D06 T04 §12)`
+- [x] Commit: `todo: triage findings lines 28 to 35 (D06 T04 §12)`
 
 **Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -c "import pathlib; lines=pathlib.Path('todo/findings.md').read_text(encoding='utf-8').splitlines(); bad=[i+1 for i,l in enumerate(lines) if l.startswith('- ') and not l.startswith('- ~~')]; assert not bad, bad; print('OK 0 unstruck in whole file')"` all exit 0.
+
+> **Verified:** 2026-12-07 | §12 | 26754ddfcd2cf7ca2ec1f4a5451afefffb730c78
+> **Review:** `docs/reviews/d06-t04-s12.json`
 
 ## 13. Fail closed on unreadable /proc environ in _pgid_for_cleanup
 
