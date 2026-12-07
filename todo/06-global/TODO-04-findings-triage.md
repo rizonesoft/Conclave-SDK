@@ -238,16 +238,19 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 
 ## 8. Support adopted receipts in todo_graph query rounds
 
-`kits/todo/templates/scripts/lib/todo_graph.py` `query rounds` raises `KeyError: 'reviews'` on a repository whose adopted receipts use a legacy schema (such as `astra` instead of `reviews`). Handle adopted/legacy receipt formats cleanly in `query rounds`, sync via `forge.py self-sync`, and add a regression test on an adopted tree.
+> **Started:** 2026-12-07
+
+`kits/todo/templates/scripts/lib/todo_graph.py` `review_rounds` (invoked by `todo-graph.py query rounds`) raises `KeyError: 'reviews'` on a repository whose adopted receipts use a legacy schema (such as `astra` instead of `reviews`), and crashes with `JSONDecodeError` or `TypeError` on adopted Markdown/non-JSON receipts or `None` round counts. Handle adopted/legacy receipt formats cleanly in `review_rounds` using contained receipt reads, sync via `forge.py self-sync`, and add un-gated regression tests on a mixed standard + adopted tree.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** `review_rounds` (`query rounds`) reads receipt files named by `row.receipt` on stamped sections, including adopted sections registered in `legacy-receipts.json`. Attack/failure vectors: (1) adopted legacy receipts (e.g. `astra` dict/list/string, or arbitrary legacy JSON without `"reviews"`, or Markdown findings files) crash `review_rounds` with `KeyError`, `JSONDecodeError`, or `TypeError` in `sum`/`max` when `rounds_spent` is `None` or a `bool`; (2) a symlink or traversal in an adopted receipt path could escape `layout.receipts` if read with raw `read_text(root / row.receipt)` instead of `_read_contained_receipt_bytes`; (3) silently skipping adopted receipts hides historical sections from `query rounds` output. Mitigations: detect adopted sections via `adopted_stamps(root)[1]`, read adopted receipt bytes through `_read_contained_receipt_bytes`, parse standard `reviews`, legacy `astra` (dict/list/string), generic legacy JSON, and Markdown findings into structured entries marked `"adopted": True` (using `None` only when no round count is recorded, never crashing or fabricating 0), filter `summary` numeric aggregates strictly to non-bool `int` `rounds_spent` values while reporting `"adopted"` count, and keep standard (non-adopted) receipt errors strict.
 
 **Build order:**
 
-1. Inspect `query rounds` and legacy receipt loading in `kits/todo/templates/scripts/lib/todo_graph.py`. Done when: the `KeyError: 'reviews'` site and adopted receipt schema are confirmed.
-2. Teach `query rounds` to read adopted receipts without crashing, run `python forge.py self-sync`, and add a regression test in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
+1. Update `review_rounds` in `kits/todo/templates/scripts/lib/todo_graph.py` (with helper `_adopted_rounds_entry` using `_read_contained_receipt_bytes`) to handle adopted receipts (legacy `astra` dict/list/string, generic legacy JSON, Markdown findings, and receiptless adopted sections) and guard `summary` numeric aggregates against `None`/`bool`, then run `python forge.py self-sync`. Done when: `query rounds` exits 0 via the installed CLI on a tree mixing standard and adopted receipts.
+2. Add un-gated regression tests in `tests/test_todo_graph.py` (matching `-k query_rounds`) exercising `scripts/todo-graph.py query rounds` and `tg.review_rounds` on a mixed standard + adopted tree (legacy `astra` dict/list/string, non-JSON Markdown receipt, receiptless adopted section, unknown-rounds legacy JSON, and byte-equality of installed `scripts/lib/todo_graph.py`). Done when: the Test checkpoint passes.
 
 - [ ] Update `query rounds` in `kits/todo/templates/scripts/lib/todo_graph.py` to handle adopted receipts (including legacy `astra`-style receipts without a `reviews` key) and report their round counts cleanly, then run `python forge.py self-sync`. Done when: `query rounds` exits 0 on a tree mixing standard and adopted receipts. Cheaper substitute: silently skipping adopted receipts with `try/except KeyError`. Source: `todo/findings.md:21`.
 - [ ] Add a regression test in `tests/test_todo_graph.py` running `query rounds` on an adopted tree whose receipts use the legacy `astra` format. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only current-schema receipts. Source: `todo/findings.md:21`.
