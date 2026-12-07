@@ -38,7 +38,7 @@ depends_on: ["private-overlay"]
 | 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [x] |
 | 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [x] |
 | 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [x] |
-| 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [ ] |
+| 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [x] |
 | 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [ ] |
 | 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [ ] |
 | 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [ ] |
@@ -256,9 +256,12 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 
 - [x] Update `query rounds` in `kits/todo/templates/scripts/lib/todo_graph.py` to handle adopted receipts (including legacy `astra`-style receipts without a `reviews` key) and report their round counts cleanly, then run `python forge.py self-sync`. Done when: `query rounds` exits 0 on a tree mixing standard and adopted receipts. Cheaper substitute: silently skipping adopted receipts with `try/except KeyError`. Source: `todo/findings.md:21`.
 - [x] Add a regression test in `tests/test_todo_graph.py` running `query rounds` on an adopted tree whose receipts use the legacy `astra` format. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only current-schema receipts. Source: `todo/findings.md:21`.
-- [ ] Commit: `todo: support adopted receipts in query rounds (D06 T04 §8)`
+- [x] Commit: `todo: support adopted receipts in query rounds (D06 T04 §8)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k query_rounds` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+> **Verified:** 2026-12-07 | §8 | afaa3b252d3188cd7e8e730db59d585c0d4a52db
+> **Review:** `docs/reviews/d06-t04-s8.json`
 
 ## 9. Scope unattended-run stop to this checkout's tmux session
 

@@ -1,0 +1,113 @@
+{
+  "ref": "D06 T04 \u00a78",
+  "title": "Support adopted receipts in todo_graph query rounds",
+  "implementation_sha": "afaa3b252d3188cd7e8e730db59d585c0d4a52db",
+  "date": "2026-12-07",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T04-s8.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "python -B -m unittest -v tests.test_todo_graph -k query_rounds -> OK, 16/16 passed under CONCLAVE_FULL_TESTS=1 and 4/4 under PYTHONUTF8=0, exit 0",
+    "python -B -m unittest tests.test_forge -k self_sync -> OK, 1/1 passed, exit 0",
+    "CI tests.yml red at afaa3b25 (https://github.com/rizonesoft/Conclave-SDK/actions/runs/47757389631, Windows cp1252 decoder in _run_cli), fixed in Astra-approved dcc3e339 (docs/reviews/06-global/2026-12-07-query-rounds-cli-utf8.md) -> green 8/8 at https://github.com/rizonesoft/Conclave-SDK/actions/runs/47760851195"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T04-s8.md",
+    "verdict": "reconciled",
+    "candidate": "afaa3b252d3188cd7e8e730db59d585c0d4a52db",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T04-s8.md",
+    "candidate": "5c82481773bc9a7e5ae425b8921aabf991f0ed42",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "5c82481773bc9a7e5ae425b8921aabf991f0ed42",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 5,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-07T05:31:24Z",
+      "candidate": "319c7024ca40aebd2240d6e1a48ee1f9d028483c",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-07T05:37:20Z",
+      "candidate": "afaa3b252d3188cd7e8e730db59d585c0d4a52db",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}
