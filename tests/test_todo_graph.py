@@ -8428,6 +8428,456 @@ class StampCandidateContractParity(Tree):
         self.assertEqual(self._stamp(sha), "docs/reviews/d00-t01-s1.json")
 
 
+class QueryRoundsAdoptedReceipts(Tree):
+    """D06 T04 §8: query rounds handles adopted/legacy receipts cleanly, enforces containment and integrity,
+    and preserves strict non-adopted receipt validation."""
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", *args], cwd=self.root, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    def _init_git(self):
+        self._git("init", "-q")
+        self._git("config", "user.email", "test@example.com")
+        self._git("config", "user.name", "Test")
+
+    def _run_cli(self):
+        cli = REPO / "scripts" / "todo-graph.py"
+        return subprocess.run(
+            [sys.executable, str(cli), "--root", str(self.root), "query", "rounds"],
+            cwd=self.root, capture_output=True, text=True,
+        )
+
+    def _write_todo_file(self, sections_spec):
+        """Write todo/00-workspace/TODO-01-a.md from a list of dicts:
+        {n, title, done, verified_sha, review_rel}."""
+        rows = []
+        blocks = []
+        for idx, s in enumerate(sections_spec, 1):
+            n = s["n"]
+            status = "[x]" if s["done"] else "[ ]"
+            rows.append(f"| {idx} | §{n} | {s['title']} | -- | {status} |")
+            cb = "[x]" if s["done"] else "[ ]"
+            block = [
+                f"## {n}. {s['title']}",
+                "",
+                "Task body.",
+                "",
+                "**Phase:** 0",
+                "**Needs:** none",
+                "**Surface:** no",
+                "",
+                "**Build order:**",
+                "",
+                f"1. Do step {n}. Done when: ok.",
+                "",
+                f"- {cb} Do step {n}. Done when: ok.",
+                f"- {cb} Commit: `step {n}`",
+                "",
+                "**Test checkpoint:** `true` exits 0.",
+            ]
+            if s["done"] and s.get("verified_sha"):
+                block.append("")
+                block.append(f"> **Verified:** 2026-10-01 | §{n} | {s['verified_sha']}")
+                if s.get("review_rel"):
+                    block.append(f"> **Review:** `{s['review_rel']}`")
+            blocks.append("\n".join(block))
+        file_status = "done" if sections_spec and all(s["done"] for s in sections_spec) else "active"
+        text = (
+            f"---\nschema_version: 1\nid: alpha\ndomain: 00-workspace\nstatus: {file_status}\n"
+            'title: "TODO-01 -- A"\n---\n\n# TODO-01 -- A\n\n> **Goal:** g.\n\n'
+            "> **Current state:** c.\n\n## Inputs\n\n- i\n\n## Outcome\n\n- o\n\n"
+            + ADJACENCY + "\n\n"
+            "## Implementation Order\n\n"
+            "| Order | Section | Deliverable | Depends On | Status |\n"
+            "| ----- | ------- | ----------- | ---------- | ------ |\n"
+            + "\n".join(rows)
+            + "\n\n"
+            + "\n\n".join(blocks)
+            + "\n\n## Verification\n\n- v\n"
+        )
+        self.write(text, name="TODO-01-a.md", domain="00-workspace", index=True)
+        return self.root / "todo/00-workspace/TODO-01-a.md"
+
+    def test_query_rounds_mixed_tree_cli_contract_and_legacy_shapes(self):
+        self._init_git()
+        # Verify installed copy matches kit source byte-for-byte.
+        kit_src = REPO / "kits/todo/templates/scripts/lib/todo_graph.py"
+        installed = REPO / "scripts/lib/todo_graph.py"
+        self.assertEqual(kit_src.read_bytes(), installed.read_bytes())
+
+        (self.root / "docs/reviews/00-workspace").mkdir(parents=True, exist_ok=True)
+        (self.root / "seed.txt").write_text("seed\n", encoding="utf-8")
+        self._git("add", "seed.txt")
+        self._git("commit", "-q", "-m", "seed")
+        sha = self._git("rev-parse", "HEAD")
+
+        # Findings files for adopted current-schema §3 (two independent review loops: max 2 with repeat + max 3 = 5).
+        (self.root / "docs/reviews/00-workspace/D00-T01-s3-a.md").write_text(
+            "## Round 1 (2026-10-01T00:00Z)\n\nfindings\n\n"
+            "## Round 1 (2026-10-01T00:05Z)\n\nfixed\n\n"
+            "## Round 2 (2026-10-01T00:10Z)\n\napproved\n",
+            encoding="utf-8",
+        )
+        (self.root / "docs/reviews/00-workspace/D00-T01-s3-b.md").write_text(
+            "## Round 1 (2026-10-01T01:00Z)\n\nfindings\n\n"
+            "## Round 3 (2026-10-01T01:10Z)\n\nclean\n",
+            encoding="utf-8",
+        )
+
+        # Write adopted receipts for §3..§16 (§17 is genuinely receiptless).
+        adopted_receipts = {
+            3: ("docs/reviews/d00-t01-s3.json", json.dumps({
+                "section": "D00 T01 §3",
+                "reviews": [
+                    {"round": 1, "report": "docs/reviews/00-workspace/D00-T01-s3-a.md", "verdict": "fixed"},
+                    {"round": 1, "report": "docs/reviews/00-workspace/D00-T01-s3-b.md", "verdict": "clean"},
+                ],
+                "completion": {"verdict": "complete"},
+            })),
+            4: ("docs/reviews/d00-t01-s4.json", json.dumps({
+                "astra": {
+                    "rounds": [
+                        {"round": 1, "verdict": "findings"},
+                        {"round": 1, "verdict": "fixed"},
+                        {"round": 2, "verdict": "approved"},
+                    ]
+                }
+            })),
+            5: ("docs/reviews/d00-t01-s5.json", json.dumps({"astra": {"rounds_spent": 0}})),
+            6: ("docs/reviews/d00-t01-s6.json", json.dumps({"astra": {"rounds": True}})),
+            7: ("docs/reviews/d00-t01-s7.json", json.dumps({"astra": {"verdict": "approved"}})),
+            8: ("docs/reviews/d00-t01-s8.json", json.dumps({
+                "astra": [
+                    {"round": 1, "verdict": "fixed"},
+                    {"round": 1, "verdict": "approved"},
+                ]
+            })),
+            9: ("docs/reviews/d00-t01-s9.json", json.dumps({"astra": []})),
+            10: ("docs/reviews/d00-t01-s10.json", json.dumps({"astra": "approved"})),
+            11: ("docs/reviews/d00-t01-s11.json", json.dumps({"astra": 3})),
+            12: ("docs/reviews/d00-t01-s12.json", json.dumps({"astra": True})),
+            13: ("docs/reviews/d00-t01-s13.json", json.dumps({"rounds_spent": 2, "verdict": "ok"})),
+            14: ("docs/reviews/d00-t01-s14.json", json.dumps({"legacy": "metadata-only"})),
+            15: ("docs/reviews/00-workspace/D00-T01-s15.md", (
+                "# Adopted findings\n\n"
+                "```markdown\n## Round 99\n```\n\n"
+                "> ## Round 88\n\n"
+                "## Round 1\n\nfixed\n\n"
+                "## Round 2\n\napproved\n"
+            )),
+            16: ("docs/reviews/00-workspace/D00-T01-s16.md", (
+                "# Adopted notes\n\n"
+                "```\n## Round 7\n```\n\n"
+                "> ## Round 4\n"
+            )),
+        }
+        for rel, content in adopted_receipts.values():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+
+        adopted_specs = []
+        for n in range(3, 18):
+            rel = adopted_receipts[n][0] if n in adopted_receipts else None
+            adopted_specs.append({"n": n, "title": f"Adopted {n}", "done": True, "verified_sha": sha, "review_rel": rel})
+        self._write_todo_file(adopted_specs)
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "pre-adoption state")
+        tg.adopt_stamps(self.root, date="2026-10-01")
+
+        # Now add §1 (standard stamped with passes_spent/pass_cap and kept chain) and §2 (open with kept chain).
+        dispatch = tg.review_dispatch()
+        f1 = self.root / "docs/reviews/00-workspace/D00-T01-s1.md"
+        dispatch.record(f1, {
+            "writer": "claude", "writer_model": "claude-opus-4-6", "reviewer": "astra", "model": "m",
+            "cli": "codex", "effort": "low", "lenses": ["adversarial"], "failover": [],
+            "review": "Minor issue.\nOVERALL: needs-attention",
+        }, "2026-10-21T00:00:00Z")
+        dispatch.record(f1, {
+            "writer": "claude", "writer_model": "claude-opus-4-6", "reviewer": "astra", "model": "m",
+            "cli": "codex", "effort": "low", "lenses": ["adversarial"], "failover": [],
+            "review": "Looks good.\nOVERALL: approve",
+        }, "2026-10-21T00:02:00Z")
+        dispatch.record_completion(f1, {
+            "writer": "claude", "writer_model": "claude-opus-4-6", "reviewer": "astra", "model": "m",
+            "cli": "codex", "effort": "low", "lenses": ["plan-delivery"], "failover": [],
+            "review": "All done.\n\nCOMPLETION: complete",
+        }, "2026-10-21T00:05:00Z", sha)
+        (self.root / "docs/reviews/00-workspace/D00-T01-s1-chain1.md").write_text(envelope(1), encoding="utf-8")
+        (self.root / "docs/reviews/00-workspace/D00-T01-s2-chain1.md").write_text(envelope(1), encoding="utf-8")
+        std_receipt = {
+            "ref": "D00 T01 §1",
+            "implementation_sha": sha,
+            "date": "2026-10-01",
+            "rounds_spent": 2,
+            "round_cap": tg.REVIEW_ROUND_CAP,
+            "passes_spent": 4,
+            "pass_cap": 15,
+            "reviews": [{"round": 2, "report": "docs/reviews/00-workspace/D00-T01-s1.md", "verdict": "clean"}],
+            "checks": ["ok -> OK"],
+            "cap_outcome": None,
+            "completion": {
+                "report": "docs/reviews/00-workspace/D00-T01-s1.md",
+                "verdict": "complete",
+                "candidate": sha,
+                "reviewer": "astra",
+                "model": "m",
+                "filed": [],
+            },
+        }
+        (self.root / "docs/reviews/d00-t01-s1.json").write_text(json.dumps(std_receipt) + "\n", encoding="utf-8")
+        reg_path = self.root / "docs/reviews/legacy-receipts.json"
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg.setdefault("before_plan", {})["D00 T01 §1"] = tg.receipt_digest(std_receipt)
+        reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+        all_specs = [
+            {"n": 1, "title": "Standard 1", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
+            {"n": 2, "title": "Open 2", "done": False, "verified_sha": None, "review_rel": None},
+            *adopted_specs,
+        ]
+        self._write_todo_file(all_specs)
+
+        res = self._run_cli()
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        out = json.loads(res.stdout)
+        refs = [s["ref"] for s in out["sections"]]
+        self.assertEqual(len(refs), len(set(refs)), "each section ref must appear once")
+        self.assertEqual(len(refs), 17)
+        by_ref = {s["ref"]: s for s in out["sections"]}
+
+        # Standard §1 preserves all standard fields.
+        s1 = by_ref["D00 T01 §1"]
+        self.assertFalse(s1.get("adopted", False))
+        self.assertEqual(s1["rounds_spent"], 2)
+        self.assertEqual(s1["round_cap"], tg.REVIEW_ROUND_CAP)
+        self.assertEqual(s1["passes_spent"], 4)
+        self.assertEqual(s1["pass_cap"], 15)
+        self.assertEqual(s1["verdicts"], ["clean"])
+        self.assertEqual(s1["completion"], "complete")
+        self.assertEqual(s1["kept_chains"], [{"file": "docs/reviews/00-workspace/D00-T01-s1-chain1.md", "passes_returned": 1}])
+
+        # Open §2 keeps its kept_chains and is not marked adopted.
+        s2 = by_ref["D00 T01 §2"]
+        self.assertTrue(s2["open"])
+        self.assertEqual(s2["kept_chains"], [{"file": "docs/reviews/00-workspace/D00-T01-s2-chain1.md", "passes_returned": 1}])
+
+        expected_adopted = {
+            "D00 T01 §3": (5, ["fixed", "clean"]),
+            "D00 T01 §4": (2, ["findings", "fixed", "approved"]),
+            "D00 T01 §5": (0, []),
+            "D00 T01 §6": (None, []),
+            "D00 T01 §7": (1, ["approved"]),
+            "D00 T01 §8": (1, ["fixed", "approved"]),
+            "D00 T01 §9": (0, []),
+            "D00 T01 §10": (1, ["approved"]),
+            "D00 T01 §11": (3, []),
+            "D00 T01 §12": (None, []),
+            "D00 T01 §13": (2, ["ok"]),
+            "D00 T01 §14": (None, []),
+            "D00 T01 §15": (2, []),
+            "D00 T01 §16": (None, []),
+            "D00 T01 §17": (None, []),
+        }
+        for ref, (exp_rounds, exp_verdicts) in expected_adopted.items():
+            entry = by_ref[ref]
+            self.assertTrue(entry.get("adopted"), msg=f"{ref} must be marked adopted")
+            self.assertEqual(entry["rounds_spent"], exp_rounds, msg=f"{ref} rounds_spent mismatch")
+            self.assertEqual(entry["verdicts"], exp_verdicts, msg=f"{ref} verdicts mismatch")
+
+        # Exact summary: 16 stamped (1 standard + 15 adopted, open §2 excluded), 11 countable ints sum to 19.
+        summary = out["summary"]
+        self.assertEqual(summary["stamped"], 16)
+        self.assertEqual(summary["adopted"], 15)
+        self.assertEqual(summary["rounds"], 19)
+        self.assertEqual(summary["mean"], round(19 / 11, 2))
+        self.assertEqual(summary["max"], 5)
+
+        # Focused check: 1 standard (2 rounds) + 1 receiptless adopted + 1 open -> stamped=2, adopted=1, rounds=2, mean=2.0, max=2.
+        self._write_todo_file([
+            {"n": 1, "title": "Standard 1", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
+            {"n": 2, "title": "Open 2", "done": False, "verified_sha": None, "review_rel": None},
+            {"n": 17, "title": "Adopted 17", "done": True, "verified_sha": sha, "review_rel": None},
+        ])
+        res_pair = self._run_cli()
+        self.assertEqual(res_pair.returncode, 0, msg=res_pair.stderr)
+        s_pair = json.loads(res_pair.stdout)["summary"]
+        self.assertEqual((s_pair["stamped"], s_pair["adopted"], s_pair["rounds"], s_pair["mean"], s_pair["max"]),
+                         (2, 1, 2, 2.0, 2))
+
+        # All-unknown adopted tree -> stamped=1, adopted=1, rounds=0, mean=None, max=None.
+        self._write_todo_file([
+            {"n": 17, "title": "Adopted 17", "done": True, "verified_sha": sha, "review_rel": None},
+        ])
+        res_unk = self._run_cli()
+        self.assertEqual(res_unk.returncode, 0, msg=res_unk.stderr)
+        s_unk = json.loads(res_unk.stdout)["summary"]
+        self.assertEqual((s_unk["stamped"], s_unk["adopted"], s_unk["rounds"], s_unk["mean"], s_unk["max"]),
+                         (1, 1, 0, None, None))
+
+    def test_query_rounds_refuses_tampered_missing_invalid_utf8_and_strict_standard(self):
+        self._init_git()
+        (self.root / "docs/reviews/00-workspace").mkdir(parents=True, exist_ok=True)
+        (self.root / "seed.txt").write_text("seed\n", encoding="utf-8")
+        self._git("add", "seed.txt")
+        self._git("commit", "-q", "-m", "seed")
+        sha = self._git("rev-parse", "HEAD")
+
+        report_path = self.root / "docs/reviews/00-workspace/D00-T01-s1.md"
+        report_path.write_text("## Round 1\n\napproved\n", encoding="utf-8")
+        receipt1 = self.root / "docs/reviews/d00-t01-s1.json"
+        receipt1.write_text(json.dumps({
+            "reviews": [{"round": 1, "report": "docs/reviews/00-workspace/D00-T01-s1.md", "verdict": "approved"}]
+        }), encoding="utf-8")
+        receipt2 = self.root / "docs/reviews/d00-t01-s2.json"
+        receipt2.write_text(json.dumps({"astra": {"rounds": 2}}), encoding="utf-8")
+
+        self._write_todo_file([
+            {"n": 1, "title": "Adopted report", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
+            {"n": 2, "title": "Adopted astra", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s2.json"},
+        ])
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "adopted baseline")
+        tg.adopt_stamps(self.root, date="2026-10-01")
+
+        # 1. Tampered embedded report (receipt byte-identical, only report edited to another valid round).
+        orig_report = report_path.read_bytes()
+        report_path.write_text("## Round 9\n\napproved\n", encoding="utf-8")
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "tampered embedded report must be refused")
+        report_path.write_bytes(orig_report)
+
+        # 2. Missing recorded adopted receipt after adoption.
+        orig_r2 = receipt2.read_bytes()
+        receipt2.unlink()
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "missing recorded adopted receipt must be refused")
+
+        # 3. Truncated/modified recorded adopted receipt.
+        receipt2.write_bytes(b'{"astra":')
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "truncated adopted receipt must be refused")
+        receipt2.write_bytes(orig_r2)
+
+        # 4. Registered invalid UTF-8 bytes (digest matches registry, UTF-8 decode must refuse cleanly naming file).
+        bad_bytes = b"\xff\xfe\xfd"
+        receipt2.write_bytes(bad_bytes)
+        reg_path = self.root / "docs/reviews/legacy-receipts.json"
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg["adopted"]["D00 T01 §2"]["receipt"] = tg._digest(bad_bytes)
+        reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("d00-t01-s2.json", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
+        # Restore valid receipt2 + registry.
+        receipt2.write_bytes(orig_r2)
+        reg["adopted"]["D00 T01 §2"]["receipt"] = tg._digest(orig_r2)
+        reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+
+        # 5. Direct tg.review_rounds with injected OSError on read refuses.
+        with mock.patch.object(tg, "_read_contained_receipt_bytes", side_effect=tg.Refused("cannot read adopted receipt")):
+            with self.assertRaises(tg.Refused):
+                tg.review_rounds(self.root)
+
+        # 6. Malformed non-adopted (standard) receipt still fails strictly.
+        bad_std = self.root / "docs/reviews/d00-t01-s3.json"
+        bad_std.write_text(json.dumps({"astra": {"rounds": 1}}), encoding="utf-8")
+        self._write_todo_file([
+            {"n": 1, "title": "Adopted report", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
+            {"n": 3, "title": "Bad standard", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s3.json"},
+        ])
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "malformed non-adopted receipt must still fail strictly")
+
+    def test_query_rounds_refuses_outer_and_embedded_traversal_and_symlinks(self):
+        self._init_git()
+        (self.root / "docs/reviews/00-workspace").mkdir(parents=True, exist_ok=True)
+        (self.root / "outside.md").write_text("## Round 4\n", encoding="utf-8")
+        (self.root / "outside.json").write_text(json.dumps({"astra": 2}), encoding="utf-8")
+        self._git("add", "outside.md", "outside.json")
+        self._git("commit", "-q", "-m", "outside")
+        sha = self._git("rev-parse", "HEAD")
+
+        # 1. Embedded report traversal inside an adopted current-schema receipt.
+        r1 = self.root / "docs/reviews/d00-t01-s1.json"
+        r1.write_text(json.dumps({
+            "reviews": [{"round": 1, "report": "docs/reviews/../../outside.md", "verdict": "ok"}]
+        }), encoding="utf-8")
+        self._write_todo_file([
+            {"n": 1, "title": "Embedded traversal", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
+        ])
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "embedded traversal")
+        tg.adopt_stamps(self.root, date="2026-10-01")
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "embedded report traversal must be refused")
+
+        # 2. Outer adopted receipt traversal via tampered registry + Review line.
+        reg_path = self.root / "docs/reviews/legacy-receipts.json"
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg["adopted"]["D00 T01 §1"]["review"] = "docs/reviews/../../outside.json"
+        reg["adopted"]["D00 T01 §1"]["receipt"] = tg._digest((self.root / "outside.json").read_bytes())
+        reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+        self._write_todo_file([
+            {"n": 1, "title": "Outer traversal", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/../../outside.json"},
+        ])
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "outer receipt traversal must be refused")
+
+        # 3. Symlinked outer receipt and symlinked embedded report (when OS permits symlink creation).
+        sym_outer = self.root / "docs/reviews/sym-outer.json"
+        sym_report = self.root / "docs/reviews/00-workspace/sym-report.md"
+        try:
+            sym_outer.symlink_to(self.root / "outside.json")
+            sym_report.symlink_to(self.root / "outside.md")
+        except OSError:
+            return
+        reg["adopted"]["D00 T01 §1"]["review"] = "docs/reviews/sym-outer.json"
+        reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+        self._write_todo_file([
+            {"n": 1, "title": "Symlink outer", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/sym-outer.json"},
+        ])
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "symlinked outer receipt must be refused")
+
+        r1.write_text(json.dumps({
+            "reviews": [{"round": 1, "report": "docs/reviews/00-workspace/sym-report.md", "verdict": "ok"}]
+        }), encoding="utf-8")
+        reg["adopted"]["D00 T01 §1"]["review"] = "docs/reviews/d00-t01-s1.json"
+        reg["adopted"]["D00 T01 §1"]["receipt"] = tg._digest(r1.read_bytes())
+        reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+        self._write_todo_file([
+            {"n": 1, "title": "Symlink report", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
+        ])
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "symlinked embedded report must be refused")
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle-bound containment check")
+    def test_query_rounds_windows_handle_bound_containment(self):
+        (self.root / "docs/reviews").mkdir(parents=True, exist_ok=True)
+        in_receipt = self.root / "docs/reviews/d00-t01-s1.json"
+        in_receipt.write_text('{"astra": 1}\n', encoding="utf-8")
+        outside = self.root / "outside.json"
+        outside.write_text('{"secret": "escaped"}\n', encoding="utf-8")
+
+        real_open = os.open
+        swapped = {"done": False}
+
+        def swap_to_outside(path, flags, *args, **kwargs):
+            if not swapped["done"] and pathlib.Path(path).resolve(strict=False) == in_receipt.resolve(strict=False):
+                swapped["done"] = True
+                return real_open(outside, flags, *args, **kwargs)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=swap_to_outside):
+            with self.assertRaises(tg.Refused) as ctx:
+                tg._read_contained_receipt_bytes(self.root, "docs/reviews/d00-t01-s1.json")
+        self.assertIn("escaped", str(ctx.exception).lower())
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -692,6 +692,37 @@ def _open_dir_chain_nofollow(base_dir, parent_parts):
         raise Refused(f"cannot open adopted receipt directory safely: {exc.strerror or type(exc).__name__}") from None
 
 
+def _windows_verify_handle_path(fd, expected_resolved, receipts_dir, registry_resolved, review_rel):
+    """On Windows, verify the opened file handle's kernel-resolved final path stays bound to the
+    validated target inside `receipts_dir` before reading any bytes (defeats directory-to-junction swaps)."""
+    import ctypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_final = kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    get_final.restype = ctypes.c_uint32
+    handle = msvcrt.get_osfhandle(fd)
+    needed = get_final(handle, None, 0, 0)
+    if needed == 0:
+        raise Refused(f"cannot verify opened handle path for adopted receipt {review_rel!r}")
+    buf = ctypes.create_unicode_buffer(needed)
+    written = get_final(handle, buf, needed, 0)
+    if written == 0 or written >= needed:
+        raise Refused(f"cannot verify opened handle path for adopted receipt {review_rel!r}")
+    raw = buf.value
+    if raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    actual = Path(os.path.normcase(os.path.realpath(raw)))
+    rec_dir = Path(os.path.normcase(str(receipts_dir)))
+    reg_norm = Path(os.path.normcase(str(registry_resolved)))
+    exp_norm = Path(os.path.normcase(str(expected_resolved)))
+    if not actual.is_relative_to(rec_dir) or actual == rec_dir or actual == reg_norm or actual != exp_norm:
+        raise Refused(f"adopted receipt handle escaped {receipts_dir}: {review_rel!r}")
+
+
 def _read_contained_receipt_bytes(root, review_rel):
     """Read an adopted receipt strictly inside `receipts_folder(root)` without following links. Returns `None` only when genuinely absent."""
     candidate, exists, root_real, rel_from_root = _contain_adopted_receipt(root, review_rel)
@@ -726,10 +757,13 @@ def _read_contained_receipt_bytes(root, review_rel):
         finally:
             os.close(parent_fd)
 
-    # Windows: re-validate immediately before opening without following links/reparse points.
-    candidate, exists, _, _ = _contain_adopted_receipt(root, review_rel)
+    # Windows: re-validate immediately before opening, then bind-check the open handle's final path.
+    candidate, exists, root_real, _ = _contain_adopted_receipt(root, review_rel)
     if not exists:
         return None
+    receipts_dir = (root_real / receipts_folder(root)).resolve(strict=False)
+    registry_resolved = (receipts_dir / LEGACY_RECEIPTS).resolve(strict=False)
+    expected_resolved = candidate.resolve(strict=False)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(candidate, flags)
@@ -741,6 +775,8 @@ def _read_contained_receipt_bytes(root, review_rel):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise Refused(f"adopted receipt path must be a regular file: {review_rel!r}")
+        if os.name == "nt":
+            _windows_verify_handle_path(fd, expected_resolved, receipts_dir, registry_resolved, review_rel)
         chunks = []
         while True:
             chunk = os.read(fd, 65536)
@@ -3216,19 +3252,58 @@ def adjacency_report(root=ROOT):
     return report
 
 
-def rounds_recorded(root, reviews):
+def _non_bool_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _strip_markdown_quoted_and_fenced(text):
+    """Remove fenced code blocks and blockquote lines so quoted or example headings are not counted as rounds."""
+    out = []
+    fence = None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if fence is None:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence = m.group(1)[0] * len(m.group(1))
+                continue
+            if stripped.startswith(">"):
+                continue
+            out.append(line)
+        else:
+            if stripped.startswith(fence) and stripped.strip(fence[0]).strip() == "":
+                fence = None
+    return "\n".join(out)
+
+
+LEGACY_ROUND_HEADING = re.compile(r"^## Round ([0-9]+)\b", re.M)
+
+
+def _markdown_round_numbers(text):
+    """Extract recorded round numbers from a findings file, ignoring quoted/fenced headings."""
+    parsed = review_dispatch().read_rounds(text)
+    if parsed:
+        return [e["number"] for e in parsed if _non_bool_int(e.get("number"))]
+    cleaned = _strip_markdown_quoted_and_fenced(text)
+    return [int(n) for n in LEGACY_ROUND_HEADING.findall(cleaned)]
+
+
+def rounds_recorded(root, reviews, reader=None):
     """Review rounds spent on a section, summed over its findings files (one per review loop): in each, the highest
     round the dispatcher recorded (an outage round that returned no review counts) or the highest round named for
     that file on the command line, whichever is higher."""
     spent = 0
     for report in dict.fromkeys(r["report"] for r in reviews):
-        named = max(r["round"] for r in reviews if r["report"] == report)
-        path = Path(root) / report
-        text = path.read_bytes().decode("utf-8") if path.is_file() else ""  # as written: the dispatcher keeps "\r"
+        named_vals = [r["round"] for r in reviews if r["report"] == report and _non_bool_int(r.get("round"))]
+        named = max(named_vals) if named_vals else 0
+        if reader is not None:
+            text = reader(report)
+        else:
+            path = Path(root) / report
+            text = path.read_bytes().decode("utf-8") if path.is_file() else ""  # as written: the dispatcher keeps "\r"
         # The dispatcher's reader, so a round heading quoted inside a review is not counted; a report it cannot read
-        # (one older than its format) falls back to the headings, and a new receipt refuses such a report anyway.
-        parsed = review_dispatch().read_rounds(text)
-        recorded = [e["number"] for e in parsed] if parsed is not None else [int(n) for n in ROUND_RECORD.findall(text)]
+        # (one older than its format) falls back to non-fenced, non-quoted headings.
+        recorded = _markdown_round_numbers(text)
         spent += max([named, *recorded])
     return spent
 
@@ -4054,12 +4129,207 @@ def replan(root, ref, date, now):
         dispatch._release_held()
 
 
+def _read_adopted_report_text(root, adoption_commit, report_rel):
+    """Read an embedded findings report referenced by an adopted current-schema receipt, enforcing
+    receipt-folder containment and verifying its bytes against the frozen adoption commit."""
+    disk_bytes = _read_contained_receipt_bytes(root, report_rel)
+    require(adoption_commit is not None, f"adopted report cannot be verified without an adoption commit: {report_rel!r}")
+    norm_rel = Path(report_rel).as_posix()
+    spec = f"{adoption_commit}:{norm_rel}"
+    kind_proc = subprocess.run(
+        ["git", "cat-file", "-t", spec], cwd=root, capture_output=True, text=True,
+    )
+    if kind_proc.returncode == 0 and kind_proc.stdout.strip() == "blob":
+        blob_proc = subprocess.run(["git", "show", spec], cwd=root, capture_output=True)
+        require(blob_proc.returncode == 0, f"cannot read adopted report at {adoption_commit[:8]}: {report_rel!r}")
+        if disk_bytes is None or (disk_bytes != blob_proc.stdout and disk_bytes.replace(b"\r\n", b"\n") != blob_proc.stdout):
+            raise Refused(f"adopted report changed since adoption {adoption_commit[:8]}: {report_rel!r}")
+    else:
+        if disk_bytes is not None:
+            raise Refused(f"adopted report not present at adoption {adoption_commit[:8]}: {report_rel!r}")
+        return ""
+    try:
+        return disk_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused(f"adopted report is not valid UTF-8: {report_rel!r}") from None
+
+
+def _rounds_from_list(items):
+    """Extract (rounds_spent, verdicts) from a legacy list of round dicts or verdict strings."""
+    if not items:
+        return 0, []
+    verdicts = []
+    round_nums = []
+    for item in items:
+        if isinstance(item, dict):
+            if _non_bool_int(item.get("round")):
+                round_nums.append(item["round"])
+            for key in ("verdict", "status", "outcome"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    verdicts.append(val.strip())
+                    break
+        elif isinstance(item, str) and item.strip():
+            verdicts.append(item.strip())
+    spent = max(round_nums) if round_nums else len(items)
+    return spent, verdicts
+
+
+def _adopted_rounds_entry(root, row, adopted_entry, adoption_commit):
+    """Build one `review_rounds` entry for an adopted section, verifying containment and recorded digest."""
+    entry = {
+        "ref": row.ref,
+        "adopted": True,
+        "rounds_spent": None,
+        "round_cap": None,
+        "verdicts": [],
+        "cap_outcome": None,
+        "completion": None,
+    }
+    recorded_review = adopted_entry["review"]
+    if recorded_review is None:
+        require(not row.receipt, f"adopted receiptless section has unexpected receipt: {row.ref}")
+        return entry
+    require(row.receipt == recorded_review,
+            f"adopted receipt path mismatch for {row.ref}: {row.receipt!r} != {recorded_review!r}")
+    raw = _read_contained_receipt_bytes(root, recorded_review)
+    require(raw is not None, f"adopted receipt missing: {recorded_review}")
+    require(_digest(raw) == adopted_entry["receipt"], f"adopted receipt digest mismatch: {recorded_review}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused(f"adopted receipt is not valid UTF-8: {recorded_review}") from None
+
+    try:
+        data = json.loads(text)
+    except ValueError:
+        nums = _markdown_round_numbers(text)
+        entry["rounds_spent"] = max(nums) if nums else None
+        return entry
+
+    if not isinstance(data, dict):
+        return entry
+
+    if _non_bool_int(data.get("round_cap")):
+        entry["round_cap"] = data["round_cap"]
+    if data.get("cap_outcome") is not None:
+        entry["cap_outcome"] = data["cap_outcome"]
+    comp = data.get("completion")
+    if isinstance(comp, dict):
+        entry["completion"] = comp.get("verdict")
+    elif isinstance(comp, str) and comp.strip():
+        entry["completion"] = comp.strip()
+
+    if isinstance(data.get("reviews"), list):
+        reviews = data["reviews"]
+        entry["verdicts"] = [
+            r["verdict"] for r in reviews
+            if isinstance(r, dict) and isinstance(r.get("verdict"), str) and r["verdict"].strip()
+        ]
+        if _non_bool_int(data.get("rounds_spent")):
+            entry["rounds_spent"] = data["rounds_spent"]
+        elif not reviews:
+            entry["rounds_spent"] = 0
+        else:
+            report_reviews = [r for r in reviews if isinstance(r, dict) and isinstance(r.get("report"), str)]
+            if report_reviews:
+                entry["rounds_spent"] = rounds_recorded(
+                    root, report_reviews,
+                    reader=lambda rel: _read_adopted_report_text(root, adoption_commit, rel),
+                )
+            else:
+                spent, _ = _rounds_from_list(reviews)
+                entry["rounds_spent"] = spent
+        if _non_bool_int(data.get("passes_spent")) and _non_bool_int(data.get("pass_cap")):
+            entry.update(passes_spent=data["passes_spent"], pass_cap=data["pass_cap"])
+        return entry
+
+    if "astra" in data:
+        astra = data["astra"]
+        if isinstance(astra, dict):
+            spent = None
+            verdicts = []
+            if _non_bool_int(astra.get("rounds_spent")):
+                spent = astra["rounds_spent"]
+            elif _non_bool_int(astra.get("rounds")):
+                spent = astra["rounds"]
+            elif isinstance(astra.get("rounds"), list):
+                spent, verdicts = _rounds_from_list(astra["rounds"])
+            elif _non_bool_int(astra.get("round")):
+                spent = astra["round"]
+            if not verdicts:
+                for key in ("verdict", "status", "outcome"):
+                    val = astra.get(key)
+                    if isinstance(val, str) and val.strip():
+                        verdicts = [val.strip()]
+                        break
+            if spent is None:
+                if _non_bool_int(data.get("rounds_spent")):
+                    spent = data["rounds_spent"]
+                elif _non_bool_int(data.get("rounds")):
+                    spent = data["rounds"]
+                elif isinstance(data.get("rounds"), list):
+                    spent, top_verdicts = _rounds_from_list(data["rounds"])
+                    if not verdicts:
+                        verdicts = top_verdicts
+                elif _non_bool_int(data.get("round")):
+                    spent = data["round"]
+                elif verdicts or any(isinstance(astra.get(k), str) and astra[k].strip() for k in ("findings", "review")):
+                    spent = 1
+            entry["rounds_spent"] = spent
+            entry["verdicts"] = verdicts
+        elif isinstance(astra, list):
+            spent, verdicts = _rounds_from_list(astra)
+            entry["rounds_spent"] = spent
+            entry["verdicts"] = verdicts
+        elif isinstance(astra, str):
+            val = astra.strip()
+            entry["rounds_spent"] = 1 if val else None
+            entry["verdicts"] = [val] if val else []
+        elif _non_bool_int(astra):
+            entry["rounds_spent"] = astra
+        return entry
+
+    # Generic legacy JSON dict without `reviews` or `astra`.
+    spent = None
+    verdicts = []
+    if _non_bool_int(data.get("rounds_spent")):
+        spent = data["rounds_spent"]
+    elif _non_bool_int(data.get("rounds")):
+        spent = data["rounds"]
+    elif isinstance(data.get("rounds"), list):
+        spent, verdicts = _rounds_from_list(data["rounds"])
+    elif _non_bool_int(data.get("round")):
+        spent = data["round"]
+    if not verdicts:
+        if isinstance(data.get("verdicts"), list):
+            verdicts = [v.strip() for v in data["verdicts"] if isinstance(v, str) and v.strip()]
+        else:
+            for key in ("verdict", "status", "outcome"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    verdicts = [val.strip()]
+                    break
+    entry["rounds_spent"] = spent
+    entry["verdicts"] = verdicts
+    return entry
+
+
 def review_rounds(root=ROOT):
     """Rounds spent per stamped section, from each receipt (or its findings files, for receipts older than the
     rounds_spent field), and a summary for tuning the cap."""
     root = Path(root)
+    adoption, adopted = adopted_stamps(root)
+    adoption_commit = adoption["commit"] if adoption else None
     sections = []
     for row in ordered(graph(root)):
+        if row.done and row.ref in adopted:
+            entry = _adopted_rounds_entry(root, row, adopted[row.ref], adoption_commit)
+            chains = kept_chains(root, row.ref)
+            if chains:
+                entry["kept_chains"] = chains
+            sections.append(entry)
+            continue
         if not row.done or not row.receipt:
             # A section re-planned and not yet stamped: its kept chains are the history its new chain builds on.
             chains = kept_chains(root, row.ref) if not row.done else []
@@ -4078,11 +4348,14 @@ def review_rounds(root=ROOT):
         if chains:
             entry["kept_chains"] = chains
         sections.append(entry)
-    spent = [s["rounds_spent"] for s in sections if "rounds_spent" in s]
+    stamped_sections = [s for s in sections if not s.get("open")]
+    counted = [s["rounds_spent"] for s in stamped_sections if _non_bool_int(s.get("rounds_spent"))]
     return {"cap": REVIEW_ROUND_CAP, "sections": sections,
-            "summary": {"stamped": len(spent), "rounds": sum(spent),
-                        "mean": round(sum(spent) / len(spent), 2) if spent else None,
-                        "max": max(spent, default=None),
+            "summary": {"stamped": len(stamped_sections),
+                        "adopted": sum(bool(s.get("adopted")) for s in stamped_sections),
+                        "rounds": sum(counted),
+                        "mean": round(sum(counted) / len(counted), 2) if counted else None,
+                        "max": max(counted, default=None),
                         "stopped_at_cap": sum(any(v.startswith("stopped-at-") for v in s.get("verdicts", ()))
                                               for s in sections),
                         "capped": sum(s.get("completion") == "capped" for s in sections),
