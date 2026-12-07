@@ -186,7 +186,9 @@ In `kits/todo/templates/scripts/lib/todo_graph.py` (`session_needs`) and `kits/u
 
 ## 6. Strip CR from Python output in pre-commit under Git Bash
 
-> **Started:** 2026-12-07
+> **Started:** 2026-12-07T00:59Z
+
+**Corrected 2026-12-07:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-07; its review chain is kept as `docs/reviews/06-global/D06-T04-s6-chain1.md`.
 
 In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native Windows Python can carry trailing `\r` characters under Git Bash, causing a receipt-only commit to miss the `docs/reviews/` pathspec check and skip validation (and corrupting `wt_name`, `shell_pid`, and `classify_commits` fields in `--commit`/`--commit-range` modes). Strip only the single trailing `\r` output terminator from Python stdout captures in the hook using POSIX `sh` parameter expansion (`cr=$(printf '\r')`; `${var%"$cr"}`), sync via `forge.py self-sync`, and add regression tests.
 
