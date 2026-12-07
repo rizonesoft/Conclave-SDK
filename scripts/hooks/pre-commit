@@ -30,6 +30,7 @@ if [ -z "$python" ]; then
     echo "pre-commit: Python is needed to check the TODO graph" >&2
     exit 1
 fi
+cr=$(printf '\r')
 
 mode=staged
 commit_arg=
@@ -98,10 +99,14 @@ if [ "$mode" = "staged" ]; then
     # commit holds the staged todo/plan.json, and the check reads the working tree's, so both folders are watched: when
     # they differ, todo/plan.json itself is unstaged and the check below refuses until it is staged.
     receipts=$("$python" -I "$scripts_dir/todo-graph.py" --root "$root" receipts) || exit 1
+    receipts=${receipts%"$cr"}
     staged=$( (git show :todo/plan.json 2>/dev/null || echo '{}') | "$python" -I "$scripts_dir/todo-graph.py" --root "$root" receipts --config -) || exit 1
+    staged=${staged%"$cr"}
     # The generated plan's path, read the same two ways: it may live outside todo/.
     plan=$("$python" -I "$scripts_dir/todo-graph.py" --root "$root" plan-path) || exit 1
+    plan=${plan%"$cr"}
     staged_plan=$( (git show :todo/plan.json 2>/dev/null || echo '{}') | "$python" -I "$scripts_dir/todo-graph.py" --root "$root" plan-path --config -) || exit 1
+    staged_plan=${staged_plan%"$cr"}
     git diff --cached --name-only -- todo/ "$receipts/" "$staged/" "$plan" "$staged_plan" | grep -q . || exit 0
 
     # The check reads the working tree, so the TODO files and the review receipts and findings they cite must be exactly
@@ -137,6 +142,7 @@ esac
 wt_base="$git_common_dir/conclave-pre-commit-worktrees"
 # Record the native OS PID of this shell so Windows OpenProcess checks match (MSYS $$ differs from Windows PID).
 shell_pid=$("$python" -I -c 'import os; print(os.getppid())') || exit 1
+shell_pid=${shell_pid%"$cr"}
 
 # Discover and recover abandoned worktrees and orphaned PID markers created by a terminated earlier invocation without
 # disturbing live ones or any unrelated worktree in the repository.
@@ -278,6 +284,7 @@ validate_todo_worktree() {
         return 1
     }
     wt_name=$("$python" -I -c 'import os, uuid; print(f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}")') || return 1
+    wt_name=${wt_name%"$cr"}
     active_wt="$wt_base/$wt_name"
     active_pid_file="$wt_base/$wt_name.pid"
     printf '%s\n' "$shell_pid" > "$active_pid_file" || {
@@ -472,6 +479,7 @@ run_classified_plan() {
     IFS='
 '
     for line in $plan_lines; do
+        line=${line%"$cr"}
         [ -z "$line" ] && continue
         IFS=$tab
         set -- $line

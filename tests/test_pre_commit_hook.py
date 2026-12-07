@@ -218,6 +218,245 @@ class PreCommitHook(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git (which runs the hook with its own shell)")
+class PreCommitCrlfPythonOutput(unittest.TestCase):
+    """D06 T04 §6: native Windows Python CRLF stdout under POSIX sh / Git Bash."""
+
+    def setUp(self):
+        self.tmp = Scratch()
+        self.root = pathlib.Path(self.tmp.name)
+        for rel, source in FILES.items():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, self.root / rel)
+        (self.root / HOOK).chmod(0o755)
+        todo = self.root / "todo/00-workspace"
+        todo.mkdir(parents=True)
+        (todo / "TODO-01-a.md").write_text(todo_file([(1, "A", 0, "none", "--")]), encoding="utf-8")
+        (todo / "INDEX.md").write_text("# Index\n- TODO-01-a.md\n", encoding="utf-8")
+        (self.root / "todo/TODO-00-INDEX.md").write_text("# Index\n- 00-workspace/TODO-01-a.md\n", encoding="utf-8")
+        self.sync()
+        for args in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"],
+                     ["config", "core.autocrlf", "false"], ["add", "-A"], ["commit", "-qm", "seed"],
+                     ["config", "core.hooksPath", "scripts/hooks"]):
+            self.git(*args)
+        self.bin_tmp = Scratch()
+        self.bin_dir = pathlib.Path(self.bin_tmp.name)
+        self.log_path = self.bin_dir / "proxy-log.jsonl"
+        proxy_py = self.bin_dir / "crlf_proxy.py"
+        proxy_py.write_text(
+            "import json, os, pathlib, subprocess, sys\n"
+            "real_py = sys.argv[1]\n"
+            "rest = sys.argv[2:]\n"
+            "log_file = os.environ.get('CONCLAVE_TEST_LOG')\n"
+            "if log_file and len(rest) >= 3 and rest[0] == '-I' and rest[1] == '-c' and 'glob(\"[0-9][0-9]-*/TODO-*.md\")' in rest[2]:\n"
+            "    wt_dir = pathlib.Path(rest[3]) if len(rest) > 3 else None\n"
+            "    pid_files = {}\n"
+            "    if wt_dir is not None and wt_dir.parent.is_dir():\n"
+            "        for p in sorted(wt_dir.parent.iterdir()):\n"
+            "            if p.name.endswith('.pid'):\n"
+            "                pid_files[p.name] = p.read_bytes().decode('latin-1')\n"
+            "    rec = {'kind': 'check_fresh_tree', 'args': rest[3:], 'pid_files': pid_files}\n"
+            "    with open(log_file, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps(rec) + '\\n')\n"
+            "res = subprocess.run([real_py, *rest], stdin=sys.stdin.buffer, stdout=subprocess.PIPE)\n"
+            "out = res.stdout.replace(b'\\r\\n', b'\\n').replace(b'\\n', b'\\r\\n')\n"
+            "sys.stdout.buffer.write(out)\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.exit(res.returncode)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        wrapper = self.bin_dir / "python3"
+        real_py_posix = pathlib.Path(sys.executable).as_posix()
+        proxy_posix = proxy_py.as_posix()
+        wrapper.write_text(
+            f'#!/bin/sh\nexec "{real_py_posix}" -I "{proxy_posix}" "{real_py_posix}" "$@"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        wrapper.chmod(0o755)
+        self.crlf_env = dict(os.environ)
+        self.crlf_env["PATH"] = str(self.bin_dir) + os.pathsep + self.crlf_env.get("PATH", "")
+
+    def tearDown(self):
+        self.bin_tmp.cleanup()
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True, check=True)
+
+    def sync(self):
+        subprocess.run([sys.executable, str(self.root / "scripts/todo-graph.py"), "plan", "--sync"], check=True,
+                       capture_output=True)
+
+    def commit(self):
+        return subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "tick"], capture_output=True, text=True)
+
+    def tick(self):
+        path = self.root / "todo/00-workspace/TODO-01-a.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
+
+    def commit_crlf(self):
+        return subprocess.run(
+            ["git", "-C", str(self.root), "commit", "-qm", "crlf-test"],
+            capture_output=True, text=True, env=self.crlf_env,
+        )
+
+    def _find_sh(self):
+        git_path = shutil.which("git")
+        if os.name == "nt" and git_path:
+            git_dir = pathlib.Path(git_path).resolve().parent
+            for rel in ("../bin/sh.exe", "../usr/bin/sh.exe", "../../usr/bin/sh.exe"):
+                cand = (git_dir / rel).resolve()
+                if cand.is_file():
+                    return str(cand)
+        return shutil.which("sh")
+
+    def test_staged_crlf_working_tree_and_index_receipts_isolated(self):
+        # 1. Identical layout (docs/reviews): receipt-only broken commit must be refused with graph diagnostic.
+        (self.root / "docs/reviews").mkdir(parents=True)
+        (self.root / "docs/reviews/legacy-receipts.json").write_text("not json\n", encoding="utf-8")
+        self.git("add", "docs/reviews")
+        r_same = self.commit_crlf()
+        self.assertNotEqual(r_same.returncode, 0, "CRLF receipts path must not skip validation")
+        self.assertIn("docs/reviews/legacy-receipts.json is not JSON", r_same.stderr)
+        self.git("rm", "-q", "--cached", "docs/reviews/legacy-receipts.json")
+        (self.root / "docs/reviews/legacy-receipts.json").unlink()
+
+        # 2. Working-tree receipts isolated from staged receipts: index=docs/reviews, working tree=wt-reviews (unstaged).
+        (self.root / "todo/plan.json").write_text('{"layout": {"receipts": "wt-reviews"}}\n', encoding="utf-8")
+        (self.root / "wt-reviews").mkdir()
+        (self.root / "wt-reviews/legacy-receipts.json").write_text("not json\n", encoding="utf-8")
+        self.git("add", "wt-reviews")
+        r_wt = self.commit_crlf()
+        self.assertNotEqual(r_wt.returncode, 0, "CRLF working-tree receipts capture must trigger hook")
+        self.assertIn("todo/ has unstaged or untracked changes", r_wt.stderr)
+        self.git("rm", "-q", "--cached", "wt-reviews/legacy-receipts.json")
+        (self.root / "wt-reviews/legacy-receipts.json").unlink()
+
+        # 3. Staged receipts isolated from working-tree receipts: index=idx-reviews, working tree=wt-reviews (unstaged).
+        (self.root / "todo/plan.json").write_text('{"layout": {"receipts": "idx-reviews"}}\n', encoding="utf-8")
+        self.git("add", "todo/plan.json")
+        self.assertEqual(self.commit().returncode, 0)
+        (self.root / "todo/plan.json").write_text('{"layout": {"receipts": "wt-reviews"}}\n', encoding="utf-8")
+        (self.root / "idx-reviews").mkdir()
+        (self.root / "idx-reviews/legacy-receipts.json").write_text("not json\n", encoding="utf-8")
+        self.git("add", "idx-reviews")
+        r_idx = self.commit_crlf()
+        self.assertNotEqual(r_idx.returncode, 0, "CRLF staged receipts capture must trigger hook")
+        self.assertIn("todo/ has unstaged or untracked changes", r_idx.stderr)
+
+    def test_staged_crlf_working_tree_and_index_relocated_plan_isolated(self):
+        # 1. Identical relocated plan (docs/plan-a.md): corrupted plan-only commit must be refused.
+        (self.root / "todo/plan.json").write_text('{"layout": {"plan": "docs/plan-a.md"}}\n', encoding="utf-8")
+        (self.root / "todo/implementation-plan.md").unlink()
+        self.sync()
+        self.git("add", "-A")
+        self.assertEqual(self.commit().returncode, 0)
+
+        with open(self.root / "docs/plan-a.md", "a", encoding="utf-8") as fh:
+            fh.write("corrupted line\n")
+        self.git("add", "docs/plan-a.md")
+        r_same = self.commit_crlf()
+        self.assertNotEqual(r_same.returncode, 0, "CRLF relocated plan-only commit must not skip validation")
+        self.assertIn("stage docs/plan-a.md", r_same.stderr)
+        self.git("reset", "-q", "HEAD", "--", "docs/plan-a.md")
+        self.git("checkout", "--", "docs/plan-a.md")
+
+        # 2. Working-tree plan isolated from staged plan: index=docs/plan-a.md, working tree=docs/plan-b.md (unstaged).
+        (self.root / "todo/plan.json").write_text('{"layout": {"plan": "docs/plan-b.md"}}\n', encoding="utf-8")
+        (self.root / "docs/plan-b.md").write_text(
+            "# Plan\n\nGenerated by `python scripts/todo-graph.py plan --sync`; do not edit by hand.\n",
+            encoding="utf-8",
+        )
+        self.git("add", "docs/plan-b.md")
+        r_wt = self.commit_crlf()
+        self.assertNotEqual(r_wt.returncode, 0, "CRLF working-tree plan capture must trigger hook")
+        self.assertIn("todo/ has unstaged or untracked changes", r_wt.stderr)
+        self.git("rm", "-q", "--cached", "docs/plan-b.md")
+        (self.root / "docs/plan-b.md").unlink()
+
+        # 3. Staged plan isolated from working-tree plan: index=docs/plan-a.md, working tree=docs/plan-b.md (unstaged).
+        with open(self.root / "docs/plan-a.md", "a", encoding="utf-8") as fh:
+            fh.write("staged plan edit\n")
+        self.git("add", "docs/plan-a.md")
+        r_idx = self.commit_crlf()
+        self.assertNotEqual(r_idx.returncode, 0, "CRLF staged plan capture must trigger hook")
+        self.assertIn("todo/ has unstaged or untracked changes", r_idx.stderr)
+
+    def test_layout_receipts_with_cr_is_refused(self):
+        (self.root / "todo/plan.json").write_text('{"layout": {"receipts": "docs/rev\\riews"}}\n', encoding="utf-8")
+        (self.root / "notes.txt").write_text("x\n", encoding="utf-8")
+        self.git("add", "notes.txt")
+        result = self.commit_crlf()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("todo/plan.json: layout receipts must be a folder inside the repository", result.stderr)
+
+    def test_commit_and_commit_range_crlf_wt_name_pid_and_per_record_parent_plan(self):
+        sh = self._find_sh()
+        if not sh:
+            self.skipTest("needs POSIX sh")
+        base_sha = self.git("rev-parse", "HEAD").stdout.strip()
+
+        # Commit 1: relocate plan to docs/plan-v1.md and tick TODO item.
+        (self.root / "todo/plan.json").write_text('{"layout": {"plan": "docs/plan-v1.md"}}\n', encoding="utf-8")
+        (self.root / "todo/implementation-plan.md").unlink()
+        self.sync()
+        self.git("add", "-A")
+        self.assertEqual(self.commit().returncode, 0)
+        c1_sha = self.git("rev-parse", "HEAD").stdout.strip()
+
+        # Commit 2: relocate plan to docs/plan-v2.md and tick TODO item.
+        (self.root / "todo/plan.json").write_text('{"layout": {"plan": "docs/plan-v2.md"}}\n', encoding="utf-8")
+        (self.root / "docs/plan-v1.md").unlink()
+        self.tick()
+        self.sync()
+        self.git("add", "-A")
+        self.assertEqual(self.commit().returncode, 0)
+        c2_sha = self.git("rev-parse", "HEAD").stdout.strip()
+
+        env = dict(self.crlf_env)
+        env["CONCLAVE_TEST_LOG"] = str(self.log_path)
+
+        # Single --commit mode under CRLF stdout.
+        r_one = subprocess.run(
+            [sh, str(self.root / HOOK), "--commit", c2_sha],
+            cwd=str(self.root), capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r_one.returncode, 0, r_one.stdout + r_one.stderr)
+        records = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(records), 1, records)
+        rec = records[0]
+        wt_arg, c_plan_arg, p_plan_arg = rec["args"]
+        self.assertNotIn("\r", wt_arg, f"wt_name must not contain CR: {wt_arg!r}")
+        self.assertEqual(c_plan_arg, "docs/plan-v2.md")
+        self.assertEqual(p_plan_arg, "docs/plan-v1.md")
+        self.assertTrue(rec["pid_files"], "expected active .pid file during worktree validation")
+        for pid_name, pid_content in rec["pid_files"].items():
+            self.assertNotIn("\r", pid_name, f"pid filename must not contain CR: {pid_name!r}")
+            self.assertNotIn("\r", pid_content, f"pid file content must not contain CR: {pid_content!r}")
+            self.assertRegex(pid_content, r"^\d+\n$")
+
+        # Multi-commit --commit-range mode under CRLF stdout: BOTH classified records must have clean p_plan.
+        self.log_path.unlink()
+        r_range = subprocess.run(
+            [sh, str(self.root / HOOK), "--commit-range", base_sha, c2_sha],
+            cwd=str(self.root), capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r_range.returncode, 0, r_range.stdout + r_range.stderr)
+        range_records = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(range_records), 2, range_records)
+        self.assertEqual(range_records[0]["args"][1:], ["docs/plan-v1.md", "todo/implementation-plan.md"])
+        self.assertEqual(range_records[1]["args"][1:], ["docs/plan-v2.md", "docs/plan-v1.md"])
+        for entry in range_records:
+            self.assertNotIn("\r", entry["args"][0])
+            for pid_name, pid_content in entry["pid_files"].items():
+                self.assertNotIn("\r", pid_name)
+                self.assertNotIn("\r", pid_content)
+                self.assertRegex(pid_content, r"^\d+\n$")
+
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git (which runs the hook with its own shell)")
 class InstallAndDoctor(unittest.TestCase):
     """D01 T02 section 7: `forge.py kit <project> todo` enables the hook where nothing else owns the repository's
     hooks, and `forge.py doctor <project> todo` says what is left. Every fixture is set up by the installer alone:
