@@ -1307,7 +1307,7 @@ _STAMP_VERIFIED_TAIL = re.compile(
     r"\n\n> \*\*Verified:\*\* [^\n]+\n> \*\*Review:\*\* `([^`\n]+)`\s*$"
 )
 _STAMP_UNSTAMPED_TAIL = re.compile(
-    r"\n\n(> \*\*Unstamped:\*\* \d{4}-\d{2}-\d{2}: [^\n]+ \(revoked receipt `([^`\n]+)`\))\s*$"
+    r"\n\n(> \*\*Unstamped:\*\* (\d{4}-\d{2}-\d{2}): [^\n]+ \(revoked receipt `([^`\n]+)`\))\s*$"
 )
 
 
@@ -1325,18 +1325,32 @@ def _unstamp_log_path(root):
     return p / "conclave-unstamps.json"
 
 
-def _unstamp_provenance_matches(root, revoked_rel, note_line):
-    log_path = _unstamp_log_path(root)
-    if log_path is None or not log_path.is_file():
+def _is_verified_unstamp_tail(root, ref, sha, revoked_prefix, note_date, revoked_rel, note_line):
+    """True when a trailing Unstamped note is backed by a genuine revoked receipt for `(ref, sha)`:
+    - Once the checkout's git-dir provenance ledger exists, the exact SHA-256 digest of `note_line` must match.
+    - On a pre-upgrade checkout with no ledger yet, the revoked receipt file must exist at `<revoked_prefix><note_date>*.json`
+      and contain valid JSON whose `ref` and `implementation_sha` match `(ref, sha)`."""
+    if not (revoked_rel.startswith(f"{revoked_prefix}{note_date}") and revoked_rel.endswith(".json")):
         return False
+    revoked_path = Path(root) / revoked_rel
+    if not revoked_path.is_file():
+        return False
+    log_path = _unstamp_log_path(root)
+    if log_path is not None and log_path.is_file():
+        try:
+            data = json.loads(log_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        want = hashlib.sha256(note_line.encode("utf-8")).hexdigest()
+        return data.get(revoked_rel) == want
+    # Pre-upgrade checkout without a provenance ledger: bind to the revoked receipt's own ref and implementation_sha.
     try:
-        data = json.loads(log_path.read_text(encoding="utf-8"))
+        rec = json.loads(revoked_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    if not isinstance(data, dict):
-        return False
-    want = hashlib.sha256(note_line.encode("utf-8")).hexdigest()
-    return data.get(revoked_rel) == want
+    return isinstance(rec, dict) and rec.get("ref") == ref and rec.get("implementation_sha") == sha
 
 
 def _section_table_depends(text, number):
@@ -1355,34 +1369,24 @@ def _normalize_line_endings(text):
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _stamp_contract_text(section, *, root=None, expected_receipt=None, revoked_prefix=None):
+def _stamp_contract_text(section, *, expected_receipt=None):
     """Normalize a section's full text (from `## N. <Title>` onward) for stamp-time candidate parity:
-    only leading checklist markers (`- [ ]`/`- [x]`), a trailing stamp-generated `Verified`/`Review` block
-    for `expected_receipt`, and genuine trailing `Unstamped` lines whose exact text digest is recorded in
-    the git-dir provenance ledger and backed by an existing revoked receipt file are neutralized; inline
-    tokens, metadata fields, headings, build order, checklist prose, test checkpoint, and forged/edited
-    notes stay exact."""
+    only leading checklist markers (`- [ ]`/`- [x]`) and a trailing stamp-generated `Verified`/`Review`
+    block for `expected_receipt` are neutralized; inline tokens, metadata fields, headings, build order,
+    checklist prose, test checkpoint, and notes stay exact."""
     text = _normalize_line_endings(section).rstrip()
     while True:
         vm = _STAMP_VERIFIED_TAIL.search(text)
         if vm and (expected_receipt is None or vm[1] == expected_receipt):
             text = text[:vm.start()].rstrip()
             continue
-        um = _STAMP_UNSTAMPED_TAIL.search(text)
-        if um and root is not None and revoked_prefix is not None:
-            note_line, revoked_rel = um[1], um[2]
-            if (revoked_rel.startswith(revoked_prefix) and revoked_rel.endswith(".json")
-                    and (Path(root) / revoked_rel).is_file()
-                    and _unstamp_provenance_matches(root, revoked_rel, note_line)):
-                text = text[:um.start()].rstrip()
-                continue
         break
     return re.sub(r"^(\s*- )\[[xX ]\](?= )", r"\1[ ]", text, flags=re.M)
 
 
 def _verify_candidate_contract(root, sha, rel, number, ref, working_text):
     """Refuse stamping when the working-tree section or its Implementation Order dependencies differ
-    from the reviewed `--sha` candidate commit beyond checkbox ticks and genuine stamp/unstamp history."""
+    from the reviewed `--sha` candidate commit beyond checkbox ticks and genuine post-candidate unstamp history."""
     shown = _git(root, "show", f"{sha}:{rel}")
     require(shown.returncode == 0,
             f"candidate contract parity failed: {rel} is not in candidate {sha}: {ref}")
@@ -1405,19 +1409,20 @@ def _verify_candidate_contract(root, sha, rel, number, ref, working_text):
     revoked_prefix = f"{folder}/{slug}.revoked-"
     # Never strip Unstamped notes from the candidate commit: deleting a reviewed revocation note must fail parity.
     cand_norm = _stamp_contract_text(cand_sec, expected_receipt=expected_receipt)
-    work_exact = _stamp_contract_text(work_sec, expected_receipt=expected_receipt)
-    if work_exact == cand_norm:
-        return
-    work_stripped = _stamp_contract_text(work_sec, root=root, expected_receipt=expected_receipt,
-                                         revoked_prefix=revoked_prefix)
-    if work_stripped == cand_norm:
-        return
-    hint = ""
-    if _STAMP_UNSTAMPED_TAIL.search(_normalize_line_endings(work_sec).rstrip()):
-        hint = " (if an Unstamped note was edited or predates the provenance ledger, commit the TODO file and stamp that commit)"
+    cur = _stamp_contract_text(work_sec, expected_receipt=expected_receipt)
+    while True:
+        if cur == cand_norm:
+            return
+        um = _STAMP_UNSTAMPED_TAIL.search(cur)
+        if not um:
+            break
+        note_line, note_date, revoked_rel = um[1], um[2], um[3]
+        if not _is_verified_unstamp_tail(root, ref, sha, revoked_prefix, note_date, revoked_rel, note_line):
+            break
+        cur = cur[:um.start()].rstrip()
     require(False,
             f"candidate contract parity failed: {ref} in {rel} differs from candidate {sha} "
-            f"beyond checkbox ticks and stamp receipt lines{hint}")
+            f"beyond checkbox ticks and stamp receipt lines")
 
 
 def section_contract(root, sha, ref):
