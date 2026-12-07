@@ -272,7 +272,7 @@ Sections: 53 | Checklist items: 240
 | [x]    | D06 T04 §10 | Bound test_review_dispatch linger wait and timeout tree              | none        | 3     |
 | [x]    | D06 T04 §11 | Pinned review of f630393 mark and campaign shortcuts                 | none        | 3     |
 | [x]    | D06 T04 §12 | Triage open findings lines 28 to 35 in todo/findings.md              | none        | 3     |
-| [ ]    | D06 T04 §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup         | none        | 3     |
+| [x]    | D06 T04 §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup         | none        | 3     |
 | [ ]    | D06 T04 §14 | Audit fleet kit adoption and close drift on lines 8 and 9            | none        | 3     |
 | [x]    | D06 T04 §15 | Hold heartbeat stall count while background task is RUNNING          | none        | 3     |
 | [ ]    | D06 T04 §16 | Run follow-up smart-mechanics review round from fa89d842             | none        | 3     |
@@ -307,6 +307,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 188/217 verified sections, 11 ready to run now.
+Progress: 189/217 verified sections, 10 ready to run now.
 
-Checklist: 1338/1478 items completed (includes Commit items).
+Checklist: 1339/1478 items completed (includes Commit items).

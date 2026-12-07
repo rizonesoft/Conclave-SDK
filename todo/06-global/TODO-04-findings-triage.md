@@ -43,7 +43,7 @@ depends_on: ["private-overlay"]
 | 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [x] |
 | 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [x] |
 | 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [x] |
-| 13 | §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup | §1 | [ ] |
+| 13 | §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup | §1 | [x] |
 | 14 | §14 | Audit fleet kit adoption and close drift on lines 8 and 9 | §1 | [ ] |
 | 15 | §15 | Hold heartbeat stall count while background task is RUNNING | §1 | [x] |
 | 16 | §16 | Run follow-up smart-mechanics review round from fa89d842 | §12 | [ ] |
@@ -392,9 +392,12 @@ In `kits/unattended/templates/scripts/unattended-run.py:624`, `_pgid_for_cleanup
 
 - [x] Update `_pgid_for_cleanup` in `kits/unattended/templates/scripts/unattended-run.py` so `OSError` on `/proc/<pgid>/environ` never blindly returns the recorded `pgid` without proving this run's tag on a member of that group (distinguishing an exited leader with tagged children from a recycled unrelated PGID). Done when: an unreadable `/proc/<pgid>/environ` with no tagged group member returns `None`. Cheaper substitute: returning `pgid` on every `OSError` and risking `SIGKILL` on a recycled group. Source: `todo/findings.md:18`.
 - [x] Add regression tests in `kits/unattended/templates/scripts/tests/test_run.py` covering both an unreadable recycled PGID (returns `None`) and an exited leader with a live tagged child (still cleans up). Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only the boot-time check. Source: `todo/findings.md:18`.
-- [ ] Commit: `unattended: fail closed on unreadable /proc environ in _pgid_for_cleanup (D06 T04 §13)`
+- [x] Commit: `unattended: fail closed on unreadable /proc environ in _pgid_for_cleanup (D06 T04 §13)`
 
 **Test checkpoint:** `python -B -m unittest -v kits.unattended.templates.scripts.tests.test_run -k pgid` exits 0 and `python scripts/todo-graph.py validate` exits 0.
+
+> **Verified:** 2026-12-07 | §13 | 4337d401c4eb3bb860544b366140072266235289
+> **Review:** `docs/reviews/d06-t04-s13.json`
 
 ## 14. Audit fleet kit adoption and close drift on lines 8 and 9
 
