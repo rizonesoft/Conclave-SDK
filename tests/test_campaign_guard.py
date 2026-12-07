@@ -1421,18 +1421,24 @@ class Lifecycle(Workspace):
             self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-susp", max_hold_minutes=120))
             self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-susp", max_hold_minutes=120))
 
-        # 7d. Cross-boot epoch: even if post-reboot uptime (10m) falls inside [5m, 125m], both boot_id change
-        # (Linux) and overnight wall-clock advance (Windows/no boot_id) expire the hold conservatively.
+        # 7d. Cross-boot epoch: even if post-reboot uptime (10m) falls inside [5m, 125m] and wall time barely moved,
+        # a changed boot_id (both Linux boot_id and Windows BootId) expires the hold conservatively.
         self.write("reboot-reset.txt", "changed\n")
         self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=300.0))
-        with mock.patch.object(guard, "_boot_id", side_effect=["boot-aaa", "boot-bbb"]):
-            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=300.0, now=1_700_000_000.0, max_hold_minutes=120))
-            self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=600.0, now=1_700_000_300.0, max_hold_minutes=120))
-        self.write("overnight-reset.txt", "changed\n")
-        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=300.0))
-        with mock.patch.object(guard, "_boot_id", return_value=None):
-            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb3", mono=300.0, now=1_700_000_000.0, max_hold_minutes=120))
-            self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb3", mono=600.0, now=1_700_030_000.0, max_hold_minutes=120))
+        with mock.patch.object(guard, "_boot_id", side_effect=["win-boot-58", "win-boot-59"]):
+            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=300.0, max_hold_minutes=120))
+            self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=600.0, max_hold_minutes=120))
+        # On Windows and Linux hosts, _boot_id() returns a non-empty boot identifier.
+        self.assertTrue(bool(guard._boot_id()), "_boot_id() must return a non-empty boot identifier on this host")
+
+        # 7e. Forward wall-clock NTP correction (2h jump 10m into a 120m hold) does NOT prematurely expire a healthy
+        # same-boot hold while the monotonic elapsed clock still shows 110m remaining.
+        self.write("forward-clock-reset.txt", "changed\n")
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=2000.0))
+        with mock.patch.object(guard.time, "time", side_effect=[1_700_000_000.0, 1_700_000_000.0 + 130 * 60.0]), \
+                mock.patch.object(guard, "_elapsed_clock", side_effect=[2000.0, 2000.0 + 10 * 60.0]):
+            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-fwd", max_hold_minutes=120))
+            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-fwd", max_hold_minutes=120))
 
         # 8. Unreadable/corrupt state file raises GuardError in heartbeat_still and fails open in stop_hook,
         # preserving the state file intact for retry in both observers.
