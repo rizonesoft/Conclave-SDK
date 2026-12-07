@@ -213,16 +213,19 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 
 ## 7. Verify candidate contract parity in todo_graph stamp
 
-`kits/todo/templates/scripts/lib/todo_graph.py` `stamp` writes a receipt for the current section body without comparing its contract (`Phase`, `Needs`, `Surface`, checklist, `Test checkpoint`) against the reviewed `--sha` candidate commit, allowing post-review contract edits to slip into a stamp. Verify candidate contract parity in `stamp`, sync via `forge.py self-sync`, and add a regression test.
+> **Started:** 2026-12-07
+
+`kits/todo/templates/scripts/lib/todo_graph.py` `stamp` writes a receipt for the current section body without comparing its contract (`## N. <Title>`, `Phase`, `Needs`, `Surface`, `Threat model`, `Build order`, checklist text, `Test checkpoint`) against the reviewed `--sha` candidate commit, allowing post-review contract edits to slip into a stamp. Verify candidate contract parity in `stamp` (both before acquiring locks and under `_acquire_todo_lock`), sync via `forge.py self-sync`, and add regression tests.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** In `kits/todo/templates/scripts/lib/todo_graph.py` `stamp`, a writer or concurrent editor can alter a section's contract (`Phase`, `Needs`, `Surface`, heading title, `Threat model`, checklist text, or `Test checkpoint`) in the working tree after the reviewed `--sha` candidate commit and then run `stamp --sha <old-sha>`. Because `stamp` previously read only the working-tree `row.body` without comparing it to `sha`, the receipt would certify a modified promise that the reviewer never saw. Attack/failure vectors: (1) post-review edits to `Needs`/`Surface`/`Phase`/checklist/`Test checkpoint`/heading/inline notes; (2) missing TODO file or section at `--sha`; (3) TOCTOU edit to the TODO file between initial check and locked write; (4) breaking idempotent stamp retries that already have `> **Verified:**` / `> **Review:**` and `- [x] Commit:` written. Mitigations: add a strict `_stamp_contract_text(text)` normalizer (neutralizing only checkbox ticks `[ ]`/`[x]` and `> **Verified:**`/`> **Review:**` lines, never stripping `**Corrected**`, `Completed`, or contract fields) and verify parity of the working-tree `section_text` against `git show <sha>:<row.path>` both before locks and again inside `_acquire_todo_lock`.
 
 **Build order:**
 
-1. Inspect `cmd_stamp` and section-contract helpers in `kits/todo/templates/scripts/lib/todo_graph.py`. Done when: the stamp validation point and section-at-commit reader are located.
-2. Compare the working-tree section contract (allowing only checkbox `[ ]`->`[x]` and stamp/Verified transitions) against the `--sha` commit in `stamp`, run `python forge.py self-sync`, and add regression tests. Done when: the Test checkpoint passes.
+1. Inspect `stamp`, `section_text`, and `section_contract` in `kits/todo/templates/scripts/lib/todo_graph.py`. Done when: the stamp validation points (pre-lock and inside `_acquire_todo_lock`) and commit-tree reader (`_git(root, "show", f"{sha}:{rel}")`) are confirmed.
+2. Add `_stamp_contract_text` and `_verify_candidate_contract` in `kits/todo/templates/scripts/lib/todo_graph.py` called by `stamp` (allowing only checkbox `[ ]`->`[x]` and `> **Verified:**`/`> **Review:**` transitions, both pre-lock and under lock), run `python forge.py self-sync`, and add regression tests in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
 
 - [ ] Add candidate contract parity verification in `kits/todo/templates/scripts/lib/todo_graph.py` `stamp` so modifying a section's `Needs`, `Surface`, `Phase`, checklist text, or `Test checkpoint` after the reviewed `--sha` commit causes `stamp` to refuse, then run `python forge.py self-sync`. Done when: `stamp` accepts checkbox-only updates and refuses altered contract lines. Cheaper substitute: checking only that the section heading exists at `--sha`. Source: `todo/findings.md:20`.
 - [ ] Add regression tests in `tests/test_todo_graph.py` covering both accepted checkbox-only updates and refused post-review contract drift. Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only the happy path. Source: `todo/findings.md:20`.
