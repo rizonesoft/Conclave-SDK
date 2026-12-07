@@ -1251,7 +1251,7 @@ class Lifecycle(Workspace):
         self.assertIsNotNone(plan_out)
         self.assertEqual(plan_out["decision"], "block")
         self.assertIn("D00 T05 §8", plan_out["reason"])
-        self.assertIn("Lower phase 0 has a ready row while the guard is on Phase 10", plan_out["reason"])
+        self.assertIn("Earlier phase 0 has a ready row while the guard is on Phase 10", plan_out["reason"])
         self.assertIn("acquire with --phase 0", plan_out["reason"])
 
         guard.acquire(self.root, SESSION, 10, RUN_FILE, "job-1", scope="phase")
@@ -1259,16 +1259,45 @@ class Lifecycle(Workspace):
         self.assertIsNotNone(phase_out)
         self.assertEqual(phase_out["decision"], "block")
         self.assertIn("D06 T04 §9", phase_out["reason"])
-        self.assertNotIn("Lower phase 0", phase_out["reason"])
+        self.assertNotIn("Earlier phase 0", phase_out["reason"])
 
-        # All three generated agent copies of process-plan and process-phase must carry the lower-phase check.
+        # Graph phase order: manual phase 99 sorts last, so phase 100 is earlier than 99.
+        self.write(
+            "scripts/todo-graph.py",
+            "import json\n"
+            "print(json.dumps([\n"
+            "  {'ref': 'D01 T01 §1', 'title': 'Phase 100 row', 'phase': 100},\n"
+            "  {'ref': 'D99 T01 §1', 'title': 'Manual phase 99 row', 'phase': 99},\n"
+            "]))\n",
+        )
+        guard.acquire(self.root, SESSION, 99, RUN_FILE, "job-1", scope="plan")
+        p99_out = self.hook()
+        self.assertIsNotNone(p99_out)
+        self.assertIn("Earlier phase 100 has a ready row while the guard is on Phase 99", p99_out["reason"])
+
+        # All three generated agent copies of process-plan and process-phase must carry the section-boundary rule
+        # in the loop / Step 3 transition (not only at phase closeout).
         repo_root = Path(__file__).resolve().parents[1]
         for agent_dir in (".claude", ".agents", ".codex"):
-            for skill in ("process-plan", "process-phase"):
-                text = (repo_root / agent_dir / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
-                self.assertIn("lower phase", text.lower(), msg=f"missing lower-phase check in {agent_dir}/{skill}")
-                self.assertIn("query ready --have auto", text, msg=f"missing query ready in {agent_dir}/{skill}")
-                self.assertIn("helio inbox", text, msg=f"missing helio inbox check in {agent_dir}/{skill}")
+            plan_text = (repo_root / agent_dir / "skills/process-plan/SKILL.md").read_text(encoding="utf-8")
+            loop_section = plan_text.split("## The loop", 1)[1].split("## 0.", 1)[0]
+            self.assertIn("At every section boundary", loop_section)
+            self.assertIn("before claiming the next row", loop_section)
+            self.assertIn("holding or skipping a section", loop_section)
+            self.assertIn("scope=plan", loop_section)
+            self.assertIn("query ready --have auto", loop_section)
+            self.assertIn("helio inbox", loop_section)
+            self.assertIn("manual phase 99 sorts last", loop_section)
+
+            phase_text = (repo_root / agent_dir / "skills/process-phase/SKILL.md").read_text(encoding="utf-8")
+            step3_section = phase_text.split("## Step 3:", 1)[1].split("## Step 4:", 1)[0]
+            self.assertIn("at every section boundary", step3_section)
+            self.assertIn("before claiming the next row", step3_section)
+            self.assertIn("holding or skipping a section", step3_section)
+            self.assertIn("scope=plan", step3_section)
+            self.assertIn("query ready --have auto", step3_section)
+            self.assertIn("helio inbox", step3_section)
+            self.assertIn("manual phase 99 sorts last", step3_section)
 
 
 if __name__ == "__main__":

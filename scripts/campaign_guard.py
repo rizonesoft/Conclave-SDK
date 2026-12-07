@@ -303,6 +303,11 @@ def _run_tree(argv: list, cwd: str, timeout: float) -> tuple[int, str, str] | No
     return proc.returncode, out, err
 
 
+def _phase_order(phase: int) -> tuple[int, int]:
+    """Match todo_graph.py's phase ordering: manual phase 99 sorts last, all others ascending."""
+    return (1 if phase == 99 else 0, phase)
+
+
 def _ready_rows_info(root: str, timeout: float = 300.0,
                      phase: int | None = None) -> tuple[int | None, str, int | None]:
     """Return `(count, first_label, first_phase)` from `query ready --have auto`."""
@@ -872,7 +877,8 @@ def stop_decision(root: str, session: str) -> dict | None:
     ready, next_row, next_phase = _ready_rows_info(root, timeout=_remaining(deadline) / 2,
                                                    phase=guard.get("phase") if phase_only else None)
     if ready == 0:
-        return None  # nothing runnable here: blocking cannot produce work that does not exist
+        # Nothing locally runnable: allow the turn to end so genuine parks are never held open by external inbox items.
+        return None
     print_ = fingerprint(root, run_rel, run_text, deadline)
     _, state_path = _paths(root)
     with _Lock(root, wait=_env_int("CAMPAIGN_LOCK_WAIT_MS", 5000) / 1000):
@@ -912,8 +918,8 @@ def stop_decision(root: str, session: str) -> dict | None:
         reason += f" Next ready row: {next_row}."
     guard_phase = guard.get("phase")
     if (not phase_only and isinstance(next_phase, int) and isinstance(guard_phase, int)
-            and not isinstance(guard_phase, bool) and next_phase < guard_phase):
-        reason += (f" Lower phase {next_phase} has a ready row while the guard is on Phase {guard_phase}: "
+            and not isinstance(guard_phase, bool) and _phase_order(next_phase) < _phase_order(guard_phase)):
+        reason += (f" Earlier phase {next_phase} has a ready row while the guard is on Phase {guard_phase}: "
                    f"re-point the guard in place to Phase {next_phase} (acquire with --phase {next_phase} "
                    f"and its run file, never end) and take it next.")
     reason += (f" Finished means a '## Closeout{tag}' heading or a column-0 'PARKED <UTC>{tag} <reason>' line in the "
