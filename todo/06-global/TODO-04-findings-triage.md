@@ -186,16 +186,19 @@ In `kits/todo/templates/scripts/lib/todo_graph.py` (`session_needs`) and `kits/u
 
 ## 6. Strip CR from Python output in pre-commit under Git Bash
 
-In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native Windows Python can carry trailing `\r` characters under Git Bash, causing a receipt-only commit to miss the `docs/reviews/` pathspec check and skip validation. Strip `\r` from Python stdout in the hook, sync via `forge.py self-sync`, and add a regression test.
+> **Started:** 2026-12-07
+
+In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native Windows Python can carry trailing `\r` characters under Git Bash, causing a receipt-only commit to miss the `docs/reviews/` pathspec check and skip validation (and corrupting `wt_name`, `shell_pid`, and `classify_commits` fields in `--commit`/`--commit-range` modes). Strip only the single trailing `\r` output terminator from Python stdout captures in the hook using POSIX `sh` parameter expansion (`cr=$(printf '\r')`; `${var%"$cr"}`), sync via `forge.py self-sync`, and add regression tests.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** `kits/todo/templates/scripts/hooks/pre-commit` runs under POSIX `sh` (`dash` on Linux, Git Bash on Windows) and consumes stdout from native Windows or POSIX Python (`todo-graph.py receipts`, `plan-path`, `os.getppid()`, `wt_name`, and `classify_commits`). Attack/failure vectors: (1) native Windows Python appends `\r\n` so `$(...)` leaves a trailing `\r`, causing `git diff --cached --name-only -- "$receipts/"` to miss `docs/reviews/` and skip graph validation on receipt-only commits, or embedding `\r` in `wt_name` (`active_wt`/`active_pid_file`) and `p_plan`; (2) naive `tr -d '\r'` strips interior CR characters in configured POSIX paths; (3) bash-only `$'\r'` fails under POSIX `dash`. Mitigations: strip only a single trailing CR via POSIX `cr=$(printf '\r')` and `${var%"$cr"}` on every Python stdout capture and per-line in `run_classified_plan`, preserving interior CRs and POSIX `sh` portability.
 
 **Build order:**
 
-1. Inspect `kits/todo/templates/scripts/hooks/pre-commit` where Python output is captured into shell variables or path checks. Done when: every Python stdout capture in `pre-commit` is identified.
-2. Strip only the trailing Windows output CR terminator (`${var%$'\r'}` or Windows-only trailing `\r` strip, preserving any interior CR in a POSIX path) in `kits/todo/templates/scripts/hooks/pre-commit`, run `python forge.py self-sync`, and add regression tests in `tests/test_pre_commit_hook.py`. Done when: the Test checkpoint passes.
+1. Inspect `kits/todo/templates/scripts/hooks/pre-commit` where Python output is captured into shell variables or path checks. Done when: every Python stdout capture in `pre-commit` is identified (`receipts`, `staged`, `plan`, `staged_plan`, `shell_pid`, `wt_name`, and `run_classified_plan` lines from `classify_commits`).
+2. Strip only the single trailing Windows output CR terminator via POSIX `cr=$(printf '\r')` and `${var%"$cr"}` (preserving any interior CR in a POSIX path and remaining portable to `dash` and Git Bash) in `kits/todo/templates/scripts/hooks/pre-commit`, run `python forge.py self-sync`, and add regression tests in `tests/test_pre_commit_hook.py`. Done when: the Test checkpoint passes.
 
 - [ ] Strip only the trailing `\r` output terminator (never interior CR characters) from Python stdout reads in `kits/todo/templates/scripts/hooks/pre-commit`, then run `python forge.py self-sync` so `scripts/hooks/pre-commit` matches. Done when: a simulated CRLF-terminated path output from Python matches the `docs/reviews/` pathspec under POSIX `sh`/Git Bash while a configured path containing an interior CR is preserved unchanged. Cheaper substitute: running `tr -d '\r'` across the whole string and corrupting paths with interior CRs. Source: `todo/findings.md:20`.
 - [ ] Add regression tests in `tests/test_pre_commit_hook.py` exercising `pre-commit` with CRLF-terminated Python stdout on a receipt-only commit and verifying an interior CR in a configured receipts path survives intact. Done when: the tests fail before the fix and pass after it. Cheaper substitute: asserting only on text grep of the hook file. Source: `todo/findings.md:20`.
