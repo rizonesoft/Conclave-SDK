@@ -35,7 +35,7 @@ depends_on: ["private-overlay"]
 | 2 | §2 | Wire or report wordpress-phpcs-pre-push hook in doctor | §1 | [x] |
 | 3 | §3 | General WordPress code deploy helper with read-back | §1 | [x] |
 | 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [x] |
-| 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [ ] |
+| 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [x] |
 | 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [ ] |
 | 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [ ] |
 | 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [ ] |
@@ -180,6 +180,9 @@ In `kits/todo/templates/scripts/lib/todo_graph.py` (`session_needs`) and `kits/u
 - [x] Commit: `unattended: strip attended and production from CONCLAVE_HAVE (D06 T04 §5)`
 
 **Test checkpoint:** `python -B -m unittest -v kits.unattended.templates.scripts.tests.test_run -k conclave_have`, `python -B -m unittest -v tests.test_todo_graph -k conclave_have`, `python -B -m unittest tests.test_forge -k self_sync`, and `python scripts/todo-graph.py validate` all exit 0.
+
+> **Verified:** 2026-12-07 | §5 | 9f48fe9baf36e6e3c1e1aba40f77e22c27e4410e
+> **Review:** `docs/reviews/d06-t04-s5.json`
 
 ## 6. Strip CR from Python output in pre-commit under Git Bash
 
