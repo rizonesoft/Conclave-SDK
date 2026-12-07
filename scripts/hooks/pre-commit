@@ -100,14 +100,20 @@ if [ "$mode" = "staged" ]; then
     # they differ, todo/plan.json itself is unstaged and the check below refuses until it is staged.
     receipts=$("$python" -I "$scripts_dir/todo-graph.py" --root "$root" receipts) || exit 1
     receipts=${receipts%"$cr"}
-    staged=$( (git show :todo/plan.json 2>/dev/null || echo '{}') | "$python" -I "$scripts_dir/todo-graph.py" --root "$root" receipts --config -) || exit 1
+    staged_cfg='{}'
+    staged_plan_entry=$(git ls-files --cached -- todo/plan.json) || exit 1
+    if [ -n "$staged_plan_entry" ]; then
+        staged_cfg=$(git show :todo/plan.json) || exit 1
+    fi
+    staged=$(printf '%s' "$staged_cfg" | "$python" -I "$scripts_dir/todo-graph.py" --root "$root" receipts --config -) || exit 1
     staged=${staged%"$cr"}
     # The generated plan's path, read the same two ways: it may live outside todo/.
     plan=$("$python" -I "$scripts_dir/todo-graph.py" --root "$root" plan-path) || exit 1
     plan=${plan%"$cr"}
-    staged_plan=$( (git show :todo/plan.json 2>/dev/null || echo '{}') | "$python" -I "$scripts_dir/todo-graph.py" --root "$root" plan-path --config -) || exit 1
+    staged_plan=$(printf '%s' "$staged_cfg" | "$python" -I "$scripts_dir/todo-graph.py" --root "$root" plan-path --config -) || exit 1
     staged_plan=${staged_plan%"$cr"}
-    git diff --cached --name-only -- todo/ "$receipts/" "$staged/" "$plan" "$staged_plan" | grep -q . || exit 0
+    changed=$(git diff --cached --name-only -- todo/ "$receipts/" "$staged/" "$plan" "$staged_plan") || exit 1
+    [ -n "$changed" ] || exit 0
 
     # The check reads the working tree, so the TODO files and the review receipts and findings they cite must be exactly
     # what is being committed: nothing unstaged and nothing untracked, ignored files included, since the check reads

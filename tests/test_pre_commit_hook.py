@@ -391,6 +391,55 @@ class PreCommitCrlfPythonOutput(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("todo/plan.json: layout receipts must be a folder inside the repository", result.stderr)
 
+    def test_installed_hook_matches_kit_bytes(self):
+        self.assertEqual(
+            (REPO / HOOK).read_bytes(),
+            (KIT / HOOK).read_bytes(),
+            "installed scripts/hooks/pre-commit must match kits/todo/templates/scripts/hooks/pre-commit byte for byte",
+        )
+
+    def test_staged_git_diff_and_index_config_read_failures_fail_closed(self):
+        sh = self._find_sh()
+        if not sh:
+            self.skipTest("needs POSIX sh")
+
+        # 1. Genuinely unrelated staged file under CRLF Python stdout is accepted.
+        (self.root / "notes.txt").write_text("unrelated\n", encoding="utf-8")
+        self.git("add", "notes.txt")
+        r_ok = self.commit_crlf()
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+        # 2. Failed `git diff --cached --name-only` (unreadable HEAD tree) must fail closed (never exit 0 via empty grep).
+        tree_oid = self.git("rev-parse", "HEAD^{tree}").stdout.strip()
+        tree_obj = self.root / ".git" / "objects" / tree_oid[:2] / tree_oid[2:]
+        self.assertTrue(tree_obj.is_file(), f"expected loose HEAD tree object at {tree_obj}")
+        tree_bytes = tree_obj.read_bytes()
+        os.chmod(tree_obj, stat.S_IWRITE | stat.S_IREAD)
+        tree_obj.unlink()
+        try:
+            r_diff = subprocess.run(
+                [sh, str(self.root / HOOK)],
+                cwd=str(self.root), capture_output=True, text=True, env=self.crlf_env,
+            )
+            self.assertNotEqual(r_diff.returncode, 0, "failed git diff --cached must refuse the commit")
+            self.assertRegex(r_diff.stderr, r"bad tree object|unable to read tree")
+        finally:
+            tree_obj.write_bytes(tree_bytes)
+
+        # 3. Staged todo/plan.json whose blob cannot be read must fail closed (never fall back to '{}').
+        (self.root / "todo/plan.json").write_text('{"layout": {"receipts": "custom-reviews"}}\n', encoding="utf-8")
+        self.git("add", "todo/plan.json")
+        blob_oid = self.git("rev-parse", ":todo/plan.json").stdout.strip()
+        obj_path = self.root / ".git" / "objects" / blob_oid[:2] / blob_oid[2:]
+        self.assertTrue(obj_path.is_file(), f"expected loose blob object at {obj_path}")
+        os.chmod(obj_path, stat.S_IWRITE | stat.S_IREAD)
+        obj_path.unlink()
+        r_cfg = subprocess.run(
+            [sh, str(self.root / HOOK)],
+            cwd=str(self.root), capture_output=True, text=True, env=self.crlf_env,
+        )
+        self.assertNotEqual(r_cfg.returncode, 0, "unreadable staged :todo/plan.json must fail closed")
+
     def test_commit_and_commit_range_crlf_wt_name_pid_and_per_record_parent_plan(self):
         sh = self._find_sh()
         if not sh:
