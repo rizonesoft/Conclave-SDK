@@ -3357,7 +3357,10 @@ def _code_span_ends(text):
             while j < n and text[j] == "`":
                 j += 1
             ticks = j - i
-            positions = runs_by_len.get(ticks, ())
+            positions = runs_by_len.get(ticks)
+            if not positions:
+                i = j
+                continue
             c = cursors[ticks]
             while c < len(positions) and positions[c] < j:
                 c += 1

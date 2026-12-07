@@ -7819,6 +7819,19 @@ class ImplementedEvidenceStampTests(unittest.TestCase):
         self.assertEqual(dispatch._mask_filed_hidden_spans(long_ticks, mask_parens=True), long_ticks)
         self.assertLess(time.monotonic() - t0, 0.5)
 
+        # 5c. Escaped backtick at the start of a backtick run (`\``) never raises KeyError and selects the visible fix
+        #     identically across dispatch and stamp.
+        self.assertEqual(dispatch._code_span_ends("\\``"), {})
+        env_esc, base_esc, fixed_esc, _ = make_env("completed")
+        esc_run_body = f"gap 1, handled \\`` prefix in {fixed_esc[:8]} at app.py:2; unittest -> 1 passed"
+        ok, shas, why = dispatch.validate_implemented_item(esc_run_body, repo_root=env_esc.root)
+        self.assertTrue(ok, why)
+        self.assertEqual(shas, [fixed_esc])
+        self.assertEqual(tg._capped_implemented_shas(dispatch, esc_run_body, {}, env_esc.root), [fixed_esc])
+        (env_esc.root / env_esc.FILE).write_bytes(base_esc + f"\n- Implemented: {esc_run_body}\n".encode("utf-8"))
+        data_esc = env_esc.stamp3(fixed_esc, verdict="completed")
+        self.assertEqual(data_esc["implementation_sha"], fixed_esc)
+
         # 6. Unreadable Git object: both consumers fail closed without falling through, and prior receipt stays intact.
         env_err, base_err, fixed_err, _ = make_env("completed")
         receipt_path = env_err.root / "docs" / "reviews" / "d00-t01-s1.json"
