@@ -1403,14 +1403,21 @@ def _verify_candidate_contract(root, sha, rel, number, ref, working_text):
     folder = receipts_folder(root)
     expected_receipt = f"{folder}/{slug}.json"
     revoked_prefix = f"{folder}/{slug}.revoked-"
-    require(
-        _stamp_contract_text(work_sec, root=root, expected_receipt=expected_receipt,
-                             revoked_prefix=revoked_prefix)
-        == _stamp_contract_text(cand_sec, root=root, expected_receipt=expected_receipt,
-                                revoked_prefix=revoked_prefix),
-        f"candidate contract parity failed: {ref} in {rel} differs from candidate {sha} "
-        f"beyond checkbox ticks and stamp receipt lines",
-    )
+    # Never strip Unstamped notes from the candidate commit: deleting a reviewed revocation note must fail parity.
+    cand_norm = _stamp_contract_text(cand_sec, expected_receipt=expected_receipt)
+    work_exact = _stamp_contract_text(work_sec, expected_receipt=expected_receipt)
+    if work_exact == cand_norm:
+        return
+    work_stripped = _stamp_contract_text(work_sec, root=root, expected_receipt=expected_receipt,
+                                         revoked_prefix=revoked_prefix)
+    if work_stripped == cand_norm:
+        return
+    hint = ""
+    if _STAMP_UNSTAMPED_TAIL.search(_normalize_line_endings(work_sec).rstrip()):
+        hint = " (if an Unstamped note was edited or predates the provenance ledger, commit the TODO file and stamp that commit)"
+    require(False,
+            f"candidate contract parity failed: {ref} in {rel} differs from candidate {sha} "
+            f"beyond checkbox ticks and stamp receipt lines{hint}")
 
 
 def section_contract(root, sha, ref):

@@ -8201,6 +8201,51 @@ class StampCandidateContractParity(Tree):
         self.assertEqual(ok_restamp.returncode, 0, ok_restamp.stderr)
         self.assertTrue(receipt_path.is_file())
 
+        # Deleting a reviewed Unstamped note that is already committed in --sha must fail parity (never strip candidate).
+        u_res2 = subprocess.run(unstamp_cmd, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(u_res2.returncode, 0, u_res2.stderr)
+        subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "commit-unstamp"], check=True, capture_output=True)
+        unstamp_sha = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+        comp2 = self.root / "docs/reviews/00-workspace/D00-T01-s1-completion-2.md"
+        tg.review_dispatch().record_completion(
+            comp2,
+            {"writer": "claude", "writer_model": "claude-opus-4-6",
+             "reviewer": "sol", "model": "gpt-6.1-sol", "cli": "codex",
+             "effort": "medium", "failover": [],
+             "review": "1. Open file: present.\n\nCOMPLETION: complete"},
+            "2026-10-23T00:00:00Z", unstamp_sha,
+        )
+        with_unstamp_text = todo_path.read_text(encoding="utf-8")
+        erased_text = re.sub(r"\n\n> \*\*Unstamped:\*\* [^\n]+", "", with_unstamp_text)
+        self.assertNotEqual(erased_text, with_unstamp_text)
+        todo_path.write_text(erased_text, encoding="utf-8")
+        cmd_unstamp_sha = [
+            unstamp_sha if x == sha else (
+                "docs/reviews/00-workspace/D00-T01-s1-completion-2.md:complete"
+                if x == "docs/reviews/00-workspace/D00-T01-s1-completion.md:complete" else x
+            )
+            for x in cmd
+        ]
+        erased_res = subprocess.run(cmd_unstamp_sha, capture_output=True, text=True, encoding="utf-8")
+        self.assertNotEqual(erased_res.returncode, 0, "deleting a reviewed Unstamped note must fail parity")
+        self.assertIn("candidate contract parity failed", erased_res.stderr)
+        self.assertFalse(receipt_path.exists())
+
+        # Pre-upgrade unstamp (no git-dir provenance ledger): committing the Unstamped note in --sha succeeds,
+        # while an uncommitted pre-upgrade Unstamped note without a ledger fails closed with an actionable hint.
+        log_path = tg._unstamp_log_path(self.root)
+        if log_path is not None and log_path.exists():
+            log_path.unlink()
+        todo_path.write_text(with_unstamp_text, encoding="utf-8")
+        legacy_uncommitted = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        self.assertNotEqual(legacy_uncommitted.returncode, 0, "uncommitted pre-upgrade unstamp without ledger must fail closed")
+        self.assertIn("predates the provenance ledger", legacy_uncommitted.stderr)
+        legacy_committed = subprocess.run(cmd_unstamp_sha, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(legacy_committed.returncode, 0, legacy_committed.stderr)
+        self.assertTrue(receipt_path.is_file())
+
     def test_stamp_contract_parity_refuses_every_post_review_drift_vector(self):
         cases = [
             ("heading", "## 1. A", "## 1. A renamed"),
