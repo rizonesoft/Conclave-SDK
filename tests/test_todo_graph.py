@@ -8703,8 +8703,18 @@ class QueryRoundsAdoptedReceipts(Tree):
         self.assertEqual(tg._markdown_round_numbers("    ~~~\n## Round 4"), [4])
         # Invalid bool round entry in a legacy list does not fabricate a round.
         self.assertEqual(tg._rounds_from_list([{"round": True}]), (None, []))
-        # Unnumbered embedded report returns None rather than fabricating 0.
+        # Unnumbered embedded report returns None rather than fabricating 0, while an unnumbered first report
+        # still reads and verifies later reports in the same receipt and keeps their round evidence.
         self.assertIsNone(tg.rounds_recorded(None, [{"report": "legacy.md"}], reader=lambda _: "Review complete"))
+        seen_reports = []
+        def log_reader(rel):
+            seen_reports.append(rel)
+            return "Review complete"
+        self.assertEqual(
+            tg.rounds_recorded(None, [{"report": "a.md"}, {"round": 4, "report": "b.md"}], reader=log_reader),
+            4,
+        )
+        self.assertEqual(seen_reports, ["a.md", "b.md"])
 
         # Exact summary: 19 stamped (1 standard + 18 adopted, open §2 excluded), 12 countable ints sum to 19.
         summary = out["summary"]
@@ -8824,10 +8834,15 @@ class QueryRoundsAdoptedReceipts(Tree):
         with self.assertRaises(KeyError):
             tg.rounds_recorded(self.root, [{"report": "docs/reviews/00-workspace/D00-T01-s1.md", "verdict": "clean"}])
 
-        # 7. Adopted current-schema receipt naming a report absent from both disk and adoption commit is refused.
+        # 7. Adopted current-schema receipt naming a report absent from both disk and adoption commit is refused,
+        # even when preceded by an unnumbered valid report in the same receipt.
+        (self.root / "docs/reviews/00-workspace/unnumbered-first.md").write_text("Review complete\n", encoding="utf-8")
         r_miss = self.root / "docs/reviews/d00-t01-s4.json"
         r_miss.write_text(json.dumps({
-            "reviews": [{"round": 2, "report": "docs/reviews/00-workspace/never-existed.md", "verdict": "clean"}]
+            "reviews": [
+                {"report": "docs/reviews/00-workspace/unnumbered-first.md", "verdict": "clean"},
+                {"round": 2, "report": "docs/reviews/00-workspace/never-existed.md", "verdict": "clean"},
+            ]
         }), encoding="utf-8")
         self._write_todo_file([
             {"n": 4, "title": "Adopted missing report", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s4.json"},

@@ -3296,18 +3296,20 @@ def _markdown_round_numbers(text):
 def rounds_recorded(root, reviews, reader=None):
     """Review rounds spent on a section, summed over its findings files (one per review loop): in each, the highest
     round the dispatcher recorded (an outage round that returned no review counts) or the highest round named for
-    that file on the command line, whichever is higher. When `reader` is supplied (adopted receipts), returns `None`
-    if any referenced report has no numeric round in either the receipt entry or the report text."""
+    that file on the command line, whichever is higher. When `reader` is supplied (adopted receipts), every distinct
+    report is read and verified, each evidenced report contributes its maximum, and `None` is returned only when no
+    report carries any numeric round."""
     spent = 0
+    found_any = False
     for report in dict.fromkeys(r["report"] for r in reviews):
         if reader is not None:
             named_vals = [r["round"] for r in reviews if r["report"] == report and _non_bool_int(r.get("round"))]
             text = reader(report)
             recorded = _markdown_round_numbers(text)
             vals = [*named_vals, *recorded]
-            if not vals:
-                return None
-            spent += max(vals)
+            if vals:
+                spent += max(vals)
+                found_any = True
         else:
             named = max(r["round"] for r in reviews if r["report"] == report)
             path = Path(root) / report
@@ -3317,7 +3319,7 @@ def rounds_recorded(root, reviews, reader=None):
             parsed = review_dispatch().read_rounds(text)
             recorded = [e["number"] for e in parsed] if parsed is not None else [int(n) for n in ROUND_RECORD.findall(text)]
             spent += max([named, *recorded])
-    return spent
+    return spent if (reader is None or found_any) else None
 
 
 def returned_passes(text):
