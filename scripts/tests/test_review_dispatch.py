@@ -386,6 +386,42 @@ class Harness(unittest.TestCase):
                 (folder / name).symlink_to(sys.executable)
         return folder
 
+    def _run_contained(self, cmd, *, env, cwd=None, input_text=None, timeout=60):
+        """Run `cmd` with full process-tree containment (Windows suspended Job Object; POSIX session + dispatch token),
+        tearing down the entire tree on normal exit, timeout, or exception."""
+        token = env.get(DISPATCH_TOKEN_ENV) or uuid.uuid4().hex
+        rev_pid_file = Path(env["FAKE_REVIEWER_PID"]) if env.get("FAKE_REVIEWER_PID") else None
+        run_env = {**env, DISPATCH_TOKEN_ENV: token}
+        entry = {"proc": None, "job": None, "token": token, "reviewer_pid_file": rev_pid_file}
+        self._active_dispatches.append(entry)
+        try:
+            if os.name == "nt":
+                job = _DISPATCH_HELPERS.create_windows_job()
+                entry["job"] = job
+                _DISPATCH_HELPERS.configure_windows_job(job)
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if input_text is not None else None,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                        env=run_env, cwd=cwd, creationflags=_CREATE_NO_WINDOW | _CREATE_SUSPENDED)
+                entry["proc"] = proc
+                _DISPATCH_HELPERS.assign_windows_job(job, proc)
+                _DISPATCH_HELPERS.resume_windows_process(proc)
+            else:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if input_text is not None else None,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                        env=run_env, cwd=cwd, start_new_session=True)
+                entry["proc"] = proc
+            stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+            result = subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
+            self._cleanup_active_dispatch(entry)
+            if entry in self._active_dispatches:
+                self._active_dispatches.remove(entry)
+            return result
+        except BaseException:
+            self._cleanup_active_dispatch(entry)
+            if entry in self._active_dispatches:
+                self._active_dispatches.remove(entry)
+            raise
+
     def dispatch(self, *args, cwd=None, writer_model="claude-opus-4-6", env_writer_model=None, include_git=False,
                  outer_timeout=60, extra_env=None, **modes):
         system_root = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}
@@ -410,37 +446,7 @@ class Harness(unittest.TestCase):
                **{f"FAKE_{k.upper()}": v for k, v in modes.items()},
                **(extra_env or {})}
         cmd = [sys.executable, "-B", str(self.repo / "scripts/review-dispatch.py"), *args]
-        entry = {"proc": None, "job": None, "token": token, "reviewer_pid_file": reviewer_pid_file}
-        self._active_dispatches.append(entry)
-        try:
-            if os.name == "nt":
-                job = _DISPATCH_HELPERS.create_windows_job()
-                entry["job"] = job
-                _DISPATCH_HELPERS.configure_windows_job(job)
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                        env=env, cwd=cwd, creationflags=_CREATE_NO_WINDOW | _CREATE_SUSPENDED)
-                entry["proc"] = proc
-                _DISPATCH_HELPERS.assign_windows_job(job, proc)
-                _DISPATCH_HELPERS.resume_windows_process(proc)
-            else:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                        env=env, cwd=cwd, start_new_session=True)
-                entry["proc"] = proc
-            stdout, stderr = proc.communicate(timeout=outer_timeout)
-            result = subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
-            # Normal exit: close Windows job handle without killing (or terminate any leftover on error) and retire.
-            if entry["job"] is not None:
-                job_handle = entry["job"]
-                entry["job"] = None
-                _DISPATCH_HELPERS.close_windows_job(job_handle)
-            entry["proc"] = None
-            if entry in self._active_dispatches:
-                self._active_dispatches.remove(entry)
-        except BaseException:
-            self._cleanup_active_dispatch(entry)
-            if entry in self._active_dispatches:
-                self._active_dispatches.remove(entry)
-            raise
+        result = self._run_contained(cmd, env=env, cwd=cwd, timeout=outer_timeout)
         summary = json.loads(result.stdout) if result.stdout.strip().startswith("{") else None
         return result, summary
 
@@ -1020,10 +1026,24 @@ class Dispatch(Harness):
         self.assertEqual(list(self.scratch.iterdir()), [], "the reviewer's scratch directory was not removed")
 
     def test_linger_ready_wait_bounds_dead_and_hung_helpers_and_isolates_ready_signal(self):
-        # 1. A successful linger run leaves an invocation-scoped ready file that must not fool a second failing run.
-        ok_res, ok_sum = self.dispatch("--writer", "claude", "--prompt", str(self.prompt), codex="linger")
+        # 1. A successful linger run leaves an invocation-scoped ready file that must not fool a second failing run,
+        # and its lingering holder descendant is cleaned up when the dispatch returns (both Windows and POSIX).
+        child_pid_file = Path(self._tmp.name) / "child.pid"
+        child_pid_file.unlink(missing_ok=True)
+        ok_res, ok_sum = self.dispatch(
+            "--writer", "claude", "--prompt", str(self.prompt), codex="linger",
+            extra_env={"FAKE_LINGER_HOLD": "import sys, time; open(sys.argv[1], 'a'); open(sys.argv[2], 'w').close(); time.sleep(30)"},
+        )
         self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
         self.assertEqual(ok_sum["reviewer"], "sol")
+        self.assertTrue(child_pid_file.exists())
+        ok_holder_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        self.addCleanup(kill_pid, ok_holder_pid)
+        for _ in range(30):
+            if not pid_alive(ok_holder_pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(pid_alive(ok_holder_pid), "lingering holder must not survive completed dispatch cleanup")
 
         # 2. A dead linger helper causes the fake reviewer to exit nonzero promptly with an early-exit diagnostic.
         started = time.monotonic()
@@ -1034,26 +1054,26 @@ class Dispatch(Harness):
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(dead_res.returncode, 1)
         self.assertEqual(dead_sum["failover"][0]["reason"], "exited 1")
-        # Also verify the fake reviewer's own stderr distinguishes early exit from deadline expiry.
+        # Also verify the fake reviewer's own stderr distinguishes early exit from deadline expiry (via contained run).
+        direct_rev_file = Path(self._tmp.name) / "direct-reviewer.pids"
         direct_env = {
             **({"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}),
             "PATH": os.environ.get("PATH", ""),
             "FAKE_LOG": str(self.log),
-            "FAKE_CHILD_PID": str(Path(self._tmp.name) / "child.pid"),
+            "FAKE_CHILD_PID": str(child_pid_file),
+            "FAKE_REVIEWER_PID": str(direct_rev_file),
             "FAKE_CODEX": "linger",
             "FAKE_LINGER_HOLD": "import sys; sys.exit(7)",
         }
         out_msg = Path(self._tmp.name) / "direct-dead.txt"
-        direct_dead = subprocess.run(
+        direct_dead = self._run_contained(
             [str(self.codex), "-o", str(out_msg)],
-            input="p\n", capture_output=True, text=True, env=direct_env, timeout=15,
-            creationflags=_CREATE_NO_WINDOW,
+            env=direct_env, input_text="p\n", timeout=15,
         )
         self.assertEqual(direct_dead.returncode, 1)
         self.assertIn("exited early with status 7", direct_dead.stderr)
 
         # 3. A hung linger helper (never creates ready) hits the bounded ready deadline, kills the helper, and fails promptly.
-        child_pid_file = Path(self._tmp.name) / "child.pid"
         child_pid_file.unlink(missing_ok=True)
         started = time.monotonic()
         hung_res, hung_sum = self.dispatch(
@@ -1072,11 +1092,10 @@ class Dispatch(Harness):
                 break
             time.sleep(0.1)
         self.assertFalse(pid_alive(helper_pid), "timed-out linger helper must be killed and reaped")
-        direct_hung = subprocess.run(
+        direct_hung = self._run_contained(
             [str(self.codex), "-o", str(out_msg)],
-            input="p\n", capture_output=True, text=True,
             env={**direct_env, "FAKE_LINGER_HOLD": "import time; time.sleep(60)", "FAKE_LINGER_READY_TIMEOUT": "0.3"},
-            timeout=15, creationflags=_CREATE_NO_WINDOW,
+            input_text="p\n", timeout=15,
         )
         self.assertEqual(direct_hung.returncode, 1)
         self.assertIn("ready signal timed out", direct_hung.stderr)
@@ -1148,12 +1167,13 @@ class Dispatch(Harness):
                 mock_killpg.assert_not_called()
                 mock_kill.assert_not_called()
 
-        # 5. Template and SDK installed copy parity when running inside Conclave-SDK.
-        repo_root = Path(__file__).resolve().parents[5]
-        tmpl = repo_root / "kits/reviewer/templates/scripts/tests/test_review_dispatch.py"
-        inst = repo_root / "scripts/tests/test_review_dispatch.py"
-        if tmpl.is_file() and inst.is_file():
-            self.assertEqual(tmpl.read_bytes(), inst.read_bytes(), "installed test_review_dispatch.py is out of sync")
+        # 5. Template and SDK installed copy parity when running inside Conclave-SDK (works from either depth).
+        repo_root = next((p for p in Path(__file__).resolve().parents if (p / "forge.py").is_file()), None)
+        if repo_root is not None:
+            tmpl = repo_root / "kits/reviewer/templates/scripts/tests/test_review_dispatch.py"
+            inst = repo_root / "scripts/tests/test_review_dispatch.py"
+            if tmpl.is_file() and inst.is_file():
+                self.assertEqual(tmpl.read_bytes(), inst.read_bytes(), "installed test_review_dispatch.py is out of sync")
 
     def test_a_reviewer_that_never_reads_a_large_prompt_still_times_out(self):
         # Larger than any pipe buffer: a blocking write here would hang past the timeout.
