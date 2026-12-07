@@ -24,11 +24,11 @@
 # the run over from that one session. When no guard is held, the new session is told the opposite: a guard it then
 # finds belongs to another live run, and it must start nothing. So two launches at once cannot both take the run.
 #
-# The Claude runner's model is the alias `opus`, which Claude Code resolves to the newest Opus, so the shortcut never
-# needs editing when a new one ships, and its effort is medium, passed as --effort so the user's own interactive default
-# (effortLevel in settings.json) never decides a campaign's cost. The Gemini runner's is gemini-4-neon-medium (Gemini 4
-# Neon, owner 2026-11-21, replacing Orchestrator (Carbon)), also given --effort; an Orchestrator model, which rejects
-# --effort, is still started without it when named with -Model.
+# The Claude runner's model is `claude-opus-4-6`, and its effort is medium, passed as --effort so the user's own
+# interactive default (effortLevel in settings.json) never decides a campaign's cost. The Gemini runner's default model
+# is gemini-4-neon-<effort> (Gemini 4 Neon, owner 2026-11-21, replacing Orchestrator (Carbon), supporting low, medium,
+# high, and xhigh). Checked on agy 1.5.20: Antigravity carries effort in the model name (-<effort>) and rejects --effort
+# on suffixed models, and Orchestrator models manage effort internally, so --effort is never passed to agy.
 #
 # The session signs in with the long-lived token (`claude setup-token`, valid one year) kept in the user variable
 # CLAUDE_CODE_OAUTH_TOKEN. A window opened before the token was stored does not have it yet, so it is read from the
@@ -64,7 +64,12 @@ if ($env:CONCLAVE_AUTOMATION -and -not $InstallShortcut) {
 }
 $repo = Split-Path $PSScriptRoot
 $tokenName = 'CLAUDE_CODE_OAUTH_TOKEN'
-if (-not $Model) { $Model = if ($Runner -eq 'agy') { 'gemini-4-neon-medium' } else { 'claude-opus-4-6' } }
+$effortLower = $Effort.ToLowerInvariant()
+$hasExplicitModel = $PSBoundParameters.ContainsKey('Model')
+$hasExplicitEffort = $PSBoundParameters.ContainsKey('Effort')
+if (-not $hasExplicitModel) {
+  $Model = if ($Runner -eq 'agy') { "gemini-4-neon-$effortLower" } else { 'claude-opus-4-6' }
+}
 if (-not $GuardFile) { $GuardFile = Join-Path $repo 'build\claude-campaign-guard.json' }
 
 # Each runner's shortcut: its name is also the window title, so the operator can tell the campaigns apart.
@@ -200,16 +205,35 @@ if ($Goal.Contains('"') -or $Goal.Contains("`n")) { 'the goal must be one line w
 if ($Goal.Length -gt 4000) { "the goal is $($Goal.Length) characters; Claude Code allows 4,000"; exit 1 }
 
 if ($Runner -eq 'agy') {
+  if (-not $hasExplicitModel -and $effortLower -notin @('low', 'medium', 'high', 'xhigh')) {
+    "unsupported Neon effort '$Effort': gemini-4-neon supports low, medium, high, or xhigh (pass -Model for another model)"
+    exit 1
+  }
+  if ([string]::IsNullOrEmpty($Model) -or $Model.IndexOf([char]0) -ge 0 -or $Model -match '\s') {
+    "invalid agy model '$Model': must be a non-empty model ID with no whitespace or NUL"
+    exit 1
+  }
+  if ($Model -cmatch '^gemini-pro-orchestrator($|-.+)$') {
+    # Orchestrator models manage effort internally across phases and reject --effort.
+  } elseif ($Model -cmatch '^.+-(low|medium|high|xhigh|max)$') {
+    $modelEffort = $Matches[1]
+    if ($hasExplicitEffort -and $modelEffort -cne $effortLower) {
+      "conflicting -Model '$Model' and -Effort '$Effort': Antigravity carries effort in the model name (expected -$effortLower)"
+      exit 1
+    }
+  } else {
+    "invalid agy model '$Model': non-Orchestrator agy models must end with -low, -medium, -high, -xhigh, or -max (or use gemini-pro-orchestrator)"
+    exit 1
+  }
   # Antigravity takes its flags as --name=value; --prompt-interactive runs the goal and keeps the session open. It
-  # chooses its own conversation id, which the run guard records (agy --help, 1.5.6).
+  # chooses its own conversation id, which the run guard records (agy --help, 1.5.6). Checked on agy 1.5.20: plain
+  # models carry effort in the model name (-<effort>) and reject --effort, and Orchestrator manages effort internally.
   $agent = 'agy'
-  # An Orchestrator model manages its own effort and rejects --effort; every other model gets the campaign's effort.
-  $agyEffort = if ($Model -match '^gemini-pro-orchestrator') { @() } else { @("--effort=$Effort") }
-  $arguments = @("--model=$Model") + $agyEffort + @('--dangerously-skip-permissions', "--prompt-interactive=$Goal")
+  $arguments = @("--model=$Model", '--dangerously-skip-permissions', "--prompt-interactive=$Goal")
 } else {
   $agent = 'claude'
   $session = [guid]::NewGuid().ToString()
-  $arguments = @('--session-id', $session, '--dangerously-skip-permissions', '--model', $Model, '--effort', $Effort, '--name', $title, "/goal $Goal")
+  $arguments = @('--session-id', $session, '--dangerously-skip-permissions', '--model', $Model, '--effort', $effortLower, '--name', $title, "/goal $Goal")
 }
 if ($DryRun) {
   "in $repo"

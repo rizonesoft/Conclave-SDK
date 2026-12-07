@@ -370,16 +370,20 @@ class GeminiRunnerTests(unittest.TestCase):
         proc = self.launch("-DryRun")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         command = proc.stdout.strip().splitlines()[-1]
-        self.assertTrue(command.startswith('agy --model=gemini-4-neon-medium --effort=medium --dangerously-skip-permissions '
+        self.assertTrue(command.startswith('agy --model=gemini-4-neon-medium --dangerously-skip-permissions '
                                            '"--prompt-interactive=Finish the Conclave-SDK implementation plan'), command)
+        self.assertNotIn("--effort", command)
         self.assertFalse(self.report.exists())
 
     def test_agy_is_started_with_the_goal_as_its_interactive_prompt(self):
         proc = self.launch()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         got = json.loads(self.report.read_text(encoding="utf-8-sig"))
-        model, effort, skip, prompt = got["arguments"]
-        self.assertEqual((model, effort, skip), ("--model=gemini-4-neon-medium", "--effort=medium", "--dangerously-skip-permissions"))
+        self.assertEqual(len(got["arguments"]), 3, got["arguments"])
+        model, skip, prompt = got["arguments"]
+        self.assertEqual((model, skip), ("--model=gemini-4-neon-medium", "--dangerously-skip-permissions"))
+        self.assertTrue(all(not arg.startswith("--effort") for arg in got["arguments"]), got["arguments"])
+        self.assertEqual(got["writer_model"], "gemini-4-neon-medium")
         self.assertTrue(prompt.startswith("--prompt-interactive=Finish the Conclave-SDK implementation plan"), prompt)
         self.assertIn("No run guard was held when this session was launched", prompt)
         self.assertNotIn("/goal", prompt)
@@ -387,17 +391,103 @@ class GeminiRunnerTests(unittest.TestCase):
         self.assertEqual(pathlib.Path(got["folder"]).resolve(), ROOT)
         self.assertEqual(got["title"], "Conclave-SDK Gemini campaign")
 
-    def test_an_orchestrator_model_is_started_without_effort(self):
-        proc = self.launch("-Model", "gemini-pro-orchestrator", "-Effort", "high")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        got = json.loads(self.report.read_text(encoding="utf-8-sig"))
-        self.assertEqual(got["arguments"][:2], ["--model=gemini-pro-orchestrator", "--dangerously-skip-permissions"])
+    def test_orchestrator_models_launch_without_effort(self):
+        for model in ("gemini-pro-orchestrator", "gemini-pro-orchestrator-v2"):
+            with self.subTest(model=model):
+                self.report.unlink(missing_ok=True)
+                proc = self.launch("-Model", model, "-Effort", "high")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                got = json.loads(self.report.read_text(encoding="utf-8-sig"))
+                self.assertEqual(len(got["arguments"]), 3, got["arguments"])
+                self.assertEqual(got["arguments"][:2], [f"--model={model}", "--dangerously-skip-permissions"])
+                self.assertTrue(got["arguments"][2].startswith("--prompt-interactive="))
+                self.assertEqual(got["writer_model"], model)
 
-    def test_effort_reaches_neon(self):
-        proc = self.launch("-Effort", "high")
+    def test_effort_composes_neon_model_without_effort_flag(self):
+        for effort in ("high", "High"):
+            with self.subTest(effort=effort):
+                self.report.unlink(missing_ok=True)
+                proc = self.launch("-Effort", effort)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                got = json.loads(self.report.read_text(encoding="utf-8-sig"))
+                self.assertEqual(len(got["arguments"]), 3, got["arguments"])
+                self.assertEqual(got["arguments"][:2], ["--model=gemini-4-neon-high", "--dangerously-skip-permissions"])
+                self.assertTrue(got["arguments"][2].startswith("--prompt-interactive="))
+                self.assertEqual(got["writer_model"], "gemini-4-neon-high")
+
+    def test_explicit_non_orchestrator_model_launches_alone_and_with_matching_effort(self):
+        cases = (
+            ("-Model", "gemini-4-neon-high"),
+            ("-Model", "gemini-4-neon-high", "-Effort", "high"),
+            ("-Model", "gemini-4-neon-high", "-Effort", "High"),
+            ("-Model", "gemini-4-custom-max"),
+            ("-Model", "gemini-4-custom-max", "-Effort", "max"),
+        )
+        for args in cases:
+            with self.subTest(args=args):
+                self.report.unlink(missing_ok=True)
+                proc = self.launch(*args)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                got = json.loads(self.report.read_text(encoding="utf-8-sig"))
+                expected_model = args[1]
+                self.assertEqual(len(got["arguments"]), 3, got["arguments"])
+                self.assertEqual(got["arguments"][:2], [f"--model={expected_model}", "--dangerously-skip-permissions"])
+                self.assertTrue(got["arguments"][2].startswith("--prompt-interactive="))
+                self.assertEqual(got["writer_model"], expected_model)
+
+    def test_invalid_agy_model_or_effort_is_refused_before_preview_and_launch(self):
+        cases = (
+            ("neon_max", ("-Effort", "max")),
+            ("explicit_empty", ("-Model", "")),
+            ("whitespace", ("-Model", "gemini-4-neon-high ")),
+            ("missing_suffix", ("-Model", "gemini-4-neon")),
+            ("unknown_suffix", ("-Model", "gemini-4-neon-turbo")),
+            ("empty_base", ("-Model", "-medium")),
+            ("uppercase_suffix", ("-Model", "gemini-4-neon-HIGH")),
+            ("malformed_orchestrator_suffix", ("-Model", "gemini-pro-orchestratorX")),
+            ("malformed_orchestrator_dash", ("-Model", "gemini-pro-orchestrator-")),
+            ("uppercase_orchestrator", ("-Model", "Gemini-Pro-Orchestrator")),
+            ("conflicting_effort", ("-Model", "gemini-4-neon-medium", "-Effort", "high")),
+        )
+        for label, extra in cases:
+            for mode in ("dry_run", "launch"):
+                with self.subTest(case=label, mode=mode):
+                    self.report.unlink(missing_ok=True)
+                    args = (*extra, "-DryRun") if mode == "dry_run" else extra
+                    proc = self.launch(*args)
+                    combined = (proc.stdout + proc.stderr).strip()
+                    self.assertEqual(proc.returncode, 1, combined)
+                    self.assertTrue(combined, "expected a refusal diagnostic")
+                    self.assertNotIn("agy --model=", combined)
+                    self.assertFalse(self.report.exists(), "stub must not run on refused invocation")
+
+    def test_embedded_nul_in_agy_model_is_refused_before_preview_and_launch(self):
+        for mode in ("dry_run", "launch"):
+            with self.subTest(mode=mode):
+                self.report.unlink(missing_ok=True)
+                dry = " -DryRun" if mode == "dry_run" else ""
+                cmd = (
+                    f"& '{SCRIPT}' -Runner agy -AgyPath '{self.stub}' "
+                    f"-GuardFile '{self.folder / 'no-guard.json'}' "
+                    f"-Model ('gemini-4-neon-medium' + [char]0){dry}"
+                )
+                env = dict(os.environ, STUB_REPORT=str(self.report), EXPECTED_TOKEN=SENTINEL,
+                           CLAUDE_CODE_OAUTH_TOKEN=SENTINEL)
+                proc = subprocess.run([PWSH or "pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                                      capture_output=True, text=True, timeout=120, env=env,
+                                      stdin=subprocess.DEVNULL, creationflags=windowless())
+                combined = (proc.stdout + proc.stderr).strip()
+                self.assertEqual(proc.returncode, 1, combined)
+                self.assertTrue(combined, "expected a refusal diagnostic for embedded NUL")
+                self.assertNotIn("agy --model=", combined)
+                self.assertFalse(self.report.exists(), "stub must not run when model contains NUL")
+
+    def test_claude_still_accepts_max_effort(self):
+        proc = run("-Runner", "claude", "-Effort", "max", "-DryRun",
+                   "-GuardFile", str(self.folder / "no-guard.json"))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        got = json.loads(self.report.read_text(encoding="utf-8-sig"))
-        self.assertEqual(got["arguments"][:2], ["--model=gemini-4-neon-medium", "--effort=high"])
+        command = proc.stdout.strip().splitlines()[-1]
+        self.assertIn("--model claude-opus-4-6 --effort max", command)
 
 class WindowlessTests(unittest.TestCase):
     def test_every_process_this_file_starts_gets_no_window(self):
