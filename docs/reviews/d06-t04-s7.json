@@ -1,0 +1,117 @@
+{
+  "ref": "D06 T04 \u00a77",
+  "title": "Verify candidate contract parity in todo_graph stamp",
+  "implementation_sha": "7b45e2fbd7bc23ac1bdc9e64143b908e508e4007",
+  "date": "2026-12-07",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T04-s7.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "python -B -m unittest -v tests.test_todo_graph -k stamp_contract -> Ran 3 tests in 57.951s OK; CONCLAVE_FULL_TESTS=1 WSL tests.test_todo_graph -> Ran 390 tests OK; tests.test_forge -k self_sync -> Ran 1 test in 2.069s OK",
+    "CI tests.yml green 8/8 at 7b45e2fb (https://github.com/rizonesoft/Conclave-SDK/actions/runs/47745133408)"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T04-s7.md",
+    "verdict": "capped",
+    "candidate": "9752cdd29fb1d5fe753e0ac28b5a37c5ede81131",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T04-s7.md",
+    "candidate": "d3745db489d3ff67b9ce76fb9c1d7ec307c44451",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "d3745db489d3ff67b9ce76fb9c1d7ec307c44451",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 6,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-07T03:33:23Z",
+      "candidate": "ba4c515894e84132f9480268374a8eed5c1af54c",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-07T03:40:52Z",
+      "candidate": "97602e38521d1130485b0e1ae7ab9d19839174b2",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-07T03:48:06Z",
+      "candidate": "9752cdd29fb1d5fe753e0ac28b5a37c5ede81131",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}

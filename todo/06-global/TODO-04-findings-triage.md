@@ -37,7 +37,7 @@ depends_on: ["private-overlay"]
 | 4 | §4 | Contain adopted receipt paths in todo_graph unstamp | §1 | [x] |
 | 5 | §5 | Strip attended and production from unattended CONCLAVE_HAVE | §1 | [x] |
 | 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [x] |
-| 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [ ] |
+| 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [x] |
 | 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [ ] |
 | 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [ ] |
 | 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [ ] |
@@ -229,9 +229,12 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 
 - [x] Add candidate contract parity verification in `kits/todo/templates/scripts/lib/todo_graph.py` `stamp` so modifying a section's `Needs`, `Surface`, `Phase`, checklist text, or `Test checkpoint` after the reviewed `--sha` commit causes `stamp` to refuse, then run `python forge.py self-sync`. Done when: `stamp` accepts checkbox-only updates and refuses altered contract lines. Cheaper substitute: checking only that the section heading exists at `--sha`. Source: `todo/findings.md:20`.
 - [x] Add regression tests in `tests/test_todo_graph.py` covering both accepted checkbox-only updates and refused post-review contract drift. Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only the happy path. Source: `todo/findings.md:20`.
-- [ ] Commit: `todo: verify candidate contract parity on stamp (D06 T04 §7)`
+- [x] Commit: `todo: verify candidate contract parity on stamp (D06 T04 §7)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k stamp_contract` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+> **Verified:** 2026-12-07 | §7 | 7b45e2fbd7bc23ac1bdc9e64143b908e508e4007
+> **Review:** `docs/reviews/d06-t04-s7.json`
 
 ## 8. Support adopted receipts in todo_graph query rounds
 
