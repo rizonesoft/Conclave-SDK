@@ -278,7 +278,7 @@ Sections: 58 | Checklist items: 254
 | [ ]    | D06 T04 §16 | Run follow-up smart-mechanics review round from fa89d842             | none        | 3     |
 | [x]    | D06 T04 §17 | Remove --effort from agy launch in scripts/start-run.ps1             | none        | 3     |
 | [ ]    | D06 T04 §18 | Remove --effort from external hand-written agy launchers             | none        | 3     |
-| [ ]    | D06 T04 §19 | Unify cited fix SHA in _capped_implemented_shas                      | none        | 3     |
+| [x]    | D06 T04 §19 | Unify cited fix SHA in _capped_implemented_shas                      | none        | 3     |
 | [ ]    | D06 T04 §20 | Refuse uncited intermediate commits in three_pass_ok                 | none        | 3     |
 | [ ]    | D06 T04 §21 | Read assembled item gap numbers for completed coverage               | none        | 3     |
 | [ ]    | D06 T04 §22 | Align OPEN_FINDING with dispatcher numbered findings                 | none        | 3     |
@@ -312,6 +312,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 190/222 verified sections, 9 ready to run now.
+Progress: 191/222 verified sections, 8 ready to run now.
 
-Checklist: 1346/1492 items completed (includes Commit items).
+Checklist: 1347/1492 items completed (includes Commit items).

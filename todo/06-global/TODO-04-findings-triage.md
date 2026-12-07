@@ -49,7 +49,7 @@ depends_on: ["private-overlay"]
 | 16 | §16 | Run follow-up smart-mechanics review round from fa89d842 | §12 | [ ] |
 | 17 | §17 | Remove --effort from agy launch in scripts/start-run.ps1 | §12 | [x] |
 | 18 | §18 | Remove --effort from external hand-written agy launchers | §12 | [ ] |
-| 19 | §19 | Unify cited fix SHA in _capped_implemented_shas | §12 | [ ] |
+| 19 | §19 | Unify cited fix SHA in _capped_implemented_shas | §12 | [x] |
 | 20 | §20 | Refuse uncited intermediate commits in three_pass_ok | §12 | [ ] |
 | 21 | §21 | Read assembled item gap numbers for completed coverage | §12 | [ ] |
 | 22 | §22 | Align OPEN_FINDING with dispatcher numbered findings | §12 | [ ] |
@@ -534,9 +534,12 @@ In `kits/todo/templates/scripts/lib/todo_graph.py:999`, `_capped_implemented_sha
 
 - [x] Align `_capped_implemented_shas` in `kits/todo/templates/scripts/lib/todo_graph.py` with `validate_implemented_item` in `kits/reviewer/templates/scripts/review-dispatch.py` via shared `_skip_backtick_span` (in both `_mask_filed_hidden_spans` and `_mask_outer_parens`) and `_extract_implemented_shas` (removing the `IMPLEMENTED.match` fallback, selecting `item_body[:semi]` when `; ... ->` is present else `item_body`, enforcing a single distinct visible exact-commit SHA, and failing closed on Git object read errors), then run `python forge.py self-sync`. Done when: both consumers agree on every `- Implemented:` item while all existing stamped receipts remain valid. Cheaper substitute: stripping only parentheses without sharing extraction, leaving `IMPLEMENTED.match` fallback, or ignoring backticked parens in `_mask_filed_hidden_spans`. Source: `todo/findings.md:35`.
 - [x] Add regression tests in `tests/test_todo_graph.py` exercising both `validate_implemented_item` and `stamp` (`completed` and `capped`) on: mixed visible fix + parenthesized revert (visible fix stamps, incidental revert SHA is refused), two distinct visible SHAs (refused by both), backticked `(` before SHA/location/check (accepted by both), legacy prose with `;` (accepted) vs parenthesized-only legacy (refused), and unreadable Git object failure (refused by both, leaving prior receipt intact). Done when: the new assertions fail before the fix and pass after it. Cheaper substitute: testing only a single-SHA line or testing only one consumer. Source: `todo/findings.md:35`.
-- [ ] Commit: `todo: unify cited fix SHA in _capped_implemented_shas (D06 T04 §19)`
+- [x] Commit: `todo: unify cited fix SHA in _capped_implemented_shas (D06 T04 §19)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k capped_implemented_sha`, `python -B -m unittest tests.test_forge -k self_sync`, and `python scripts/todo-graph.py validate` all exit 0.
+
+> **Verified:** 2026-12-07 | §19 | a43f006d326e4574bfc74835040d2815e90b1014
+> **Review:** `docs/reviews/d06-t04-s19.json`
 
 ## 20. Refuse uncited intermediate commits in three_pass_ok
 
