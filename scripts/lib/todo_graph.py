@@ -725,6 +725,7 @@ def _windows_verify_handle_path(fd, expected_resolved, receipts_dir, registry_re
 
 def _read_contained_receipt_bytes(root, review_rel):
     """Read an adopted receipt strictly inside `receipts_folder(root)` without following links. Returns `None` only when genuinely absent."""
+    receipts_parts = Path(receipts_folder(root)).parts
     candidate, exists, root_real, rel_from_root = _contain_adopted_receipt(root, review_rel)
     if not exists:
         return None
@@ -757,13 +758,11 @@ def _read_contained_receipt_bytes(root, review_rel):
         finally:
             os.close(parent_fd)
 
-    # Windows: re-validate immediately before opening, then bind-check the open handle's final path.
-    candidate, exists, root_real, _ = _contain_adopted_receipt(root, review_rel)
-    if not exists:
-        return None
-    receipts_dir = (root_real / receipts_folder(root)).resolve(strict=False)
-    registry_resolved = (receipts_dir / LEGACY_RECEIPTS).resolve(strict=False)
-    expected_resolved = candidate.resolve(strict=False)
+    # Windows: bind-check the open handle's final path against lexically derived targets from `root_real`
+    # (no post-validation `.resolve()` calls).
+    receipts_dir = root_real.joinpath(*receipts_parts)
+    registry_resolved = receipts_dir / LEGACY_RECEIPTS
+    expected_resolved = root_real.joinpath(*rel_from_root)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(candidate, flags)
@@ -3257,22 +3256,28 @@ def _non_bool_int(value):
 
 
 def _strip_markdown_quoted_and_fenced(text):
-    """Remove fenced code blocks and blockquote lines so quoted or example headings are not counted as rounds."""
+    """Remove CommonMark fenced code blocks (0 to 3 leading spaces) and blockquote lines so quoted or
+    example headings are not counted as rounds, while 4-space-indented lines never open a fence."""
     out = []
-    fence = None
+    fence_char = None
+    fence_len = 0
     for line in text.splitlines():
-        stripped = line.lstrip()
-        if fence is None:
-            m = re.match(r"^(`{3,}|~{3,})", stripped)
-            if m:
-                fence = m.group(1)[0] * len(m.group(1))
-                continue
-            if stripped.startswith(">"):
-                continue
+        indent = len(line) - len(line.lstrip(" "))
+        rest = line[indent:] if indent <= 3 else ""
+        if fence_char is None:
+            if indent <= 3:
+                m = re.match(r"^(`{3,}|~{3,})(.*)$", rest)
+                if m and (m.group(1)[0] == "~" or "`" not in m.group(2)):
+                    fence_char = m.group(1)[0]
+                    fence_len = len(m.group(1))
+                    continue
+                if rest.startswith(">"):
+                    continue
             out.append(line)
         else:
-            if stripped.startswith(fence) and stripped.strip(fence[0]).strip() == "":
-                fence = None
+            if indent <= 3 and re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", rest):
+                fence_char = None
+                fence_len = 0
     return "\n".join(out)
 
 
@@ -3294,16 +3299,19 @@ def rounds_recorded(root, reviews, reader=None):
     that file on the command line, whichever is higher."""
     spent = 0
     for report in dict.fromkeys(r["report"] for r in reviews):
-        named_vals = [r["round"] for r in reviews if r["report"] == report and _non_bool_int(r.get("round"))]
-        named = max(named_vals) if named_vals else 0
         if reader is not None:
+            named_vals = [r["round"] for r in reviews if r["report"] == report and _non_bool_int(r.get("round"))]
+            named = max(named_vals) if named_vals else 0
             text = reader(report)
+            recorded = _markdown_round_numbers(text)
         else:
+            named = max(r["round"] for r in reviews if r["report"] == report)
             path = Path(root) / report
             text = path.read_bytes().decode("utf-8") if path.is_file() else ""  # as written: the dispatcher keeps "\r"
-        # The dispatcher's reader, so a round heading quoted inside a review is not counted; a report it cannot read
-        # (one older than its format) falls back to non-fenced, non-quoted headings.
-        recorded = _markdown_round_numbers(text)
+            # The dispatcher's reader, so a round heading quoted inside a review is not counted; a report it cannot read
+            # (one older than its format) falls back to the headings, and a new receipt refuses such a report anyway.
+            parsed = review_dispatch().read_rounds(text)
+            recorded = [e["number"] for e in parsed] if parsed is not None else [int(n) for n in ROUND_RECORD.findall(text)]
         spent += max([named, *recorded])
     return spent
 
@@ -4147,7 +4155,7 @@ def _read_adopted_report_text(root, adoption_commit, report_rel):
     else:
         if disk_bytes is not None:
             raise Refused(f"adopted report not present at adoption {adoption_commit[:8]}: {report_rel!r}")
-        return ""
+        raise Refused(f"adopted report missing at adoption {adoption_commit[:8]}: {report_rel!r}")
     try:
         return disk_bytes.decode("utf-8")
     except UnicodeDecodeError:
@@ -4160,19 +4168,29 @@ def _rounds_from_list(items):
         return 0, []
     verdicts = []
     round_nums = []
+    evidenced = 0
     for item in items:
         if isinstance(item, dict):
+            has_evidence = False
             if _non_bool_int(item.get("round")):
                 round_nums.append(item["round"])
+                has_evidence = True
             for key in ("verdict", "status", "outcome"):
                 val = item.get(key)
                 if isinstance(val, str) and val.strip():
                     verdicts.append(val.strip())
+                    has_evidence = True
                     break
+            if not has_evidence and any(isinstance(item.get(k), str) and item[k].strip() for k in ("findings", "review")):
+                has_evidence = True
+            if has_evidence:
+                evidenced += 1
         elif isinstance(item, str) and item.strip():
             verdicts.append(item.strip())
-    spent = max(round_nums) if round_nums else len(items)
-    return spent, verdicts
+            evidenced += 1
+    if round_nums:
+        return max(round_nums), verdicts
+    return (evidenced if evidenced else None), verdicts
 
 
 def _adopted_rounds_entry(root, row, adopted_entry, adoption_commit):

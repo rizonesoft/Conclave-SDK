@@ -8565,6 +8565,7 @@ class QueryRoundsAdoptedReceipts(Tree):
                 "```markdown\n## Round 99\n```\n\n"
                 "> ## Round 88\n\n"
                 "## Round 1\n\nfixed\n\n"
+                "    ~~~\n\n"
                 "## Round 2\n\napproved\n"
             )),
             16: ("docs/reviews/00-workspace/D00-T01-s16.md", (
@@ -8572,6 +8573,7 @@ class QueryRoundsAdoptedReceipts(Tree):
                 "```\n## Round 7\n```\n\n"
                 "> ## Round 4\n"
             )),
+            18: ("docs/reviews/d00-t01-s18.json", json.dumps({"astra": [{"round": True}]})),
         }
         for rel, content in adopted_receipts.values():
             p = self.root / rel
@@ -8579,7 +8581,7 @@ class QueryRoundsAdoptedReceipts(Tree):
             p.write_text(content, encoding="utf-8")
 
         adopted_specs = []
-        for n in range(3, 18):
+        for n in range(3, 19):
             rel = adopted_receipts[n][0] if n in adopted_receipts else None
             adopted_specs.append({"n": n, "title": f"Adopted {n}", "done": True, "verified_sha": sha, "review_rel": rel})
         self._write_todo_file(adopted_specs)
@@ -8644,7 +8646,7 @@ class QueryRoundsAdoptedReceipts(Tree):
         out = json.loads(res.stdout)
         refs = [s["ref"] for s in out["sections"]]
         self.assertEqual(len(refs), len(set(refs)), "each section ref must appear once")
-        self.assertEqual(len(refs), 17)
+        self.assertEqual(len(refs), 18)
         by_ref = {s["ref"]: s for s in out["sections"]}
 
         # Standard §1 preserves all standard fields.
@@ -8679,6 +8681,7 @@ class QueryRoundsAdoptedReceipts(Tree):
             "D00 T01 §15": (2, []),
             "D00 T01 §16": (None, []),
             "D00 T01 §17": (None, []),
+            "D00 T01 §18": (None, []),
         }
         for ref, (exp_rounds, exp_verdicts) in expected_adopted.items():
             entry = by_ref[ref]
@@ -8686,10 +8689,15 @@ class QueryRoundsAdoptedReceipts(Tree):
             self.assertEqual(entry["rounds_spent"], exp_rounds, msg=f"{ref} rounds_spent mismatch")
             self.assertEqual(entry["verdicts"], exp_verdicts, msg=f"{ref} verdicts mismatch")
 
-        # Exact summary: 16 stamped (1 standard + 15 adopted, open §2 excluded), 11 countable ints sum to 19.
+        # 4-space-indented tilde line does not open a fence and hide real headings.
+        self.assertEqual(tg._markdown_round_numbers("    ~~~\n## Round 4"), [4])
+        # Invalid bool round entry in a legacy list does not fabricate a round.
+        self.assertEqual(tg._rounds_from_list([{"round": True}]), (None, []))
+
+        # Exact summary: 17 stamped (1 standard + 16 adopted, open §2 excluded), 11 countable ints sum to 19.
         summary = out["summary"]
-        self.assertEqual(summary["stamped"], 16)
-        self.assertEqual(summary["adopted"], 15)
+        self.assertEqual(summary["stamped"], 17)
+        self.assertEqual(summary["adopted"], 16)
         self.assertEqual(summary["rounds"], 19)
         self.assertEqual(summary["mean"], round(19 / 11, 2))
         self.assertEqual(summary["max"], 5)
@@ -8782,11 +8790,30 @@ class QueryRoundsAdoptedReceipts(Tree):
             with self.assertRaises(tg.Refused):
                 tg.review_rounds(self.root)
 
-        # 6. Malformed non-adopted (standard) receipt still fails strictly.
+        # 6. Standard rounds_recorded still raises KeyError when a review dict omits 'round'.
+        with self.assertRaises(KeyError):
+            tg.rounds_recorded(self.root, [{"report": "docs/reviews/00-workspace/D00-T01-s1.md", "verdict": "clean"}])
+
+        # 7. Adopted current-schema receipt naming a report absent from both disk and adoption commit is refused.
+        r_miss = self.root / "docs/reviews/d00-t01-s4.json"
+        r_miss.write_text(json.dumps({
+            "reviews": [{"round": 2, "report": "docs/reviews/00-workspace/never-existed.md", "verdict": "clean"}]
+        }), encoding="utf-8")
+        self._write_todo_file([
+            {"n": 4, "title": "Adopted missing report", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s4.json"},
+        ])
+        (self.root / "docs/reviews/legacy-receipts.json").unlink()
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "adopted missing report baseline")
+        tg.adopt_stamps(self.root, date="2026-10-01")
+        res = self._run_cli()
+        self.assertNotEqual(res.returncode, 0, "adopted receipt naming a missing report must be refused")
+        self.assertIn("missing at adoption", res.stderr)
+
+        # 8. Malformed non-adopted (standard) receipt still fails strictly.
         bad_std = self.root / "docs/reviews/d00-t01-s3.json"
         bad_std.write_text(json.dumps({"astra": {"rounds": 1}}), encoding="utf-8")
         self._write_todo_file([
-            {"n": 1, "title": "Adopted report", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
             {"n": 3, "title": "Bad standard", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s3.json"},
         ])
         res = self._run_cli()
@@ -8876,6 +8903,28 @@ class QueryRoundsAdoptedReceipts(Tree):
             with self.assertRaises(tg.Refused) as ctx:
                 tg._read_contained_receipt_bytes(self.root, "docs/reviews/d00-t01-s1.json")
         self.assertIn("escaped", str(ctx.exception).lower())
+
+        # Also prove no post-validation Path.resolve() occurs between _contain_adopted_receipt and os.open.
+        orig_contain = tg._contain_adopted_receipt
+        orig_resolve = pathlib.Path.resolve
+        validated = {"done": False}
+        post_val_resolves = []
+
+        def track_contain(*args, **kwargs):
+            res = orig_contain(*args, **kwargs)
+            validated["done"] = True
+            return res
+
+        def track_resolve(self_path, *args, **kwargs):
+            if validated["done"]:
+                post_val_resolves.append(str(self_path))
+            return orig_resolve(self_path, *args, **kwargs)
+
+        with mock.patch.object(tg, "_contain_adopted_receipt", side_effect=track_contain), \
+                mock.patch.object(pathlib.Path, "resolve", track_resolve):
+            data = tg._read_contained_receipt_bytes(self.root, "docs/reviews/d00-t01-s1.json")
+        self.assertEqual(data, in_receipt.read_bytes())
+        self.assertEqual(post_val_resolves, [], "expected containment targets must be derived lexically without post-validation resolve()")
 
 
 if __name__ == "__main__":
