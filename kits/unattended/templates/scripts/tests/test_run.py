@@ -3531,19 +3531,20 @@ class StopCheckoutScope(unittest.TestCase):
         return root
 
     def _fake_tmux(self, sessions: dict[str, dict]):
-        """Stateful fake tmux supporting list-sessions, show-environment, list-panes, set-environment, kill-session."""
+        """Stateful fake tmux supporting list-sessions (with server pid), show-environment, list-panes, and if-shell -F."""
         calls: list[tuple[str, ...]] = []
 
         def fake(*args: str, check: bool = False) -> subprocess.CompletedProcess:
             calls.append(args)
             cmd = args[0] if args else ""
+            cur_pid = str(sessions.get("__server_pid__", "9001"))
             if cmd == "list-sessions":
                 if sessions.get("__list_error__"):
                     return subprocess.CompletedProcess(args, 1, stdout="", stderr=sessions["__list_error__"])
                 live = [(k, v) for k, v in sessions.items() if not k.startswith("__")]
                 if not live:
                     return subprocess.CompletedProcess(args, 1, stdout="", stderr="no server running on /tmp/tmux")
-                lines = [f"{k}\t{v['id']}" for k, v in live]
+                lines = [f"{cur_pid}\t{k}\t{v['id']}" for k, v in live]
                 return subprocess.CompletedProcess(args, 0, stdout="\n".join(lines) + "\n", stderr="")
             if cmd == "show-environment":
                 target = args[2] if len(args) > 3 and args[1] == "-t" else ""
@@ -3566,20 +3567,31 @@ class StopCheckoutScope(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 1, stdout="", stderr=f"can't find session: {target}")
                 pids = entry.get("pids", [])
                 return subprocess.CompletedProcess(args, 0, stdout="\n".join(str(p) for p in pids) + ("\n" if pids else ""), stderr="")
-            if cmd == "set-environment":
-                target = args[2] if len(args) > 4 and args[1] == "-t" else ""
-                entry = next((v for k, v in sessions.items() if not k.startswith("__") and v["id"] == target), None)
-                if entry is None:
-                    return subprocess.CompletedProcess(args, 1, stdout="", stderr=f"can't find session: {target}")
-                entry.setdefault("env", {})[args[3]] = args[4]
-                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-            if cmd == "kill-session":
-                target = args[2] if len(args) > 2 and args[1] == "-t" else ""
-                found = next((k for k, v in sessions.items() if not k.startswith("__") and v["id"] == target), None)
-                if found is None:
-                    return subprocess.CompletedProcess(args, 1, stdout="", stderr=f"can't find session: {target}")
-                del sessions[found]
-                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if cmd == "if-shell" and len(args) >= 4 and args[1] == "-F":
+                cond, action = args[2], args[3]
+                expected_pid = cond.split(",", 1)[1].rstrip("}") if "," in cond else ""
+                if expected_pid != cur_pid:
+                    return subprocess.CompletedProcess(args, 0, stdout="__SERVER_MISMATCH__\n", stderr="")
+                parts = __import__("shlex").split(action)
+                if parts and parts[0] == "set-environment" and len(parts) >= 5:
+                    target, var, val = parts[2], parts[3], parts[4]
+                    entry = next((v for k, v in sessions.items() if not k.startswith("__") and v["id"] == target), None)
+                    if entry is None:
+                        return subprocess.CompletedProcess(args, 1, stdout="", stderr=f"can't find session: {target}")
+                    if var in entry.get("setenv_fail", ()):
+                        return subprocess.CompletedProcess(args, 1, stdout="", stderr=f"can't find session: {target}")
+                    entry.setdefault("env", {})[var] = val
+                    entry.setdefault("setenv_order", []).append(var)
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                if parts and parts[0] == "kill-session" and len(parts) >= 3:
+                    target = parts[2]
+                    found = next((k for k, v in sessions.items() if not k.startswith("__") and v["id"] == target), None)
+                    if found is None:
+                        return subprocess.CompletedProcess(args, 1, stdout="", stderr=f"can't find session: {target}")
+                    if sessions[found].get("kill_error"):
+                        return subprocess.CompletedProcess(args, 1, stdout="", stderr=sessions[found]["kill_error"])
+                    del sessions[found]
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
         return fake, calls
@@ -3634,30 +3646,29 @@ class StopCheckoutScope(unittest.TestCase):
                 self.assertIn("refused", buf_b.getvalue())
                 self.assertIn("demo-run", sessions)
                 self.assertIn("demo-heartbeat", sessions)
-                self.assertEqual([c for c in calls if c[0] == "kill-session"], [])
+                self.assertEqual([c for c in calls if c[0] == "if-shell"], [])
 
-                # Same checkout A (unmarked) kills both by immutable session_id.
+                # Same checkout A (unmarked) kills both by server-guarded immutable session_id.
                 buf_a = io.StringIO()
                 rc_a = run.stop(root_a, out=buf_a)
                 self.assertEqual(rc_a, 0, buf_a.getvalue())
                 self.assertNotIn("demo-run", sessions)
                 self.assertNotIn("demo-heartbeat", sessions)
-                kills = [c for c in calls if c[0] == "kill-session"]
-                self.assertIn(("kill-session", "-t", "$0"), kills)
-                self.assertIn(("kill-session", "-t", "$1"), kills)
+                kills = [c for c in calls if c[0] == "if-shell" and "kill-session" in c[3]]
+                self.assertTrue(any("kill-session -t $0" in c[3] for c in kills), kills)
+                self.assertTrue(any("kill-session -t $1" in c[3] for c in kills), kills)
 
-                # Confirmed absent is a no-op with zero kill-session calls.
+                # Confirmed absent is a no-op with zero kill attempts.
                 calls.clear()
                 buf_noop = io.StringIO()
                 self.assertEqual(run.stop(root_a, out=buf_noop), 0, buf_noop.getvalue())
-                self.assertEqual([c for c in calls if c[0] == "kill-session"], [])
+                self.assertEqual([c for c in calls if c[0] == "if-shell"], [])
 
-    def test_stop_checkout_untagged_and_tmux_errors_fail_closed_and_legacy_marked_requires_evidence(self):
+    def test_stop_checkout_untagged_permission_denied_and_legacy_marked_requires_process_tag(self):
         run = load_run_module()
         with tempfile.TemporaryDirectory() as tmp:
             root_a = self._seed_checkout(Path(tmp), "checkout-a")
-            expected_a = str(root_a.resolve())
-            # 1. Untagged session (unknown variable and explicit -CONCLAVE_UNATTENDED_ROOT) under unmarked stop fails closed.
+            # 1. Untagged session under unmarked stop fails closed.
             for env_map in ({}, {run.ROOT_ENV: None}):
                 sessions = {"demo-run": {"id": "$4", "env": dict(env_map)}}
                 fake, calls = self._fake_tmux(sessions)
@@ -3665,9 +3676,8 @@ class StopCheckoutScope(unittest.TestCase):
                     buf = io.StringIO()
                     self.assertEqual(run.stop(root_a, out=buf), 1, buf.getvalue())
                     self.assertIn("demo-run", sessions)
-                    self.assertEqual([c for c in calls if c[0] == "kill-session"], [])
+                    self.assertEqual([c for c in calls if c[0] == "if-shell"], [])
 
-            # 2. Failed tmux query fails closed for marked stop without touching guard or marker.
             marker = {
                 "session": "sid-legacy", "agent_session": "sid-legacy",
                 "tmux_session": "demo-run", "heartbeat_session": "demo-heartbeat",
@@ -3678,30 +3688,50 @@ class StopCheckoutScope(unittest.TestCase):
             }
             (root_a / run.MARKER).write_text(json.dumps(marker), encoding="utf-8")
             (root_a / run.GUARD).write_text(json.dumps({"session_id": "sid-legacy"}), encoding="utf-8")
-            sessions_err = {"demo-run": {"id": "$5", "env_error": "permission denied"}}
-            fake_err, calls_err = self._fake_tmux(sessions_err)
-            with unittest.mock.patch.object(run, "tmux", side_effect=fake_err), \
-                    unittest.mock.patch.object(run, "_end_guard") as mock_guard:
+
+            # 2. Permission-denied connection diagnostic at list-sessions fails closed (never treated as absent).
+            sessions_perm = {"__list_error__": "failed to connect to server (Permission denied)"}
+            fake_perm, _ = self._fake_tmux(sessions_perm)
+            with unittest.mock.patch.object(run, "tmux", side_effect=fake_perm), \
+                    unittest.mock.patch.object(run, "_end_guard") as mock_guard, \
+                    unittest.mock.patch.object(run, "end_run_processes") as mock_endp:
                 buf = io.StringIO()
                 self.assertEqual(run.stop(root_a, out=buf), 1, buf.getvalue())
                 mock_guard.assert_not_called()
+                mock_endp.assert_not_called()
                 self.assertTrue((root_a / run.MARKER).exists())
-                self.assertEqual([c for c in calls_err if c[0] == "kill-session"], [])
 
-            # 3. Marked stop on foreign untagged session (non-matching PID) fails closed.
-            sessions_foreign = {"demo-run": {"id": "$6", "env": {}, "pids": [999999]}}
-            fake_f, calls_f = self._fake_tmux(sessions_foreign)
-            with unittest.mock.patch.object(run, "tmux", side_effect=fake_f), \
-                    unittest.mock.patch.object(run, "_end_guard") as mock_guard:
-                buf = io.StringIO()
-                self.assertEqual(run.stop(root_a, out=buf), 1, buf.getvalue())
-                mock_guard.assert_not_called()
-                self.assertIn("demo-run", sessions_foreign)
+            # 3. Matching recycled PID with foreign tag or unreadable /proc/<pid>/environ fails closed.
+            sessions_recycled = {"demo-run": {"id": "$6", "env": {}, "pids": [4242]}}
+            fake_r, _ = self._fake_tmux(sessions_recycled)
+            orig_read_bytes = Path.read_bytes
+            for proc_behavior in ("foreign", "error"):
+                def read_recycled_proc(p: Path, _mode=proc_behavior):
+                    if str(p).replace("\\", "/") == "/proc/4242/environ":
+                        if _mode == "error":
+                            raise OSError("unreadable")
+                        return b"CONCLAVE_UNATTENDED_TAG=other-session\0"
+                    return orig_read_bytes(p)
 
-            # 4. Marked stop on genuine legacy untagged session (pane PID matches marker pgid) succeeds.
+                with unittest.mock.patch.object(run, "tmux", side_effect=fake_r), \
+                        unittest.mock.patch.object(run, "_end_guard") as mock_guard, \
+                        unittest.mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_recycled_proc):
+                    buf = io.StringIO()
+                    self.assertEqual(run.stop(root_a, out=buf), 1, buf.getvalue())
+                    mock_guard.assert_not_called()
+                    self.assertIn("demo-run", sessions_recycled)
+
+            # 4. Genuine legacy untagged session carrying CONCLAVE_UNATTENDED_TAG=sid-legacy succeeds.
             sessions_leg = {"demo-run": {"id": "$7", "env": {}, "pids": [4242]}}
             fake_leg, calls_leg = self._fake_tmux(sessions_leg)
+
+            def read_leg_proc(p: Path):
+                if str(p).replace("\\", "/") == "/proc/4242/environ":
+                    return b"CONCLAVE_UNATTENDED_TAG=sid-legacy\0"
+                return orig_read_bytes(p)
+
             with unittest.mock.patch.object(run, "tmux", side_effect=fake_leg), \
+                    unittest.mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_leg_proc), \
                     unittest.mock.patch.object(run, "_end_guard",
                                                return_value=subprocess.CompletedProcess([], 0, stdout="ended", stderr="")), \
                     unittest.mock.patch.object(run, "end_run_processes", return_value=[]), \
@@ -3710,76 +3740,100 @@ class StopCheckoutScope(unittest.TestCase):
                 buf = io.StringIO()
                 self.assertEqual(run.stop(root_a, out=buf), 0, buf.getvalue())
                 self.assertNotIn("demo-run", sessions_leg)
-                self.assertIn(("kill-session", "-t", "$7"), calls_leg)
+                self.assertTrue(any("kill-session -t $7" in c[3] for c in calls_leg if c[0] == "if-shell"))
 
-    def test_stop_checkout_toctou_replacement_mixed_ownership_and_disk_full_recovery(self):
+    def test_stop_checkout_toctou_server_restart_kill_failures_recovery_writes_and_start_refusal(self):
         run = load_run_module()
         with tempfile.TemporaryDirectory() as tmp:
             root_a = self._seed_checkout(Path(tmp), "checkout-a")
             root_b = self._seed_checkout(Path(tmp), "checkout-b")
             expected_a, expected_b = str(root_a.resolve()), str(root_b.resolve())
 
-            # 1. TOCTOU: original demo-run ($10) exits after ownership check and B starts demo-run ($11).
-            sessions = {"demo-run": {"id": "$10", "env": {run.ROOT_ENV: expected_a}}}
-            base_fake, calls = self._fake_tmux(sessions)
+            # 1. Server-restart TOCTOU reusing BOTH socket AND session ID $0 with a new server PID -> replacement survives.
+            sessions = {"__server_pid__": "9001", "demo-run": {"id": "$0", "env": {run.ROOT_ENV: expected_a}}}
+            base_fake, _ = self._fake_tmux(sessions)
 
-            def toctou_tmux(*args: str, check: bool = False):
-                if args and args[0] == "kill-session" and sessions.get("demo-run", {}).get("id") == "$10":
-                    sessions["demo-run"] = {"id": "$11", "env": {run.ROOT_ENV: expected_b}}
+            def server_restart_tmux(*args: str, check: bool = False):
+                if args and args[0] == "if-shell" and sessions["__server_pid__"] == "9001":
+                    sessions["__server_pid__"] = "9999"
+                    sessions["demo-run"] = {"id": "$0", "env": {run.ROOT_ENV: expected_b}}
                 return base_fake(*args, check=check)
 
-            with unittest.mock.patch.object(run, "tmux", side_effect=toctou_tmux):
+            with unittest.mock.patch.object(run, "tmux", side_effect=server_restart_tmux):
                 buf = io.StringIO()
                 self.assertEqual(run.stop(root_a, out=buf), 0, buf.getvalue())
-                self.assertEqual(sessions["demo-run"]["id"], "$11", "replacement session $11 must survive untouched")
-                self.assertIn(("kill-session", "-t", "$10"), calls)
+                self.assertEqual(sessions["demo-run"]["env"][run.ROOT_ENV], expected_b,
+                                 "replacement session $0 on restarted server must survive untouched")
 
-            # 2. Mixed ownership: A owns demo-run ($12), B owns demo-heartbeat ($20).
+            # 2. Failed run kill and failed heartbeat kill independently return nonzero and name surviving target.
+            sessions_k1 = {"demo-run": {"id": "$1", "env": {run.ROOT_ENV: expected_a}, "kill_error": "busy"}}
+            fake_k1, _ = self._fake_tmux(sessions_k1)
+            with unittest.mock.patch.object(run, "tmux", side_effect=fake_k1):
+                buf = io.StringIO()
+                self.assertEqual(run.stop(root_a, out=buf), 1, buf.getvalue())
+                self.assertIn("demo-run", buf.getvalue())
+            sessions_k2 = {"demo-heartbeat": {"id": "$2", "env": {run.ROOT_ENV: expected_a}, "kill_error": "busy"}}
+            fake_k2, _ = self._fake_tmux(sessions_k2)
+            with unittest.mock.patch.object(run, "tmux", side_effect=fake_k2):
+                buf = io.StringIO()
+                self.assertEqual(run.stop(root_a, out=buf), 1, buf.getvalue())
+                self.assertIn("demo-heartbeat", buf.getvalue())
+
+            # 3. Disk-full recovery: failing ANY of the 3 set-environment writes keeps MARKER and claim, and STOPPED is last.
             marker = {
-                "session": "sid-mix", "agent_session": "sid-mix",
+                "session": "sid-rec", "agent_session": "sid-rec",
                 "tmux_session": "demo-run", "heartbeat_session": "demo-heartbeat",
                 "agent": "claude", "model": "claude-opus-5-5", "writer": "claude",
                 "writer_model": "claude-opus-5-5", "pgid": 5555, "started": "2026-12-07T00:00:00Z",
                 "resumed": 0, "start_commit": "0" * 40, "run_started": "2026-12-07T00:00:00Z",
                 "ship_limit": None, "tmux_socket": run.lib.tmux_socket_path(),
             }
-            (root_a / run.MARKER).write_text(json.dumps(marker), encoding="utf-8")
-            sessions_mix = {
-                "demo-run": {"id": "$12", "env": {run.ROOT_ENV: expected_a}},
-                "demo-heartbeat": {"id": "$20", "env": {run.ROOT_ENV: expected_b}},
-            }
-            fake_mix, calls_mix = self._fake_tmux(sessions_mix)
-            with unittest.mock.patch.object(run, "tmux", side_effect=fake_mix), \
-                    unittest.mock.patch.object(run, "end_run_processes", return_value=[]), \
-                    unittest.mock.patch.object(run, "record_stop"), \
-                    unittest.mock.patch.object(run.lib, "clear_claim", return_value="cleared"):
-                buf = io.StringIO()
-                self.assertEqual(run.stop(root_a, out=buf), 1, buf.getvalue())
-                self.assertNotIn("demo-run", sessions_mix)
-                self.assertIn("demo-heartbeat", sessions_mix)
-                self.assertEqual([c for c in calls_mix if c[0] == "set-environment"], [])
-                self.assertNotIn(("kill-session", "-t", "$20"), calls_mix)
-                self.assertIn("untouched", buf.getvalue())
+            for fail_var in (run.STOPPED_WRITER, run.STOPPED_MODEL, run.STOPPED):
+                (root_a / run.MARKER).write_text(json.dumps(marker), encoding="utf-8")
+                sessions_wf = {
+                    "demo-run": {"id": "$13", "env": {run.ROOT_ENV: expected_a}},
+                    "demo-heartbeat": {"id": "$14", "env": {run.ROOT_ENV: expected_a}, "setenv_fail": (fail_var,)},
+                }
+                fake_wf, _ = self._fake_tmux(sessions_wf)
+                with unittest.mock.patch.object(run, "tmux", side_effect=fake_wf), \
+                        unittest.mock.patch.object(run, "end_run_processes", return_value=[]), \
+                        unittest.mock.patch.object(run, "STOP_RECORD_SECONDS", 0), \
+                        unittest.mock.patch.object(run, "record_stop", side_effect=OSError("disk full")), \
+                        unittest.mock.patch.object(run.lib, "clear_claim") as mock_clear:
+                    buf = io.StringIO()
+                    self.assertEqual(run.stop(root_a, out=buf), 1, f"expected 1 when {fail_var} fails: {buf.getvalue()}")
+                    self.assertTrue((root_a / run.MARKER).exists(), f"MARKER must survive {fail_var} failure")
+                    mock_clear.assert_not_called()
 
-            # 3. Disk-full recovery: record_stop fails and demo-heartbeat ($21) belongs to B -> keep MARKER, no writes to $21.
+            # Happy disk-full recovery writes metadata first and STOPPED last.
             (root_a / run.MARKER).write_text(json.dumps(marker), encoding="utf-8")
-            sessions_rec = {
-                "demo-run": {"id": "$13", "env": {run.ROOT_ENV: expected_a}},
-                "demo-heartbeat": {"id": "$21", "env": {run.ROOT_ENV: expected_b}},
+            sessions_ok = {
+                "demo-run": {"id": "$15", "env": {run.ROOT_ENV: expected_a}},
+                "demo-heartbeat": {"id": "$16", "env": {run.ROOT_ENV: expected_a}},
             }
-            fake_rec, calls_rec = self._fake_tmux(sessions_rec)
-            with unittest.mock.patch.object(run, "tmux", side_effect=fake_rec), \
+            fake_ok, _ = self._fake_tmux(sessions_ok)
+            with unittest.mock.patch.object(run, "tmux", side_effect=fake_ok), \
                     unittest.mock.patch.object(run, "end_run_processes", return_value=[]), \
                     unittest.mock.patch.object(run, "STOP_RECORD_SECONDS", 0), \
                     unittest.mock.patch.object(run, "record_stop", side_effect=OSError("disk full")), \
-                    unittest.mock.patch.object(run.lib, "clear_claim") as mock_clear:
+                    unittest.mock.patch.object(run.lib, "clear_claim", return_value="cleared"):
                 buf = io.StringIO()
-                self.assertEqual(run.stop(root_a, out=buf), 1, buf.getvalue())
-                self.assertTrue((root_a / run.MARKER).exists(), "MARKER must be kept when recovery handoff is refused")
-                mock_clear.assert_not_called()
-                self.assertEqual([c for c in calls_rec if c[0] == "set-environment"], [])
-                self.assertIn("demo-heartbeat", sessions_rec)
-                self.assertIn("kept for retry", buf.getvalue())
+                self.assertEqual(run.stop(root_a, out=buf), 0, buf.getvalue())
+                order = sessions_ok["demo-heartbeat"]["setenv_order"]
+                self.assertEqual(order[-3:], [run.STOPPED_WRITER, run.STOPPED_MODEL, run.STOPPED])
+
+            # 4. Supervised start from checkout B refuses when checkout A still owns demo-heartbeat.
+            sessions_st = {"demo-heartbeat": {"id": "$30", "env": {run.ROOT_ENV: expected_a}}}
+            fake_st, _ = self._fake_tmux(sessions_st)
+            with unittest.mock.patch.object(run, "tmux", side_effect=fake_st), \
+                    unittest.mock.patch.object(run, "_alive", return_value=False), \
+                    unittest.mock.patch.object(run, "run_preflight", return_value=0), \
+                    unittest.mock.patch.object(run.lib, "head_commit", return_value="0" * 40), \
+                    unittest.mock.patch.object(run, "_launch") as mock_launch:
+                with self.assertRaises(run.RunError) as ctx:
+                    run.start(root_b, supervise=True, out=io.StringIO())
+                self.assertIn("cannot start supervised run", str(ctx.exception))
+                mock_launch.assert_not_called()
 
     @unittest.skipUnless(shutil.which("tmux") is not None and sys.platform != "win32", "live tmux test requires POSIX tmux")
     def test_stop_checkout_live_tmux_production_launch_and_trailing_space_and_refusal(self):
@@ -3797,21 +3851,18 @@ class StopCheckoutScope(unittest.TestCase):
                     run._launch(root_a, "demo-run", [sys.executable, "-c", "import time; time.sleep(60)"], "sid-live")
                     hb_buf = io.StringIO()
                     self.assertTrue(run._launch_heartbeat(root_a, "demo-heartbeat", hb_buf))
-                    # Read back CONCLAVE_UNATTENDED_ROOT from both production-launched sessions.
-                    st_r, sid_r, rec_r = run._inspect_session("demo-run")
-                    st_h, sid_h, rec_h = run._inspect_session("demo-heartbeat")
+                    st_r, ref_r, rec_r = run._inspect_session("demo-run")
+                    st_h, ref_h, rec_h = run._inspect_session("demo-heartbeat")
                     self.assertEqual((st_r, rec_r), ("present", expected_a))
                     self.assertEqual((st_h, rec_h), ("present", expected_a))
-                    self.assertTrue(sid_r and sid_r.startswith("$"))
-                    self.assertTrue(sid_h and sid_h.startswith("$"))
+                    self.assertTrue(ref_r and ref_r[0].isdigit() and ref_r[1].startswith("$"))
+                    self.assertTrue(ref_h and ref_h[0].isdigit() and ref_h[1].startswith("$"))
 
-                    # Checkout B (unmarked) refuses and leaves both of A's live sessions running.
                     buf_b = io.StringIO()
                     self.assertEqual(run.stop(root_b, out=buf_b), 1, buf_b.getvalue())
                     self.assertEqual(run._inspect_session("demo-run")[0], "present")
                     self.assertEqual(run._inspect_session("demo-heartbeat")[0], "present")
 
-                    # Checkout A via symlink (unmarked) stops both live sessions cleanly.
                     buf_a = io.StringIO()
                     self.assertEqual(run.stop(link_a, out=buf_a), 0, buf_a.getvalue())
                     self.assertEqual(run._inspect_session("demo-run")[0], "absent")

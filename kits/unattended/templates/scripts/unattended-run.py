@@ -392,46 +392,78 @@ def _alive(name: str) -> bool | None:
     return lib.tmux_session_exists(name)
 
 
-def _tmux_session_id(name: str) -> tuple[str, str | None, str | None]:
-    """Resolve a tmux session name to its immutable `$N` session_id.
-    Returns ('absent', None, None), ('present', sid, None), or ('error', None, reason)."""
-    listed = tmux("list-sessions", "-F", "#{session_name}\t#{session_id}")
+def _tmux_session_id(name: str) -> tuple[str, tuple[str, str] | None, str | None]:
+    """Resolve a tmux session name to its server-scoped `(server_pid, $N)` identity.
+    Returns ('absent', None, None), ('present', (server_pid, sid), None), or ('error', None, reason)."""
+    listed = tmux("list-sessions", "-F", "#{pid}\t#{session_name}\t#{session_id}")
     if listed.returncode != 0:
         err = (listed.stderr or listed.stdout or "").strip()
         low = err.lower()
-        if "no server running" in low or "no sessions" in low or "failed to connect to server" in low:
+        if ("permission denied" not in low and "operation not permitted" not in low
+                and ("no server running" in low or "no sessions" in low or "no such file or directory" in low)):
             return "absent", None, None
         return "error", None, err or f"tmux list-sessions exited {listed.returncode}"
     for raw in listed.stdout.splitlines():
-        sess_name, sep, sid = raw.rpartition("\t")
-        if sep and sess_name == name and sid.startswith("$") and sid[1:].isdigit():
-            return "present", sid, None
+        parts = raw.split("\t")
+        if len(parts) < 3:
+            continue
+        server_pid, sid = parts[0].strip(), parts[-1].strip()
+        sess_name = "\t".join(parts[1:-1])
+        if sess_name == name and server_pid.isdigit() and sid.startswith("$") and sid[1:].isdigit():
+            return "present", (server_pid, sid), None
     return "absent", None, None
 
 
-def _inspect_session(name: str) -> tuple[str, str | None, str | None]:
+def _inspect_session(name: str) -> tuple[str, tuple[str, str] | None, str | None]:
     """Inspect a tmux session by name and read its CONCLAVE_UNATTENDED_ROOT using its immutable session_id.
-    Returns ('absent', None, None), ('present', sid, recorded_root_or_none), or ('error', sid_or_none, reason)."""
-    state, sid, reason = _tmux_session_id(name)
-    if state != "present" or not sid:
-        return state, sid, reason
+    Returns ('absent', None, None), ('present', (server_pid, sid), recorded_root_or_none), or ('error', ref, reason)."""
+    state, ref, reason = _tmux_session_id(name)
+    if state != "present" or not ref:
+        return state, ref, reason
+    _server_pid, sid = ref
     shown = tmux("show-environment", "-t", sid, ROOT_ENV)
     if shown.returncode == 0:
         line = shown.stdout.rstrip("\r\n")
         prefix = f"{ROOT_ENV}="
         if line.startswith(prefix):
             val = line[len(prefix):]
-            return "present", sid, (val or None)
+            return "present", ref, (val or None)
         if line == f"-{ROOT_ENV}":
-            return "present", sid, None
-        return "error", sid, f"unexpected show-environment output: {line!r}"
+            return "present", ref, None
+        return "error", ref, f"unexpected show-environment output: {line!r}"
     err = (shown.stderr or shown.stdout or "").strip()
     low = err.lower()
     if "unknown variable" in low:
-        return "present", sid, None
-    if "can't find session" in low or "no server running" in low:
+        return "present", ref, None
+    if ("permission denied" not in low and "operation not permitted" not in low
+            and ("can't find session" in low or "no server running" in low or "no such file or directory" in low)):
         return "absent", None, None
-    return "error", sid, err or f"tmux show-environment exited {shown.returncode}"
+    return "error", ref, err or f"tmux show-environment exited {shown.returncode}"
+
+
+def _tmux_guarded_kill(ref: tuple[str, str], name: str, out) -> bool:
+    """Kill tmux session `sid` only if the tmux server PID still matches `server_pid`.
+    Returns True if killed or already gone (including server restart); False if kill failed while session may survive."""
+    server_pid, sid = ref
+    res = tmux("if-shell", "-F", f"#{{==:#{{pid}},{server_pid}}}",
+               f"kill-session -t {sid}", "display-message -p __SERVER_MISMATCH__")
+    if res.returncode == 0:
+        return True
+    err = (res.stderr or res.stdout or "").strip()
+    low = err.lower()
+    if ("permission denied" not in low and "operation not permitted" not in low
+            and ("can't find session" in low or "no server running" in low or "no such file or directory" in low)):
+        return True
+    print(f"stop: failed to kill tmux session {name} ({sid}): {err or f'exit {res.returncode}'}", file=out)
+    return False
+
+
+def _tmux_guarded_setenv(ref: tuple[str, str], var: str, value: str) -> bool:
+    """Set `var=value` on tmux session `sid` only if the tmux server PID still matches `server_pid`."""
+    server_pid, sid = ref
+    res = tmux("if-shell", "-F", f"#{{==:#{{pid}},{server_pid}}}",
+               f"set-environment -t {sid} {var} {shlex.quote(value)}", "display-message -p __SERVER_MISMATCH__")
+    return res.returncode == 0 and "__SERVER_MISMATCH__" not in res.stdout
 
 
 def _pane_pids(session_id: str) -> list[int]:
@@ -447,20 +479,18 @@ def _pane_pids(session_id: str) -> list[int]:
 
 
 def _legacy_run_session_owned(session_id: str, marker: dict) -> bool:
-    """Independent evidence tying an untagged pre-upgrade run session to `marker`."""
-    pgid = marker.get("pgid")
+    """Independent evidence tying an untagged pre-upgrade run session to `marker` via its unique process tag."""
     session = marker.get("session")
-    needle = f"{TAG}={session}".encode() if session else None
+    if not session:
+        return False
+    needle = f"{TAG}={session}".encode()
     for pid in _pane_pids(session_id):
-        if isinstance(pgid, int) and not isinstance(pgid, bool) and pid == pgid:
+        try:
+            env = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            continue
+        if needle in env.split(b"\0"):
             return True
-        if needle is not None:
-            try:
-                env = Path(f"/proc/{pid}/environ").read_bytes()
-                if needle in env.split(b"\0"):
-                    return True
-            except OSError:
-                pass
     return False
 
 
@@ -486,26 +516,27 @@ def _legacy_heartbeat_owned(session_id: str, expected_root: str) -> bool:
 
 
 def _check_session_ownership(name: str, root: Path, *, marker: dict | None,
-                             role: str) -> tuple[str, str | None, str | None]:
+                             role: str) -> tuple[str, tuple[str, str] | None, str | None]:
     """Verify whether tmux session `name` belongs to `root` before mutating or killing it.
-    Returns ('absent', None, None), ('owned', sid, None), or ('refused', sid_or_none, reason)."""
+    Returns ('absent', None, None), ('owned', (server_pid, sid), None), or ('refused', ref, reason)."""
     expected = _resolved_root(root)
-    state, sid, detail = _inspect_session(name)
+    state, ref, detail = _inspect_session(name)
     if state == "absent":
         return "absent", None, None
     if state == "error":
-        return "refused", sid, f"could not verify checkout ownership of tmux session {name} ({detail})"
+        return "refused", ref, f"could not verify checkout ownership of tmux session {name} ({detail})"
     recorded = detail
     if recorded == expected:
-        return "owned", sid, None
+        return "owned", ref, None
     if recorded is not None:
-        return "refused", sid, f"tmux session {name} belongs to another checkout ({recorded}), not {expected}"
-    if marker is not None:
+        return "refused", ref, f"tmux session {name} belongs to another checkout ({recorded}), not {expected}"
+    if marker is not None and ref is not None:
+        _server_pid, sid = ref
         if role == "run" and _legacy_run_session_owned(sid, marker):
-            return "owned", sid, None
+            return "owned", ref, None
         if role == "heartbeat" and _legacy_heartbeat_owned(sid, expected):
-            return "owned", sid, None
-    return "refused", sid, f"tmux session {name} has no {ROOT_ENV} tag matching {expected}"
+            return "owned", ref, None
+    return "refused", ref, f"tmux session {name} has no {ROOT_ENV} tag matching {expected}"
 
 
 def run_alive(marker: dict, name: str | None = None) -> bool | None:
@@ -942,6 +973,10 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         except lib.ShipCountError as exc:
             raise RunError(f"the run's start commit cannot be read ({exc})") from None
         session = agent_session = pid = None
+        if supervise:
+            hb_state, _hb_ref, hb_reason = _check_session_ownership(heartbeat, root, marker=old, role="heartbeat")
+            if hb_state == "refused":
+                raise RunError(f"cannot start supervised run: {hb_reason}")
         if old and not resume:
             _end_old_guard(root, old, out)  # nothing to resume: the crashed run's guard is ended before a fresh start
         if resume:
@@ -990,7 +1025,15 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
     print(f"start: {'resumed' if marker['resumed'] else 'started'} session {session} in tmux session "
           f"{run_session} (attach: python3 scripts/unattended-run.py attach)", file=out)
     if supervise:
-        _launch_heartbeat(root, heartbeat, out)
+        if not _launch_heartbeat(root, heartbeat, out, marker=marker):
+            run_state, run_ref, _ = _check_session_ownership(run_session, root, marker=marker, role="run")
+            if run_state == "owned" and run_ref:
+                _tmux_guarded_kill(run_ref, run_session, out)
+            end_run_processes(session, pid, grace=2)
+            with lib.launch_lock(root, wait=STOP_LOCK_WAIT_SECONDS):
+                lib.clear_claim(root, session, lock_held=True)
+                (root / MARKER).unlink(missing_ok=True)
+            raise RunError(f"heartbeat supervision failed for {heartbeat}; the newly launched run was stopped")
     return 0
 
 
@@ -999,18 +1042,25 @@ def _launch_heartbeat(root: Path, heartbeat: str, out, stopped: str | None = Non
                       marker: dict | None = None) -> bool:
     """The heartbeat runs in its own detached tmux session, one per run: a second start leaves a live one alone.
     `stopped` names a run `stop` ended without recording it, for the heartbeat to record.
-    Returns True when the heartbeat is running and owned by `root`, False when an existing session is foreign/unverifiable."""
-    hb_state, hb_sid, hb_reason = _check_session_ownership(heartbeat, root, marker=marker, role="heartbeat")
+    Returns True when the heartbeat is running and owned by `root` (and all recovery vars delivered), False otherwise."""
+    hb_state, hb_ref, hb_reason = _check_session_ownership(heartbeat, root, marker=marker, role="heartbeat")
     if hb_state == "refused":
         print(f"{'stop' if stopped else 'start'}: refused to use heartbeat session: {hb_reason}", file=out)
         return False
-    if hb_state == "owned" and hb_sid:
-        if stopped:
-            tmux("set-environment", "-t", hb_sid, STOPPED, stopped)
+    if hb_state == "owned" and hb_ref:
+        # Publish metadata first and STOPPED last, verifying every write succeeds on the same server lifetime.
+        writes: list[tuple[str, str]] = []
         if stopped and stopped_writer:
-            tmux("set-environment", "-t", hb_sid, STOPPED_WRITER, stopped_writer)
+            writes.append((STOPPED_WRITER, stopped_writer))
         if stopped and stopped_model:
-            tmux("set-environment", "-t", hb_sid, STOPPED_MODEL, stopped_model)
+            writes.append((STOPPED_MODEL, stopped_model))
+        if stopped:
+            writes.append((STOPPED, stopped))
+        for var, val in writes:
+            if not _tmux_guarded_setenv(hb_ref, var, val):
+                print(f"{'stop' if stopped else 'start'}: failed to write {var} to heartbeat session {heartbeat}",
+                      file=out)
+                return False
         return True
     sanitized_have = effective_conclave_have()
     resolved = _resolved_root(root)
@@ -1022,7 +1072,13 @@ def _launch_heartbeat(root: Path, heartbeat: str, out, stopped: str | None = Non
         extra += ["-e", f"{STOPPED_WRITER}={stopped_writer}"]
     if stopped and stopped_model:
         extra += ["-e", f"{STOPPED_MODEL}={stopped_model}"]
-    tmux("new-session", "-d", "-s", heartbeat, *extra, "-c", str(root), "exec " + command, check=True)
+    try:
+        tmux("new-session", "-d", "-s", heartbeat, *extra, "-c", str(root), "exec " + command, check=True)
+    except RunError as exc:
+        if stopped:
+            print(f"stop: could not start recovery heartbeat {heartbeat}: {exc}", file=out)
+            return False
+        raise
     tmux("set-environment", "-t", f"={heartbeat}", INSIDE, "1")
     tmux("set-environment", "-t", f"={heartbeat}", HAVE_ENV, sanitized_have)
     print(f"{'stop' if stopped else 'start'}: heartbeat running in tmux session {heartbeat}", file=out)
@@ -2427,11 +2483,11 @@ def stop(root: Path, out=None) -> int:
         run_session, heartbeat = (marker["tmux_session"], marker["heartbeat_session"]) if marker else names(profile)
         session = marker["session"] if marker else None
         same_server = not marker or marker.get("tmux_socket") == lib.tmux_socket_path()
-        run_state, run_sid, run_reason = ("absent", None, None)
-        hb_state, hb_sid, hb_reason = ("absent", None, None)
+        run_state, run_ref, run_reason = ("absent", None, None)
+        hb_state, hb_ref, hb_reason = ("absent", None, None)
         if same_server:
-            run_state, run_sid, run_reason = _check_session_ownership(run_session, root, marker=marker, role="run")
-            hb_state, hb_sid, hb_reason = _check_session_ownership(heartbeat, root, marker=marker, role="heartbeat")
+            run_state, run_ref, run_reason = _check_session_ownership(run_session, root, marker=marker, role="run")
+            hb_state, hb_ref, hb_reason = _check_session_ownership(heartbeat, root, marker=marker, role="heartbeat")
             if run_state == "refused":
                 print(f"stop: refused: {run_reason}", file=out)
                 if hb_state == "refused":
@@ -2450,15 +2506,22 @@ def stop(root: Path, out=None) -> int:
         elif guard:
             print(f"stop: the guard belongs to session {guard.get('session_id')}, not this run's; left in place",
                   file=out)
+        run_kill_failed = False
+        hb_kill_failed = False
         if same_server:
-            if session and hb_state == "owned" and hb_sid:
+            if session and hb_state == "owned" and hb_ref:
                 # Said first, in tmux's memory: if this stop cannot record the end, the heartbeat that stays records it.
-                tmux("set-environment", "-t", hb_sid, STOPPED, session)
-            if run_state == "owned" and run_sid:
-                tmux("kill-session", "-t", run_sid)
-            if not session and hb_state == "owned" and hb_sid:
-                tmux("kill-session", "-t", hb_sid)
+                _tmux_guarded_setenv(hb_ref, STOPPED, session)
+            if run_state == "owned" and run_ref:
+                if not _tmux_guarded_kill(run_ref, run_session, out):
+                    run_kill_failed = True
+            if not session and hb_state == "owned" and hb_ref:
+                if not _tmux_guarded_kill(hb_ref, heartbeat, out):
+                    hb_kill_failed = True
         left = end_run_processes(session, _pgid_for_cleanup(marker)) if marker else []
+        if run_kill_failed:
+            print(f"stop: tmux session {run_session} could not be killed; {MARKER} and the claim are kept", file=out)
+            return 1
         if left:
             print(f"stop: processes {describe(left)} are still running after SIGKILL; {MARKER} and the claim are kept",
                   file=out)
@@ -2484,11 +2547,12 @@ def stop(root: Path, out=None) -> int:
             if recorded:
                 print(f"stop: claim {lib.clear_claim(root, session, lock_held=True)}", file=out)
         if recorded:
-            if marker or hb_state != "refused":
-                # The marker goes once the stop is recorded (or unmarked cleanup had no refused heartbeat).
+            if marker or (hb_state != "refused" and not hb_kill_failed):
+                # The marker goes once the stop is recorded (or unmarked cleanup had no refused/failed heartbeat).
                 (root / MARKER).unlink(missing_ok=True)
-            if same_server and hb_state == "owned" and hb_sid:
-                tmux("kill-session", "-t", hb_sid)
+            if same_server and session and hb_state == "owned" and hb_ref:
+                if not _tmux_guarded_kill(hb_ref, heartbeat, out):
+                    hb_kill_failed = True
         else:
             # The heartbeat owns the end it could not record: it keeps trying until the disk takes it, then stops.
             handed = _launch_heartbeat(root, heartbeat, out, stopped=session,
@@ -2503,6 +2567,10 @@ def stop(root: Path, out=None) -> int:
             (root / MARKER).unlink(missing_ok=True)
             print(f"stop: the run's end could not be recorded in {STOP_RECORD_SECONDS}s ({failure}); the heartbeat "
                   f"(tmux session {heartbeat}) records it once the disk takes it", file=out)
+        if hb_kill_failed:
+            print(f"stop: completed local cleanup for {session or 'unmarked checkout'}, but failed to kill "
+                  f"heartbeat session {heartbeat}", file=out)
+            return 1
         if hb_state == "refused":
             print(f"stop: completed local cleanup for {session or 'unmarked checkout'}, but left foreign/unverified "
                   f"heartbeat session {heartbeat} untouched", file=out)

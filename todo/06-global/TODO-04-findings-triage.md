@@ -269,7 +269,7 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 
 **Corrected 2026-12-07:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-07T09:08Z; its review chain is kept as `docs/reviews/06-global/D06-T04-s9-chain1.md`.
 
-`kits/unattended/templates/scripts/unattended-run.py` `stop` kills tmux sessions matching only the profile name when no run marker is present, so a second checkout of the same project can accidentally kill the first checkout's live run. Record the resolved checkout path on every tmux session at start (`CONCLAVE_UNATTENDED_ROOT` via `-e` and `set-environment -t =<session>`) and require it to match before `stop` kills an unmarked session (or a session tagged for a different checkout).
+`kits/unattended/templates/scripts/unattended-run.py` `stop` kills tmux sessions matching only the profile name when no run marker is present, so a second checkout of the same project can accidentally kill the first checkout's live run. Record the resolved checkout path on every tmux session at start (`CONCLAVE_UNATTENDED_ROOT` via creation-time `-e`) and require it to match before `stop` kills an unmarked session (or a session tagged for a different checkout).
 
 **Phase:** 10
 **Needs:** none
