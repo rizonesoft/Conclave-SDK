@@ -1308,58 +1308,58 @@ class Lifecycle(Workspace):
         self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, now=t0))
 
         # 1. Ten 5-minute ticks (50 min > 30 min normal stall window) with --active-task stay held (hb_still=0, trips=0).
-        first_line = guard.heartbeat_still(self.root, SESSION, active_task="task-42", now=t0 + 300, max_hold_minutes=60)
+        first_line = guard.heartbeat_still(self.root, SESSION, active_task="task-42", mono=t0 + 300, max_hold_minutes=60)
         self.assertIn("held", first_line)
-        expiry = self.state()["bg_hold_until"]
+        expiry = self.state()["bg_hold_mono_until"]
         self.assertAlmostEqual(expiry, t0 + 300 + 3600.0)
-        # 1b. Subsequent held tick at the same timestamp does not redundantly rewrite unchanged state file.
+        # 1b. Subsequent held tick does not redundantly rewrite unchanged state file.
         with mock.patch.object(guard, "_write_json", wraps=guard._write_json) as spy_write:
-            line2 = guard.heartbeat_still(self.root, SESSION, active_task="task-42", now=t0 + 300, max_hold_minutes=60)
+            line2 = guard.heartbeat_still(self.root, SESSION, active_task="task-42", mono=t0 + 600, max_hold_minutes=60)
             self.assertIn("held", line2)
-            self.assertEqual(spy_write.call_count, 0, "subsequent held tick at unchanged wall time must not rewrite state")
+            self.assertEqual(spy_write.call_count, 0, "subsequent held tick must not rewrite unchanged state file")
 
-        for i in range(2, 11):
-            line = guard.heartbeat_still(self.root, SESSION, active_task=f"task-{i}", now=t0 + i * 300, max_hold_minutes=240)
+        for i in range(3, 11):
+            line = guard.heartbeat_still(self.root, SESSION, active_task=f"task-{i}", mono=t0 + i * 300, max_hold_minutes=240)
             self.assertIn("held", line)
             st = self.state()
             self.assertEqual((st["hb_still"], st["trips"]), (0, 0))
-            self.assertEqual(st["bg_hold_until"], expiry, "rotating task ID or larger override must not extend expiry")
+            self.assertEqual(st["bg_hold_mono_until"], expiry, "rotating task ID or larger override must not extend expiry")
 
-        # 2. Stop hook interleaved on unchanged tree preserves bg_hold_until.
+        # 2. Stop hook interleaved on unchanged tree preserves bg_hold_mono_until.
         self.assertIsNotNone(self.hook())
-        self.assertEqual(self.state()["bg_hold_until"], expiry)
+        self.assertEqual(self.state()["bg_hold_mono_until"], expiry)
 
         # 3. Task disappearance + reappearance still respects the original expiry.
-        self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, now=t0 + 3100))
-        self.assertEqual(self.state()["bg_hold_until"], expiry)
-        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-back", now=expiry - 1))
+        self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, mono=t0 + 3100))
+        self.assertEqual(self.state()["bg_hold_mono_until"], expiry)
+        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-back", mono=expiry - 1))
         self.assertEqual(self.state()["hb_still"], 1)
 
-        # 4. At exact expiry (now == bg_hold_until), counting resumes until trip 1 and end: stall.
-        self.assertIn("still 2 of", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry))
+        # 4. At exact expiry (mono == bg_hold_mono_until), counting resumes until trip 1 and end: stall.
+        self.assertIn("still 2 of", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", mono=expiry))
         for k in range(3, guard.MAX_HEARTBEAT_STILLS):
-            self.assertIn(f"still {k} of", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry + k))
-        self.assertIn("trip 1", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry + 60))
+            self.assertIn(f"still {k} of", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", mono=expiry + k))
+        self.assertIn("trip 1", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", mono=expiry + 60))
         for _ in range(guard.MAX_HEARTBEAT_STILLS - 1):
-            self.assertIn("still", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry + 120))
-        ended = guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry + 180)
+            self.assertIn("still", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", mono=expiry + 120))
+        ended = guard.heartbeat_still(self.root, SESSION, active_task="task-hung", mono=expiry + 180)
         self.assertIn("end: stall", ended)
         self.assertIsNone(guard.read_guard(self.root), "guard must be released after ceiling-exceeded second trip")
 
-        # 5. Real progress through heartbeat_still AND through stop_hook both clear bg_hold_until.
+        # 5. Real progress through heartbeat_still AND through stop_hook both clear bg_hold_mono_until.
         self.acquire(session=OTHER, cron_id="job-2")
-        guard.heartbeat_still(self.root, OTHER, now=t0)
-        guard.heartbeat_still(self.root, OTHER, active_task="task-a", now=t0 + 60, max_hold_minutes=60)
-        self.assertIn("bg_hold_until", self.state())
+        guard.heartbeat_still(self.root, OTHER, mono=t0)
+        guard.heartbeat_still(self.root, OTHER, active_task="task-a", mono=t0 + 60, max_hold_minutes=60)
+        self.assertIn("bg_hold_mono_until", self.state())
         self.write("progress-heartbeat.txt", "changed\n")
-        self.assertIn("progress", guard.heartbeat_still(self.root, OTHER, active_task="task-a", now=t0 + 120))
-        self.assertNotIn("bg_hold_until", self.state())
+        self.assertIn("progress", guard.heartbeat_still(self.root, OTHER, active_task="task-a", mono=t0 + 120))
+        self.assertNotIn("bg_hold_mono_until", self.state())
 
-        guard.heartbeat_still(self.root, OTHER, active_task="task-b", now=t0 + 180, max_hold_minutes=60)
-        self.assertIn("bg_hold_until", self.state())
+        guard.heartbeat_still(self.root, OTHER, active_task="task-b", mono=t0 + 180, max_hold_minutes=60)
+        self.assertIn("bg_hold_mono_until", self.state())
         self.write("progress-hook.txt", "changed\n")
         self.hook(session=OTHER)
-        self.assertNotIn("bg_hold_until", self.state())
+        self.assertNotIn("bg_hold_mono_until", self.state())
 
         # 6. Precedence with trips >= 2: once Stop hook recorded trip 2, heartbeat ends as stall on BOTH
         # unchanged AND changed fingerprints (late task output cannot rescue a twice-tripped run).
@@ -1379,31 +1379,44 @@ class Lifecycle(Workspace):
         self.assertIn("end: stall", guard.heartbeat_still(self.root, OTHER, active_task="task-c", now=t0 + 300))
         self.assertIsNone(guard.read_guard(self.root))
 
-        # 7. Corrupt, huge-integer, or backward-clock future bg_hold_until expires conservatively and persists
-        # the expired deadline so a later tick with a larger limit never reactivates it.
+        # 7. Corrupt, huge-integer, forged-future, or post-reboot bg_hold_mono_until expires conservatively
+        # and persists the expired deadline so a later tick with a larger limit never reactivates it.
         self.acquire(session=SESSION, cron_id="job-3")
-        guard.heartbeat_still(self.root, SESSION, now=t0)
+        guard.heartbeat_still(self.root, SESSION, mono=t0)
         for bad_val in ("corrupt", True, int("9" * 310), t0 + 999999.0):
             st = json.loads(state_path.read_text(encoding="utf-8"))
             st["hb_still"] = 0
-            st["bg_hold_until"] = bad_val
+            st["bg_hold_mono_start"] = t0
+            st["bg_hold_mono_until"] = bad_val
             state_path.write_text(json.dumps(st), encoding="utf-8")
-            line = guard.heartbeat_still(self.root, SESSION, active_task="task-z", now=t0 + 60, max_hold_minutes=60)
-            self.assertIn("still 1 of", line, f"unusable bg_hold_until={bad_val!r} must expire conservatively")
-            # Persisted expiry stays expired even on a later tick with a larger limit.
-            line_next = guard.heartbeat_still(self.root, SESSION, active_task="task-z", now=t0 + 120, max_hold_minutes=120)
+            line = guard.heartbeat_still(self.root, SESSION, active_task="task-z", mono=t0 + 60, max_hold_minutes=60)
+            self.assertIn("still 1 of", line, f"unusable bg_hold_mono_until={bad_val!r} must expire conservatively")
+            line_next = guard.heartbeat_still(self.root, SESSION, active_task="task-z", mono=t0 + 120, max_hold_minutes=120)
             self.assertIn("still 2 of", line_next, "expired deadline must not reactivate on a later tick")
 
-        # 7b. Partial backward wall-clock rollback (e.g. 30m rollback at elapsed minute 90 of a 120m hold)
-        # shifts the deadline back so elapsed minute 120 (wall minute 90) still expires and resumes stall counting.
+        # 7b. Scheduled 5-minute ticks with a 30-minute wall-clock rollback between ticks (at elapsed minute 90
+        # of a 120-minute hold): monotonic clock is unaffected, so elapsed minute 120 expires cleanly.
         self.write("rollback-reset.txt", "changed\n")
-        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, now=t0))
-        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb", now=t0, max_hold_minutes=120))
-        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb", now=t0 + 90 * 60, max_hold_minutes=120))
-        # Clock rolls back 30 minutes at elapsed minute 90 (wall time is now t0 + 60m); 30m remain -> still held.
-        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb", now=t0 + 60 * 60, max_hold_minutes=120))
-        # 30 real minutes pass (elapsed minute 120, wall time is t0 + 90m) -> hold must expire now!
-        self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb", now=t0 + 90 * 60, max_hold_minutes=120))
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=1000.0))
+        wall_t = [1_700_000_000.0]
+        mono_t = [1000.0]
+        with mock.patch.object(guard.time, "time", side_effect=lambda: wall_t[0]), \
+                mock.patch.object(guard.time, "monotonic", side_effect=lambda: mono_t[0]):
+            for minute in range(0, 120, 5):
+                mono_t[0] = 1000.0 + minute * 60.0
+                wall_t[0] = 1_700_000_000.0 + (minute - (30 if minute >= 90 else 0)) * 60.0
+                line = guard.heartbeat_still(self.root, SESSION, active_task="task-rb", max_hold_minutes=120)
+                self.assertIn("held", line, f"expected held at elapsed minute {minute}")
+            mono_t[0] = 1000.0 + 120 * 60.0
+            wall_t[0] = 1_700_000_000.0 + 90 * 60.0
+            line_exp = guard.heartbeat_still(self.root, SESSION, active_task="task-rb", max_hold_minutes=120)
+            self.assertIn("still 1 of", line_exp, "elapsed minute 120 must expire despite 30m wall-clock rollback")
+
+        # 7c. Host reboot (monotonic clock resets below bg_hold_mono_start) expires conservatively.
+        self.write("reboot-reset.txt", "changed\n")
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=5000.0))
+        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=5000.0, max_hold_minutes=120))
+        self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=10.0, max_hold_minutes=120))
 
         # 8. Unreadable/corrupt state file raises GuardError in heartbeat_still and fails open in stop_hook,
         # preserving the state file intact for retry in both observers.

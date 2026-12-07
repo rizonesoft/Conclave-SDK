@@ -919,14 +919,14 @@ def stop_decision(root: str, session: str) -> dict | None:
                  "hb_still": int(old.get("hb_still", 0) or 0)}  # the heartbeat's count: one progress, two observers
         # An error the heartbeat has not acknowledged yet stays until it is (`hook-error --ack`).
         state.update({k: old[k] for k in ("hook_error", "hook_error_at") if old.get(k)})
-        for hold_key in ("bg_hold_until", "bg_hold_last_wall"):
+        for hold_key in ("bg_hold_mono_start", "bg_hold_mono_until"):
             if hold_key in old:
                 state[hold_key] = old[hold_key]
         if state["fingerprint"] != print_:
             # The tree moved: real progress resets both observers' counts, the trips they share, and any active-task hold.
             state.update(fingerprint=print_, blocks=0, trips=0, hb_still=0)
-            state.pop("bg_hold_until", None)
-            state.pop("bg_hold_last_wall", None)
+            state.pop("bg_hold_mono_start", None)
+            state.pop("bg_hold_mono_until", None)
         if state["blocks"] >= MAX_BLOCKS_WITHOUT_PROGRESS:
             # Repeated pushes with no change to the tree mean the session is stuck, not idle: let it stop.
             state.update(blocks=0, trips=state["trips"] + 1, stalled=True, stalled_at=_utc_now())
@@ -1005,18 +1005,18 @@ def _finite_float(value) -> float | None:
 
 
 def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
-                    now: float | None = None, max_hold_minutes: int | None = None) -> str:
+                    now: float | None = None, mono: float | None = None,
+                    max_hold_minutes: int | None = None) -> str:
     """One heartbeat resumption's progress accounting, for a harness whose Stop hook cannot hold the run (or a run
     the hook has let go): it compares the tree with the same `fingerprint` the Stop hook's breaker keeps, so the two
     observers share one notion of progress and one `trips` count. A changed tree resets `blocks`, `hb_still`, `trips`
     and any background-task hold expiry; MAX_HEARTBEAT_STILLS resumptions in a row with no change count one trip; the
     second trip ends the run with reason `stall` through `end`'s own path (checked before any progress reset so late
     output never rescues a twice-tripped run). When `active_task` is supplied for a session-owned RUNNING background
-    task, `hb_still` is held until the single persisted `bg_hold_until` expiry for this unchanged fingerprint window is
-    reached (rotating task IDs, larger overrides, or partial wall-clock rollbacks never extend it)."""
+    task, `hb_still` is held against the host monotonic clock (`time.monotonic()`, sampled inside the repo lock so
+    wall-clock rollbacks and overlapping ticks cannot extend or distort the deadline) until `bg_hold_mono_until`."""
     active_task = _validate_active_task(active_task)
     limit_min, limit_s = _resolve_hold_minutes(max_hold_minutes)
-    now_ts = time.time() if now is None else float(now)
     guard = read_guard(root)
     if guard is None or not session or str(guard.get("session_id", "")) != session:
         raise GuardError("heartbeat-still needs the --session that owns a live guard")
@@ -1038,52 +1038,39 @@ def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
             still = None
         if not _same_run(still, guard):
             return "heartbeat-still: the guard changed while noting; nothing written"
+        mono_now = float(mono) if mono is not None else (float(now) if now is not None else time.monotonic())
         state = dict(_read_state_strict(root))
         if int(state.get("trips", 0) or 0) >= 2:
             # The Stop hook counted the second trip since this heartbeat last looked: the run is stalled already.
             return "heartbeat-still: second trip (recorded by the Stop hook); " + _end_locked(root, session, "stall", None)
         if str(state.get("fingerprint", "")) != print_:
             state.update(fingerprint=print_, blocks=0, hb_still=0, trips=0, stalled=False)
-            state.pop("bg_hold_until", None)
-            state.pop("bg_hold_last_wall", None)
+            state.pop("bg_hold_mono_start", None)
+            state.pop("bg_hold_mono_until", None)
             _write_json(state_path, state)
             return "heartbeat-still: progress (still count and trips reset)"
         if active_task is not None:
             dirty = False
-            if "bg_hold_until" not in state:
-                hold_until = now_ts + limit_s
-                state["bg_hold_until"] = hold_until
-                state["bg_hold_last_wall"] = now_ts
+            if "bg_hold_mono_until" not in state:
+                hold_until = mono_now + limit_s
+                state["bg_hold_mono_start"] = mono_now
+                state["bg_hold_mono_until"] = hold_until
                 dirty = True
             else:
-                fval = _finite_float(state["bg_hold_until"])
-                last_wall = _finite_float(state.get("bg_hold_last_wall"))
-                if fval is None:
-                    hold_until = now_ts
-                    state["bg_hold_until"] = now_ts
-                    state["bg_hold_last_wall"] = now_ts
+                f_until = _finite_float(state["bg_hold_mono_until"])
+                f_start = _finite_float(state.get("bg_hold_mono_start"))
+                if f_until is None or f_start is None or mono_now < f_start or f_until > mono_now + limit_s:
+                    # Corrupt value, host reboot (monotonic clock restarted), or smaller override: expire conservatively.
+                    hold_until = mono_now
+                    state["bg_hold_mono_start"] = mono_now
+                    state["bg_hold_mono_until"] = mono_now
                     dirty = True
                 else:
-                    if last_wall is not None and now_ts < last_wall:
-                        # Partial or full backward wall-clock rollback: shift deadline back by the rollback amount.
-                        fval = fval - (last_wall - now_ts)
-                        state["bg_hold_until"] = fval
-                        state["bg_hold_last_wall"] = now_ts
-                        dirty = True
-                    elif last_wall is None or now_ts > last_wall:
-                        state["bg_hold_last_wall"] = now_ts
-                        dirty = True
-                    if fval > now_ts + limit_s:
-                        # Forged future value or smaller override: expire conservatively and persist.
-                        hold_until = now_ts
-                        state["bg_hold_until"] = now_ts
-                        dirty = True
-                    else:
-                        hold_until = fval
-            if now_ts < hold_until:
+                    hold_until = f_until
+            if mono_now < hold_until:
                 if dirty:
                     _write_json(state_path, state)
-                rem_min = max(0, int((hold_until - now_ts + 59) // 60))
+                rem_min = max(0, int((hold_until - mono_now + 59) // 60))
                 held_still = int(state.get("hb_still", 0) or 0)
                 return (f"heartbeat-still: held (active task {active_task}, {rem_min}m left of {limit_min}m; "
                         f"still {held_still} of {MAX_HEARTBEAT_STILLS})")
