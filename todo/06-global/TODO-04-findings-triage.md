@@ -39,7 +39,7 @@ depends_on: ["private-overlay"]
 | 6 | §6 | Strip CR from Python output in pre-commit under Git Bash | §1 | [x] |
 | 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [x] |
 | 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [x] |
-| 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [ ] |
+| 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [x] |
 | 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [ ] |
 | 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [ ] |
 | 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [ ] |
@@ -285,9 +285,12 @@ In `kits/todo/templates/scripts/hooks/pre-commit`, output captured from native W
 
 - [x] Record the resolved checkout path on every tmux session started by `kits/unattended/templates/scripts/unattended-run.py` and make `stop` refuse to kill an unmarked session whose recorded checkout differs from the current repo root. Done when: `stop` kills this checkout's session and leaves another checkout's same-profile session running. Cheaper substitute: refusing `stop` whenever no marker exists even for the same checkout. Source: `todo/findings.md:21`.
 - [x] Add a regression test in `kits/unattended/templates/scripts/tests/test_run.py` simulating two checkouts sharing a profile name and verifying `stop` from checkout B leaves checkout A's tmux session untouched. Done when: the test fails before the fix and passes after it. Cheaper substitute: checking only string formatting of the session name. Source: `todo/findings.md:21`.
-- [ ] Commit: `unattended: scope stop to this checkout tmux session (D06 T04 §9)`
+- [x] Commit: `unattended: scope stop to this checkout tmux session (D06 T04 §9)`
 
 **Test checkpoint:** `python -B -m unittest -v kits.unattended.templates.scripts.tests.test_run.StopCheckoutScope` exits 0 and `python scripts/todo-graph.py validate` exits 0.
+
+> **Verified:** 2026-12-07 | §9 | a41cfe8505a64be720965a40e0e288b37e75fae6
+> **Review:** `docs/reviews/d06-t04-s9.json`
 
 ## 10. Bound test_review_dispatch linger wait and timeout tree
 
