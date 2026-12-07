@@ -2959,11 +2959,21 @@ def _mask_filed_hidden_spans(rest, ref_defs=None, mask_parens=True):
                 i = matched_end
                 continue
         i += 1
-    # 4. Mask all parenthetical spans `(...)`, unclosed `(`, and stray `)` when requested.
+    # 4. Mask all parenthetical spans `(...)`, unclosed `(`, and stray `)` when requested,
+    #    skipping matched inline backtick code spans at depth 0 so literal `` `(` `` does not swallow the line.
     if mask_parens:
         depth = 0
-        for idx in range(n):
+        joined = "".join(chars)
+        idx = 0
+        while idx < n:
             ch = chars[idx]
+            if ch == "`":
+                end = _skip_backtick_span(joined, idx)
+                if end is not None:
+                    if depth > 0:
+                        _mask_span(chars, idx, end)
+                    idx = end
+                    continue
             if ch == "(":
                 depth += 1
                 chars[idx] = " "
@@ -2973,6 +2983,7 @@ def _mask_filed_hidden_spans(rest, ref_defs=None, mask_parens=True):
                 chars[idx] = " "
             elif depth > 0:
                 chars[idx] = " "
+            idx += 1
     return "".join(chars)
 
 
@@ -3311,12 +3322,42 @@ def _validate_check_result(check_raw, result_raw, ref_defs=None):
     return (True, "")
 
 
+def _skip_backtick_span(text, i):
+    """If `text[i]` opens a matched CommonMark inline code span, return the index just after its closing backticks;
+    otherwise return None."""
+    n = len(text)
+    if i >= n or text[i] != "`":
+        return None
+    j = i
+    while j < n and text[j] == "`":
+        j += 1
+    ticks = j - i
+    k = j
+    while k < n:
+        if text[k] == "`":
+            m = k
+            while m < n and text[m] == "`":
+                m += 1
+            if m - k == ticks:
+                return m
+            k = m
+        else:
+            k += 1
+    return None
+
+
 def _mask_outer_parens(text):
-    """Mask parenthetical spans `(...)` in `text` while preserving Markdown inline link tails `](...)`."""
+    """Mask parenthetical spans `(...)` in `text` while preserving Markdown inline link tails `](...)` and
+    CommonMark inline backtick code spans."""
     chars = list(text)
     n = len(chars)
     i = 0
     while i < n:
+        if chars[i] == "`":
+            end = _skip_backtick_span(text, i)
+            if end is not None:
+                i = end
+                continue
         if chars[i] == "]" and i + 1 < n and chars[i + 1] == "(":
             end = _parse_inline_link_tail(text, i + 1)
             if end is not None:
@@ -3327,6 +3368,12 @@ def _mask_outer_parens(text):
             chars[i] = " "
             i += 1
             while i < n and depth > 0:
+                if chars[i] == "`":
+                    end = _skip_backtick_span(text, i)
+                    if end is not None:
+                        _mask_span(chars, i, end)
+                        i = end
+                        continue
                 if chars[i] == "(":
                     depth += 1
                 elif chars[i] == ")":
@@ -3336,6 +3383,34 @@ def _mask_outer_parens(text):
             continue
         i += 1
     return "".join(chars)
+
+
+def _extract_implemented_shas(pre_raw, ref_defs=None, seen=None, repo_root=None):
+    """Extract commit-typed git SHAs from the pre-check portion of an `- Implemented:` item, masking outer
+    parentheses (while preserving Markdown inline link tails and inline code spans) and returning
+    `(shas, commit_toks, bad_shas, visible_outer)`."""
+    if seen is None:
+        seen = {}
+    pre_semi_raw = _mask_outer_parens(pre_raw)
+    segments = _unwrap_markdown_segments(pre_semi_raw.strip(), ref_defs)
+    visible_all, visible_outer = _strip_inline_emphasis_segments(segments, seen)
+    parts = _expand_commit_sep_tokens(_split_revspec_tokens(visible_all), seen)
+    shas = []
+    commit_toks = set()
+    bad_shas = []
+    for raw in parts:
+        if "/" in raw or _is_url_token(raw):
+            continue
+        tok = _strip_paired_md(raw)
+        if COMMIT_TOKEN.fullmatch(tok):
+            full = _resolve_exact_commit_sha(tok, seen, repo_root=repo_root)
+            if full:
+                commit_toks.add(tok.lower())
+                if full not in shas:
+                    shas.append(full)
+            elif _is_likely_commit_sha_token(tok):
+                bad_shas.append(tok)
+    return shas, commit_toks, bad_shas, visible_outer
 
 
 def _is_likely_commit_sha_token(tok):
@@ -3370,32 +3445,20 @@ def validate_implemented_item(item_text, ref_defs=None, seen=None, repo_root=Non
     if not check_ok:
         return (False, [], check_why)
 
-    # 2. Extract commit-typed git SHAs from the pre-check portion (masking outer parentheses so `(sha)` is refused,
-    #    while preserving visible Markdown-linked SHA text like `[sha](url)` and refusing any unresolved SHA token).
-    pre_semi_raw = _mask_outer_parens(item_text[:semi_pos])
+    # 2. Extract commit-typed git SHAs from the pre-check portion via the shared extractor (masking outer
+    #    parentheses so `(sha)` is excluded, preserving visible Markdown-linked SHA text and inline code spans,
+    #    refusing any unresolved SHA token, and requiring exactly one distinct visible commit SHA).
     pre_semi_masked = masked_strict[:semi_pos]
-    segments = _unwrap_markdown_segments(pre_semi_raw.strip(), ref_defs)
-    visible_all, visible_outer = _strip_inline_emphasis_segments(segments, seen)
-    parts = _expand_commit_sep_tokens(_split_revspec_tokens(visible_all), seen)
-    shas = []
-    commit_toks = set()
-    bad_shas = []
-    for raw in parts:
-        if "/" in raw or _is_url_token(raw):
-            continue
-        tok = _strip_paired_md(raw)
-        if COMMIT_TOKEN.fullmatch(tok):
-            full = _resolve_exact_commit_sha(tok, seen, repo_root=repo_root)
-            if full:
-                commit_toks.add(tok.lower())
-                if full not in shas:
-                    shas.append(full)
-            elif _is_likely_commit_sha_token(tok):
-                bad_shas.append(tok)
+    shas, commit_toks, bad_shas, visible_outer = _extract_implemented_shas(
+        item_text[:semi_pos], ref_defs=ref_defs, seen=seen, repo_root=repo_root
+    )
     if bad_shas:
         return (False, [], f"unknown or non-commit SHA {bad_shas[0]!r} (every cited commit SHA must resolve to a git commit object)")
     if not shas:
         return (False, [], "missing or non-commit SHA (must resolve to a git commit object, not a tag or unknown hash)")
+    if len(shas) > 1:
+        listed = ", ".join(s[:8] for s in shas)
+        return (False, [], f"cites multiple distinct commit SHAs ({listed}); cite only the single commit SHA that implements the fix (put any background SHA in parentheses)")
 
     # 3. Extract and verify every `file:line` location in `pre_semi_masked` against the cited commit SHA(s).
     locs = _extract_file_line_refs(pre_semi_masked)

@@ -1491,8 +1491,8 @@ class ResolutionGuard(ThreePass):
             ("Markdown-linked backticked SHA",
              f"- Implemented: repaired the guard in [`{repaired[:8]}`](https://example.com/commit/{repaired[:8]})."),
             ("comma-separated Markdown-linked backticked SHAs",
-             f"- Implemented: fixed [`{built[:8]}`](https://example.com/commit/{built[:8]}),"
-             f"[`{repaired[:8]}`](https://example.com/commit/{repaired[:8]})"),
+             f"- Implemented: fixed [`{repaired[:8]}`](https://example.com/commit/{repaired[:8]}),"
+             f"[`{repaired}`](https://example.com/commit/{repaired})"),
             ("short=4 SHA", f"- Implemented: fixed in {short4}"),
             ("uppercase SHA", f"- Implemented: fixed in {repaired[:8].upper()}"),
             ("non-ASCII Unicode description", f"- Implemented: 修復 {repaired[:8]}"),

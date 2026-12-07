@@ -7700,6 +7700,128 @@ class ImplementedEvidenceStampTests(unittest.TestCase):
         rows = tg.graph(rot.root)
         self.assertTrue(rows["D00 T01 §1"].done)
 
+    def test_capped_implemented_sha_unifies_single_sha_and_code_spans_across_dispatch_and_stamp(self):
+        dispatch = tg.review_dispatch()
+
+        def make_env(verdict_mode):
+            if verdict_mode == "capped":
+                env = self._new_three_pass_env(
+                    'pass_cap = 4\nat_cap = "ship"\nblocking = ["P1", "P2"]',
+                    {"app.py": "a = 1\nb = 2\n"},
+                )
+                env.passed("plan", env.start)
+                env.tick_work()
+                (env.root / "app.py").write_text("a = 1\nb = 20\n", encoding="utf-8")
+                r1 = env.commit("round 1")
+                env.passed("round", r1)
+                env.passed("completion", r1, "P2", True)
+                recon_sha = env.build("recon repair")
+                recon_rev = (
+                    "1. **open, P2.** Bug at `app.py:2`.\n"
+                    + "\n".join(f"LENS {l}: findings" for l in env.LENSES["reconciliation"])
+                    + "\nHIGHEST: P2\nRECONCILIATION: gaps"
+                )
+                env.passed("reconciliation", recon_sha, review=recon_rev)
+            else:
+                env = self._new_three_pass_env(
+                    'pass_cap = 10\nblocking = ["P1", "P2"]',
+                    {"app.py": "a = 1\nb = 2\n"},
+                )
+                env.passed("plan", env.start)
+                env.tick_work()
+                (env.root / "app.py").write_text("a = 1\nb = 20\n", encoding="utf-8")
+                r1 = env.commit("round 1")
+                env.passed("round", r1)
+                p3_rev = (
+                    "## Gap list\n\n"
+                    "1. **P3.** Polish at `app.py:2`. `in-scope`\n\n"
+                    + "\n".join(f"LENS {l}: findings" for l in env.LENSES["completion"])
+                    + "\nHIGHEST: P3\nCOMPLETION: gaps"
+                )
+                env.passed("completion", r1, review=p3_rev)
+            base_findings = (env.root / env.FILE).read_bytes()
+            fixed = env.build("real fix")
+            incidental = env.build("incidental later revert")
+            return env, base_findings, fixed, incidental
+
+        # 1. Mixed visible fix + parenthesized revert: both validate_implemented_item and stamp (completed + capped)
+        #    accept the visible fix SHA, and refuse attempting to stamp the parenthesized incidental SHA.
+        for mode in ("completed", "capped"):
+            with self.subTest(case="mixed_parenthesized", mode=mode):
+                env, base_findings, fixed, incidental = make_env(mode)
+                body = f"gap 1, fixed bug (reverted in {incidental[:8]}), in {fixed[:8]} at app.py:2; unittest -> 1 passed"
+                ok, shas, why = dispatch.validate_implemented_item(body, repo_root=env.root)
+                self.assertTrue(ok, why)
+                self.assertEqual(shas, [fixed])
+                self.assertEqual(tg._capped_implemented_shas(dispatch, body, {}, env.root), [fixed])
+                (env.root / env.FILE).write_bytes(base_findings + f"\n- Implemented: {body}\n".encode("utf-8"))
+                if mode == "completed":
+                    env.stamp3_refuses(incidental, "stamps the newest fix's commit", verdict=mode)
+                # Stamping the actual visible cited fix succeeds cleanly.
+                data = env.stamp3(fixed, verdict=mode)
+                self.assertEqual(data["implementation_sha"], fixed)
+
+        # 2. Two distinct visible SHAs in prose: refused by both validate_implemented_item and stamp (completed + capped).
+        for mode in ("completed", "capped"):
+            with self.subTest(case="two_visible_shas", mode=mode):
+                env, base_findings, fixed, incidental = make_env(mode)
+                body = f"gap 1, replaced {incidental[:8]} with {fixed[:8]} at app.py:2; unittest -> 1 passed"
+                ok, shas, why = dispatch.validate_implemented_item(body, repo_root=env.root)
+                self.assertFalse(ok)
+                self.assertIn("multiple", why.lower())
+                self.assertEqual(tg._capped_implemented_shas(dispatch, body, {}, env.root), [])
+                (env.root / env.FILE).write_bytes(base_findings + f"\n- Implemented: {body}\n".encode("utf-8"))
+                env.stamp3_refuses(fixed, "not a commit after the last reviewed one", verdict=mode)
+                env.stamp3_refuses(incidental, "not a commit after the last reviewed one", verdict=mode)
+
+        # 3. Unmatched `(` inside a backtick code span before SHA, location, and `; check -> result`: accepted by both.
+        env_bt, base_bt, fixed_bt, _ = make_env("completed")
+        bt_body = f"gap 1, handle literal `(` token in {fixed_bt[:8]} at app.py:2; unittest -> 1 passed"
+        ok, shas, why = dispatch.validate_implemented_item(bt_body, repo_root=env_bt.root)
+        self.assertTrue(ok, why)
+        self.assertEqual(shas, [fixed_bt])
+        self.assertEqual(tg._capped_implemented_shas(dispatch, bt_body, {}, env_bt.root), [fixed_bt])
+        (env_bt.root / env_bt.FILE).write_bytes(base_bt + f"\n- Implemented: {bt_body}\n".encode("utf-8"))
+        data_bt = env_bt.stamp3(fixed_bt, verdict="completed")
+        self.assertEqual(data_bt["implementation_sha"], fixed_bt)
+
+        # 4. Repeating the same commit SHA (short + full) deduplicates to that one SHA.
+        dup_body = f"gap 1, fixed bug in {fixed_bt[:8]} ({fixed_bt[:8]}) and {fixed_bt} at app.py:2; unittest -> 1 passed"
+        ok, shas, why = dispatch.validate_implemented_item(dup_body, repo_root=env_bt.root)
+        self.assertTrue(ok, why)
+        self.assertEqual(shas, [fixed_bt])
+        self.assertEqual(tg._capped_implemented_shas(dispatch, dup_body, {}, env_bt.root), [fixed_bt])
+
+        # 5. Legacy prose without `; ... ->`: visible SHA after prose semicolon accepted; parenthesized-only refused.
+        legacy_ok = f"P2 fixed; verified via test in {fixed_bt[:8]}."
+        self.assertEqual(tg._capped_implemented_shas(dispatch, legacy_ok, {}, env_bt.root), [fixed_bt])
+        legacy_paren_only = f"P2 fixed (in {fixed_bt[:8]})."
+        self.assertEqual(tg._capped_implemented_shas(dispatch, legacy_paren_only, {}, env_bt.root), [])
+
+        # 6. Unreadable Git object: both consumers fail closed without falling through, and prior receipt stays intact.
+        env_err, base_err, fixed_err, _ = make_env("completed")
+        receipt_path = env_err.root / "docs" / "reviews" / "d00-t01-s1.json"
+        prior_bytes = b'{"prior": true}\n'
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_bytes(prior_bytes)
+        err_body = f"gap 1, fixed bug in {fixed_err[:8]} at app.py:2; unittest -> 1 passed"
+        (env_err.root / env_err.FILE).write_bytes(base_err + f"\n- Implemented: {err_body}\n".encode("utf-8"))
+        failed_git = subprocess.CompletedProcess(["git"], 128, b"", b"fatal: unable to read object")
+        orig_git_bytes_in = dispatch._git_bytes_in
+        def broken_git(repo_root, *args):
+            if args and args[0] in ("cat-file", "rev-parse"):
+                return failed_git
+            return orig_git_bytes_in(repo_root, *args)
+        with unittest.mock.patch.object(dispatch, "_git_bytes_in", side_effect=broken_git):
+            ok, shas, why = dispatch.validate_implemented_item(err_body, repo_root=env_err.root)
+            self.assertFalse(ok)
+            self.assertEqual(shas, [])
+            self.assertEqual(tg._capped_implemented_shas(dispatch, err_body, {}, env_err.root), [])
+            with self.assertRaises(tg.Refused) as ctx_err:
+                env_err.stamp3(fixed_err, verdict="completed")
+            self.assertIn("not a commit after the last reviewed one", str(ctx_err.exception))
+        self.assertEqual(receipt_path.read_bytes(), prior_bytes)
+
 
 class AuditSampleTests(Tree):
     """D00 T06 §9: equal per-writer deterministic audit sampling with idempotent phase-boundary closeout."""

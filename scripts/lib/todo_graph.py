@@ -997,34 +997,20 @@ def capped_lines(dispatch, found, final):
 
 
 def _capped_implemented_shas(dispatch, item_body, ref_defs, root):
-    """Extract resolving commit SHAs (and raw candidate commit tokens) from an assembled `- Implemented:` item body,
-    supporting SHAs placed on continuation lines as well as the first line."""
-    # Check the pre-check segment (before `;`) if present, else full body for historical receipts.
+    """Extract the single resolving commit SHA cited by an assembled `- Implemented:` item body, using the same
+    visibility, cardinality, and exact-commit rules as `review-dispatch.py`'s `validate_implemented_item`."""
     masked = dispatch._mask_filed_hidden_spans(item_body, ref_defs=ref_defs, mask_parens=True)
     semi = masked.find(";")
-    pre_raw = item_body[:semi] if semi != -1 else item_body
-    segments = dispatch._unwrap_markdown_segments(pre_raw.strip(), ref_defs)
-    seen = {}
-    visible_all, _ = dispatch._strip_inline_emphasis_segments(segments, seen)
-    parts = dispatch._expand_commit_sep_tokens(dispatch._split_revspec_tokens(visible_all), seen)
-    shas = []
-    for raw in parts:
-        if "/" in raw or dispatch._is_url_token(raw):
-            continue
-        tok = dispatch._strip_paired_md(raw)
-        if dispatch.COMMIT_TOKEN.fullmatch(tok):
-            full = dispatch._resolve_exact_commit_sha(tok, seen, repo_root=root)
-            if full:
-                if full not in shas:
-                    shas.append(full)
-            elif dispatch._is_likely_commit_sha_token(tok):
-                return []
-    if not shas:
-        m = IMPLEMENTED.match("- Implemented: " + item_body)
-        if m:
-            full = _git(root, "rev-parse", "--verify", "--quiet", f"{m[1]}^{{commit}}").stdout.decode().strip()
-            if full:
-                shas.append(full)
+    if semi != -1:
+        after_masked = dispatch._mask_filed_hidden_spans(item_body[semi + 1:], ref_defs=ref_defs, mask_parens=True)
+        pre_raw = item_body[:semi] if after_masked.rfind("->") != -1 else item_body
+    else:
+        pre_raw = item_body
+    shas, _commit_toks, bad_shas, _visible_outer = dispatch._extract_implemented_shas(
+        pre_raw, ref_defs=ref_defs, seen={}, repo_root=root
+    )
+    if bad_shas or len(shas) != 1:
+        return []
     return shas
 
 
