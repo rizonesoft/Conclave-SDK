@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import queue
+import math
 import re
 import shutil
 import signal
@@ -57,6 +58,8 @@ MAX_BLOCKS_WITHOUT_PROGRESS = 3
 # Heartbeat resumptions in a row with no tree change that count one stall trip (`heartbeat-still`): at one heartbeat
 # every 5 minutes, about 30 minutes of resuming with nothing done; the second trip ends the run.
 MAX_HEARTBEAT_STILLS = 6
+# Maximum minutes an unchanged fingerprint may hold `hb_still` while a session-owned background task is RUNNING.
+MAX_BACKGROUND_HOLD_MINUTES = 120
 SCOPES = ("plan", "phase")
 # Claude Code stops a Stop hook at the timeout .claude/settings.json gives it (60 seconds) and treats that as a
 # non-blocking error, so the hook keeps its own deadline well inside it and still has time to record a failure.
@@ -166,6 +169,21 @@ def _read_state(root: str) -> dict:
     except (OSError, ValueError):
         return {}
     return doc if isinstance(doc, dict) else {}
+
+
+def _read_state_strict(root: str) -> dict:
+    """Read campaign state, distinguishing a missing initial file from an I/O or JSON error."""
+    _, state_path = _paths(root)
+    try:
+        with open(state_path, encoding="utf-8-sig") as fh:
+            doc = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise GuardError(f"cannot read campaign state {state_path}: {exc}") from None
+    if not isinstance(doc, dict):
+        raise GuardError(f"campaign state {state_path} is not a JSON object")
+    return doc
 
 
 def mint_generation() -> str:
@@ -896,9 +914,12 @@ def stop_decision(root: str, session: str) -> dict | None:
                  "hb_still": int(old.get("hb_still", 0) or 0)}  # the heartbeat's count: one progress, two observers
         # An error the heartbeat has not acknowledged yet stays until it is (`hook-error --ack`).
         state.update({k: old[k] for k in ("hook_error", "hook_error_at") if old.get(k)})
+        if "bg_hold_until" in old:
+            state["bg_hold_until"] = old["bg_hold_until"]
         if state["fingerprint"] != print_:
-            # The tree moved: real progress resets both observers' counts and the trips they share.
+            # The tree moved: real progress resets both observers' counts, the trips they share, and any active-task hold.
             state.update(fingerprint=print_, blocks=0, trips=0, hb_still=0)
+            state.pop("bg_hold_until", None)
         if state["blocks"] >= MAX_BLOCKS_WITHOUT_PROGRESS:
             # Repeated pushes with no change to the tree mean the session is stuck, not idle: let it stop.
             state.update(blocks=0, trips=state["trips"] + 1, stalled=True, stalled_at=_utc_now())
@@ -930,13 +951,42 @@ def stop_decision(root: str, session: str) -> dict | None:
     return {"decision": "block", "reason": reason}
 
 
-def heartbeat_still(root: str, session: str) -> str:
+def _validate_active_task(active_task: str | None) -> str | None:
+    if active_task is None:
+        return None
+    if not isinstance(active_task, str) or not active_task or any(ch.isspace() or ord(ch) < 32 for ch in active_task):
+        raise GuardError(f"--active-task must be a non-empty single-line identifier without whitespace, got {active_task!r}")
+    return active_task
+
+
+def _resolve_hold_minutes(max_hold_minutes: int | None) -> int:
+    if max_hold_minutes is not None:
+        if isinstance(max_hold_minutes, bool) or not isinstance(max_hold_minutes, int) or max_hold_minutes < 1:
+            raise GuardError(f"--max-hold-minutes must be a positive integer, got {max_hold_minutes!r}")
+        return max_hold_minutes
+    raw = os.environ.get("CAMPAIGN_MAX_BACKGROUND_HOLD_MINUTES")
+    if raw is not None:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = MAX_BACKGROUND_HOLD_MINUTES
+        return parsed if parsed >= 1 else MAX_BACKGROUND_HOLD_MINUTES
+    return MAX_BACKGROUND_HOLD_MINUTES
+
+
+def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
+                    now: float | None = None, max_hold_minutes: int | None = None) -> str:
     """One heartbeat resumption's progress accounting, for a harness whose Stop hook cannot hold the run (or a run
     the hook has let go): it compares the tree with the same `fingerprint` the Stop hook's breaker keeps, so the two
-    observers share one notion of progress and one `trips` count. A changed tree resets `blocks`, `hb_still` and
-    `trips`; MAX_HEARTBEAT_STILLS resumptions in a row with no change count one trip; the second trip ends the run
-    with reason `stall` through `end`'s own path. Source: RasterFold `scripts/campaign_guard.py:771` (b334933),
-    which kept a second fingerprint and left the ending to its heartbeat prompt."""
+    observers share one notion of progress and one `trips` count. A changed tree resets `blocks`, `hb_still`, `trips`
+    and any background-task hold expiry; MAX_HEARTBEAT_STILLS resumptions in a row with no change count one trip; the
+    second trip ends the run with reason `stall` through `end`'s own path. When `active_task` is supplied for a
+    session-owned RUNNING background task, `hb_still` is held until the single persisted `bg_hold_until` expiry for
+    this unchanged fingerprint window is reached (rotating task IDs or larger overrides never extend it)."""
+    active_task = _validate_active_task(active_task)
+    limit_min = _resolve_hold_minutes(max_hold_minutes)
+    limit_s = limit_min * 60.0
+    now_ts = time.time() if now is None else float(now)
     guard = read_guard(root)
     if guard is None or not session or str(guard.get("session_id", "")) != session:
         raise GuardError("heartbeat-still needs the --session that owns a live guard")
@@ -958,14 +1008,34 @@ def heartbeat_still(root: str, session: str) -> str:
             still = None
         if not _same_run(still, guard):
             return "heartbeat-still: the guard changed while noting; nothing written"
-        state = dict(_read_state(root))
+        state = dict(_read_state_strict(root))
         if str(state.get("fingerprint", "")) != print_:
             state.update(fingerprint=print_, blocks=0, hb_still=0, trips=0, stalled=False)
+            state.pop("bg_hold_until", None)
             _write_json(state_path, state)
             return "heartbeat-still: progress (still count and trips reset)"
         if int(state.get("trips", 0) or 0) >= 2:
             # The Stop hook counted the second trip since this heartbeat last looked: the run is stalled already.
             return "heartbeat-still: second trip (recorded by the Stop hook); " + _end_locked(root, session, "stall", None)
+        if active_task is not None:
+            if "bg_hold_until" not in state:
+                hold_until = now_ts + limit_s
+                state["bg_hold_until"] = hold_until
+            else:
+                stored = state["bg_hold_until"]
+                if isinstance(stored, bool) or not isinstance(stored, (int, float)) or not math.isfinite(stored):
+                    hold_until = now_ts
+                elif float(stored) > now_ts + limit_s:
+                    # Backward clock jump or forged future value: expire conservatively rather than granting a fresh hold.
+                    hold_until = now_ts
+                else:
+                    hold_until = float(stored)
+            if now_ts < hold_until:
+                _write_json(state_path, state)
+                rem_min = max(0, int((hold_until - now_ts + 59) // 60))
+                held_still = int(state.get("hb_still", 0) or 0)
+                return (f"heartbeat-still: held (active task {active_task}, {rem_min}m left of {limit_min}m; "
+                        f"still {held_still} of {MAX_HEARTBEAT_STILLS})")
         state["hb_still"] = int(state.get("hb_still", 0) or 0) + 1
         if state["hb_still"] < MAX_HEARTBEAT_STILLS:
             _write_json(state_path, state)
@@ -1304,7 +1374,16 @@ def main(argv: list[str]) -> int:
                 print(line)
             return 0
         if argv[0] == "heartbeat-still":
-            print(heartbeat_still(root, opts.get("session", "")))
+            extra_keys = set(opts) - {"session", "active_task", "max_hold_minutes"}
+            if extra_keys:
+                raise GuardError(f"heartbeat-still does not accept option(s): {', '.join(sorted(extra_keys))}")
+            max_hold = None
+            if "max_hold_minutes" in opts:
+                raw_hold = opts["max_hold_minutes"]
+                if not raw_hold.isdigit() or int(raw_hold) < 1:
+                    raise GuardError(f"--max-hold-minutes must be a positive integer, got {raw_hold!r}")
+                max_hold = int(raw_hold)
+            print(heartbeat_still(root, opts.get("session", ""), opts.get("active_task"), max_hold_minutes=max_hold))
             return 0
         if argv[0] == "mint-generation" and not opts:
             print(mint_generation())

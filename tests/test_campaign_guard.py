@@ -1299,6 +1299,155 @@ class Lifecycle(Workspace):
             self.assertIn("helio inbox", step3_section)
             self.assertIn("manual phase 99 sorts last", step3_section)
 
+    def test_heartbeat_active_task_hold_and_ceiling_contract(self):
+        # D06 T04 §15: holding hb_still while a background task is RUNNING, bounded by a single persisted
+        # bg_hold_until expiry that survives Stop-hook interleaving and cannot be extended without tree progress.
+        self.acquire()
+        t0 = 1_700_000_000.0
+        # Baseline tick records initial fingerprint.
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, now=t0))
+
+        # 1. Ten 5-minute ticks (50 min > 30 min normal stall window) with --active-task stay held (hb_still=0, trips=0).
+        first_line = guard.heartbeat_still(self.root, SESSION, active_task="task-42", now=t0 + 300, max_hold_minutes=60)
+        self.assertIn("held", first_line)
+        expiry = self.state()["bg_hold_until"]
+        self.assertAlmostEqual(expiry, t0 + 300 + 3600.0)
+        for i in range(2, 11):
+            line = guard.heartbeat_still(self.root, SESSION, active_task=f"task-{i}", now=t0 + i * 300, max_hold_minutes=240)
+            self.assertIn("held", line)
+            st = self.state()
+            self.assertEqual((st["hb_still"], st["trips"]), (0, 0))
+            self.assertEqual(st["bg_hold_until"], expiry, "rotating task ID or larger override must not extend expiry")
+
+        # 2. Stop hook interleaved on unchanged tree preserves bg_hold_until.
+        self.assertIsNotNone(self.hook())
+        self.assertEqual(self.state()["bg_hold_until"], expiry)
+
+        # 3. Task disappearance + reappearance still respects the original expiry.
+        self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, now=t0 + 3100))
+        self.assertEqual(self.state()["bg_hold_until"], expiry)
+        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-back", now=expiry - 1))
+        self.assertEqual(self.state()["hb_still"], 1)
+
+        # 4. At exact expiry (now == bg_hold_until), counting resumes until trip 1 and end: stall.
+        self.assertIn("still 2 of", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry))
+        for k in range(3, guard.MAX_HEARTBEAT_STILLS):
+            self.assertIn(f"still {k} of", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry + k))
+        self.assertIn("trip 1", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry + 60))
+        for _ in range(guard.MAX_HEARTBEAT_STILLS - 1):
+            self.assertIn("still", guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry + 120))
+        ended = guard.heartbeat_still(self.root, SESSION, active_task="task-hung", now=expiry + 180)
+        self.assertIn("end: stall", ended)
+        self.assertIsNone(guard.read_guard(self.root), "guard must be released after ceiling-exceeded second trip")
+
+        # 5. Real progress through heartbeat_still AND through stop_hook both clear bg_hold_until.
+        self.acquire(session=OTHER, cron_id="job-2")
+        guard.heartbeat_still(self.root, OTHER, now=t0)
+        guard.heartbeat_still(self.root, OTHER, active_task="task-a", now=t0 + 60, max_hold_minutes=60)
+        self.assertIn("bg_hold_until", self.state())
+        self.write("progress-heartbeat.txt", "changed\n")
+        self.assertIn("progress", guard.heartbeat_still(self.root, OTHER, active_task="task-a", now=t0 + 120))
+        self.assertNotIn("bg_hold_until", self.state())
+
+        guard.heartbeat_still(self.root, OTHER, active_task="task-b", now=t0 + 180, max_hold_minutes=60)
+        self.assertIn("bg_hold_until", self.state())
+        self.write("progress-hook.txt", "changed\n")
+        self.hook(session=OTHER)
+        self.assertNotIn("bg_hold_until", self.state())
+
+        # 6. Precedence with trips >= 2: unchanged fingerprint ends immediately as stall even with active_task;
+        # changed fingerprint (real progress) resets trips and clears bg_hold_until.
+        state_path = Path(guard._paths(self.root)[1])
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["trips"] = 2
+        state_path.write_text(json.dumps(st), encoding="utf-8")
+        self.write("late-output.txt", "changed\n")
+        self.assertIn("progress", guard.heartbeat_still(self.root, OTHER, active_task="task-c", now=t0 + 240))
+        self.assertEqual(self.state()["trips"], 0)
+
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["trips"] = 2
+        state_path.write_text(json.dumps(st), encoding="utf-8")
+        self.assertIn("end: stall", guard.heartbeat_still(self.root, OTHER, active_task="task-c", now=t0 + 300))
+        self.assertIsNone(guard.read_guard(self.root))
+
+        # 7. Corrupt or backward-clock future bg_hold_until expires conservatively (never grants a fresh hold).
+        self.acquire(session=SESSION, cron_id="job-3")
+        guard.heartbeat_still(self.root, SESSION, now=t0)
+        for bad_val in ("corrupt", True, t0 + 999999.0):
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            st["hb_still"] = 0
+            st["bg_hold_until"] = bad_val
+            state_path.write_text(json.dumps(st), encoding="utf-8")
+            line = guard.heartbeat_still(self.root, SESSION, active_task="task-z", now=t0 + 60, max_hold_minutes=60)
+            self.assertIn("still 1 of", line, f"unusable bg_hold_until={bad_val!r} must expire conservatively")
+
+        # 8. Unreadable/corrupt state file raises GuardError and preserves the file intact for retry.
+        guard.heartbeat_still(self.root, SESSION, now=t0 + 120)
+        before_bytes = state_path.read_bytes()
+        real_open = open
+
+        def deny_state_read(path, *args, **kwargs):
+            mode = args[0] if args else kwargs.get("mode", "r")
+            if str(path) == str(state_path) and "r" in mode:
+                raise PermissionError("simulated sharing violation")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=deny_state_read):
+            with self.assertRaises(guard.GuardError):
+                guard.heartbeat_still(self.root, SESSION, active_task="task-z", now=t0 + 180)
+        self.assertEqual(state_path.read_bytes(), before_bytes, "failed state read must not overwrite state file")
+
+    def test_heartbeat_active_task_cli_refusals_and_skill_prompt(self):
+        self.acquire()
+        state_path = Path(guard._paths(self.root)[1])
+
+        def cli(*extra, env_extra=None):
+            env = dict(os.environ)
+            if env_extra:
+                env.update(env_extra)
+            return subprocess.run(
+                [sys.executable, "-B", str(GUARD_PY), "heartbeat-still", "--root", self.root, "--session", SESSION, *extra],
+                capture_output=True, text=True, timeout=120, env=env,
+            )
+
+        # Baseline + valid CLI hold with --max-hold-minutes overriding env var.
+        self.assertEqual(cli().returncode, 0)
+        r_hold = cli("--active-task", "task-99", "--max-hold-minutes", "15",
+                     env_extra={"CAMPAIGN_MAX_BACKGROUND_HOLD_MINUTES": "180"})
+        self.assertEqual(r_hold.returncode, 0, r_hold.stderr)
+        self.assertIn("held", r_hold.stdout)
+        self.assertIn("of 15m", r_hold.stdout)
+        before = state_path.read_bytes()
+
+        # Invalid CLI arguments must refuse with exit 1 and leave state byte-identical.
+        for bad_args in (
+            ("--active-task", ""),
+            ("--active-task", "   "),
+            ("--active-task", "bad\ntask"),
+            ("--max-hold-minutes", "0"),
+            ("--max-hold-minutes", "-5"),
+            ("--max-hold-minutes", "abc"),
+            ("--unknown-flag", "1"),
+        ):
+            r_bad = cli(*bad_args)
+            self.assertEqual(r_bad.returncode, 1, f"expected refusal for {bad_args}, got {r_bad.stdout!r}")
+            self.assertEqual(state_path.read_bytes(), before, f"refusal for {bad_args} mutated state")
+
+        # Generated and installed Antigravity process-plan skill must carry step 5 hold instructions
+        # covering running, finished, failed, unknown, and other-session tasks, and match kit bytes.
+        repo_root = Path(__file__).resolve().parents[1]
+        kit_skill = repo_root / "kits/todo/templates/.agents/skills/process-plan/SKILL.md"
+        inst_skill = repo_root / ".agents/skills/process-plan/SKILL.md"
+        self.assertEqual(kit_skill.read_bytes(), inst_skill.read_bytes())
+        text = kit_skill.read_text(encoding="utf-8")
+        self.assertIn("--active-task", text)
+        self.assertIn("held", text)
+        self.assertIn("leave", text.lower())
+        self.assertIn("other-session", text.lower())
+        self.assertIn("unknown", text.lower())
+        self.assertIn("finished or failed", text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
