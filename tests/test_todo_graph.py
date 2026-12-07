@@ -1609,6 +1609,8 @@ class Stamp(Tree):
         plan = self.root / "todo/plan.json"
         needs = ["gpu", "owner-decision"]
         plan.write_text(json.dumps({"needs": needs, "waiting": ["gpu"]}), encoding="utf-8")
+        self.sha = self.commit("set gpu need")
+        self.write_completion(candidate=self.sha)
         self.tick_work()
         with self.assertRaises(tg.Refused) as ctx:
             self.stamp("D00 T01 §1", self.sha, self.reviews, ["true -> ok"], "2026-10-13")
@@ -2338,9 +2340,11 @@ class Stamp(Tree):
                                   ident="bravo").replace("- [ ] Work.", "- [x] Work.")
                         .replace("**Test checkpoint:**", STARTED + "**Test checkpoint:**"), encoding="utf-8")
         self.index("TODO-02-b.md")
-        self.commit("start bravo")
+        bravo = self.commit("start bravo")
+        self.write_completion(candidate=bravo)
         for n in (1, 2, 3):
-            self.stamp(f"D00 T02 §{n}", self.sha, self.reviews, ["true -> ok"], "2026-10-13")
+            self.write_plan(candidate=bravo, path=f"docs/reviews/00-workspace/D00-T02-s{n}.md")
+            self.stamp(f"D00 T02 §{n}", bravo, self.reviews, ["true -> ok"], "2026-10-13")
         tg.unstamp(self.root, "D00 T02 §1", "checkpoint fails", "2026-10-21")
         rows = tg.graph(self.root)
         self.assertEqual([rows[f"D00 T02 §{n}"].done for n in (1, 2, 3)], [False, True, True])
@@ -2444,8 +2448,10 @@ class Stamp(Tree):
                         .replace("- [ ] Work.", "- [x] Work.")
                         .replace("**Test checkpoint:**", STARTED + "**Test checkpoint:**"), encoding="utf-8")
         self.index("TODO-02-b.md")
-        self.commit("start bravo")
-        self.stamp("D00 T02 §1", self.sha, self.reviews, ["true -> ok"], "2026-10-13")
+        bravo = self.commit("start bravo")
+        self.write_completion(candidate=bravo)
+        self.write_plan(candidate=bravo, path="docs/reviews/00-workspace/D00-T02-s1.md")
+        self.stamp("D00 T02 §1", bravo, self.reviews, ["true -> ok"], "2026-10-13")
         self.assertIn("status: done", path.read_text(encoding="utf-8"))
         self.assertTrue(tg.graph(self.root)["D00 T02 §1"].done)
 
@@ -8066,6 +8072,201 @@ class AuditSampleTests(Tree):
                 ("D00 T01 §2", "claude", "docs/reviews/d00-t01-s2.json", "docs/reviews/audit-d00-t01-s2.md"),
             },
         )
+
+
+class StampCandidateContractParity(Tree):
+    """D06 T04 §7: `stamp` verifies working-tree contract parity against `--sha` (un-gated)."""
+
+    def _make_repo(self, *, depends="--", crlf=False):
+        todo_text = todo_file([
+            (1, "A", 0, "none", depends),
+            (2, "B", 0, "none", "--"),
+        ]).replace(
+            "- [ ] Work.",
+            "- [ ] Work on `[ ]` token in prose.",
+            1,
+        ).replace(
+            "**Test checkpoint:**",
+            STARTED + "**Test checkpoint:**",
+            1,
+        )
+        todo_path = self.root / "todo/00-workspace/TODO-01-a.md"
+        todo_path.parent.mkdir(parents=True, exist_ok=True)
+        todo_path.write_bytes(todo_text.replace("\n", "\r\n").encode("utf-8") if crlf else todo_text.encode("utf-8"))
+        (self.root / "todo/00-workspace/INDEX.md").write_text("# Index\n- TODO-01-a.md\n", encoding="utf-8")
+        (self.root / "todo/TODO-00-INDEX.md").write_text("# Index\n- 00-workspace/TODO-01-a.md\n", encoding="utf-8")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / tg.PIN).write_text(UNIFORM_PIN, encoding="utf-8")
+        report_path = self.root / "docs/reviews/00-workspace/D00-T01-s1.md"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text("# Review findings\n\n" + envelope(1), encoding="utf-8")
+        for args in (["init", "-q"], ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "T"], ["config", "core.autocrlf", "false"],
+                     ["add", "-A"], ["commit", "-qm", "seed"]):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        sha = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        dispatch = tg.review_dispatch()
+        comp_path = self.root / "docs/reviews/00-workspace/D00-T01-s1-completion.md"
+        dispatch.record_completion(comp_path, {
+            "writer": "claude", "writer_model": "claude-opus-4-6",
+            "reviewer": "sol", "model": "gpt-6.1-sol", "cli": "codex",
+            "effort": "medium", "failover": [],
+            "review": "1. Open file: present.\n\nCOMPLETION: complete",
+        }, "2026-10-23T00:00:00Z", sha)
+        dispatch.record_completion(report_path, {
+            "writer": "claude", "writer_model": "claude-opus-4-6",
+            "reviewer": "astra", "model": "m", "cli": "codex",
+            "effort": "medium", "lenses": ["plan"], "failover": [],
+            "review": "1. Controls: all present.\n\nHIGHEST: none\n\nPLAN: complete\n\nOVERALL: approve",
+        }, "2026-10-22T00:00:00Z", sha, kind="plan")
+        tg.projections(self.root, sync=True)
+        return todo_path, sha
+
+    def _tick_work(self, todo_path):
+        raw = todo_path.read_bytes().decode("utf-8")
+        updated = raw.replace("- [ ] Work on `[ ]` token in prose.", "- [x] Work on `[ ]` token in prose.", 1)
+        todo_path.write_bytes(updated.encode("utf-8"))
+
+    def _stamp(self, sha):
+        return tg.stamp(
+            self.root, "D00 T01 §1", sha,
+            [{"round": 1, "report": "docs/reviews/00-workspace/D00-T01-s1.md", "verdict": "clean"}],
+            ["ok"], "2026-12-07",
+            completion={"report": "docs/reviews/00-workspace/D00-T01-s1-completion.md", "verdict": "complete"},
+            plan="docs/reviews/00-workspace/D00-T01-s1.md",
+        )
+
+    def test_stamp_contract_parity_accepts_checkbox_retry_and_crlf_via_installed_cli(self):
+        # Installed scripts/lib/todo_graph.py must match the kit byte for byte.
+        self.assertEqual(
+            (REPO / "scripts/lib/todo_graph.py").read_bytes(),
+            (REPO / "kits/todo/templates/scripts/lib/todo_graph.py").read_bytes(),
+        )
+        # LF candidate commit + Windows CRLF working tree + checkbox-only tick succeeds via installed CLI.
+        todo_path, sha = self._make_repo(crlf=False)
+        lf_text = todo_path.read_text(encoding="utf-8")
+        crlf_ticked = lf_text.replace(
+            "- [ ] Work on `[ ]` token in prose.",
+            "- [x] Work on `[ ]` token in prose.",
+            1,
+        ).replace("\n", "\r\n")
+        todo_path.write_bytes(crlf_ticked.encode("utf-8"))
+        cli = REPO / "scripts/todo-graph.py"
+        cmd = [
+            sys.executable, str(cli), "--root", str(self.root), "stamp", "D00 T01 §1",
+            "--sha", sha,
+            "--review", "1:docs/reviews/00-workspace/D00-T01-s1.md:clean",
+            "--completion", "docs/reviews/00-workspace/D00-T01-s1-completion.md:complete",
+            "--plan", "docs/reviews/00-workspace/D00-T01-s1.md",
+            "--check", "ok",
+            "--date", "2026-12-07",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        receipt_path = self.root / "docs/reviews/d00-t01-s1.json"
+        self.assertTrue(receipt_path.is_file())
+        stamped_todo = todo_path.read_bytes()
+
+        # Idempotent retry of the already-stamped section returns the same receipt without modifying the TODO file.
+        res2 = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(todo_path.read_bytes(), stamped_todo)
+
+    def test_stamp_contract_parity_refuses_every_post_review_drift_vector(self):
+        cases = [
+            ("heading", "## 1. A", "## 1. A renamed"),
+            ("phase", "**Phase:** 0", "**Phase:** 1"),
+            ("needs", "**Needs:** none", "**Needs:** windows-host"),
+            ("surface", "**Surface:** no", "**Surface:** yes\n**Fidelity:** high\n**Job:** j\n**Treatment:** t\n**Chrome:** c"),
+            ("build_order", "1. Do it. Done when: it shows.", "1. Do it weakened. Done when: it shows."),
+            ("checklist_prose", "- [x] Work on `[ ]` token in prose.", "- [x] Work on `[ ]` token weakened."),
+            ("inline_checkbox_token", "- [x] Work on `[ ]` token in prose.", "- [x] Work on `[x]` token in prose."),
+            ("test_checkpoint", "**Test checkpoint:** `true` exits 0.", "**Test checkpoint:** `false` exits 0."),
+            ("inline_corrected_note",
+             "- [x] Work on `[ ]` token in prose.",
+             "- [x] Work on `[ ]` token in prose. **Corrected 2026-12-07:** weakened"),
+        ]
+        for label, old, new in cases:
+            with self.subTest(vector=label):
+                self.tearDown()
+                self.setUp()
+                todo_path, sha = self._make_repo()
+                self._tick_work(todo_path)
+                before_plan = (self.root / "todo/implementation-plan.md").read_bytes()
+                raw = todo_path.read_text(encoding="utf-8")
+                self.assertIn(old, raw, f"fixture missing {old!r} for {label}")
+                mutated = raw.replace(old, new, 1)
+                todo_path.write_text(mutated, encoding="utf-8")
+                before_todo = todo_path.read_bytes()
+                with self.assertRaises(tg.Refused) as ctx:
+                    self._stamp(sha)
+                self.assertIn("candidate contract parity failed", str(ctx.exception))
+                self.assertFalse((self.root / "docs/reviews/d00-t01-s1.json").exists())
+                self.assertEqual(todo_path.read_bytes(), before_todo)
+                self.assertEqual((self.root / "todo/implementation-plan.md").read_bytes(), before_plan)
+
+    def test_stamp_contract_parity_refuses_removed_depends_missing_candidate_and_intervening_edit(self):
+        # 1. Removing a reviewed prerequisite from the Implementation Order Depends cell is refused.
+        todo_path, sha = self._make_repo(depends="§2")
+        self._tick_work(todo_path)
+        raw = todo_path.read_text(encoding="utf-8")
+        todo_path.write_text(raw.replace("| §2 | [ ] |", "| -- | [ ] |", 1), encoding="utf-8")
+        before_todo = todo_path.read_bytes()
+        with self.assertRaises(tg.Refused) as ctx:
+            self._stamp(sha)
+        self.assertIn("Implementation Order dependencies", str(ctx.exception))
+        self.assertFalse((self.root / "docs/reviews/d00-t01-s1.json").exists())
+        self.assertEqual(todo_path.read_bytes(), before_todo)
+
+        # 2. Candidate commit missing the TODO file or missing the section is refused.
+        self.tearDown()
+        self.setUp()
+        todo_path, sha = self._make_repo()
+        orig_branch = subprocess.run(["git", "-C", str(self.root), "rev-parse", "--abbrev-ref", "HEAD"],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+        # Create an empty root commit that has neither the TODO file nor the section.
+        subprocess.run(["git", "-C", str(self.root), "checkout", "-q", "--orphan", "empty-cand"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "rm", "-rfq", "."], check=True)
+        (self.root / "README.md").write_text("empty\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "empty"], check=True)
+        empty_sha = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                                   capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["git", "-C", str(self.root), "checkout", "-q", orig_branch], check=True)
+        self._tick_work(todo_path)
+        with self.assertRaises(tg.Refused) as ctx2:
+            tg._verify_candidate_contract(self.root, empty_sha, "todo/00-workspace/TODO-01-a.md", 1,
+                                          "D00 T01 §1", todo_path.read_text(encoding="utf-8"))
+        self.assertIn("is not in candidate", str(ctx2.exception))
+        # Candidate commit with the file present but section §99 absent.
+        with self.assertRaises(tg.Refused) as ctx3:
+            tg._verify_candidate_contract(self.root, sha, "todo/00-workspace/TODO-01-a.md", 99,
+                                          "D00 T01 §99", todo_path.read_text(encoding="utf-8"))
+        self.assertIn("is not in todo/00-workspace/TODO-01-a.md at candidate", str(ctx3.exception))
+
+        # 3. Intervening unlocked editor heading save between locked verify and write: edit survives, no receipt.
+        self.tearDown()
+        self.setUp()
+        todo_path, sha = self._make_repo()
+        self._tick_work(todo_path)
+        edited_bytes = todo_path.read_text(encoding="utf-8").replace("## 1. A", "## 1. A editor-save", 1).encode("utf-8")
+        orig_verify = tg._verify_candidate_contract
+        call_count = {"n": 0}
+
+        def save_after_locked_verify(*args, **kwargs):
+            res = orig_verify(*args, **kwargs)
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                todo_path.write_bytes(edited_bytes)
+            return res
+
+        with mock.patch.object(tg, "_verify_candidate_contract", side_effect=save_after_locked_verify):
+            with self.assertRaises(tg.Refused) as ctx4:
+                self._stamp(sha)
+        self.assertIn("changed on disk while stamping", str(ctx4.exception))
+        self.assertFalse((self.root / "docs/reviews/d00-t01-s1.json").exists())
+        self.assertEqual(todo_path.read_bytes(), edited_bytes)
 
 
 if __name__ == "__main__":
