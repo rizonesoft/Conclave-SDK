@@ -8527,6 +8527,8 @@ class QueryRoundsAdoptedReceipts(Tree):
         )
 
         # Write adopted receipts for §3..§16 (§17 is genuinely receiptless).
+        (self.root / "docs/reviews/00-workspace/D00-T01-s19.md").write_text("Review complete\n", encoding="utf-8")
+        (self.root / "docs/reviews/00-workspace/D00-T01-s20.md").write_text("Review complete\n", encoding="utf-8")
         adopted_receipts = {
             3: ("docs/reviews/d00-t01-s3.json", json.dumps({
                 "section": "D00 T01 §3",
@@ -8574,6 +8576,12 @@ class QueryRoundsAdoptedReceipts(Tree):
                 "> ## Round 4\n"
             )),
             18: ("docs/reviews/d00-t01-s18.json", json.dumps({"astra": [{"round": True}]})),
+            19: ("docs/reviews/d00-t01-s19.json", json.dumps({
+                "reviews": [{"report": "docs/reviews/00-workspace/D00-T01-s19.md", "verdict": "approved"}]
+            })),
+            20: ("docs/reviews/d00-t01-s20.json", json.dumps({
+                "reviews": [{"round": 0, "report": "docs/reviews/00-workspace/D00-T01-s20.md", "verdict": "approved"}]
+            })),
         }
         for rel, content in adopted_receipts.values():
             p = self.root / rel
@@ -8581,7 +8589,7 @@ class QueryRoundsAdoptedReceipts(Tree):
             p.write_text(content, encoding="utf-8")
 
         adopted_specs = []
-        for n in range(3, 19):
+        for n in range(3, 21):
             rel = adopted_receipts[n][0] if n in adopted_receipts else None
             adopted_specs.append({"n": n, "title": f"Adopted {n}", "done": True, "verified_sha": sha, "review_rel": rel})
         self._write_todo_file(adopted_specs)
@@ -8646,7 +8654,7 @@ class QueryRoundsAdoptedReceipts(Tree):
         out = json.loads(res.stdout)
         refs = [s["ref"] for s in out["sections"]]
         self.assertEqual(len(refs), len(set(refs)), "each section ref must appear once")
-        self.assertEqual(len(refs), 18)
+        self.assertEqual(len(refs), 20)
         by_ref = {s["ref"]: s for s in out["sections"]}
 
         # Standard §1 preserves all standard fields.
@@ -8682,6 +8690,8 @@ class QueryRoundsAdoptedReceipts(Tree):
             "D00 T01 §16": (None, []),
             "D00 T01 §17": (None, []),
             "D00 T01 §18": (None, []),
+            "D00 T01 §19": (None, ["approved"]),
+            "D00 T01 §20": (0, ["approved"]),
         }
         for ref, (exp_rounds, exp_verdicts) in expected_adopted.items():
             entry = by_ref[ref]
@@ -8693,14 +8703,34 @@ class QueryRoundsAdoptedReceipts(Tree):
         self.assertEqual(tg._markdown_round_numbers("    ~~~\n## Round 4"), [4])
         # Invalid bool round entry in a legacy list does not fabricate a round.
         self.assertEqual(tg._rounds_from_list([{"round": True}]), (None, []))
+        # Unnumbered embedded report returns None rather than fabricating 0.
+        self.assertIsNone(tg.rounds_recorded(None, [{"report": "legacy.md"}], reader=lambda _: "Review complete"))
 
-        # Exact summary: 17 stamped (1 standard + 16 adopted, open §2 excluded), 11 countable ints sum to 19.
+        # Exact summary: 19 stamped (1 standard + 18 adopted, open §2 excluded), 12 countable ints sum to 19.
         summary = out["summary"]
-        self.assertEqual(summary["stamped"], 17)
-        self.assertEqual(summary["adopted"], 16)
+        self.assertEqual(summary["stamped"], 19)
+        self.assertEqual(summary["adopted"], 18)
         self.assertEqual(summary["rounds"], 19)
-        self.assertEqual(summary["mean"], round(19 / 11, 2))
+        self.assertEqual(summary["mean"], round(19 / 12, 2))
         self.assertEqual(summary["max"], 5)
+
+        # Focused mean check: standard (2 rounds) + unnumbered embedded report -> mean=2.0 (excluded from mean),
+        # vs standard (2 rounds) + explicit-zero embedded report -> mean=1.0 (counted as 0 in mean).
+        self._write_todo_file([
+            {"n": 1, "title": "Standard 1", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
+            {"n": 19, "title": "Adopted 19", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s19.json"},
+        ])
+        s_unnum = json.loads(self._run_cli().stdout)["summary"]
+        self.assertEqual((s_unnum["stamped"], s_unnum["adopted"], s_unnum["rounds"], s_unnum["mean"], s_unnum["max"]),
+                         (2, 1, 2, 2.0, 2))
+
+        self._write_todo_file([
+            {"n": 1, "title": "Standard 1", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s1.json"},
+            {"n": 20, "title": "Adopted 20", "done": True, "verified_sha": sha, "review_rel": "docs/reviews/d00-t01-s20.json"},
+        ])
+        s_zero = json.loads(self._run_cli().stdout)["summary"]
+        self.assertEqual((s_zero["stamped"], s_zero["adopted"], s_zero["rounds"], s_zero["mean"], s_zero["max"]),
+                         (2, 1, 2, 1.0, 2))
 
         # Focused check: 1 standard (2 rounds) + 1 receiptless adopted + 1 open -> stamped=2, adopted=1, rounds=2, mean=2.0, max=2.
         self._write_todo_file([
