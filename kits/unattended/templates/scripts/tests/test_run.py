@@ -3418,8 +3418,7 @@ class ConclaveHaveSanitizationTest(unittest.TestCase):
                         self.assertIn(f"CONCLAVE_HAVE={expected_have}", hb_new)
                         self.assertIn("CONCLAVE_UNATTENDED_RUN=1", hb_new)
                         hb_sets = [c for c in tmux_calls if c and c[0] == "set-environment"]
-                        self.assertIn(("set-environment", "-t", "=demo-heartbeat", "CONCLAVE_HAVE", expected_have), hb_sets)
-                        self.assertIn(("set-environment", "-t", "=demo-heartbeat", "CONCLAVE_UNATTENDED_RUN", "1"), hb_sets)
+                        self.assertEqual(hb_sets, [], "heartbeat sets session env atomically via new-session -e")
 
                         # Caller's own os.environ was not mutated (operator can still stop from launching shell)
                         self.assertEqual(os.environ.get("CONCLAVE_HAVE"), raw_env)
@@ -3805,7 +3804,7 @@ class StopCheckoutScope(unittest.TestCase):
                     self.assertTrue((root_a / run.MARKER).exists(), f"MARKER must survive {fail_var} failure")
                     mock_clear.assert_not_called()
 
-            # Happy disk-full recovery writes metadata first and STOPPED last.
+            # Happy disk-full recovery publishes metadata before STOPPED across the full sequence (never premature STOPPED).
             (root_a / run.MARKER).write_text(json.dumps(marker), encoding="utf-8")
             sessions_ok = {
                 "demo-run": {"id": "$15", "env": {run.ROOT_ENV: expected_a}},
@@ -3820,9 +3819,16 @@ class StopCheckoutScope(unittest.TestCase):
                 buf = io.StringIO()
                 self.assertEqual(run.stop(root_a, out=buf), 0, buf.getvalue())
                 order = sessions_ok["demo-heartbeat"]["setenv_order"]
-                self.assertEqual(order[-3:], [run.STOPPED_WRITER, run.STOPPED_MODEL, run.STOPPED])
+                self.assertEqual(order, [run.STOPPED_WRITER, run.STOPPED_MODEL, run.STOPPED,
+                                         run.STOPPED_WRITER, run.STOPPED_MODEL, run.STOPPED])
 
-            # 4. Supervised start from checkout B refuses when checkout A still owns demo-heartbeat.
+            # 4. Missing tmux executable (returncode=-1 with No such file or directory) fails closed on list and kill.
+            missing_proc = subprocess.CompletedProcess(["tmux"], -1, stdout="", stderr="[Errno 2] No such file or directory: 'tmux'")
+            with unittest.mock.patch.object(run, "tmux", return_value=missing_proc):
+                self.assertEqual(run._tmux_session_id("demo-run")[0], "error")
+                self.assertFalse(run._tmux_guarded_kill(("9001", "$0"), "demo-run", io.StringIO()))
+
+            # 5. Supervised start from checkout B refuses when checkout A still owns demo-heartbeat.
             sessions_st = {"demo-heartbeat": {"id": "$30", "env": {run.ROOT_ENV: expected_a}}}
             fake_st, _ = self._fake_tmux(sessions_st)
             with unittest.mock.patch.object(run, "tmux", side_effect=fake_st), \
@@ -3834,6 +3840,54 @@ class StopCheckoutScope(unittest.TestCase):
                     run.start(root_b, supervise=True, out=io.StringIO())
                 self.assertIn("cannot start supervised run", str(ctx.exception))
                 mock_launch.assert_not_called()
+
+            # 6. Supervised start: heartbeat creation RunError triggers rollback, keeping MARKER when survivors remain.
+            sessions_hb_fail = {}
+            base_hb_fail, _ = self._fake_tmux(sessions_hb_fail)
+
+            def fake_launch_ref(_root, _rs, _argv, _sess, writer_model=None, *, out_ref=None):
+                sessions_hb_fail["demo-run"] = {"id": "$40", "env": {run.ROOT_ENV: expected_b}}
+                if out_ref is not None:
+                    out_ref.append(("9001", "$40"))
+                return 7777
+
+            def hb_new_fail(*args: str, check: bool = False):
+                if args and args[0] == "new-session" and "demo-heartbeat" in args:
+                    raise run.RunError("duplicate session: demo-heartbeat")
+                return base_hb_fail(*args, check=check)
+
+            with unittest.mock.patch.object(run, "tmux", side_effect=hb_new_fail), \
+                    unittest.mock.patch.object(run, "_alive", return_value=False), \
+                    unittest.mock.patch.object(run, "run_preflight", return_value=0), \
+                    unittest.mock.patch.object(run.lib, "head_commit", return_value="0" * 40), \
+                    unittest.mock.patch.object(run, "_launch", side_effect=fake_launch_ref), \
+                    unittest.mock.patch.object(run, "end_run_processes", return_value=[7777]):
+                with self.assertRaises(run.RunError) as ctx:
+                    run.start(root_b, supervise=True, out=io.StringIO())
+                self.assertIn("survivors", str(ctx.exception))
+                self.assertTrue((root_b / run.MARKER).exists(), "MARKER must be kept when rollback leaves survivors")
+                self.assertNotIn("demo-run", sessions_hb_fail)
+
+            # 7. _launch startup failure uses captured (server_pid, sid) so a replacement server's session survives.
+            sessions_boot = {"__server_pid__": "9001"}
+            base_boot, boot_calls = self._fake_tmux(sessions_boot)
+
+            def boot_fail_tmux(*args: str, check: bool = False):
+                if args and args[0] == "new-session":
+                    sessions_boot["demo-run"] = {"id": "$0", "env": {run.ROOT_ENV: expected_a}}
+                    return subprocess.CompletedProcess(args, 0, stdout="9001\t$0\n", stderr="")
+                if args and args[0] == "set-option":
+                    sessions_boot["__server_pid__"] = "9999"
+                    sessions_boot["demo-run"] = {"id": "$0", "env": {run.ROOT_ENV: expected_b}}
+                    raise run.RunError("simulated startup failure")
+                return base_boot(*args, check=check)
+
+            with unittest.mock.patch.object(run, "tmux", side_effect=boot_fail_tmux), \
+                    unittest.mock.patch.object(run, "end_run_processes", return_value=[]):
+                with self.assertRaises(run.RunError):
+                    run._launch(root_a, "demo-run", ["echo", "ok"], "sid-boot")
+                self.assertEqual(sessions_boot["demo-run"]["env"][run.ROOT_ENV], expected_b,
+                                 "startup rollback must not kill replacement server's session $0")
 
     @unittest.skipUnless(shutil.which("tmux") is not None and sys.platform != "win32", "live tmux test requires POSIX tmux")
     def test_stop_checkout_live_tmux_production_launch_and_trailing_space_and_refusal(self):
