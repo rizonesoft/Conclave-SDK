@@ -526,11 +526,20 @@ def _iter_bounded_slices(text, max_bytes=_STDIN_BATCH_MAX_BYTES, overlap=_STDIN_
         start = end - overlap
 
 
+_STDIN_VERIFY_MAX_BYTES = 4096
+
+
 def _flush_stdin_batch(gitleaks_exe, cfg_path, ign_path, report_path, chunk_lines, chunk_meta, tmp_dir):
     """Run _run_gitleaks_stdin on a single bounded batch, returning ([(meta_item, rule), ...], error)."""
     if not chunk_lines:
         return [], None
-    payload = ("\n".join(chunk_lines) + "\n").encode("utf-8", "replace")
+    phys_lines = []
+    phys_meta = []
+    for line, m_item in zip(chunk_lines, chunk_meta):
+        sub = line.split("\n")
+        phys_lines.extend(sub)
+        phys_meta.extend([m_item] * len(sub))
+    payload = ("\n".join(phys_lines) + "\n").encode("utf-8", "replace")
     items, err = _run_gitleaks_stdin(
         gitleaks_exe, cfg_path, ign_path, report_path, payload, tmp_dir,
     )
@@ -542,23 +551,25 @@ def _flush_stdin_batch(gitleaks_exe, cfg_path, ign_path, report_path, chunk_line
         rule = item.get("RuleID", "unknown")
         start_no = int(item.get("StartLine", 1))
         end_no = int(item.get("EndLine", start_no))
-        pos = max(0, min(len(chunk_meta) - 1, start_no - 1))
-        end_pos = max(pos, min(len(chunk_meta) - 1, end_no - 1))
-        if len(chunk_lines) > 1:
-            # gitleaks stdin reads fixed-size byte chunks and can split a line mid-token, dropping
-            # trailing stopwords (e.g. "-source"); re-check the intact span standalone to confirm.
-            span_key = (pos, end_pos)
-            if span_key not in verified_spans:
-                span_payload = ("\n".join(chunk_lines[pos:end_pos + 1]) + "\n").encode("utf-8", "replace")
-                v_items, v_err = _run_gitleaks_stdin(
-                    gitleaks_exe, cfg_path, ign_path, report_path, span_payload, tmp_dir,
-                )
-                if v_err:
-                    return [], v_err
-                verified_spans[span_key] = {vi.get("RuleID", "unknown") for vi in v_items}
-            if rule not in verified_spans[span_key]:
-                continue
-        out.append((chunk_meta[pos], rule))
+        pos = max(0, min(len(phys_meta) - 1, start_no - 1))
+        end_pos = max(pos, min(len(phys_meta) - 1, end_no - 1))
+        if len(phys_lines) > 1:
+            span_payload = ("\n".join(phys_lines[pos:end_pos + 1]) + "\n").encode("utf-8", "replace")
+            if len(span_payload) <= _STDIN_VERIFY_MAX_BYTES:
+                # gitleaks stdin reads fixed-size byte chunks (10 KiB+) and can split a line mid-token,
+                # dropping trailing stopwords; re-check short intact spans standalone to confirm.
+                # Spans larger than _STDIN_VERIFY_MAX_BYTES preserve the original finding fail-closed.
+                span_key = (pos, end_pos)
+                if span_key not in verified_spans:
+                    v_items, v_err = _run_gitleaks_stdin(
+                        gitleaks_exe, cfg_path, ign_path, report_path, span_payload, tmp_dir,
+                    )
+                    if v_err:
+                        return [], v_err
+                    verified_spans[span_key] = {vi.get("RuleID", "unknown") for vi in v_items}
+                if rule not in verified_spans[span_key]:
+                    continue
+        out.append((phys_meta[pos], rule))
     return out, None
 
 

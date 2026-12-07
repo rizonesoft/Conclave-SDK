@@ -2127,41 +2127,92 @@ class LiveDocsScrubTests(unittest.TestCase):
             self.assertNotIn(sample, " ".join(neg_hits))
 
     def test_flush_stdin_batch_rechecks_intact_span_against_gitleaks_chunk_split(self):
-        """Mid-line chunk splits in gitleaks stdin must not fire false positives while real secrets stay caught."""
-        gitleaks_exe = shutil.which("gitleaks")
-        if not gitleaks_exe:
-            self.skipTest("gitleaks not installed")
-        tmp_dir, cfg_path, ign_path, err = leak_scan._create_trusted_gitleaks_dir(str(ROOT), "")
-        self.assertIsNone(err)
-        self.addCleanup(leak_scan._cleanup_temp_dir, tmp_dir)
-        report_path = os.path.join(tmp_dir, "stdin-report.json")
-
-        # Build a ~80 KB batch containing benign stopword-bearing lines at staggered byte offsets so at least one
-        # straddles gitleaks's internal fixed-size stdin read chunk boundary (e.g. 10 KB / 64 KB).
+        """Mid-line chunk splits in gitleaks stdin must be suppressed only when a short intact span is clean;
+        newlines in entries map physically and long spans fail closed."""
+        # 1. Deterministic unit proof: simulated chunk-split hit on intact benign line is re-checked and dropped.
         benign = 'api_key = "02-gates-and-skill-source"'
-        staggered_lines = []
-        staggered_meta = []
-        for i in range(2200):
-            staggered_lines.append(benign if i % 3 == 0 else f"pad-line-{i:04d}-{'a' * (i % 19)}")
-            staggered_meta.append(("c1d3c1fe309d", f"file-{i}"))
-        hits, ferr = leak_scan._flush_stdin_batch(
-            gitleaks_exe, cfg_path, ign_path, report_path, staggered_lines, staggered_meta, tmp_dir,
-        )
-        self.assertIsNone(ferr)
-        self.assertEqual(hits, [], f"chunk-split false positive survived re-check: {hits}")
+        seen_payloads = []
 
-        # A real secret (assembled at runtime) in a multi-line batch must still be reported.
+        def fake_stdin_drop(_gl, _cfg, _ign, _rp, payload, _cwd):
+            seen_payloads.append(payload)
+            if len(seen_payloads) == 1:
+                return [{"RuleID": "generic-api-key", "StartLine": 2, "EndLine": 2}], None
+            return [], None
+
+        with mock.patch.object(leak_scan, "_run_gitleaks_stdin", side_effect=fake_stdin_drop):
+            hits, ferr = leak_scan._flush_stdin_batch(
+                "gitleaks", "cfg", "ign", "rp",
+                ["prefix", benign, "suffix"],
+                [("c1", "p0"), ("c1", "p1"), ("c1", "p2")],
+                ".",
+            )
+        self.assertIsNone(ferr)
+        self.assertEqual(hits, [])
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[1], (benign + "\n").encode("utf-8"))
+
+        # 2. Physical line mapping when an earlier entry contains a literal newline (e.g. POSIX filename with \n):
+        # physical line 3 must re-check entry 1's real secret and attribute it to ("c2", "real"), never drop it.
         real_tok = "sk-" + "proj-" + "a9B8c7D6e5F4g3H2i1J0k9L8m7N6o5P4"
-        real_lines = ["benign-prefix-line", f'api_key = "{real_tok}"', "benign-suffix-line"]
-        real_meta = [("deadbeef0000", "a"), ("deadbeef0000", "b"), ("deadbeef0000", "c")]
-        real_hits, rerr = leak_scan._flush_stdin_batch(
-            gitleaks_exe, cfg_path, ign_path, report_path, real_lines, real_meta, tmp_dir,
-        )
-        self.assertIsNone(rerr)
-        self.assertTrue(
-            any(m == ("deadbeef0000", "b") for m, _ in real_hits),
-            f"real secret in multi-line batch must be reported: {real_hits}",
-        )
+        real_line = f'api_key = "{real_tok}"'
+        nl_payloads = []
+
+        def fake_stdin_nl(_gl, _cfg, _ign, _rp, payload, _cwd):
+            nl_payloads.append(payload)
+            if len(nl_payloads) == 1:
+                return [{"RuleID": "generic-api-key", "StartLine": 3, "EndLine": 3}], None
+            if real_tok.encode("utf-8") in payload:
+                return [{"RuleID": "generic-api-key", "StartLine": 1, "EndLine": 1}], None
+            return [], None
+
+        with mock.patch.object(leak_scan, "_run_gitleaks_stdin", side_effect=fake_stdin_nl):
+            nl_hits, nl_err = leak_scan._flush_stdin_batch(
+                "gitleaks", "cfg", "ign", "rp",
+                ["dir/line1\nline2", real_line],
+                [("c1", "dir/line1\nline2"), ("c2", "real")],
+                ".",
+            )
+        self.assertIsNone(nl_err)
+        self.assertEqual(nl_hits, [(("c2", "real"), "generic-api-key")])
+        self.assertEqual(nl_payloads[1], (real_line + "\n").encode("utf-8"))
+
+        # 3. Long span (> _STDIN_VERIFY_MAX_BYTES) preserves the original finding fail-closed without retry suppression.
+        long_line = "x" * (leak_scan._STDIN_VERIFY_MAX_BYTES + 64)
+        long_calls = []
+
+        def fake_stdin_long(_gl, _cfg, _ign, _rp, payload, _cwd):
+            long_calls.append(payload)
+            return [{"RuleID": "generic-api-key", "StartLine": 2, "EndLine": 2}], None
+
+        with mock.patch.object(leak_scan, "_run_gitleaks_stdin", side_effect=fake_stdin_long):
+            long_hits, long_err = leak_scan._flush_stdin_batch(
+                "gitleaks", "cfg", "ign", "rp",
+                ["short-prefix", long_line],
+                [("c1", "a"), ("c2", "long")],
+                ".",
+            )
+        self.assertIsNone(long_err)
+        self.assertEqual(long_hits, [(("c2", "long"), "generic-api-key")])
+        self.assertEqual(len(long_calls), 1, "long span must preserve finding without retry")
+
+        # 4. Live gitleaks check (when installed): real secret in multi-line batch is still caught.
+        gitleaks_exe = shutil.which("gitleaks")
+        if gitleaks_exe:
+            tmp_dir, cfg_path, ign_path, err = leak_scan._create_trusted_gitleaks_dir(str(ROOT), "")
+            self.assertIsNone(err)
+            self.addCleanup(leak_scan._cleanup_temp_dir, tmp_dir)
+            report_path = os.path.join(tmp_dir, "stdin-report.json")
+            real_hits, rerr = leak_scan._flush_stdin_batch(
+                gitleaks_exe, cfg_path, ign_path, report_path,
+                ["dir/line1\nline2", real_line, benign],
+                [("deadbeef0000", "a"), ("deadbeef0000", "b"), ("deadbeef0000", "c")],
+                tmp_dir,
+            )
+            self.assertIsNone(rerr)
+            self.assertTrue(
+                any(m == ("deadbeef0000", "b") for m, _ in real_hits),
+                f"real secret after newline-containing entry must be reported: {real_hits}",
+            )
 
 
 if __name__ == "__main__":
