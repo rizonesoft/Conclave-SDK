@@ -5289,7 +5289,10 @@ class ThreePassStamp(Stamp):
         todo = self.root / "todo/00-workspace/TODO-01-a.md"
         text = todo.read_text(encoding="utf-8")
         todo.write_text(text.replace("- [x] Work.", "- [x] Work, but less of it.", 1), encoding="utf-8")
-        self.stamp3_refuses(self.commit("narrow"), "the section's contract changed", verdict="capped")
+        narrowed = self.commit("narrow")
+        with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write(f"- Implemented: gap 1, again, in {narrowed} at work.txt:1; pytest -> 1 passed\n")
+        self.stamp3_refuses(narrowed, "the section's contract changed", verdict="capped")
 
     def test_a_promise_restored_after_the_last_allowed_pass_stamps_capped(self):
         self.tearDown()
