@@ -2,6 +2,7 @@
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import stat
 import subprocess
@@ -241,11 +242,16 @@ class PreCommitCrlfPythonOutput(unittest.TestCase):
         self.bin_tmp = Scratch()
         self.bin_dir = pathlib.Path(self.bin_tmp.name)
         self.log_path = self.bin_dir / "proxy-log.jsonl"
+        self.hits_path = self.bin_dir / "proxy-hits.txt"
         proxy_py = self.bin_dir / "crlf_proxy.py"
         proxy_py.write_text(
             "import json, os, pathlib, subprocess, sys\n"
             "real_py = sys.argv[1]\n"
             "rest = sys.argv[2:]\n"
+            "hits_file = os.environ.get('CONCLAVE_PROXY_HITS')\n"
+            "if hits_file:\n"
+            "    with open(hits_file, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write('1\\n')\n"
             "log_file = os.environ.get('CONCLAVE_TEST_LOG')\n"
             "if log_file and len(rest) >= 3 and rest[0] == '-I' and rest[1] == '-c' and 'glob(\"[0-9][0-9]-*/TODO-*.md\")' in rest[2]:\n"
             "    wt_dir = pathlib.Path(rest[3]) if len(rest) > 3 else None\n"
@@ -269,13 +275,14 @@ class PreCommitCrlfPythonOutput(unittest.TestCase):
         real_py_posix = pathlib.Path(sys.executable).as_posix()
         proxy_posix = proxy_py.as_posix()
         wrapper.write_text(
-            f'#!/bin/sh\nexec "{real_py_posix}" -I "{proxy_posix}" "{real_py_posix}" "$@"\n',
+            f"#!/bin/sh\nexec {shlex.quote(real_py_posix)} -I {shlex.quote(proxy_posix)} {shlex.quote(real_py_posix)} \"$@\"\n",
             encoding="utf-8",
             newline="\n",
         )
         wrapper.chmod(0o755)
         self.crlf_env = dict(os.environ)
         self.crlf_env["PATH"] = str(self.bin_dir) + os.pathsep + self.crlf_env.get("PATH", "")
+        self.crlf_env["CONCLAVE_PROXY_HITS"] = str(self.hits_path)
 
     def tearDown(self):
         self.bin_tmp.cleanup()
@@ -296,10 +303,14 @@ class PreCommitCrlfPythonOutput(unittest.TestCase):
         path.write_text(path.read_text(encoding="utf-8").replace("- [ ] Work.", "- [x] Work."), encoding="utf-8")
 
     def commit_crlf(self):
-        return subprocess.run(
+        before = len(self.hits_path.read_text(encoding="utf-8").splitlines()) if self.hits_path.exists() else 0
+        res = subprocess.run(
             ["git", "-C", str(self.root), "commit", "-qm", "crlf-test"],
             capture_output=True, text=True, env=self.crlf_env,
         )
+        after = len(self.hits_path.read_text(encoding="utf-8").splitlines()) if self.hits_path.exists() else 0
+        self.assertGreater(after, before, "CRLF proxy python3 wrapper was not invoked by pre-commit")
+        return res
 
     def _find_sh(self):
         git_path = shutil.which("git")
@@ -439,6 +450,20 @@ class PreCommitCrlfPythonOutput(unittest.TestCase):
             cwd=str(self.root), capture_output=True, text=True, env=self.crlf_env,
         )
         self.assertNotEqual(r_cfg.returncode, 0, "unreadable staged :todo/plan.json must fail closed")
+
+        # 4. Staged :todo/plan.json containing an embedded NUL byte must not be sanitized by shell variable capture.
+        (self.root / "todo/plan.json").write_text("{}\n", encoding="utf-8")
+        nul_blob = subprocess.run(
+            ["git", "-C", str(self.root), "hash-object", "-w", "--stdin"],
+            input=b"{}\x00\n", capture_output=True, check=True,
+        ).stdout.decode("ascii").strip()
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{nul_blob},todo/plan.json")
+        r_nul = subprocess.run(
+            [sh, str(self.root / HOOK)],
+            cwd=str(self.root), capture_output=True, text=True, env=self.crlf_env,
+        )
+        self.assertNotEqual(r_nul.returncode, 0, "staged :todo/plan.json with embedded NUL must be refused")
+        self.assertIn("unreadable todo/plan.json", r_nul.stderr)
 
     def test_commit_and_commit_range_crlf_wt_name_pid_and_per_record_parent_plan(self):
         sh = self._find_sh()
