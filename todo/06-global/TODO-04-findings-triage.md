@@ -53,6 +53,9 @@ depends_on: ["private-overlay"]
 | 20 | §20 | Refuse uncited intermediate commits in three_pass_ok | §12 | [ ] |
 | 21 | §21 | Read assembled item gap numbers for completed coverage | §12 | [ ] |
 | 22 | §22 | Align OPEN_FINDING with dispatcher numbered findings | §12 | [ ] |
+| 23 | §23 | Overlap two observe() calls in test_agy_design_watch.py | §16 | [ ] |
+| 24 | §24 | Retry stale design_watch claims after crash in overlay | §16 | [ ] |
+| 25 | §25 | Harden secrets-sync case twins and filename validation | §16 | [ ] |
 
 ## 1. Every open finding scheduled, fixed or closed
 
@@ -459,8 +462,8 @@ The smart-mechanics review (`docs/reviews/06-global/2026-11-28-smart-mechanics.m
 1. Build the historical prompt (`python scripts/review-prompt.py --kind round --base fa89d842 --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161 --governing AGENTS.md --out <prompt>`) and dispatch the pinned reviewer (`python scripts/review-dispatch.py --writer <writer> --writer-model <model> --kind round --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161 --prompt <prompt> --record docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`). Done when: the reviewer's reply and verdict are recorded byte-for-byte.
 2. Reconcile every numbered finding against `HEAD` and `.private/`, file each still-live finding (as an open section or tracked finding, per the owner's "file what it finds" directive) or cite the superseding commit/rationale, and record the per-finding disposition table in both `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md` (outside the captured reply) and `docs/reviews/06-global/D06-T04-s16.md`. Done when: the Test checkpoint passes.
 
-- [ ] Build the `--base fa89d842 --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161` prompt and dispatch the pinned reviewer (`--writer`, `--writer-model`, `--prompt`) into `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`. Done when: the artifact records the reviewer verdict and findings byte-for-byte. Cheaper substitute: reading `d68965a2` without dispatching the pinned reviewer. Source: `todo/findings.md:29`.
-- [ ] Verify every finding against `HEAD` and `.private/`, file every still-live finding (never silently dropping public or private-overlay defects), and append the per-finding disposition table in both review records. Done when: every numbered finding has a verified filed/superseded/disproved disposition and `todo-graph.py validate` passes. Cheaper substitute: dropping findings without checking `HEAD` and `.private/`. Source: `todo/findings.md:29`.
+- [x] Build the `--base fa89d842 --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161` prompt and dispatch the pinned reviewer (`--writer`, `--writer-model`, `--prompt`) into `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`. Done when: the artifact records the reviewer verdict and findings byte-for-byte. Cheaper substitute: reading `d68965a2` without dispatching the pinned reviewer. Source: `todo/findings.md:29`.
+- [x] Verify every finding against `HEAD` and `.private/`, file every still-live finding (never silently dropping public or private-overlay defects), and append the per-finding disposition table in both review records. Done when: every numbered finding has a verified filed/superseded/disproved disposition and `todo-graph.py validate` passes. Cheaper substitute: dropping findings without checking `HEAD` and `.private/`. Source: `todo/findings.md:29`.
 - [ ] Commit: `todo: complete smart-mechanics follow-up review from fa89d842 (D06 T04 §16)`
 
 **Test checkpoint:** `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md` holds the pinned reviewer verdict and disposition table, `python -B -m unittest tests.test_forge -k markdown_table` exits 0, and `python scripts/todo-graph.py validate` exits 0.
@@ -578,6 +581,62 @@ In `kits/todo/templates/scripts/lib/todo_graph.py:72`, `OPEN_FINDING` uses `(?!.
 - [ ] Commit: `todo: align OPEN_FINDING with dispatcher numbered findings (D06 T04 §22)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k open_finding_parity` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 23. Overlap two observe() calls in test_agy_design_watch.py
+
+In `tests/test_agy_design_watch.py:576`, `test_two_overlapping_events_launch_a_design_once` waits for the first `observe()` call to return before calling the second, so it only exercises a completed launch marker rather than two genuinely overlapping hook events (`D06 T04 §16` finding #5, P2). Hold the first launch callback open while invoking the second `observe()` so atomic claim contention is genuinely tested.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `test_two_overlapping_events_launch_a_design_once` in `tests/test_agy_design_watch.py:576`. Done when: the sequential launch callback setup is confirmed.
+2. Invoke the second `watch.observe(...)` from inside the first call's `launch` callback (while the claim is in flight) and assert only one launch occurs and `settled` / `design_seen` behave as designed. Done when: the Test checkpoint passes.
+
+- [ ] Update `test_two_overlapping_events_launch_a_design_once` in `tests/test_agy_design_watch.py` so the second `watch.observe(...)` runs while the first `launch` callback is still active, proving atomic claim exclusion under real overlap. Done when: a racy non-atomic claim fails the test while the atomic claim passes. Cheaper substitute: calling `observe()` twice sequentially. Source: `D06 T04 §16` finding #5.
+- [ ] Commit: `tests: overlap two observe() calls in test_agy_design_watch.py (D06 T04 §23)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_agy_design_watch -k overlapping` and `python scripts/todo-graph.py validate` both exit 0.
+
+## 24. Retry stale design_watch claims after crash in overlay
+
+In the private overlay's `design_watch` hook (`D06 T04 §16` finding #1, P1), `_retry_saved` skips a saved job whenever its claim file exists before `_claim_locked` can check claim age, so a crash between saving the job and spawning the worker permanently loses the design review even after the 300-second timeout. Fix `_retry_saved` in the private overlay to reclaim stale claims via `_claim_locked`, add a regression test, and verify without publishing private paths or secrets.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `_retry_saved` and `_claim_locked` in the private overlay's `design_watch` hook and its test suite. Done when: the early `claim.exists()` skip path is confirmed.
+2. Route `_retry_saved` through `_claim_locked` so stale claims past the timeout are reclaimed and launched, and add a regression test proving a crashed pre-launch saved job is retried after timeout. Done when: the Test checkpoint passes.
+
+- [ ] Update `_retry_saved` in the private overlay's `design_watch` hook so an existing stale claim is evaluated by `_claim_locked` and retried rather than skipped forever. Done when: a saved job whose claim expired before launch is retried cleanly. Cheaper substitute: deleting claims unconditionally without checking age. Source: `D06 T04 §16` finding #1.
+- [ ] Add a regression test in `tests/test_agy_design_watch.py` proving a saved job with a stale pre-launch claim is retried on the next event. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only missing claims. Source: `D06 T04 §16` finding #1.
+- [ ] Commit: `overlay: retry stale design_watch claims after pre-launch crash (D06 T04 §24)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_agy_design_watch` and `python scripts/todo-graph.py validate` both exit 0.
+
+## 25. Harden secrets-sync case twins and filename validation
+
+In the private overlay's `secrets-sync` tool (`D06 T04 §16` findings #2 P2, #4 P2, and #6 P3): (a) `local_value` allows rebuild to overwrite one member of a case-colliding credential pair when both spellings exist; (b) `FILE_NAME.match` accepts a filename ending in a trailing newline because `$` matches before `\n`; and (c) `case_twins` rescans all filenames quadratically with `lowered.count(...)`. Fix all three in the private overlay's `secrets-sync` tool with before/after regression tests (reporting boolean/count results only, never secret values or private paths).
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `local_value`, `FILE_NAME`, and `case_twins` in the private overlay's `secrets-sync` tool and its test suite. Done when: all three defects are reproduced with failing tests.
+2. Reject case-colliding pairs on rebuild even when the exact spelling exists, anchor `FILE_NAME` with `\Z` (`fullmatch`) and reject non-string template fields cleanly, replace `lowered.count(...)` with `collections.Counter`, and verify all tests pass. Done when: the Test checkpoint passes.
+
+- [ ] Fix `local_value` case-twin collision refusal on rebuild, strict `\Z` / `fullmatch` filename validation, and linear `Counter`-based `case_twins` in the private overlay's `secrets-sync` tool. Done when: case-colliding folders are refused on rebuild, trailing-newline filenames are refused as configuration errors, and `case_twins` preserves sorted output in O(n). Cheaper substitute: checking only `case_twins` during `--check` while leaving rebuild exposed. Source: `D06 T04 §16` findings #2, #4, #6.
+- [ ] Add before/after regression tests in the private overlay's `secrets-sync` test suite covering case-colliding rebuild refusal, trailing-newline filename refusal, and `case_twins` output. Done when: all new tests fail before the fix and pass after it. Cheaper substitute: testing only happy-path rebuilds. Source: `D06 T04 §16` findings #2, #4, #6.
+- [ ] Commit: `overlay: harden secrets-sync case-twin and filename validation (D06 T04 §25)`
+
+**Test checkpoint:** Private overlay `secrets-sync` unit tests exit 0 and `python scripts/todo-graph.py validate` exits 0.
 
 ## Verification
 

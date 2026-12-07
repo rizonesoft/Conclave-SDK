@@ -238,7 +238,7 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 53 | Checklist items: 240
+Sections: 56 | Checklist items: 248
 
 | Status | Reference   | Deliverable                                                          | Needs       | Items |
 | ------ | ----------- | -------------------------------------------------------------------- | ----------- | ----- |
@@ -282,6 +282,9 @@ Sections: 53 | Checklist items: 240
 | [ ]    | D06 T04 §20 | Refuse uncited intermediate commits in three_pass_ok                 | none        | 3     |
 | [ ]    | D06 T04 §21 | Read assembled item gap numbers for completed coverage               | none        | 3     |
 | [ ]    | D06 T04 §22 | Align OPEN_FINDING with dispatcher numbered findings                 | none        | 3     |
+| [ ]    | D06 T04 §23 | Overlap two observe() calls in test_agy_design_watch.py              | none        | 2     |
+| [ ]    | D06 T04 §24 | Retry stale design_watch claims after crash in overlay               | none        | 3     |
+| [ ]    | D06 T04 §25 | Harden secrets-sync case twins and filename validation               | none        | 3     |
 | [ ]    | D06 T05 §1  | Optional mechanics kit with the shared report-only caller            | third-party | 9     |
 | [ ]    | D06 T05 §7  | Call and spend budget in the shared caller                           | third-party | 8     |
 | [ ]    | D06 T05 §2  | Spiral detector in the reviewer kit's dispatcher                     | third-party | 7     |
@@ -307,6 +310,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 189/217 verified sections, 10 ready to run now.
+Progress: 189/220 verified sections, 10 ready to run now.
 
-Checklist: 1339/1478 items completed (includes Commit items).
+Checklist: 1341/1486 items completed (includes Commit items).
