@@ -7755,8 +7755,7 @@ class ImplementedEvidenceStampTests(unittest.TestCase):
                 self.assertEqual(shas, [fixed])
                 self.assertEqual(tg._capped_implemented_shas(dispatch, body, {}, env.root), [fixed])
                 (env.root / env.FILE).write_bytes(base_findings + f"\n- Implemented: {body}\n".encode("utf-8"))
-                if mode == "completed":
-                    env.stamp3_refuses(incidental, "stamps the newest fix's commit", verdict=mode)
+                env.stamp3_refuses(incidental, "stamps the newest fix's commit", verdict=mode)
                 # Stamping the actual visible cited fix succeeds cleanly.
                 data = env.stamp3(fixed, verdict=mode)
                 self.assertEqual(data["implementation_sha"], fixed)
@@ -7795,8 +7794,30 @@ class ImplementedEvidenceStampTests(unittest.TestCase):
         # 5. Legacy prose without `; ... ->`: visible SHA after prose semicolon accepted; parenthesized-only refused.
         legacy_ok = f"P2 fixed; verified via test in {fixed_bt[:8]}."
         self.assertEqual(tg._capped_implemented_shas(dispatch, legacy_ok, {}, env_bt.root), [fixed_bt])
+        legacy_escaped_in_paren = (
+            f"gap 6 (`code-span`): preserves (`We did not change the \\`parser\\`.`) "
+            f"and (`` `a -> b` ``) in `{fixed_bt[:8]}`."
+        )
+        self.assertEqual(tg._capped_implemented_shas(dispatch, legacy_escaped_in_paren, {}, env_bt.root), [fixed_bt])
         legacy_paren_only = f"P2 fixed (in {fixed_bt[:8]})."
         self.assertEqual(tg._capped_implemented_shas(dispatch, legacy_paren_only, {}, env_bt.root), [])
+
+        # 5b. Escaped backticks and mismatched backtick runs must never unmask a parenthesized revert SHA, and long
+        #     unmatched backtick runs stay linear-time.
+        for label, bad_body in (
+            ("escaped_backticks", f"gap 1, handled \\` (reverted in {fixed_bt[:8]}) \\` at app.py:2; unittest -> 1 passed"),
+            ("mismatched_backtick_run", f"gap 1, handled `` (reverted in {fixed_bt[:8]}) ` at app.py:2; unittest -> 1 passed"),
+        ):
+            with self.subTest(case=label):
+                ok, shas, _ = dispatch.validate_implemented_item(bad_body, repo_root=env_bt.root)
+                self.assertFalse(ok)
+                self.assertEqual(shas, [])
+                self.assertEqual(tg._capped_implemented_shas(dispatch, bad_body, {}, env_bt.root), [])
+        long_ticks = "`" * 8000
+        t0 = time.monotonic()
+        self.assertEqual(dispatch._mask_outer_parens(long_ticks), long_ticks)
+        self.assertEqual(dispatch._mask_filed_hidden_spans(long_ticks, mask_parens=True), long_ticks)
+        self.assertLess(time.monotonic() - t0, 0.5)
 
         # 6. Unreadable Git object: both consumers fail closed without falling through, and prior receipt stays intact.
         env_err, base_err, fixed_err, _ = make_env("completed")

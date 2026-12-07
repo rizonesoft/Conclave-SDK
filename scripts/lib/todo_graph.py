@@ -1243,7 +1243,7 @@ def section_pin_sha(root, plan_candidate, stamp_sha):
     return plan_candidate if began == "other" and policy(stamp_sha) == dispatch.THREE_PASS else stamp_sha
 
 
-def schedule_ok(root, data, ref, surface):
+def schedule_ok(root, data, ref, surface, stamping=False):
     """Every pass the receipt names ran at the effort and lenses the section's pin gave it: every attempt at the plan,
     completion and reconciliation reviews, and each round in each findings file, replayed through the reviewer kit's
     own `scheduled` over the rounds recorded before it (outages, self-reviews and replies without the OVERALL line do
@@ -1321,7 +1321,7 @@ def schedule_ok(root, data, ref, surface):
             check(f"{report} round {entry['number']}", entry,
                   dispatch.scheduled(schedule, "round", recorded[:i], surface, changed(entry, "round")))
     if three_pass:
-        three_pass_ok(root, data, ref, found)
+        three_pass_ok(root, data, ref, found, stamping=stamping)
 
 
 _STAMP_VERIFIED_TAIL = re.compile(
@@ -1871,7 +1871,7 @@ def implemented_evidence_ok(root, data, ref):
                 f"'- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>': {ref}")
 
 
-def three_pass_ok(root, data, ref, found):
+def three_pass_ok(root, data, ref, found, stamping=False):
     """The three-pass chain: one plan review, exactly one returned round naming its candidate, one completion review,
     then reconciliations up to the section pin's `pass_cap` returned passes in all, each run after the pass before on
     a candidate at or after it, the last on the stamped commit. The receipt's completion verdict is `complete`,
@@ -2044,6 +2044,9 @@ def three_pass_ok(root, data, ref, found):
                 ), f"the {verdict} section's fix ({_first!r}) is not a commit after the last reviewed one and at or "
                    f"before the stamped one: {ref}")
                 fixes += shas
+        if verdict == "capped" and stamping and fixes:
+            require(sha in fixes,
+                    f"completion verdict capped with '- Implemented:' fixes stamps the newest fix's commit, not {sha}: {ref}")
         if verdict == "completed":
             # Every gap was fixed after the last pass: no gap is filed, each numbered finding a reconciliation left open
             # is named, the stamp is the newest fix itself (no later commit rides on it, none undoes it), and the
@@ -2074,7 +2077,7 @@ def three_pass_ok(root, data, ref, found):
             f"of the line it corrects, commit, and run another reconciliation, which the dispatcher then takes)")
 
 
-def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=None, surface=None):
+def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=None, surface=None, stamping=False):
     """building: stamp's first pass over its arguments, before it adds rounds_spent and round_cap."""
     require(isinstance(data, dict), f"receipt is not an object: {ref}")
     require(data.get("ref") == ref and data.get("implementation_sha") == stamp_sha,
@@ -2224,7 +2227,7 @@ def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=Non
             three_pass = data["schedule"].get("policy") == review_dispatch().THREE_PASS
             require(three_pass == ("passes_spent" in data) and three_pass == ("pass_cap" in data),
                     f"a three-pass receipt records passes_spent and pass_cap, and only a three-pass receipt: {ref}")
-            schedule_ok(root, data, ref, surface)
+            schedule_ok(root, data, ref, surface, stamping=stamping)
             before_wm = receipts_before_writer_model(root).get(ref) == receipt_digest(data)
             if not before_wm:
                 expected_wm, expected_recons = extract_writer_model_info(root, data, ref)
@@ -4470,7 +4473,7 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
     for r in data["reviews"]:
         r["writer_model"] = wm
     data["reconciliations"] = recons
-    receipt_data_ok(data, ref, sha, root=root, surface=field(row.body, "Surface") == "yes")
+    receipt_data_ok(data, ref, sha, root=root, surface=field(row.body, "Surface") == "yes", stamping=True)
     filed_findings_ok(root, data, ref)
     implemented_evidence_ok(root, data, ref)
     _verify_candidate_contract(root, sha, row.path, row.number, ref, read_text(root / row.path))

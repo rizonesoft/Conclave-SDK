@@ -2960,20 +2960,25 @@ def _mask_filed_hidden_spans(rest, ref_defs=None, mask_parens=True):
                 continue
         i += 1
     # 4. Mask all parenthetical spans `(...)`, unclosed `(`, and stray `)` when requested,
-    #    skipping matched inline backtick code spans at depth 0 so literal `` `(` `` does not swallow the line.
+    #    respecting backslash escapes and matched CommonMark inline backtick code spans at depth 0 in O(N) time.
     if mask_parens:
         depth = 0
         joined = "".join(chars)
+        code_spans = _code_span_ends(joined)
         idx = 0
         while idx < n:
-            ch = chars[idx]
-            if ch == "`":
-                end = _skip_backtick_span(joined, idx)
-                if end is not None:
-                    if depth > 0:
-                        _mask_span(chars, idx, end)
-                    idx = end
+            if depth == 0:
+                if chars[idx] == "\\" and idx + 1 < n and chars[idx + 1] in ("\\", "`"):
+                    idx += 2
                     continue
+                if idx in code_spans:
+                    idx = code_spans[idx]
+                    continue
+                if chars[idx] == "`":
+                    while idx < n and chars[idx] == "`":
+                        idx += 1
+                    continue
+            ch = chars[idx]
             if ch == "(":
                 depth += 1
                 chars[idx] = " "
@@ -3322,42 +3327,70 @@ def _validate_check_result(check_raw, result_raw, ref_defs=None):
     return (True, "")
 
 
-def _skip_backtick_span(text, i):
-    """If `text[i]` opens a matched CommonMark inline code span, return the index just after its closing backticks;
-    otherwise return None."""
+def _code_span_ends(text):
+    """Return a dict mapping each opening backtick-run start index in `text` to the index just after its matching
+    closing backtick run (respecting backslash escapes outside code spans, CommonMark exact-length matching, and
+    consuming unmatched runs whole in O(N) time)."""
     n = len(text)
-    if i >= n or text[i] != "`":
-        return None
-    j = i
-    while j < n and text[j] == "`":
-        j += 1
-    ticks = j - i
-    k = j
-    while k < n:
-        if text[k] == "`":
-            m = k
-            while m < n and text[m] == "`":
-                m += 1
-            if m - k == ticks:
-                return m
-            k = m
+    runs_by_len = {}
+    i = 0
+    while i < n:
+        if text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            runs_by_len.setdefault(j - i, []).append(i)
+            i = j
         else:
-            k += 1
-    return None
+            i += 1
+    if not runs_by_len:
+        return {}
+    cursors = {length: 0 for length in runs_by_len}
+    spans = {}
+    i = 0
+    while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in ("\\", "`"):
+            i += 2
+            continue
+        if text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            ticks = j - i
+            positions = runs_by_len.get(ticks, ())
+            c = cursors[ticks]
+            while c < len(positions) and positions[c] < j:
+                c += 1
+            cursors[ticks] = c
+            if c < len(positions):
+                end = positions[c] + ticks
+                spans[i] = end
+                i = end
+            else:
+                i = j
+            continue
+        i += 1
+    return spans
 
 
 def _mask_outer_parens(text):
     """Mask parenthetical spans `(...)` in `text` while preserving Markdown inline link tails `](...)` and
-    CommonMark inline backtick code spans."""
+    matched CommonMark inline backtick code spans in O(N) time."""
     chars = list(text)
     n = len(chars)
+    code_spans = _code_span_ends(text)
     i = 0
     while i < n:
+        if chars[i] == "\\" and i + 1 < n and chars[i + 1] in ("\\", "`"):
+            i += 2
+            continue
+        if i in code_spans:
+            i = code_spans[i]
+            continue
         if chars[i] == "`":
-            end = _skip_backtick_span(text, i)
-            if end is not None:
-                i = end
-                continue
+            while i < n and chars[i] == "`":
+                i += 1
+            continue
         if chars[i] == "]" and i + 1 < n and chars[i + 1] == "(":
             end = _parse_inline_link_tail(text, i + 1)
             if end is not None:
@@ -3368,12 +3401,6 @@ def _mask_outer_parens(text):
             chars[i] = " "
             i += 1
             while i < n and depth > 0:
-                if chars[i] == "`":
-                    end = _skip_backtick_span(text, i)
-                    if end is not None:
-                        _mask_span(chars, i, end)
-                        i = end
-                        continue
                 if chars[i] == "(":
                     depth += 1
                 elif chars[i] == ")":
