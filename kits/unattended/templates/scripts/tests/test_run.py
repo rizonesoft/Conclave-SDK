@@ -3959,7 +3959,7 @@ class PgidCleanupTests(unittest.TestCase):
                 unittest.mock.patch.object(self.run, "_pid_pgid", side_effect=fake_pgid), \
                 unittest.mock.patch.object(self.run, "_same_uid", return_value=True), \
                 unittest.mock.patch.object(Path, "read_bytes", fake_read), \
-                unittest.mock.patch.object(self.run, "tagged", return_value=[]), \
+                unittest.mock.patch.object(self.run, "_tagged_status", return_value=([], None)), \
                 unittest.mock.patch.object(self.run, "_group_alive", return_value=True), \
                 unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed.append((p, s)), create=True):
             self.assertIsNone(self.run._pgid_for_cleanup(self.marker))
@@ -3992,13 +3992,21 @@ class PgidCleanupTests(unittest.TestCase):
             alive_calls[0] += 1
             return alive_calls[0] <= 2
 
+        # Sole wrong-UID tagged member in pgid 4321 (leader exited) must fail closed.
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
+                unittest.mock.patch.object(self.run.os, "listdir", return_value=["5003"]), \
+                unittest.mock.patch.object(self.run, "_pid_pgid", side_effect=fake_pgid), \
+                unittest.mock.patch.object(self.run, "_same_uid", side_effect=fake_same_uid), \
+                unittest.mock.patch.object(Path, "read_bytes", fake_read):
+            self.assertIsNone(self.run._pgid_for_cleanup(self.marker))
+
         sigkill = getattr(self.run.signal, "SIGKILL", 9)
         with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
                 unittest.mock.patch.object(self.run.os, "listdir", return_value=["5001", "5002", "5003", "5004"]), \
                 unittest.mock.patch.object(self.run, "_pid_pgid", side_effect=fake_pgid), \
                 unittest.mock.patch.object(self.run, "_same_uid", side_effect=fake_same_uid), \
                 unittest.mock.patch.object(Path, "read_bytes", fake_read), \
-                unittest.mock.patch.object(self.run, "tagged", return_value=[]), \
+                unittest.mock.patch.object(self.run, "_tagged_status", return_value=([], None)), \
                 unittest.mock.patch.object(self.run, "_group_alive", side_effect=fake_group_alive), \
                 unittest.mock.patch.object(self.run.signal, "SIGKILL", sigkill, create=True), \
                 unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed.append((p, s)), create=True):
@@ -4064,11 +4072,31 @@ class PgidCleanupTests(unittest.TestCase):
         checks = iter([(4321, None), (None, None)])
         killed = []
         with unittest.mock.patch.object(self.run, "_pgid_cleanup_status", side_effect=lambda _m: next(checks)), \
-                unittest.mock.patch.object(self.run, "tagged", return_value=[]), \
+                unittest.mock.patch.object(self.run, "_tagged_status", return_value=([], None)), \
                 unittest.mock.patch.object(self.run, "_group_alive", return_value=True), \
                 unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed.append((p, s)), create=True):
             self.assertEqual(self.run.end_run_processes(self.marker["session"], 4321, grace=0, marker=self.marker), [])
         self.assertEqual(killed, [])
+
+    def test_pgid_recycled_tagged_pid_and_unreadable_proc_with_untagged_leader(self):
+        # 1. Tagged PID recycled between collection and SIGKILL: _pid_owned returns False, so os.kill is not called.
+        killed_pid = []
+        sigkill = getattr(self.run.signal, "SIGKILL", 9)
+        tagged_calls = iter([([6100], None), ([6100], None), ([6100], None), ([], None), ([], None)])
+        with unittest.mock.patch.object(self.run, "_pgid_cleanup_status", return_value=(None, None)), \
+                unittest.mock.patch.object(self.run, "_tagged_status", side_effect=lambda _s: next(tagged_calls, ([], None))), \
+                unittest.mock.patch.object(self.run, "_pid_owned", return_value=False), \
+                unittest.mock.patch.object(self.run.signal, "SIGKILL", sigkill, create=True), \
+                unittest.mock.patch.object(self.run.os, "kill", side_effect=lambda p, s: killed_pid.append((p, s))):
+            self.assertEqual(self.run.end_run_processes(self.marker["session"], None, grace=0, marker=self.marker), [])
+        self.assertEqual(killed_pid, [])
+
+        # 2. Readable untagged leader + PermissionError on os.listdir("/proc"): raises RunError instead of returning [].
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
+                unittest.mock.patch.object(Path, "read_bytes", return_value=b"HOME=/root\0"), \
+                unittest.mock.patch.object(self.run.os, "listdir", side_effect=PermissionError("/proc blocked")):
+            with self.assertRaisesRegex(self.run.RunError, "cannot be verified"):
+                self.run.end_run_processes(self.marker["session"], None, grace=0, marker=self.marker)
 
     def test_invalid_and_self_pgid_markers_refused_with_no_signal(self):
         self_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else 7777
@@ -4085,7 +4113,7 @@ class PgidCleanupTests(unittest.TestCase):
         killed = []
         with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
                 unittest.mock.patch.object(self.run.os, "getpgrp", return_value=self_pgrp, create=True), \
-                unittest.mock.patch.object(self.run, "tagged", return_value=[]), \
+                unittest.mock.patch.object(self.run, "_tagged_status", return_value=([], None)), \
                 unittest.mock.patch.object(self.run, "_group_alive", return_value=True), \
                 unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed.append((p, s)), create=True):
             for bad_marker in cases:
@@ -4098,6 +4126,7 @@ class PgidCleanupTests(unittest.TestCase):
     def test_pgid_live_posix_exited_leader_with_tagged_child_cleans_up(self):
         # Spawn a new process group whose leader spawns a tagged sleeping child and exits immediately.
         session = f"live-s13-{os.getpid()}"
+        started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         env = dict(os.environ, **{self.run.TAG: session})
         code = (
             "import os, subprocess, sys; "
@@ -4107,23 +4136,30 @@ class PgidCleanupTests(unittest.TestCase):
         )
         leader = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
                                   start_new_session=True, env=env)
-        out, _ = leader.communicate(timeout=15)
-        pgid_s, child_s = out.strip().split()
-        pgid, child_pid = int(pgid_s), int(child_s)
+        pgid = leader.pid
+        child_pid = None
         try:
+            out, _ = leader.communicate(timeout=15)
+            pgid_s, child_s = out.strip().split()
+            pgid, child_pid = int(pgid_s), int(child_s)
             self.assertFalse(Path(f"/proc/{pgid}").exists(), "leader should have exited")
-            marker = {"session": session, "pgid": pgid, "started": "2026-12-07T00:00:00Z"}
+            marker = {"session": session, "pgid": pgid, "started": started}
             self.assertEqual(self.run._pgid_for_cleanup(marker), pgid)
-            left = self.run.end_run_processes(session, pgid, grace=0.2, marker=marker)
+            left = self.run.end_run_processes(session, None, grace=0.2, marker=marker)
             self.assertEqual(left, [])
         finally:
             try:
                 os.killpg(pgid, signal.SIGKILL)
             except OSError:
                 pass
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
             try:
-                os.kill(child_pid, signal.SIGKILL)
-            except OSError:
+                leader.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
 
 

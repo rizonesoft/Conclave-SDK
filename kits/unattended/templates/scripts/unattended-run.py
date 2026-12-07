@@ -614,14 +614,26 @@ def _pid_pgid(pid: int) -> int | None:
         return None
 
 
-def tagged(session: str) -> list[int]:
-    """The processes of this user whose environment carries this run's tag, read from /proc (empty where /proc cannot say)."""
+def _pid_owned(pid: int, session: str) -> bool:
+    """True when `pid` is owned by the current user and its `/proc/<pid>/environ` carries `TAG=<session>`."""
+    pid_str = str(pid)
+    if not _same_uid(pid_str):
+        return False
+    needle = f"{TAG}={session}".encode()
+    try:
+        return needle in Path(f"/proc/{pid_str}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return False
+
+
+def _tagged_status(session: str) -> tuple[list[int], str | None]:
+    """Processes of this user carrying `TAG=<session>`, plus an error string if `/proc` cannot be listed."""
     needle = f"{TAG}={session}".encode()
     found = []
     try:
         entries = os.listdir("/proc")
-    except OSError:
-        return found
+    except OSError as exc:
+        return found, f"/proc cannot be listed ({exc})"
     for entry in entries:
         if not entry.isdigit() or int(entry) == os.getpid():
             continue
@@ -633,7 +645,12 @@ def tagged(session: str) -> list[int]:
                     found.append(int(entry))
         except OSError:
             continue  # it ended while being read, or is not readable
-    return found
+    return found, None
+
+
+def tagged(session: str) -> list[int]:
+    """The processes of this user whose environment carries this run's tag, read from /proc (empty where /proc cannot say)."""
+    return _tagged_status(session)[0]
 
 
 def _boot_time() -> float | None:
@@ -760,14 +777,24 @@ def end_run_processes(session: str, pgid: int | None, grace: float = STOP_GRACE_
                       *, marker: dict | None = None) -> list[int]:
     """End the run's process group and every process tagged with its session: wait up to `grace` for them to go
     (tmux has already sent its hangup), then SIGKILL what is left. Returns the pids still alive afterwards.
-    When `marker` is supplied, process-group ownership is verified before waiting and re-verified immediately before
-    `SIGKILL`; an unreadable `/proc` raises `RunError` without signalling so callers retain the marker."""
+    When `marker` is supplied, process-group and `/proc` tagged-process ownership are verified before waiting and
+    re-verified immediately before `SIGKILL`; an unreadable `/proc` raises `RunError` without signalling so callers
+    retain the marker."""
+    def _current_tagged() -> list[int]:
+        if marker is not None:
+            pids, err = _tagged_status(session)
+            if err:
+                raise RunError(f"process ownership cannot be verified ({err}); no signal sent and {MARKER} is kept")
+            return pids
+        return tagged(session)
+
     if marker is not None:
         pgid, verify_err = _pgid_cleanup_status(marker)
         if verify_err:
             raise RunError(f"process ownership cannot be verified ({verify_err}); no signal sent and {MARKER} is kept")
+        _current_tagged()
     deadline = time.monotonic() + grace
-    while (tagged(session) or (pgid and _group_alive(pgid))) and time.monotonic() < deadline:
+    while (_current_tagged() or (pgid and _group_alive(pgid))) and time.monotonic() < deadline:
         time.sleep(0.2)
     if marker is not None and pgid is not None:
         pgid, verify_err = _pgid_cleanup_status(marker)
@@ -778,7 +805,9 @@ def end_run_processes(session: str, pgid: int | None, grace: float = STOP_GRACE_
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass  # the group ended at the last moment
-    for pid in tagged(session):
+    for pid in _current_tagged():
+        if marker is not None and not _pid_owned(pid, session):
+            continue  # PID exited or was recycled before SIGKILL
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -788,9 +817,9 @@ def end_run_processes(session: str, pgid: int | None, grace: float = STOP_GRACE_
     deadline = time.monotonic() + max(grace, KILL_WAIT_SECONDS)
     # The group too: a killed leader stays in it until its parent (tmux) reaps it, a moment after the kill; read as
     # alive at once, it made a clean stop or resume report a survivor (CI and WSL, 2026-11-13).
-    while (tagged(session) or (pgid and _group_alive(pgid))) and time.monotonic() < deadline:
+    while (_current_tagged() or (pgid and _group_alive(pgid))) and time.monotonic() < deadline:
         time.sleep(0.2)
-    return tagged(session) + ([pgid] if pgid and _group_alive(pgid) else [])
+    return _current_tagged() + ([pgid] if pgid and _group_alive(pgid) else [])
 
 
 def _without_menus(run_session: str) -> None:
@@ -1011,7 +1040,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
                 # stopped before the heartbeat's next tick removed the marker. Retire it (recording its end in health
                 # and heartbeat state and preserving its end record) so start launches a fresh run instead of resuming
                 # an ended session whose first heartbeat tick would immediately kill it.
-                left = end_run_processes(marker["session"], _pgid_for_cleanup(marker), grace=2, marker=marker)
+                left = end_run_processes(marker["session"], None, grace=2, marker=marker)
                 if left:
                     raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
                 _end_finished_guard(root, owned_guard_doc, out)
@@ -1069,7 +1098,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if marker:
             # The tmux session is gone, but that does not prove its processes are: a crashed run's leftovers are
             # ended before anything starts in its place.
-            left = end_run_processes(marker["session"], _pgid_for_cleanup(marker), grace=2, marker=marker)
+            left = end_run_processes(marker["session"], None, grace=2, marker=marker)
             if left:
                 raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
         # The agent session to resume: Claude Code's is the tag; Codex's and Antigravity's is what the run's guard
@@ -2090,7 +2119,7 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
                     return RETRY
             if marker.get("tmux_socket") == lib.tmux_socket_path():
                 tmux("kill-session", "-t", f"={marker['tmux_session']}")
-            left = end_run_processes(marker["session"], _pgid_for_cleanup(marker), marker=marker)
+            left = end_run_processes(marker["session"], None, marker=marker)
             guard = finished_guard if finished else owned_guard(root, marker)
             failed = None
             if guard:
@@ -2641,7 +2670,7 @@ def stop(root: Path, out=None) -> int:
             if not session and hb_state == "owned" and hb_ref:
                 if not _tmux_guarded_kill(hb_ref, heartbeat, out):
                     hb_kill_failed = True
-        left = end_run_processes(session, _pgid_for_cleanup(marker), marker=marker) if marker else []
+        left = end_run_processes(session, None, marker=marker) if marker else []
         if run_kill_failed:
             print(f"stop: tmux session {run_session} could not be killed; {MARKER} and the claim are kept", file=out)
             return 1
