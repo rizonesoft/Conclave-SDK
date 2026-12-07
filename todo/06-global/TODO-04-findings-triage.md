@@ -344,11 +344,14 @@ Commit `f630393` (green Conclave mark, `campaign-icon.py`, and the two campaign 
 
 ## 12. Triage open findings lines 28 to 35 in todo/findings.md
 
+> **Started:** 2026-12-07T14:04Z
+
 Five open entries were added to `todo/findings.md` after `3435bbf9` (lines 28, 29, 31, 33, and 35), including `design_watch.py` trust caching, smart-mechanics follow-up review, `--effort` cleanup in hand-written launchers, `D00 T05 §3` capped P1 items, and `todo_graph.py` `three_pass_ok` P1/P2 items. Triage every one of those five entries so `todo/findings.md` reaches zero open entries and `TODO-04-findings-triage.md` meets its whole-file Outcome.
 
 **Phase:** 10
 **Needs:** none
 **Surface:** no
+**Threat model:** `D06 T04 §12` edits `todo/findings.md`, `todo/06-global/TODO-04-findings-triage.md`, and the generated `todo/implementation-plan.md` projection. Attack/failure vectors: (1) silently dropping or misclassifying a still-live P1/P2 defect in `todo/findings.md` lines 28-35 without verifying `HEAD` and `.private/` code; (2) mutating or paraphrasing the original text of a struck line in `todo/findings.md` instead of preserving it verbatim inside `- ~~...~~`; (3) printing or committing private overlay deny-list terms, secrets, or owner-specific paths while referencing `.private/` or external repos; (4) introducing malformed TODO sections (missing fields, `> 88` char titles, `> 120` char table rows, broken `Depends On`, or stale `todo/implementation-plan.md`); (5) leaving any unstruck `- ` line in `todo/findings.md`. Mitigations: verify every entry against current `HEAD` (`scripts/start-run.ps1:160`, `kits/todo/templates/scripts/lib/todo_graph.py:72,999,2046-2079`, `docs/reviews/d00-t05-s9.json`, `git show --stat d68965a2`) and `.private/plugins/agy/powertools/hooks/design_watch.py:231-242` without printing any secret or private path/term; schedule each live in-repo P1/P2 or owner-requested review into its own single-responsibility section (`§16` smart-mechanics `--base fa89d842` round, `§17` `scripts/start-run.ps1` `agy` `--effort` removal and `-<effort>` validation, `§18` `todo_graph.py` `three_pass_ok` 4 P1/P2 items), cite `D00 T05 §9` (`e80fe4e5`, `docs/reviews/d00-t05-s9.json`) for line 33, and decline line 28 (P3 in `.private/` already mitigated by `plan_stat`) with explicit rationale; strike all five lines verbatim inside `- ~~...~~`, run `todo-graph.py plan --sync`, and verify `validate`, `plan --check`, `markdown_table`, `todo-graph.py resolve` on `§16`-`§18`, and zero unstruck lines.
 
 **Build order:**
 
