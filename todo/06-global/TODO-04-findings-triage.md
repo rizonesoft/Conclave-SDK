@@ -56,6 +56,8 @@ depends_on: ["private-overlay"]
 | 23 | §23 | Overlap two observe() calls in test_agy_design_watch.py | §16 | [ ] |
 | 24 | §24 | Retry stale design_watch claims after crash in overlay | §16 | [ ] |
 | 25 | §25 | Harden secrets-sync case twins and filename validation | §16 | [ ] |
+| 26 | §26 | Prevent in-flight judge fallback from undoing reset_switch | §16 | [ ] |
+| 27 | §27 | Fix Windows paths and error filtering in design_watch.replay | §16 | [ ] |
 
 ## 1. Every open finding scheduled, fixed or closed
 
@@ -459,7 +461,7 @@ The smart-mechanics review (`docs/reviews/06-global/2026-11-28-smart-mechanics.m
 
 **Build order:**
 
-1. Build the historical prompt (`python scripts/review-prompt.py --kind round --base fa89d842 --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161 --governing AGENTS.md --out <prompt>`) and dispatch the pinned reviewer (`python scripts/review-dispatch.py --writer <writer> --writer-model <model> --kind round --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161 --prompt <prompt> --record docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`). Done when: the reviewer's reply and verdict are recorded byte-for-byte.
+1. Build the historical prompt (`python scripts/review-prompt.py --kind round --base fa89d842 --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161 --governing AGENTS.md --purpose "<smart-mechanics follow-up with range header and symbol-only overlay citations>" --out <scratch-prompt>`) and dispatch the pinned reviewer into a scratch capture first (`python scripts/review-dispatch.py --writer <writer> --writer-model <model> --kind round --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161 --prompt <scratch-prompt> --record <scratch-capture>`), inspect the full capture to verify zero deny-list or private-overlay path disclosures and bound range `fa89d842..d68965a2c9ec2b9385c4b29c60706411fdedd161`, then publish byte-for-byte to `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`. Done when: the reviewer's reply, range, and verdict are recorded byte-for-byte with verified digest.
 2. Reconcile every numbered finding against `HEAD` and `.private/`, file each still-live finding (as an open section or tracked finding, per the owner's "file what it finds" directive) or cite the superseding commit/rationale, and record the per-finding disposition table in both `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md` (outside the captured reply) and `docs/reviews/06-global/D06-T04-s16.md`. Done when: the Test checkpoint passes.
 
 - [x] Build the `--base fa89d842 --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161` prompt and dispatch the pinned reviewer (`--writer`, `--writer-model`, `--prompt`) into `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`. Done when: the artifact records the reviewer verdict and findings byte-for-byte. Cheaper substitute: reading `d68965a2` without dispatching the pinned reviewer. Source: `todo/findings.md:29`.
@@ -584,7 +586,7 @@ In `kits/todo/templates/scripts/lib/todo_graph.py:72`, `OPEN_FINDING` uses `(?!.
 
 ## 23. Overlap two observe() calls in test_agy_design_watch.py
 
-In `tests/test_agy_design_watch.py:576`, `test_two_overlapping_events_launch_a_design_once` waits for the first `observe()` call to return before calling the second, so it only exercises a completed launch marker rather than two genuinely overlapping hook events (`D06 T04 §16` finding #5, P2). Hold the first launch callback open while invoking the second `observe()` so atomic claim contention is genuinely tested.
+In `tests/test_agy_design_watch.py:576`, `test_two_overlapping_events_launch_a_design_once` waits for the first `observe()` call to return before calling the second, so it only exercises a completed launch marker rather than two genuinely overlapping hook events (`D06 T04 §16` finding #5, P2). Coordinate two observers to contend at claim acquisition (not after claim acquisition inside `launch`) so atomic claim exclusion is genuinely tested, and verify that substituting a racy check-then-write claim makes the test fail.
 
 **Phase:** 10
 **Needs:** none
@@ -592,10 +594,10 @@ In `tests/test_agy_design_watch.py:576`, `test_two_overlapping_events_launch_a_d
 
 **Build order:**
 
-1. Inspect `test_two_overlapping_events_launch_a_design_once` in `tests/test_agy_design_watch.py:576`. Done when: the sequential launch callback setup is confirmed.
-2. Invoke the second `watch.observe(...)` from inside the first call's `launch` callback (while the claim is in flight) and assert only one launch occurs and `settled` / `design_seen` behave as designed. Done when: the Test checkpoint passes.
+1. Inspect `test_two_overlapping_events_launch_a_design_once` in `tests/test_agy_design_watch.py:576` and claim acquisition (`_claim` / `_claim_locked`). Done when: the exact claim-acquisition synchronization point is confirmed.
+2. Synchronize two `watch.observe(...)` calls to contend at claim acquisition (for example via a barrier/hook before atomic claim creation) and verify that a racy non-atomic check-then-write fails the test while the atomic claim passes with exactly one launch. Done when: the Test checkpoint passes.
 
-- [ ] Update `test_two_overlapping_events_launch_a_design_once` in `tests/test_agy_design_watch.py` so the second `watch.observe(...)` runs while the first `launch` callback is still active, proving atomic claim exclusion under real overlap. Done when: a racy non-atomic claim fails the test while the atomic claim passes. Cheaper substitute: calling `observe()` twice sequentially. Source: `D06 T04 §16` finding #5.
+- [ ] Update `test_two_overlapping_events_launch_a_design_once` in `tests/test_agy_design_watch.py` so two `watch.observe(...)` calls contend at claim acquisition (before the first claim completes), proving atomic claim exclusion under real overlap and confirming a racy check-then-write fails the test. Done when: a racy non-atomic claim fails the test while the atomic claim passes. Cheaper substitute: calling `observe()` twice sequentially or only invoking the second call after claim acquisition inside `launch`. Source: `D06 T04 §16` finding #5.
 - [ ] Commit: `tests: overlap two observe() calls in test_agy_design_watch.py (D06 T04 §23)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_agy_design_watch -k overlapping` and `python scripts/todo-graph.py validate` both exit 0.
@@ -621,7 +623,7 @@ In the private overlay's `design_watch` hook (`D06 T04 §16` finding #1, P1), `_
 
 ## 25. Harden secrets-sync case twins and filename validation
 
-In the private overlay's `secrets-sync` tool (`D06 T04 §16` findings #2 P2, #4 P2, and #6 P3): (a) `local_value` allows rebuild to overwrite one member of a case-colliding credential pair when both spellings exist; (b) `FILE_NAME.match` accepts a filename ending in a trailing newline because `$` matches before `\n`; and (c) `case_twins` rescans all filenames quadratically with `lowered.count(...)`. Fix all three in the private overlay's `secrets-sync` tool with before/after regression tests (reporting boolean/count results only, never secret values or private paths).
+In the private overlay's `secrets-sync` tool (`D06 T04 §16` findings #4 P2, #5 P2, and private-capture #6 P3): (a) `local_value`, `rebuild`, and `backup` proceed on a case-colliding credential pair when both spellings exist even though `--check` rejects it; (b) `VARIABLE.match` and `FILE_NAME.match` accept trailing newlines because `$` matches before `\n`; and (c) `case_twins` rescans all filenames quadratically with `lowered.count(...)`. Fix all three in the private overlay's `secrets-sync` tool with before/after regression tests (reporting boolean/count results only, never secret values or private paths).
 
 **Phase:** 10
 **Needs:** none
@@ -629,14 +631,52 @@ In the private overlay's `secrets-sync` tool (`D06 T04 §16` findings #2 P2, #4 
 
 **Build order:**
 
-1. Inspect `local_value`, `FILE_NAME`, and `case_twins` in the private overlay's `secrets-sync` tool and its test suite. Done when: all three defects are reproduced with failing tests.
-2. Reject case-colliding pairs on rebuild even when the exact spelling exists, anchor `FILE_NAME` with `\Z` (`fullmatch`) and reject non-string template fields cleanly, replace `lowered.count(...)` with `collections.Counter`, and verify all tests pass. Done when: the Test checkpoint passes.
+1. Inspect `local_value`, `rebuild`, `backup`, `VARIABLE`, `FILE_NAME`, and `case_twins` in the private overlay's `secrets-sync` tool and its test suite. Done when: all three defects are reproduced with failing tests.
+2. Reject case-colliding pairs on both `rebuild` and `backup` even when the exact spelling exists, anchor `VARIABLE` and `FILE_NAME` with `\Z` (`fullmatch`) and reject non-string template fields cleanly, replace `lowered.count(...)` with a single `collections.Counter` pass plus sorting collisions, and verify all tests pass. Done when: the Test checkpoint passes.
 
-- [ ] Fix `local_value` case-twin collision refusal on rebuild, strict `\Z` / `fullmatch` filename validation, and linear `Counter`-based `case_twins` in the private overlay's `secrets-sync` tool. Done when: case-colliding folders are refused on rebuild, trailing-newline filenames are refused as configuration errors, and `case_twins` preserves sorted output in O(n). Cheaper substitute: checking only `case_twins` during `--check` while leaving rebuild exposed. Source: `D06 T04 §16` findings #2, #4, #6.
-- [ ] Add before/after regression tests in the private overlay's `secrets-sync` test suite covering case-colliding rebuild refusal, trailing-newline filename refusal, and `case_twins` output. Done when: all new tests fail before the fix and pass after it. Cheaper substitute: testing only happy-path rebuilds. Source: `D06 T04 §16` findings #2, #4, #6.
+- [ ] Fix `local_value`/`rebuild`/`backup` case-twin collision refusal, strict `\Z` / `fullmatch` `VARIABLE` and `FILE_NAME` validation, and single-pass `Counter`-based `case_twins` in the private overlay's `secrets-sync` tool. Done when: case-colliding folders are refused on rebuild and backup, trailing-newline variable and file names are refused as configuration errors, and `case_twins` uses a single O(n) counting pass followed by sorting the colliding names (O(k log k)). Cheaper substitute: checking only `case_twins` during `--check` while leaving rebuild and backup exposed. Source: `D06 T04 §16` findings #4, #5.
+- [ ] Add before/after regression tests in the private overlay's `secrets-sync` test suite covering case-colliding rebuild/backup refusal, trailing-newline variable/filename refusal, and `case_twins` output. Done when: all new tests fail before the fix and pass after it. Cheaper substitute: testing only happy-path rebuilds. Source: `D06 T04 §16` findings #4, #5.
 - [ ] Commit: `overlay: harden secrets-sync case-twin and filename validation (D06 T04 §25)`
 
 **Test checkpoint:** Private overlay `secrets-sync` unit tests exit 0 and `python scripts/todo-graph.py validate` exits 0.
+
+## 26. Prevent in-flight judge fallback from undoing reset_switch
+
+In the private overlay's `judge` (`D06 T04 §16` finding #1, P2), an in-flight fallback call holds a local `switched` flag from before the operator ran `--reset-switch`; when it reacquires the ledger lock, it writes a new `credit` switch and undoes the operator's reset. Guard switch write-back against a newer reset epoch/generation in the ledger so a stale in-flight call never undoes `--reset-switch`, and add a regression test.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `_answer` and `reset_switch` in the private overlay's `judge` module and its test suite. Done when: the stale local `switched` write-back path is reproduced with a failing test.
+2. Record a reset generation/epoch in the ledger under the ledger lock so `reset_switch` advances it and an in-flight call started before the reset does not re-enable the switch after reacquiring the lock; add a regression test. Done when: the Test checkpoint passes.
+
+- [ ] Update `_answer` and `reset_switch` in the private overlay's `judge` module so an in-flight fallback started before `--reset-switch` cannot re-write the `credit` switch when it reacquires the ledger lock. Done when: pausing a fallback call, running `--reset-switch`, and releasing the call leaves the switch cleared. Cheaper substitute: checking only whether a switch exists before starting the call. Source: `D06 T04 §16` finding #1.
+- [ ] Add a regression test in the private overlay's `judge` test suite pausing an in-flight fallback across `reset_switch` and verifying `--status` remains reset. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing `reset_switch` only when idle. Source: `D06 T04 §16` finding #1.
+- [ ] Commit: `overlay: prevent in-flight judge fallback from undoing reset_switch (D06 T04 §26)`
+
+**Test checkpoint:** Private overlay `judge` unit tests exit 0 and `python scripts/todo-graph.py validate` exits 0.
+
+## 27. Fix Windows paths and error filtering in design_watch.replay
+
+In the private overlay's `design_watch.replay` (`D06 T04 §16` findings #2 P2 and #3 P2): (a) `replay` only reconstructs `implementation_plan.md` when `TargetFile` ends with `/implementation_plan.md`, silently missing native Windows backslash paths (`C:\brain\implementation_plan.md`); and (b) `replay` constructs a `PostToolUse` event for `exit_plan_mode` without propagating the recorded tool `error`, treating failed plan submissions as successful dispatches. Fix both in `design_watch.replay` and add regression tests in `tests/test_agy_design_watch.py`.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `replay` and `plan_sources` in the private overlay's `design_watch` module and `tests/test_agy_design_watch.py`. Done when: both Windows backslash `TargetFile` and failed `exit_plan_mode` replay cases are reproduced with failing tests.
+2. Normalize path separators (or match basename `PLAN_FILE`) in `replay` and propagate tool `error` into the replayed event so failed `exit_plan_mode` calls are suppressed just like live `observe`; add regression tests in `tests/test_agy_design_watch.py`. Done when: the Test checkpoint passes.
+
+- [ ] Update `design_watch.replay` in the private overlay to match `implementation_plan.md` across both POSIX `/` and Windows `\` paths and to propagate recorded tool `error` fields so failed `exit_plan_mode` calls are not dispatched. Done when: replaying a Windows backslash `TargetFile` reconstructs the plan and replaying a failed `exit_plan_mode` call suppresses dispatch. Cheaper substitute: normalizing only `/` or ignoring `error` in replay. Source: `D06 T04 §16` findings #2, #3.
+- [ ] Add regression tests in `tests/test_agy_design_watch.py` covering native Windows backslash `TargetFile` replay and failed `exit_plan_mode` replay suppression. Done when: both tests fail before the fix and pass after it. Cheaper substitute: testing only POSIX paths with successful calls. Source: `D06 T04 §16` findings #2, #3.
+- [ ] Commit: `overlay: fix Windows paths and error filtering in design_watch.replay (D06 T04 §27)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_agy_design_watch -k replay` and `python scripts/todo-graph.py validate` both exit 0.
 
 ## Verification
 

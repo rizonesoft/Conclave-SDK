@@ -2,48 +2,38 @@
 
 - Writer: agy
 - Writer model: gemini-4-neon-medium
-- Run: 2026-12-07T17:20:33Z
+- Run: 2026-12-07T17:32:48Z
 - Candidate: d68965a2c9ec2b9385c4b29c60706411fdedd161
 - Effort: medium
 - Lenses: adversarial, integration, source-defect, consistency, quality, optimization
-- Lines: 44
-- Digest: a8096847e92323ba
+- Lines: 34
+- Digest: e92da087c817edf8
 
-### adversarial
+Reviewed range: fa89d842..d68965a2c9ec2b9385c4b29c60706411fdedd161
 
-Verdict `needs-attention`.
+### adversarial: needs-attention
 
-1. **P1.** A crash can permanently lose a submitted design review. `plugins/agy/powertools/hooks/design_watch.py:292`. Path: An `exit_plan_mode` event supplies the plan only in its payload. The hook saves the job and then terminates before spawning the worker. Evidence: traced. The job write precedes launch at lines 261 and 262. On the next event, `_retry_saved` sees the existing claim and skips the job before `_claim_locked` can evaluate its age. Even after the 300-second timeout, the saved job has no worker and the writer receives no review.
+1. **P2.** An in-flight fallback can undo an operator’s switch reset. Path: A request starts on the subscription fallback, then the operator tops up and runs `--reset-switch` while the request is pending. Evidence: traced `judge._answer` and `judge.reset_switch`. The reset clears the switch under the ledger lock. When the older call reacquires that lock, its local `switched` flag is still true, so it writes a new `credit` switch. Subsequent requests continue using the fallback until another reset. Reproduce by pausing the fallback before it returns, resetting, releasing it, then reading `--status`.
 
-### integration
+### integration: needs-attention
 
-Verdict `needs-attention`.
+2. **P2.** Replay silently misses plan writes recorded with native Windows paths. Path: A Windows transcript records `write_to_file` with `TargetFile` set to `C:\brain\implementation_plan.md`. Evidence: traced `design_watch.replay`, which reconstructs the artifact only when the target ends with `/implementation_plan.md`. Ran `python -B -c "print(r'C:\brain\implementation_plan.md'.endswith('/implementation_plan.md'))"` and observed `False`. With that write as the only design event, replay counts the event but gives the observer no artifact to judge.
 
-2. **P2.** A successful vault read can be used to overwrite one member of a case-colliding credential pair. `global/secrets/secrets-sync.py:195`. Path: A WSL secrets folder contains both the template spelling `mech.env` and a separately created `MECH.env`. Evidence: traced. `local_value` rejects a spelling mismatch only when the exact spelling is absent. With both files present, rebuild can write `mech.env` at line 247. The unreferenced-file check folds both names to lowercase and rebuild returns success, although `--check` rejects that same folder at line 264.
+### source-defect: needs-attention
 
-### source-defect
+3. **P2.** Replay treats a failed plan submission as successful. Path: A recorded `exit_plan_mode` call carries a plan and an error. Evidence: traced `design_watch.replay` into `design_watch.plan_sources`. The live observer explicitly checks `not data.get("error")`. Replay constructs a `PostToolUse` event from the call’s name and arguments and omits the error. Replaying that failed call can therefore report a dispatch that the live observer would suppress.
 
-Verdict `needs-attention`.
+### consistency: needs-attention
 
-3. **P2.** The spend ledger can permanently omit the detail for a counted paid call. `global/mechanics/judge.py:615`. Path: The process stops, or the calls log encounters a disk error, after the updated spend state is saved. Evidence: traced. `Ledger.record` saves the total and call count before `_append` writes the detail. `Ledger.load` accepts that updated state without recovering the missing entry. This violates the one-line-per-call contract in `global/README.md:114`. The spend total alone cannot recover the missing model, token counts or route.
+4. **P2.** Rebuild and backup proceed on a case collision that check rejects. Path: A WSL secrets directory contains both the template’s `mech.env` and a separately populated `MECH.env`. Evidence: traced `secrets-sync.local_value`, `secrets-sync.unreferenced`, `secrets-sync.rebuild` and `secrets-sync.backup`. The exact spelling satisfies `local_value`, and case-folded membership hides the second file from `unreferenced`, so rebuild can exit zero. Backup reports the collision but still processes the template entry and can create a missing vault item from one twin. Reproduce with distinct dummy values in the two files and a missing vault item.
 
-### consistency
+### quality: needs-attention
 
-Verdict `needs-attention`.
+5. **P2.** Template validation admits a trailing newline in a variable name. Path: A user-edited JSON template contains `"variable": "TOKEN\n"`. Evidence: traced `secrets-sync.load_template` and `secrets-sync.Op.read`. Ran the `secrets-sync.VARIABLE` pattern against `TOKEN` followed by LF and observed a match. Python’s `$` accepts the position before the final LF. The malformed name reaches the injection template, where it splits the assignment across two lines, and sync fails downstream. The same anchor affects `secrets-sync.FILE_NAME`.
 
-4. **P2.** A malformed template variable escapes the CLI’s configuration-error handling. `global/secrets/secrets-sync.py:74`. Path: An operator edits the JSON template and sets an entry’s `variable` to `true`. Evidence: traced. The validator tests `str(True)` against the uppercase pattern, so this particular input is refused. However, JSON `null` for the **file** of the bootstrap record also demonstrates why coercion is unreliable, and a numeric-only variable is refused as well. The concrete accepted case is a filename ending in `.env` followed by a newline: `FILE_NAME.match` accepts it because `$` matches before the final newline. On Linux this selects a different filename, and on Windows it can produce an `OSError` outside the handlers at line 400. The validation defect is at the filename checks on lines 62 and 73.
+### optimization: needs-attention
 
-### quality
-
-Verdict `needs-attention`.
-
-5. **P2.** The overlapping-event regression never overlaps two events. `tests/test_agy_design_watch.py:553`. Path: Two hook processes observe the same design while the first is still launching its worker. Evidence: traced. The test waits for the first `observe` to return before calling the second. It therefore exercises a completed launch marker. Replacing atomic claim acquisition with a racy check followed by a write would still pass this test. Holding the first launch callback open while invoking the second observer would exercise the named behavior.
-
-### optimization
-
-Verdict `needs-attention`.
-
-6. **P3.** Case-collision detection rescans every filename for every file. `global/secrets/secrets-sync.py:258`. Both `--check` and `--backup` call `case_twins`. For *n* distinct files its `lowered.count(...)` calls perform *n²* comparisons even when there are no twins. A single frequency count would preserve the sorted output. No wall-clock target was supplied or measured.
+6. **P3.** An untrusted checkout still incurs a full artifact read and hash after each plan change. `design_watch.observe` calls `design_watch.plan_sources` and computes the digest before checking trust. Reproduce by changing the artifact in an untrusted checkout and triggering the observer. The expected artifact-read count for a checkout ineligible for dispatch is zero. This is the previously recorded finding at `todo/findings.md:29`.
 
 LENS adversarial: findings  
 LENS integration: findings  
@@ -51,18 +41,19 @@ LENS source-defect: findings
 LENS consistency: findings  
 LENS quality: findings  
 LENS optimization: findings  
-HIGHEST: P1  
+HIGHEST: P2  
 OVERALL: needs-attention
 
 ## Disposition against HEAD and overlay
 
-See also the section review record in `docs/reviews/06-global/D06-T04-s16.md` (range `fa89d842..d68965a2`).
+Range `fa89d842..d68965a2c9ec2b9385c4b29c60706411fdedd161` (bound inside reply digest; prompt sha256 `34489832b0d63b77`).
+See `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md` for the captured reply and `docs/reviews/06-global/D06-T04-s16.md` for the section review chain.
 
-| # | Sev | Status | Owner / Commit | Resolution |
-| - | --- | ------ | -------------- | ---------- |
-| 1 | P1 | Filed | `D06 T04 §24` | Live in overlay `design_watch` `_retry_saved`; filed for stale-claim retry |
-| 2 | P2 | Filed | `D06 T04 §25` | Live in overlay `secrets-sync` `local_value`; filed for case-twin guard |
-| 3 | P2 | Superseded | `93523e85` | Fixed via crash-safe `pending_commit` in `Ledger.record` before overlay move |
-| 4 | P2 | Filed | `D06 T04 §25` | Live in overlay `secrets-sync` `FILE_NAME.match`; filed for strict match |
-| 5 | P2 | Filed | `D06 T04 §23` | Live in `tests/test_agy_design_watch.py:576`; filed for true overlap test |
-| 6 | P3 | Filed | `D06 T04 §25` | Live in overlay `secrets-sync` `case_twins`; filed for linear count |
+| # | Sev | Status | Owner / Ref | Resolution |
+| - | --- | ------ | ----------- | ---------- |
+| 1 | P2 | Filed | `D06 T04 §26` | Live in overlay `judge._answer`/`reset_switch`; filed for reset guard |
+| 2 | P2 | Filed | `D06 T04 §27` | Live in overlay `design_watch.replay`; filed for Windows path match |
+| 3 | P2 | Filed | `D06 T04 §27` | Live in overlay `design_watch.replay`; filed for tool error filtering |
+| 4 | P2 | Filed | `D06 T04 §25` | Live in overlay `secrets-sync` rebuild/backup; filed for case twins |
+| 5 | P2 | Filed | `D06 T04 §25` | Live in overlay `secrets-sync` `VARIABLE`/`FILE_NAME`; filed for `\Z` |
+| 6 | P3 | Declined | `D06 T04 §12` | Already triaged & risk-accepted in `todo/findings.md:28` (`198220fd`) |
