@@ -270,7 +270,7 @@ Sections: 46 | Checklist items: 219
 | [x]    | D06 T04 §8  | Support adopted receipts in todo_graph query rounds                  | none        | 3     |
 | [x]    | D06 T04 §9  | Scope unattended-run stop to this checkout's tmux session            | none        | 3     |
 | [x]    | D06 T04 §10 | Bound test_review_dispatch linger wait and timeout tree              | none        | 3     |
-| [ ]    | D06 T04 §11 | Pinned review of f630393 mark and campaign shortcuts                 | none        | 3     |
+| [x]    | D06 T04 §11 | Pinned review of f630393 mark and campaign shortcuts                 | none        | 3     |
 | [ ]    | D06 T04 §12 | Triage open findings lines 28 to 35 in todo/findings.md              | none        | 3     |
 | [ ]    | D06 T04 §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup         | none        | 3     |
 | [ ]    | D06 T04 §14 | Audit fleet kit adoption and close drift on lines 8 and 9            | none        | 3     |
@@ -300,6 +300,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 186/210 verified sections, 6 ready to run now.
+Progress: 187/210 verified sections, 5 ready to run now.
 
-Checklist: 1332/1457 items completed (includes Commit items).
+Checklist: 1333/1457 items completed (includes Commit items).

@@ -41,7 +41,7 @@ depends_on: ["private-overlay"]
 | 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [x] |
 | 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [x] |
 | 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [x] |
-| 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [ ] |
+| 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [x] |
 | 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [ ] |
 | 13 | §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup | §1 | [ ] |
 | 14 | §14 | Audit fleet kit adoption and close drift on lines 8 and 9 | §1 | [ ] |
@@ -335,9 +335,12 @@ Commit `f630393` (green Conclave mark, `campaign-icon.py`, and the two campaign 
 
 - [x] Dispatch the pinned cross-family review for `f630393` (`--base f630393~1 --candidate f630393`) and record it in `docs/reviews/06-global/D06-T04-s11-f630393.md`. Done when: the review artifact records the reviewer verdict and findings for `f630393`. Cheaper substitute: reading the diff without dispatching the pinned reviewer. Source: `todo/findings.md:7`.
 - [x] Verify every finding from `docs/reviews/06-global/D06-T04-s11-f630393.md` against current `HEAD`, fix any still-live defect in `campaign-icon.py` or the campaign shortcuts with a regression test, or note the fixing commit SHA if already superseded. Done when: zero unaddressed live P1/P2 findings remain from `f630393` and all affected tests pass. Cheaper substitute: recording findings without checking whether they are still live on `HEAD`. Source: `todo/findings.md:7`.
-- [ ] Commit: `todo: complete pinned review of f630393 (D06 T04 §11)`
+- [x] Commit: `todo: complete pinned review of f630393 (D06 T04 §11)`
 
 **Test checkpoint:** `docs/reviews/06-global/D06-T04-s11-f630393.md` exists with a recorded pinned-reviewer verdict for `f630393`, every live finding is fixed with passing tests, and `python scripts/todo-graph.py validate` exits 0.
+
+> **Verified:** 2026-12-07 | §11 | 976ca448f52619283feb25f4ac2fd2a6915a3141
+> **Review:** `docs/reviews/d06-t04-s11.json`
 
 ## 12. Triage open findings lines 28 to 35 in todo/findings.md
 
