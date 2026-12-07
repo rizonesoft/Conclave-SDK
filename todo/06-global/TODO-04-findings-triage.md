@@ -46,6 +46,13 @@ depends_on: ["private-overlay"]
 | 13 | §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup | §1 | [ ] |
 | 14 | §14 | Audit fleet kit adoption and close drift on lines 8 and 9 | §1 | [ ] |
 | 15 | §15 | Hold heartbeat stall count while background task is RUNNING | §1 | [x] |
+| 16 | §16 | Run follow-up smart-mechanics review round from fa89d842 | §12 | [ ] |
+| 17 | §17 | Remove --effort from agy launch in scripts/start-run.ps1 | §12 | [ ] |
+| 18 | §18 | Remove --effort from external hand-written agy launchers | §12 | [ ] |
+| 19 | §19 | Unify cited fix SHA in _capped_implemented_shas | §12 | [ ] |
+| 20 | §20 | Refuse uncited intermediate commits in three_pass_ok | §12 | [ ] |
+| 21 | §21 | Read assembled item gap numbers for completed coverage | §12 | [ ] |
+| 22 | §22 | Align OPEN_FINDING with dispatcher numbered findings | §12 | [ ] |
 
 ## 1. Every open finding scheduled, fixed or closed
 
@@ -358,8 +365,8 @@ Five open entries were added to `todo/findings.md` after `3435bbf9` (lines 28, 2
 1. Fact-check lines 28, 29, 31, 33, and 35 of `todo/findings.md` against current `HEAD` and `.private/` (without printing secrets or private deny-list values). Done when: each entry is classified as already fixed (with SHA), fixed directly with a regression test, declined with rationale, or scheduled into a new single-responsibility section.
 2. Add any needed single-responsibility sections to `todo/06-global/TODO-04-findings-triage.md`, strike lines 28, 29, 31, 33, and 35 verbatim inside `- ~~...~~` with their dispositions, and sync `todo/implementation-plan.md`. Done when: the Test checkpoint passes and `grep -cE '^- [^~]' todo/findings.md` prints 0.
 
-- [ ] Triage `todo/findings.md` lines 28, 29, and 31 (`design_watch.py` trust caching, smart-mechanics `--base fa89d842` round, and `--effort` removal from `scripts/start-run.ps1` / hand-written launchers): verify each against `HEAD`, fix small repo-local defects or schedule dedicated sections, and strike each line verbatim with its disposition. Done when: lines 28, 29, and 31 are struck with verified SHAs, section IDs, or rationales. Cheaper substitute: striking live repo defects without fixing or scheduling them. Source: `todo/findings.md` lines 28-31.
-- [ ] Triage `todo/findings.md` lines 33 and 35 (`D00 T05 §3` three remaining P1 items in `review-dispatch.py` and `three_pass_ok` P1/P2 items in `todo_graph.py`): verify against `HEAD`, schedule each still-live P1/P2 defect in its own single-responsibility section in `todo/06-global/TODO-04-findings-triage.md`, and strike lines 33 and 35 verbatim with their section IDs. Done when: lines 33 and 35 are struck, every scheduled section resolves via `todo-graph.py resolve`, and `todo/findings.md` has 0 unstruck `- ` lines. Cheaper substitute: declining P1 review/stamp defects without scheduling them. Source: `todo/findings.md` lines 33-35.
+- [x] Triage `todo/findings.md` lines 28, 29, and 31 (`design_watch.py` trust caching, smart-mechanics `--base fa89d842` round, and `--effort` removal from `scripts/start-run.ps1` / hand-written launchers): verify each against `HEAD`, fix small repo-local defects or schedule dedicated sections, and strike each line verbatim with its disposition. Done when: lines 28, 29, and 31 are struck with verified SHAs, section IDs, or rationales. Cheaper substitute: striking live repo defects without fixing or scheduling them. Source: `todo/findings.md` lines 28-31.
+- [x] Triage `todo/findings.md` lines 33 and 35 (`D00 T05 §3` three remaining P1 items in `review-dispatch.py` and `three_pass_ok` P1/P2 items in `todo_graph.py`): verify against `HEAD`, schedule each still-live P1/P2 defect in its own single-responsibility section in `todo/06-global/TODO-04-findings-triage.md`, and strike lines 33 and 35 verbatim with their section IDs. Done when: lines 33 and 35 are struck, every scheduled section resolves via `todo-graph.py resolve`, and `todo/findings.md` has 0 unstruck `- ` lines. Cheaper substitute: declining P1 review/stamp defects without scheduling them. Source: `todo/findings.md` lines 33-35.
 - [ ] Commit: `todo: triage findings lines 28 to 35 (D06 T04 §12)`
 
 **Test checkpoint:** `python scripts/todo-graph.py validate`, `python scripts/todo-graph.py plan --check`, `python -B -m unittest tests.test_forge -k markdown_table`, and `python -c "import pathlib; lines=pathlib.Path('todo/findings.md').read_text(encoding='utf-8').splitlines(); bad=[i+1 for i,l in enumerate(lines) if l.startswith('- ') and not l.startswith('- ~~')]; assert not bad, bad; print('OK 0 unstruck in whole file')"` all exit 0.
@@ -426,6 +433,139 @@ In `kits/todo/templates/scripts/campaign_guard.py`, `fingerprint()` sees no repo
 
 > **Verified:** 2026-12-07 | §15 | 98bf5d4631c746f0e41e33b596d8d76f14fc0581
 > **Review:** `docs/reviews/d06-t04-s15.json`
+
+## 16. Run follow-up smart-mechanics review round from fa89d842
+
+The smart-mechanics review (`docs/reviews/06-global/2026-11-28-smart-mechanics.md`) stopped after round 9 by owner decision (`todo/findings.md:29`), with instructions to run one more round with `--base fa89d842` on the pushed tip (`d68965a2`) and file what it finds. Run that pinned cross-family round into `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`, verify every finding against `HEAD` (`tests/test_agy_design_watch.py`) and `.private/` (without printing secrets), fix any live public-repo defect with a regression test, and record a per-finding disposition table.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Build the historical prompt (`scripts/review-prompt.py --kind round --base fa89d842 --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161 --out <prompt>`) and dispatch the pinned reviewer (`scripts/review-dispatch.py --kind round --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161 --record docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`). Done when: the reviewer's reply and verdict are recorded byte-for-byte.
+2. Reconcile every numbered finding against `HEAD` and `.private/`, fix any live public-repo defect with a before/after regression test, and record the per-finding disposition table in both `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md` (outside the captured reply) and `docs/reviews/06-global/D06-T04-s16.md`. Done when: the Test checkpoint passes.
+
+- [ ] Build the `--base fa89d842 --candidate d68965a2c9ec2b9385c4b29c60706411fdedd161` prompt and dispatch the pinned reviewer into `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md`. Done when: the artifact records the reviewer verdict and findings byte-for-byte. Cheaper substitute: reading `d68965a2` without dispatching the pinned reviewer. Source: `todo/findings.md:29`.
+- [ ] Verify every finding against `HEAD` and `.private/`, fix any still-live public-repo defect with a before/after regression test, file or document any private-overlay findings, and append the per-finding disposition table. Done when: every numbered finding has a verified disposition and `tests.test_agy_design_watch` passes. Cheaper substitute: dropping findings without checking `HEAD` and `.private/`. Source: `todo/findings.md:29`.
+- [ ] Commit: `todo: complete smart-mechanics follow-up review from fa89d842 (D06 T04 §16)`
+
+**Test checkpoint:** `docs/reviews/06-global/D06-T04-s16-smart-mechanics.md` holds the pinned reviewer verdict and disposition table, `python -B -m unittest -v tests.test_agy_design_watch` exits 0, and `python scripts/todo-graph.py validate` exits 0.
+
+## 17. Remove --effort from agy launch in scripts/start-run.ps1
+
+`scripts/start-run.ps1:207` still passes `--effort=$Effort` to `agy` for non-Orchestrator models, which `agy 1.5.20` rejects with `failed to apply model override: --effort is not supported for model "gemini-4-neon-medium"` because Antigravity carries effort in the model name (`-<effort>` suffix). Remove `--effort` from `agy` invocations in `scripts/start-run.ps1`, validate the `-<effort>` suffix on the `agy` model name (preserving Orchestrator handling), and update `tests/test_start_run.py`.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `scripts/start-run.ps1` around lines 67 and 202-215 and `tests/test_start_run.py` (`GeminiRunnerTests`). Done when: all `agy` `--effort` argument and model-suffix handling points are identified.
+2. Remove `--effort` from `agy` invocations in `scripts/start-run.ps1`, validate that non-Orchestrator `agy` models carry a valid `-<effort>` suffix (or compose it cleanly when `-Effort` is supplied without passing `--effort`), and update/add regression tests in `tests/test_start_run.py` checking the actual `agy` arguments. Done when: the Test checkpoint passes on Windows.
+
+- [ ] Remove `--effort` from `agy` invocations in `scripts/start-run.ps1` and validate the `-<effort>` suffix on `agy` model names. Done when: `scripts/start-run.ps1 -Runner agy` never passes `--effort` to `agy` and refuses invalid `agy` model effort suffixes. Cheaper substitute: removing `--effort` without validating the `-<effort>` suffix. Source: `todo/findings.md:31`.
+- [ ] Update and add regression tests in `tests/test_start_run.py` (`GeminiRunnerTests`) asserting the actual `agy` arguments omit `--effort` and verifying `-<effort>` suffix validation (including invalid suffix refusal). Done when: the new assertions fail before the fix and pass after it on Windows. Cheaper substitute: testing only `-DryRun` string output. Source: `todo/findings.md:31`.
+- [ ] Commit: `launchers: remove --effort from agy launch in scripts/start-run.ps1 (D06 T04 §17)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_start_run` exits 0 on Windows (0 skipped in `GeminiRunnerTests`) and `python scripts/todo-graph.py validate` exits 0.
+
+## 18. Remove --effort from external hand-written agy launchers
+
+Hand-written launchers outside `kits/unattended` (`Office`, `Kami`, `GluonStack`, `Wobble` `start-campaign.ps1`; `Isotone` and `Gemail` `panel_slots.py` / `campaign_guard.py`; `Impossible OS` `scripts/lanes.py`; and per-repo `start-run.ps1` launchers) still pass `--effort=<e>` to `agy`, which `agy 1.5.20` rejects. Inspect each named external repository once its campaign is confirmed idle (never mutating a live campaign), remove `--effort` from `agy` invocations, validate the `-<effort>` suffix, and verify actual `agy` arguments in each repo's launcher tests.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Check campaign idle state (`campaign_guard.py` / run markers) for each named external repository (`Office`, `Kami`, `GluonStack`, `Wobble`, `Isotone`, `Gemail`, `Impossible OS`); pause or park this section if any target repo with a live `--effort` bug has a live campaign. Done when: every target repo's idle state and current `agy` invocation lines are verified.
+2. For each idle target repository that still passes `--effort` to `agy`, remove `--effort` from `agy` invocations, validate the `-<effort>` suffix, and verify actual `agy` arguments via that repository's launcher tests. Done when: every listed external launcher is verified fixed or already clean with recorded evidence.
+
+- [ ] Inspect each named external repository (`Office`, `Kami`, `GluonStack`, `Wobble`, `Isotone`, `Gemail`, `Impossible OS`) for idle campaign state and `agy` `--effort` usage (never mutating a live campaign). Done when: every repo's idle state and `--effort` status is verified and recorded. Cheaper substitute: mutating a running campaign or skipping repos without inspecting them. Source: `todo/findings.md:31`.
+- [ ] Remove `--effort` from `agy` invocations, add `-<effort>` suffix validation, and run actual `agy` argument checks in each idle repository that still carries the defect (leaving this section open/parked if any affected campaign is live). Done when: zero named external launchers pass `--effort` to `agy` and each updated repo's tests pass. Cheaper substitute: closing with a deferment while affected repos still pass `--effort`. Source: `todo/findings.md:31`.
+- [ ] Commit: `launchers: verify external hand-written agy launchers omit --effort (D06 T04 §18)`
+
+**Test checkpoint:** Recorded verification for all seven named external repositories confirms zero remaining `--effort` flags on `agy` invocations with `-<effort>` suffix validation and passing launcher argument checks, and `python scripts/todo-graph.py validate` exits 0.
+
+## 19. Unify cited fix SHA in _capped_implemented_shas
+
+In `kits/todo/templates/scripts/lib/todo_graph.py:999`, `_capped_implemented_shas` collects every commit SHA token in `pre_raw`, so a SHA merely mentioned in prose (for example a later revert in parentheses) joins the fix set and can be stamped. Make `_capped_implemented_shas` and `review-dispatch.py`'s `validate_implemented_item` agree on the one commit SHA an `- Implemented:` item cites, sync via `forge.py self-sync`, and add a regression test.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `_capped_implemented_shas` in `kits/todo/templates/scripts/lib/todo_graph.py` and `validate_implemented_item` in `kits/reviewer/templates/scripts/review-dispatch.py`. Done when: the exact single-SHA extraction contract is confirmed.
+2. Update `_capped_implemented_shas` (sharing or mirroring `validate_implemented_item`'s cited-SHA extraction so incidental SHAs in parentheses or prose never join the fix set), run `python forge.py self-sync`, and add a failing-before/passing-after regression test in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
+
+- [ ] Align `_capped_implemented_shas` in `kits/todo/templates/scripts/lib/todo_graph.py` with `validate_implemented_item` so only the one cited fix SHA of an `- Implemented:` item joins the fix set (never an incidental SHA mentioned in parentheses or prose), then run `python forge.py self-sync`. Done when: an incidental SHA in an `- Implemented:` item is refused as the stamp SHA. Cheaper substitute: stripping only parentheses without matching `validate_implemented_item`. Source: `todo/findings.md:35`.
+- [ ] Add a regression test in `tests/test_todo_graph.py` where an `- Implemented:` item mentions an incidental commit SHA in parentheses and attempts to stamp that incidental SHA. Done when: the test fails before the fix and passes after it. Cheaper substitute: testing only a single-SHA line. Source: `todo/findings.md:35`.
+- [ ] Commit: `todo: unify cited fix SHA in _capped_implemented_shas (D06 T04 §19)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k capped_implemented_sha` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 20. Refuse uncited intermediate commits in three_pass_ok
+
+In `kits/todo/templates/scripts/lib/todo_graph.py:2046-2079`, `three_pass_ok` verifies that each cited fix SHA lies in `last..sha`, but does not refuse an uncited commit between two cited fixes (such as a revert of the first fix) on either `completed` or `capped` verdict paths. Require every commit in `last..sha` (excluding legacy-frozen receipts) to be accounted for by a cited fix on both `completed` and `capped`, sync via `forge.py self-sync`, and add regression tests.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `three_pass_ok` (`verdict in ("capped", "completed")`) in `kits/todo/templates/scripts/lib/todo_graph.py` and existing `completed`/`capped` receipts in `docs/reviews/`. Done when: existing stamped receipts and the `git rev-list <last>..<sha>` check are verified.
+2. Require every commit in `last..sha` to be a cited fix on both `completed` and `capped` (preserving compatibility with historical frozen receipts if any), run `python forge.py self-sync`, and add regression tests in `tests/test_todo_graph.py` covering an uncited intervening revert commit on both `completed` and `capped`. Done when: the Test checkpoint passes.
+
+- [ ] Update `three_pass_ok` in `kits/todo/templates/scripts/lib/todo_graph.py` to refuse any uncited intermediate commit in `last..sha` on both `completed` and `capped` verdict paths, then run `python forge.py self-sync`. Done when: an uncited commit between `last` and `sha` is refused for both `completed` and `capped`. Cheaper substitute: enforcing the check only on `completed` and leaving `capped` exposed. Source: `todo/findings.md:35`.
+- [ ] Add regression tests in `tests/test_todo_graph.py` placing an uncited revert commit between two cited fixes and verifying `stamp` refuses both `completed` and `capped`. Done when: both tests fail before the fix and pass after it. Cheaper substitute: testing only `completed`. Source: `todo/findings.md:35`.
+- [ ] Commit: `todo: refuse uncited intermediate commits in three_pass_ok (D06 T04 §20)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k uncited_intermediate` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 21. Read assembled item gap numbers for completed coverage
+
+In `kits/todo/templates/scripts/lib/todo_graph.py:2073`, `three_pass_ok` checks `completed` gap coverage by scanning raw first lines (`notes`) with `re.search(rf"\b(?:gap|finding) {n}\b", line, re.I)`, while evidence validation reads assembled multi-line items. As a result, a gap number on a continuation line is missed and one item mentioning another gap number in prose falsely covers it. Parse each assembled `- Implemented:` item's own declared gap number(s) via the dispatcher's item parser, sync via `forge.py self-sync`, and add regression tests.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `three_pass_ok` gap-coverage checking in `kits/todo/templates/scripts/lib/todo_graph.py:2049-2076` and `dispatch._iter_implemented_items` / `_extract_gap_numbers` in `kits/reviewer/templates/scripts/review-dispatch.py`. Done when: the exact gap-declaration syntax per assembled item is confirmed.
+2. Replace the raw-line `re.search` scan with assembled-item declared gap extraction (rejecting incidental cross-mentions of another gap number in prose while accepting continuation-line declarations), run `python forge.py self-sync`, and add regression tests in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
+
+- [ ] Update `three_pass_ok` in `kits/todo/templates/scripts/lib/todo_graph.py` to compute `completed` gap coverage from each assembled `- Implemented:` item's own declared gap number(s) rather than raw first-line `re.search`, then run `python forge.py self-sync`. Done when: an item mentioning another gap number in prose does not falsely cover that gap. Cheaper substitute: keeping `re.search` over raw `notes` lines. Source: `todo/findings.md:35`.
+- [ ] Add regression tests in `tests/test_todo_graph.py` proving both that an incidental prose mention of `gap 2` inside gap 1's `- Implemented:` item fails coverage and that a valid assembled multi-line item passes. Done when: the false-credit test fails before the fix and passes after it. Cheaper substitute: testing only single-line happy paths. Source: `todo/findings.md:35`.
+- [ ] Commit: `todo: read assembled item gap numbers for completed coverage (D06 T04 §21)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k completed_gap_coverage` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+## 22. Align OPEN_FINDING with dispatcher numbered findings
+
+In `kits/todo/templates/scripts/lib/todo_graph.py:72`, `OPEN_FINDING` uses `(?!.{0,24}\bclosed\b)` and requires a dot separator (`\.`), so it disagrees with `review-dispatch.py` on valid open findings such as `2. **P3.** Keep closed records.` (wrongly skipped because `closed` appears within 24 chars) and `2) **P3.**` (wrongly skipped because of `)`). Align `OPEN_FINDING` with the dispatcher's numbered-finding parser so both agree on open vs closed findings, sync via `forge.py self-sync`, and add regression tests.
+
+**Phase:** 10
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Inspect `OPEN_FINDING` in `kits/todo/templates/scripts/lib/todo_graph.py:72` and the numbered-finding / closed-item parser in `kits/reviewer/templates/scripts/review-dispatch.py`. Done when: the exact parity gap between both parsers is confirmed.
+2. Align `OPEN_FINDING` (or delegate to the shared dispatcher helper) so `2. **P3.** Keep closed records.` and `2) **P3.**` are recognized as open findings while genuinely closed entries (`1. **closed.** ...`) remain excluded, run `python forge.py self-sync`, and add regression tests in `tests/test_todo_graph.py`. Done when: the Test checkpoint passes.
+
+- [ ] Align `OPEN_FINDING` in `kits/todo/templates/scripts/lib/todo_graph.py` with `review-dispatch.py` so `2. **P3.** Keep closed records.` and `2) **P3.**` are matched as open findings while closed-status items remain excluded, then run `python forge.py self-sync`. Done when: both parsers agree on all open and closed numbered-finding forms. Cheaper substitute: shortening the 24-char lookahead window instead of matching closed-status markers accurately. Source: `todo/findings.md:35`.
+- [ ] Add regression tests in `tests/test_todo_graph.py` covering `2. **P3.** Keep closed records.`, `2) **P3.**`, and `1. **closed.** ...` parity with `review-dispatch.py`. Done when: the new tests fail before the fix and pass after it. Cheaper substitute: testing only `1. **P3.**` with a dot. Source: `todo/findings.md:35`.
+- [ ] Commit: `todo: align OPEN_FINDING with dispatcher numbered findings (D06 T04 §22)`
+
+**Test checkpoint:** `python -B -m unittest -v tests.test_todo_graph -k open_finding_parity` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
 
 ## Verification
 

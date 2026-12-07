@@ -238,7 +238,7 @@ Sections: 27 | Checklist items: 173
 
 ### Phase 10: Public release: private overlay and the Neon writer
 
-Sections: 46 | Checklist items: 219
+Sections: 53 | Checklist items: 240
 
 | Status | Reference   | Deliverable                                                          | Needs       | Items |
 | ------ | ----------- | -------------------------------------------------------------------- | ----------- | ----- |
@@ -275,6 +275,13 @@ Sections: 46 | Checklist items: 219
 | [ ]    | D06 T04 §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup         | none        | 3     |
 | [ ]    | D06 T04 §14 | Audit fleet kit adoption and close drift on lines 8 and 9            | none        | 3     |
 | [x]    | D06 T04 §15 | Hold heartbeat stall count while background task is RUNNING          | none        | 3     |
+| [ ]    | D06 T04 §16 | Run follow-up smart-mechanics review round from fa89d842             | none        | 3     |
+| [ ]    | D06 T04 §17 | Remove --effort from agy launch in scripts/start-run.ps1             | none        | 3     |
+| [ ]    | D06 T04 §18 | Remove --effort from external hand-written agy launchers             | none        | 3     |
+| [ ]    | D06 T04 §19 | Unify cited fix SHA in _capped_implemented_shas                      | none        | 3     |
+| [ ]    | D06 T04 §20 | Refuse uncited intermediate commits in three_pass_ok                 | none        | 3     |
+| [ ]    | D06 T04 §21 | Read assembled item gap numbers for completed coverage               | none        | 3     |
+| [ ]    | D06 T04 §22 | Align OPEN_FINDING with dispatcher numbered findings                 | none        | 3     |
 | [ ]    | D06 T05 §1  | Optional mechanics kit with the shared report-only caller            | third-party | 9     |
 | [ ]    | D06 T05 §7  | Call and spend budget in the shared caller                           | third-party | 8     |
 | [ ]    | D06 T05 §2  | Spiral detector in the reviewer kit's dispatcher                     | third-party | 7     |
@@ -300,6 +307,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 187/210 verified sections, 5 ready to run now.
+Progress: 187/217 verified sections, 5 ready to run now.
 
-Checklist: 1333/1457 items completed (includes Commit items).
+Checklist: 1335/1478 items completed (includes Commit items).
