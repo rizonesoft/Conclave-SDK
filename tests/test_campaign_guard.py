@@ -1235,6 +1235,41 @@ class Lifecycle(Workspace):
         self.assertEqual(cli("end", "--session", SESSION, "--reason", "nonsense").returncode, 1)
         self.assertEqual(cli("frobnicate").returncode, 2)
 
+    def test_lower_phase_ready_row_prompts_repoint_under_plan_scope_and_skill_copies(self):
+        # When scope=plan holds a higher phase (e.g. 10) and a lower phase (0) has a ready row,
+        # stop_hook must direct the session to re-point in place to Phase 0; scope=phase stays on Phase 10.
+        self.write(
+            "scripts/todo-graph.py",
+            "import json\n"
+            "print(json.dumps([\n"
+            "  {'ref': 'D00 T05 §8', 'title': 'Lower phase row', 'phase': 0},\n"
+            "  {'ref': 'D06 T04 §9', 'title': 'Higher phase row', 'phase': 10},\n"
+            "]))\n",
+        )
+        guard.acquire(self.root, SESSION, 10, RUN_FILE, "job-1", scope="plan")
+        plan_out = self.hook()
+        self.assertIsNotNone(plan_out)
+        self.assertEqual(plan_out["decision"], "block")
+        self.assertIn("D00 T05 §8", plan_out["reason"])
+        self.assertIn("Lower phase 0 has a ready row while the guard is on Phase 10", plan_out["reason"])
+        self.assertIn("acquire with --phase 0", plan_out["reason"])
+
+        guard.acquire(self.root, SESSION, 10, RUN_FILE, "job-1", scope="phase")
+        phase_out = self.hook()
+        self.assertIsNotNone(phase_out)
+        self.assertEqual(phase_out["decision"], "block")
+        self.assertIn("D06 T04 §9", phase_out["reason"])
+        self.assertNotIn("Lower phase 0", phase_out["reason"])
+
+        # All three generated agent copies of process-plan and process-phase must carry the lower-phase check.
+        repo_root = Path(__file__).resolve().parents[1]
+        for agent_dir in (".claude", ".agents", ".codex"):
+            for skill in ("process-plan", "process-phase"):
+                text = (repo_root / agent_dir / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+                self.assertIn("lower phase", text.lower(), msg=f"missing lower-phase check in {agent_dir}/{skill}")
+                self.assertIn("query ready --have auto", text, msg=f"missing query ready in {agent_dir}/{skill}")
+                self.assertIn("helio inbox", text, msg=f"missing helio inbox check in {agent_dir}/{skill}")
+
 
 if __name__ == "__main__":
     unittest.main()

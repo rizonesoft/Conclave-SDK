@@ -303,14 +303,9 @@ def _run_tree(argv: list, cwd: str, timeout: float) -> tuple[int, str, str] | No
     return proc.returncode, out, err
 
 
-def ready_rows(root: str, timeout: float = 300.0, phase: int | None = None) -> tuple[int | None, str]:
-    """How many rows `query ready` offers, and the first one, or (None, "") when the query cannot be read.
-
-    The SDK's todo-graph prints a JSON list of ready rows; a graph that prints a `N runnable now` summary (Isotone's)
-    is read by that line instead. With `phase`, only that phase's rows count. The text summary does not say which
-    phase a row is in, so for a phase it is unknown (None, ""): a phase run then ends on its own closeout or park
-    marker, never on another phase's count, and is never pointed at another phase's row.
-    """
+def _ready_rows_info(root: str, timeout: float = 300.0,
+                     phase: int | None = None) -> tuple[int | None, str, int | None]:
+    """Return `(count, first_label, first_phase)` from `query ready --have auto`."""
     # The session's own set (`--have auto`, D03 T01 §10): a row needing a host this session lacks is not runnable
     # here, so it never holds the turn open. A graph without the flag (an older kit, Isotone's) is asked without it.
     done = None
@@ -318,11 +313,11 @@ def ready_rows(root: str, timeout: float = 300.0, phase: int | None = None) -> t
         done = _run_tree([sys.executable, os.path.join(root, "scripts", "todo-graph.py"), "query", "ready", *extra],
                          root, max(timeout, 1.0))
         if done is None:
-            return None, ""
+            return None, "", None
         if done[0] == 0 or "--have" not in done[2]:
             break
     if done[0] != 0:
-        return None, ""
+        return None, "", None
     out = done[1].strip()
     try:
         rows = json.loads(out)
@@ -333,12 +328,25 @@ def ready_rows(root: str, timeout: float = 300.0, phase: int | None = None) -> t
             rows = [r for r in rows if isinstance(r, dict) and r.get("phase") == phase]
         first = rows[0] if rows else {}
         label = f"{first.get('ref', '')}  {first.get('title', '')}".strip() if isinstance(first, dict) else ""
-        return len(rows), label
+        first_phase = first.get("phase") if isinstance(first, dict) and isinstance(first.get("phase"), int) and not isinstance(first.get("phase"), bool) else None
+        return len(rows), label, first_phase
     counts = re.findall(r"(\d+) runnable now", out)
     if not counts or phase is not None:
-        return None, ""
+        return None, "", None
     lines = [ln.strip() for ln in out.splitlines() if ln.strip() and "runnable now" not in ln]
-    return int(counts[-1]), (lines[0] if lines else "")
+    return int(counts[-1]), (lines[0] if lines else ""), None
+
+
+def ready_rows(root: str, timeout: float = 300.0, phase: int | None = None) -> tuple[int | None, str]:
+    """How many rows `query ready` offers, and the first one, or (None, "") when the query cannot be read.
+
+    The SDK's todo-graph prints a JSON list of ready rows; a graph that prints a `N runnable now` summary (Isotone's)
+    is read by that line instead. With `phase`, only that phase's rows count. The text summary does not say which
+    phase a row is in, so for a phase it is unknown (None, ""): a phase run then ends on its own closeout or park
+    marker, never on another phase's count, and is never pointed at another phase's row.
+    """
+    count, label, _ = _ready_rows_info(root, timeout=timeout, phase=phase)
+    return count, label
 
 
 def open_rows(root: str, timeout: float = 300.0) -> int | None:
@@ -861,8 +869,8 @@ def stop_decision(root: str, session: str) -> dict | None:
             return None
     deadline = time.monotonic() + _env_int("CAMPAIGN_HOOK_BUDGET_SECONDS", int(HOOK_BUDGET_SECONDS))
     phase_only = guard.get("scope") == "phase"
-    ready, next_row = ready_rows(root, timeout=_remaining(deadline) / 2,
-                                 phase=guard.get("phase") if phase_only else None)
+    ready, next_row, next_phase = _ready_rows_info(root, timeout=_remaining(deadline) / 2,
+                                                   phase=guard.get("phase") if phase_only else None)
     if ready == 0:
         return None  # nothing runnable here: blocking cannot produce work that does not exist
     print_ = fingerprint(root, run_rel, run_text, deadline)
@@ -902,6 +910,12 @@ def stop_decision(root: str, session: str) -> dict | None:
               f"red CI (repair it) or a status report is not a stop.")
     if next_row:
         reason += f" Next ready row: {next_row}."
+    guard_phase = guard.get("phase")
+    if (not phase_only and isinstance(next_phase, int) and isinstance(guard_phase, int)
+            and not isinstance(guard_phase, bool) and next_phase < guard_phase):
+        reason += (f" Lower phase {next_phase} has a ready row while the guard is on Phase {guard_phase}: "
+                   f"re-point the guard in place to Phase {next_phase} (acquire with --phase {next_phase} "
+                   f"and its run file, never end) and take it next.")
     reason += (f" Finished means a '## Closeout{tag}' heading or a column-0 'PARKED <UTC>{tag} <reason>' line in the "
                f"run file. Escalating to the operator ends the run first: write a column-0 'PARKED <UTC>{tag} "
                f"escalation: <cause>' line, run 'python scripts/campaign_guard.py end --session {session} --reason "
