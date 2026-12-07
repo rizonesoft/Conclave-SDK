@@ -1,0 +1,126 @@
+{
+  "ref": "D06 T04 \u00a715",
+  "title": "Hold heartbeat stall count while background task is RUNNING",
+  "implementation_sha": "98bf5d4631c746f0e41e33b596d8d76f14fc0581",
+  "date": "2026-12-07",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/06-global/D06-T04-s15.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "python -B -m unittest -v tests.test_campaign_guard -k heartbeat -> OK, 6 tests passed, exit 0",
+    "python -B -m unittest -v tests.test_process_plan_guard -> OK, 8 tests passed, exit 0",
+    "python forge.py skill-copies --check -> OK, changed=[] stray=[], exit 0",
+    "python -B -m unittest tests.test_forge -k self_sync -> OK, 1 test passed, exit 0",
+    "python scripts/todo-graph.py validate -> valid: 210 sections, exit 0",
+    "CI tests.yml 8/8 green on 98bf5d46: https://github.com/rizonesoft/Conclave-SDK/actions/runs/47780621868"
+  ],
+  "completion": {
+    "report": "docs/reviews/06-global/D06-T04-s15.md",
+    "verdict": "completed",
+    "candidate": "f76ddc523e2af02eed189acc07b7d58e006d9783",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/06-global/D06-T04-s15.md",
+    "candidate": "9339791d5f86921a42bde7c802278436dc1a09cb",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan",
+      "simplest"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "9339791d5f86921a42bde7c802278436dc1a09cb",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "threat_model": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "audit_rate": 0.1,
+    "plan_self_check": true,
+    "done_when_check": true,
+    "lenses": {
+      "simplest": "What is the simplest design that meets this section in full, and which planned part could be cut?"
+    },
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan",
+        "simplest"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "medium",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    }
+  },
+  "passes_spent": 7,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-07T07:27:39Z",
+      "candidate": "ae46084f4fba20c4a21c6dee6023097084afb13f",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-07T07:36:45Z",
+      "candidate": "537cf75310263131401492b99bbbd28524b60183",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-07T07:44:22Z",
+      "candidate": "a688708073403b94978aab0c4f7b3713f3456f3c",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-07T07:53:34Z",
+      "candidate": "f76ddc523e2af02eed189acc07b7d58e006d9783",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}
