@@ -527,6 +527,7 @@ def _iter_bounded_slices(text, max_bytes=_STDIN_BATCH_MAX_BYTES, overlap=_STDIN_
 
 
 _STDIN_VERIFY_MAX_BYTES = 4096
+_STDIN_VERIFY_MAX_RETRIES = 16
 
 
 def _flush_stdin_batch(gitleaks_exe, cfg_path, ign_path, report_path, chunk_lines, chunk_meta, tmp_dir):
@@ -547,27 +548,39 @@ def _flush_stdin_batch(gitleaks_exe, cfg_path, ign_path, report_path, chunk_line
         return [], err
     out = []
     verified_spans = {}
+    empty_ign = None
+    retries_used = 0
+    can_split = len(phys_lines) > 1 and len(payload) > _STDIN_VERIFY_MAX_BYTES
     for item in items:
         rule = item.get("RuleID", "unknown")
         start_no = int(item.get("StartLine", 1))
         end_no = int(item.get("EndLine", start_no))
         pos = max(0, min(len(phys_meta) - 1, start_no - 1))
         end_pos = max(pos, min(len(phys_meta) - 1, end_no - 1))
-        if len(phys_lines) > 1:
+        if can_split:
             span_payload = ("\n".join(phys_lines[pos:end_pos + 1]) + "\n").encode("utf-8", "replace")
             if len(span_payload) <= _STDIN_VERIFY_MAX_BYTES:
                 # gitleaks stdin reads fixed-size byte chunks (10 KiB+) and can split a line mid-token,
-                # dropping trailing stopwords; re-check short intact spans standalone to confirm.
-                # Spans larger than _STDIN_VERIFY_MAX_BYTES preserve the original finding fail-closed.
+                # dropping trailing stopwords; re-check short intact spans standalone with an empty
+                # ignore file (the batch already applied ign_path at original line coordinates).
+                # Spans larger than _STDIN_VERIFY_MAX_BYTES or beyond the retry budget fail closed.
                 span_key = (pos, end_pos)
-                if span_key not in verified_spans:
+                if span_key not in verified_spans and retries_used < _STDIN_VERIFY_MAX_RETRIES:
+                    if empty_ign is None:
+                        empty_ign = os.path.join(tmp_dir, ".gitleaksignore-verify")
+                        try:
+                            with open(empty_ign, "wb"):
+                                pass
+                        except OSError:
+                            return [], "failed creating empty verify ignore file"
+                    retries_used += 1
                     v_items, v_err = _run_gitleaks_stdin(
-                        gitleaks_exe, cfg_path, ign_path, report_path, span_payload, tmp_dir,
+                        gitleaks_exe, cfg_path, empty_ign, report_path, span_payload, tmp_dir,
                     )
                     if v_err:
                         return [], v_err
                     verified_spans[span_key] = {vi.get("RuleID", "unknown") for vi in v_items}
-                if rule not in verified_spans[span_key]:
+                if span_key in verified_spans and rule not in verified_spans[span_key]:
                     continue
         out.append((phys_meta[pos], rule))
     return out, None
