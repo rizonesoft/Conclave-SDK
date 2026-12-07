@@ -4154,7 +4154,7 @@ class PgidCleanupTests(unittest.TestCase):
             pass_fds=(child_sock.fileno(), pipe_r),
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             start_new_session=True, env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=windowless(),
         )
         child_sock.close()
         os.close(pipe_r)
