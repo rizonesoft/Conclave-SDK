@@ -4124,25 +4124,54 @@ class PgidCleanupTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix" and Path("/proc").is_dir(), "live /proc process-group test on Linux/WSL")
     def test_pgid_live_posix_exited_leader_with_tagged_child_cleans_up(self):
-        # Spawn a new process group whose leader spawns a tagged sleeping child and exits immediately.
+        # Spawn a new process group whose leader spawns a tagged child holding an exit-on-EOF pipe,
+        # opens os.pidfd_open(c.pid) while c is its unwaited child (zero PID-recycle window), transfers
+        # that pidfd over SCM_RIGHTS to this test, and exits.
+        import array
         import select
+        import socket
         session = f"live-s13-{os.getpid()}"
         started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         env = dict(os.environ, **{self.run.TAG: session})
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        pipe_r, pipe_w = os.pipe()
+        os.set_inheritable(child_sock.fileno(), True)
+        os.set_inheritable(pipe_r, True)
         code = (
-            "import os, subprocess, sys; "
-            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
-            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL); "
-            "print(os.getpgrp(), c.pid, flush=True)"
+            "import array, os, select, socket, subprocess, sys; "
+            "sock_fd, rfd = int(sys.argv[1]), int(sys.argv[2]); "
+            "c = subprocess.Popen([sys.executable, '-c', "
+            "'import select, sys; select.select([int(sys.argv[1])], [], [], 60)', str(rfd)], "
+            "pass_fds=(rfd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL); "
+            "os.close(rfd); "
+            "pfd = os.pidfd_open(c.pid); "
+            "s = socket.socket(fileno=sock_fd); "
+            "s.sendmsg([f'{os.getpgrp()} {c.pid}'.encode()], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [pfd]))]); "
+            "os.close(pfd); s.close()"
         )
-        leader = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
-                                  start_new_session=True, env=env)
+        leader = subprocess.Popen(
+            [sys.executable, "-c", code, str(child_sock.fileno()), str(pipe_r)],
+            pass_fds=(child_sock.fileno(), pipe_r),
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            start_new_session=True, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        child_sock.close()
+        os.close(pipe_r)
         child_fd = None
         try:
-            out, _ = leader.communicate(timeout=15)
-            pgid_s, child_s = out.strip().split()
-            pgid, child_pid = int(pgid_s), int(child_s)
-            child_fd = os.pidfd_open(child_pid)
+            parent_sock.settimeout(15.0)
+            fds = array.array("i")
+            msg, ancdata, _flags, _addr = parent_sock.recvmsg(256, socket.CMSG_SPACE(fds.itemsize))
+            for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                    fds.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+            self.assertEqual(len(fds), 1, "leader did not transfer child pidfd")
+            child_fd = fds[0]
+            _, err = leader.communicate(timeout=15)
+            self.assertEqual(leader.returncode, 0, err)
+            pgid_s, _child_s = msg.decode().strip().split()
+            pgid = int(pgid_s)
             self.assertEqual(select.select([child_fd], [], [], 0)[0], [], "child must be alive before cleanup")
             self.assertFalse(Path(f"/proc/{pgid}").exists(), "leader should have exited")
             marker = {"session": session, "pgid": pgid, "started": started}
@@ -4153,6 +4182,8 @@ class PgidCleanupTests(unittest.TestCase):
             self.assertEqual(select.select([child_fd], [], [], 2.0)[0], [child_fd],
                              "child process did not terminate during end_run_processes")
         finally:
+            parent_sock.close()
+            os.close(pipe_w)  # EOF immediately wakes and exits the child even if setup was interrupted before recvmsg
             if child_fd is not None:
                 try:
                     if not select.select([child_fd], [], [], 0)[0]:
