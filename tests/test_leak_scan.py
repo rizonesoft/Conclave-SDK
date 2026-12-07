@@ -2126,6 +2126,43 @@ class LiveDocsScrubTests(unittest.TestCase):
             self.assertEqual(neg_hits, ["doc#0:0 [deny-list:path]", "doc#0:1 [deny-list]"])
             self.assertNotIn(sample, " ".join(neg_hits))
 
+    def test_flush_stdin_batch_rechecks_intact_span_against_gitleaks_chunk_split(self):
+        """Mid-line chunk splits in gitleaks stdin must not fire false positives while real secrets stay caught."""
+        gitleaks_exe = shutil.which("gitleaks")
+        if not gitleaks_exe:
+            self.skipTest("gitleaks not installed")
+        tmp_dir, cfg_path, ign_path, err = leak_scan._create_trusted_gitleaks_dir(str(ROOT), "")
+        self.assertIsNone(err)
+        self.addCleanup(leak_scan._cleanup_temp_dir, tmp_dir)
+        report_path = os.path.join(tmp_dir, "stdin-report.json")
+
+        # Build a ~80 KB batch containing benign stopword-bearing lines at staggered byte offsets so at least one
+        # straddles gitleaks's internal fixed-size stdin read chunk boundary (e.g. 10 KB / 64 KB).
+        benign = 'api_key = "02-gates-and-skill-source"'
+        staggered_lines = []
+        staggered_meta = []
+        for i in range(2200):
+            staggered_lines.append(benign if i % 3 == 0 else f"pad-line-{i:04d}-{'a' * (i % 19)}")
+            staggered_meta.append(("c1d3c1fe309d", f"file-{i}"))
+        hits, ferr = leak_scan._flush_stdin_batch(
+            gitleaks_exe, cfg_path, ign_path, report_path, staggered_lines, staggered_meta, tmp_dir,
+        )
+        self.assertIsNone(ferr)
+        self.assertEqual(hits, [], f"chunk-split false positive survived re-check: {hits}")
+
+        # A real secret (assembled at runtime) in a multi-line batch must still be reported.
+        real_tok = "sk-" + "proj-" + "a9B8c7D6e5F4g3H2i1J0k9L8m7N6o5P4"
+        real_lines = ["benign-prefix-line", f'api_key = "{real_tok}"', "benign-suffix-line"]
+        real_meta = [("deadbeef0000", "a"), ("deadbeef0000", "b"), ("deadbeef0000", "c")]
+        real_hits, rerr = leak_scan._flush_stdin_batch(
+            gitleaks_exe, cfg_path, ign_path, report_path, real_lines, real_meta, tmp_dir,
+        )
+        self.assertIsNone(rerr)
+        self.assertTrue(
+            any(m == ("deadbeef0000", "b") for m, _ in real_hits),
+            f"real secret in multi-line batch must be reported: {real_hits}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

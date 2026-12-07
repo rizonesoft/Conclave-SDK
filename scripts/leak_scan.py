@@ -537,10 +537,27 @@ def _flush_stdin_batch(gitleaks_exe, cfg_path, ign_path, report_path, chunk_line
     if err:
         return [], err
     out = []
+    verified_spans = {}
     for item in items:
         rule = item.get("RuleID", "unknown")
-        line_no = item.get("StartLine", 1)
-        pos = max(0, min(len(chunk_meta) - 1, int(line_no) - 1))
+        start_no = int(item.get("StartLine", 1))
+        end_no = int(item.get("EndLine", start_no))
+        pos = max(0, min(len(chunk_meta) - 1, start_no - 1))
+        end_pos = max(pos, min(len(chunk_meta) - 1, end_no - 1))
+        if len(chunk_lines) > 1:
+            # gitleaks stdin reads fixed-size byte chunks and can split a line mid-token, dropping
+            # trailing stopwords (e.g. "-source"); re-check the intact span standalone to confirm.
+            span_key = (pos, end_pos)
+            if span_key not in verified_spans:
+                span_payload = ("\n".join(chunk_lines[pos:end_pos + 1]) + "\n").encode("utf-8", "replace")
+                v_items, v_err = _run_gitleaks_stdin(
+                    gitleaks_exe, cfg_path, ign_path, report_path, span_payload, tmp_dir,
+                )
+                if v_err:
+                    return [], v_err
+                verified_spans[span_key] = {vi.get("RuleID", "unknown") for vi in v_items}
+            if rule not in verified_spans[span_key]:
+                continue
         out.append((chunk_meta[pos], rule))
     return out, None
 
