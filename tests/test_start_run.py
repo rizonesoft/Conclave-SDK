@@ -438,8 +438,10 @@ class GeminiRunnerTests(unittest.TestCase):
     def test_invalid_agy_model_or_effort_is_refused_before_preview_and_launch(self):
         cases = (
             ("neon_max", ("-Effort", "max")),
+            ("explicit_neon_max", ("-Model", "gemini-4-neon-max")),
             ("explicit_empty", ("-Model", "")),
-            ("whitespace", ("-Model", "gemini-4-neon-high ")),
+            ("internal_whitespace", ("-Model", "gemini-4 neon-medium")),
+            ("orchestrator_whitespace", ("-Model", "gemini-pro-orchestrator v2")),
             ("missing_suffix", ("-Model", "gemini-4-neon")),
             ("unknown_suffix", ("-Model", "gemini-4-neon-turbo")),
             ("empty_base", ("-Model", "-medium")),
@@ -462,32 +464,41 @@ class GeminiRunnerTests(unittest.TestCase):
                     self.assertFalse(self.report.exists(), "stub must not run on refused invocation")
 
     def test_embedded_nul_in_agy_model_is_refused_before_preview_and_launch(self):
-        for mode in ("dry_run", "launch"):
-            with self.subTest(mode=mode):
-                self.report.unlink(missing_ok=True)
-                dry = " -DryRun" if mode == "dry_run" else ""
-                cmd = (
-                    f"& '{SCRIPT}' -Runner agy -AgyPath '{self.stub}' "
-                    f"-GuardFile '{self.folder / 'no-guard.json'}' "
-                    f"-Model ('gemini-4-neon-medium' + [char]0){dry}"
-                )
-                env = dict(os.environ, STUB_REPORT=str(self.report), EXPECTED_TOKEN=SENTINEL,
-                           CLAUDE_CODE_OAUTH_TOKEN=SENTINEL)
-                proc = subprocess.run([PWSH or "pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
-                                      capture_output=True, text=True, timeout=120, env=env,
-                                      stdin=subprocess.DEVNULL, creationflags=windowless())
-                combined = (proc.stdout + proc.stderr).strip()
-                self.assertEqual(proc.returncode, 1, combined)
-                self.assertTrue(combined, "expected a refusal diagnostic for embedded NUL")
-                self.assertNotIn("agy --model=", combined)
-                self.assertFalse(self.report.exists(), "stub must not run when model contains NUL")
+        expressions = (
+            ("plain_internal_nul", "('gemini-4' + [char]0 + '-neon-medium')"),
+            ("orchestrator_internal_nul", "('gemini-pro-orchestrator-' + [char]0 + 'v2')"),
+        )
+        for label, expr in expressions:
+            for mode in ("dry_run", "launch"):
+                with self.subTest(case=label, mode=mode):
+                    self.report.unlink(missing_ok=True)
+                    dry = " -DryRun" if mode == "dry_run" else ""
+                    cmd = (
+                        f"& '{SCRIPT}' -Runner agy -AgyPath '{self.stub}' "
+                        f"-GuardFile '{self.folder / 'no-guard.json'}' "
+                        f"-Model {expr}{dry}"
+                    )
+                    env = dict(os.environ, STUB_REPORT=str(self.report), EXPECTED_TOKEN=SENTINEL,
+                               CLAUDE_CODE_OAUTH_TOKEN=SENTINEL)
+                    proc = subprocess.run([PWSH or "pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                                          capture_output=True, text=True, timeout=120, env=env,
+                                          stdin=subprocess.DEVNULL, creationflags=windowless())
+                    combined = (proc.stdout + proc.stderr).strip()
+                    self.assertEqual(proc.returncode, 1, combined)
+                    self.assertTrue(combined, "expected a refusal diagnostic for embedded NUL")
+                    self.assertNotIn("agy --model=", combined)
+                    self.assertFalse(self.report.exists(), "stub must not run when model contains NUL")
 
-    def test_claude_still_accepts_max_effort(self):
+    def test_claude_still_accepts_max_effort_and_empty_model_default(self):
         proc = run("-Runner", "claude", "-Effort", "max", "-DryRun",
                    "-GuardFile", str(self.folder / "no-guard.json"))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         command = proc.stdout.strip().splitlines()[-1]
         self.assertIn("--model claude-opus-4-6 --effort max", command)
+        empty = run("-Runner", "claude", "-Model", "", "-DryRun",
+                    "-GuardFile", str(self.folder / "no-guard.json"))
+        self.assertEqual(empty.returncode, 0, empty.stdout + empty.stderr)
+        self.assertIn("--model claude-opus-4-6 --effort medium", empty.stdout.strip().splitlines()[-1])
 
 class WindowlessTests(unittest.TestCase):
     def test_every_process_this_file_starts_gets_no_window(self):

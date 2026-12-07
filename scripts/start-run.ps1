@@ -2,7 +2,7 @@
 # permission prompt off and its goal set. The run starts only when the operator starts it, and ends when its window
 # closes, it crashes or the machine restarts: nothing here, or anywhere in the SDK, starts or resumes it on its own.
 #
-#   pwsh scripts/start-run.ps1                    start the run in Claude Code (the latest Opus)
+#   pwsh scripts/start-run.ps1                    start the run in Claude Code (claude-opus-4-6)
 #   pwsh scripts/start-run.ps1 -Runner agy        start it in Antigravity on Gemini 4 Neon (the Gemini runner)
 #   pwsh scripts/start-run.ps1 -InstallShortcut   put "Conclave-SDK Claude campaign" and "Conclave-SDK Gemini campaign"
 #                                                 on the desktop, each running the line above for its runner
@@ -67,15 +67,17 @@ $tokenName = 'CLAUDE_CODE_OAUTH_TOKEN'
 $effortLower = $Effort.ToLowerInvariant()
 $hasExplicitModel = $PSBoundParameters.ContainsKey('Model')
 $hasExplicitEffort = $PSBoundParameters.ContainsKey('Effort')
-if (-not $hasExplicitModel) {
-  $Model = if ($Runner -eq 'agy') { "gemini-4-neon-$effortLower" } else { 'claude-opus-4-6' }
+if ($Runner -eq 'agy') {
+  if (-not $hasExplicitModel) { $Model = "gemini-4-neon-$effortLower" }
+} elseif (-not $Model) {
+  $Model = 'claude-opus-4-6'
 }
 if (-not $GuardFile) { $GuardFile = Join-Path $repo 'build\claude-campaign-guard.json' }
 
 # Each runner's shortcut: its name is also the window title, so the operator can tell the campaigns apart.
 $shortcuts = @(
   @{ Runner = 'claude'; Name = 'Conclave-SDK Claude campaign'; Icon = 'conclave-sdk-campaign-claude.ico'
-     Description = 'Start the Conclave-SDK campaign in Claude Code (the latest Opus)' },
+     Description = 'Start the Conclave-SDK campaign in Claude Code (claude-opus-4-6)' },
   @{ Runner = 'agy'; Name = 'Conclave-SDK Gemini campaign'; Icon = 'conclave-sdk-campaign-gemini.ico'
      Description = 'Start the Conclave-SDK campaign in Google Antigravity on Gemini 4 Neon (medium effort)' }
 )
@@ -205,10 +207,6 @@ if ($Goal.Contains('"') -or $Goal.Contains("`n")) { 'the goal must be one line w
 if ($Goal.Length -gt 4000) { "the goal is $($Goal.Length) characters; Claude Code allows 4,000"; exit 1 }
 
 if ($Runner -eq 'agy') {
-  if (-not $hasExplicitModel -and $effortLower -notin @('low', 'medium', 'high', 'xhigh')) {
-    "unsupported Neon effort '$Effort': gemini-4-neon supports low, medium, high, or xhigh (pass -Model for another model)"
-    exit 1
-  }
   if ([string]::IsNullOrEmpty($Model) -or $Model.IndexOf([char]0) -ge 0 -or $Model -match '\s') {
     "invalid agy model '$Model': must be a non-empty model ID with no whitespace or NUL"
     exit 1
@@ -217,6 +215,10 @@ if ($Runner -eq 'agy') {
     # Orchestrator models manage effort internally across phases and reject --effort.
   } elseif ($Model -cmatch '^.+-(low|medium|high|xhigh|max)$') {
     $modelEffort = $Matches[1]
+    if ($Model -cmatch '^gemini-4-neon-' -and $modelEffort -cnotin @('low', 'medium', 'high', 'xhigh')) {
+      "unsupported Neon effort '$modelEffort': gemini-4-neon supports low, medium, high, or xhigh (pass another -Model for max)"
+      exit 1
+    }
     if ($hasExplicitEffort -and $modelEffort -cne $effortLower) {
       "conflicting -Model '$Model' and -Effort '$Effort': Antigravity carries effort in the model name (expected -$effortLower)"
       exit 1
