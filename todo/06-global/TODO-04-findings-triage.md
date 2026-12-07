@@ -40,7 +40,7 @@ depends_on: ["private-overlay"]
 | 7 | §7 | Verify candidate contract parity in todo_graph stamp | §1 | [x] |
 | 8 | §8 | Support adopted receipts in todo_graph query rounds | §1 | [x] |
 | 9 | §9 | Scope unattended-run stop to this checkout's tmux session | §1 | [x] |
-| 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [ ] |
+| 10 | §10 | Bound test_review_dispatch linger wait and timeout tree | §1 | [x] |
 | 11 | §11 | Pinned review of f630393 mark and campaign shortcuts | §1 | [ ] |
 | 12 | §12 | Triage open findings lines 28 to 35 in todo/findings.md | §1 | [ ] |
 | 13 | §13 | Fail closed on unreadable /proc environ in _pgid_for_cleanup | §1 | [ ] |
@@ -310,9 +310,12 @@ In `kits/reviewer/templates/scripts/tests/test_review_dispatch.py`, the outer te
 
 - [x] Bound the `linger` fixture ready-signal wait in `kits/reviewer/templates/scripts/tests/test_review_dispatch.py` with an explicit deadline so a dead helper fails promptly instead of hanging indefinitely. Done when: the helper exits with a clear timeout failure if the ready signal never arrives. Cheaper substitute: raising a longer sleep without a deadline check. Source: `todo/findings.md:21`.
 - [x] Update the outer timeout and teardown path in `kits/reviewer/templates/scripts/tests/test_review_dispatch.py` to terminate the entire child process tree (both dispatcher and fake reviewer children) on timeout and teardown, then run `python forge.py self-sync`. Done when: no fake reviewer child process survives after timeout or test teardown, and a regression test proves both bounded wait and tree cleanup. Cheaper substitute: calling `proc.kill()` on the direct child only. Source: `todo/findings.md:21`.
-- [ ] Commit: `reviewer: bound test_review_dispatch linger wait and tree teardown (D06 T04 §10)`
+- [x] Commit: `reviewer: bound test_review_dispatch linger wait and tree teardown (D06 T04 §10)`
 
 **Test checkpoint:** `python -B -m unittest -v kits.reviewer.templates.scripts.tests.test_review_dispatch -k linger` and `python -B -m unittest tests.test_forge -k self_sync` both exit 0.
+
+> **Verified:** 2026-12-07 | §10 | 96d06c93e797a3a8e4f49f6ace2a08eb5122e910
+> **Review:** `docs/reviews/d06-t04-s10.json`
 
 ## 11. Pinned review of f630393 mark and campaign shortcuts
 
