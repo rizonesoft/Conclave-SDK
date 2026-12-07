@@ -47,7 +47,7 @@ depends_on: ["private-overlay"]
 | 14 | §14 | Audit fleet kit adoption and close drift on lines 8 and 9 | §1 | [ ] |
 | 15 | §15 | Hold heartbeat stall count while background task is RUNNING | §1 | [x] |
 | 16 | §16 | Run follow-up smart-mechanics review round from fa89d842 | §12 | [ ] |
-| 17 | §17 | Remove --effort from agy launch in scripts/start-run.ps1 | §12 | [ ] |
+| 17 | §17 | Remove --effort from agy launch in scripts/start-run.ps1 | §12 | [x] |
 | 18 | §18 | Remove --effort from external hand-written agy launchers | §12 | [ ] |
 | 19 | §19 | Unify cited fix SHA in _capped_implemented_shas | §12 | [ ] |
 | 20 | §20 | Refuse uncited intermediate commits in three_pass_ok | §12 | [ ] |
@@ -489,9 +489,12 @@ The smart-mechanics review (`docs/reviews/06-global/2026-11-28-smart-mechanics.m
 
 - [x] Remove `--effort` from `agy` invocations in `scripts/start-run.ps1`, compose default `agy` model as `gemini-4-neon-<lowercase-effort>` (refusing `-Effort max` for default Neon while keeping `max` for Claude), validate explicit `agy` model names before `-DryRun` and launch (refusing explicit empty `-Model ''`, whitespace, NUL, invalid/missing/uppercase `-<effort>` suffixes, malformed Orchestrator names, and conflicting explicit `-Model`/`-Effort` with exit 1), and update comments to match. Done when: `scripts/start-run.ps1 -Runner agy` never passes `--effort` to `agy`, composes `gemini-4-neon-<effort>` for `low`/`medium`/`high`/`xhigh`, preserves valid Orchestrator models, and exits 1 with a diagnostic before preview or launch on every invalid combination. Cheaper substitute: removing `--effort` without validating `-<effort>` suffixes, Neon `max`, Orchestrator boundaries, or explicit `-Effort` conflicts. Source: `todo/findings.md:31`.
 - [x] Update and add regression tests in `tests/test_start_run.py` (`GeminiRunnerTests`) asserting full stub `agy` arguments (zero `--effort`) and `CONCLAVE_WRITER_MODEL` for default, `-Effort high`, mixed-case `-Effort High`, explicit `-Model gemini-4-neon-high` (alone and with `-Effort high`), and Orchestrator (`gemini-pro-orchestrator` and a non-empty variant), plus exit-1 refusal with diagnostic, no preview, and no stub run in both `-DryRun` and launch modes for `-Effort max`, `-Model ''`, whitespace, embedded NUL (built in `pwsh`), uppercase suffix, malformed Orchestrator names (`gemini-pro-orchestratorX`, `gemini-pro-orchestrator-`), and conflicting `-Model`/`-Effort`. Done when: the new assertions fail before the fix and pass after it on Windows with 0 skipped in `GeminiRunnerTests`. Cheaper substitute: testing only `-DryRun` string output or omitting explicit-override and refusal boundaries. Source: `todo/findings.md:31`.
-- [ ] Commit: `launchers: remove --effort from agy launch in scripts/start-run.ps1 (D06 T04 §17)`
+- [x] Commit: `launchers: remove --effort from agy launch in scripts/start-run.ps1 (D06 T04 §17)`
 
 **Test checkpoint:** `python -B -m unittest -v tests.test_start_run` exits 0 on Windows (0 skipped in `GeminiRunnerTests`) and `python scripts/todo-graph.py validate` exits 0.
+
+> **Verified:** 2026-12-07 | §17 | 4ef6ec4b7d0c8a79ba2421ba2906bf2955b7cd7b
+> **Review:** `docs/reviews/d06-t04-s17.json`
 
 ## 18. Remove --effort from external hand-written agy launchers
 
