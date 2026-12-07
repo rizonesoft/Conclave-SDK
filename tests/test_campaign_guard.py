@@ -1428,6 +1428,12 @@ class Lifecycle(Workspace):
         with mock.patch.object(guard, "_boot_id", side_effect=["win-boot-58", "win-boot-59"]):
             self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=300.0, max_hold_minutes=120))
             self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb2", mono=600.0, max_hold_minutes=120))
+        # Stored boot ID with unavailable current boot ID (None) also fails closed and expires conservatively.
+        self.write("reboot-none-reset.txt", "changed\n")
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, mono=300.0))
+        with mock.patch.object(guard, "_boot_id", side_effect=["win-boot-58", None]):
+            self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb3", mono=300.0, max_hold_minutes=120))
+            self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb3", mono=600.0, max_hold_minutes=120))
         # On Windows and Linux hosts, _boot_id() returns a non-empty boot identifier.
         self.assertTrue(bool(guard._boot_id()), "_boot_id() must return a non-empty boot identifier on this host")
 

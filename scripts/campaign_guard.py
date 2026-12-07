@@ -1041,7 +1041,7 @@ def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
     second trip ends the run with reason `stall` through `end`'s own path (checked before any progress reset so late
     output never rescues a twice-tripped run). When `active_task` is supplied for a session-owned RUNNING background
     task, `hb_still` is held against `_elapsed_clock()` (CLOCK_BOOTTIME on Linux so suspend counts, time.monotonic()
-    otherwise) plus wall-clock upper bound and boot ID, all sampled inside the repo lock."""
+    otherwise) and `_boot_id()`, sampled inside the repo lock."""
     active_task = _validate_active_task(active_task)
     limit_min, limit_s = _resolve_hold_minutes(max_hold_minutes)
     guard = read_guard(root)
@@ -1090,7 +1090,7 @@ def heartbeat_still(root: str, session: str, active_task: str | None = None, *,
                 f_until = _finite_float(state["bg_hold_mono_until"])
                 f_start = _finite_float(state.get("bg_hold_mono_start"))
                 stored_boot = state.get("bg_hold_boot_id")
-                boot_changed = (stored_boot is not None and cur_boot is not None and stored_boot != cur_boot)
+                boot_changed = (stored_boot is not None and stored_boot != cur_boot)
                 if (f_until is None or f_start is None or mono_now < f_start
                         or f_until > mono_now + limit_s or boot_changed):
                     # Corrupt value, host reboot (changed boot_id or reset uptime), or smaller override: expire conservatively.
