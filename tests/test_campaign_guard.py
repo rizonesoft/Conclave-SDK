@@ -1312,13 +1312,13 @@ class Lifecycle(Workspace):
         self.assertIn("held", first_line)
         expiry = self.state()["bg_hold_until"]
         self.assertAlmostEqual(expiry, t0 + 300 + 3600.0)
-        # 1b. Subsequent held tick does not redundantly rewrite unchanged state file.
+        # 1b. Subsequent held tick at the same timestamp does not redundantly rewrite unchanged state file.
         with mock.patch.object(guard, "_write_json", wraps=guard._write_json) as spy_write:
-            line2 = guard.heartbeat_still(self.root, SESSION, active_task="task-42", now=t0 + 600, max_hold_minutes=60)
+            line2 = guard.heartbeat_still(self.root, SESSION, active_task="task-42", now=t0 + 300, max_hold_minutes=60)
             self.assertIn("held", line2)
-            self.assertEqual(spy_write.call_count, 0, "subsequent held tick must not rewrite unchanged state file")
+            self.assertEqual(spy_write.call_count, 0, "subsequent held tick at unchanged wall time must not rewrite state")
 
-        for i in range(3, 11):
+        for i in range(2, 11):
             line = guard.heartbeat_still(self.root, SESSION, active_task=f"task-{i}", now=t0 + i * 300, max_hold_minutes=240)
             self.assertIn("held", line)
             st = self.state()
@@ -1394,6 +1394,17 @@ class Lifecycle(Workspace):
             line_next = guard.heartbeat_still(self.root, SESSION, active_task="task-z", now=t0 + 120, max_hold_minutes=120)
             self.assertIn("still 2 of", line_next, "expired deadline must not reactivate on a later tick")
 
+        # 7b. Partial backward wall-clock rollback (e.g. 30m rollback at elapsed minute 90 of a 120m hold)
+        # shifts the deadline back so elapsed minute 120 (wall minute 90) still expires and resumes stall counting.
+        self.write("rollback-reset.txt", "changed\n")
+        self.assertIn("progress", guard.heartbeat_still(self.root, SESSION, now=t0))
+        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb", now=t0, max_hold_minutes=120))
+        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb", now=t0 + 90 * 60, max_hold_minutes=120))
+        # Clock rolls back 30 minutes at elapsed minute 90 (wall time is now t0 + 60m); 30m remain -> still held.
+        self.assertIn("held", guard.heartbeat_still(self.root, SESSION, active_task="task-rb", now=t0 + 60 * 60, max_hold_minutes=120))
+        # 30 real minutes pass (elapsed minute 120, wall time is t0 + 90m) -> hold must expire now!
+        self.assertIn("still 1 of", guard.heartbeat_still(self.root, SESSION, active_task="task-rb", now=t0 + 90 * 60, max_hold_minutes=120))
+
         # 8. Unreadable/corrupt state file raises GuardError in heartbeat_still and fails open in stop_hook,
         # preserving the state file intact for retry in both observers.
         guard.heartbeat_still(self.root, SESSION, now=t0 + 120)
@@ -1434,6 +1445,17 @@ class Lifecycle(Workspace):
         self.assertIn("of 15m", r_hold.stdout)
         before = state_path.read_bytes()
 
+        # Positive overrides above one day (e.g. 1441 minutes) are accepted on both CLI and env var.
+        r_long = cli("--active-task", "task-long", "--max-hold-minutes", "1441")
+        self.assertEqual(r_long.returncode, 0, r_long.stderr)
+        self.assertIn("held", r_long.stdout)
+        self.assertIn("of 1441m", r_long.stdout)
+        r_long_env = cli("--active-task", "task-long", env_extra={"CAMPAIGN_MAX_BACKGROUND_HOLD_MINUTES": "1441"})
+        self.assertEqual(r_long_env.returncode, 0, r_long_env.stderr)
+        self.assertIn("held", r_long_env.stdout)
+        self.assertIn("of 1441m", r_long_env.stdout)
+        before = state_path.read_bytes()
+
         # Invalid CLI arguments and invalid env overrides must refuse with exit 1 and leave state byte-identical.
         for bad_args in (
             ("--active-task", ""),
@@ -1446,14 +1468,13 @@ class Lifecycle(Workspace):
             ("--max-hold-minutes", "-5"),
             ("--max-hold-minutes", "abc"),
             ("--max-hold-minutes", "1" + "0" * 309),
-            ("--max-hold-minutes", "1441"),
             ("--unknown-flag", "1"),
         ):
             r_bad = cli(*bad_args)
             self.assertEqual(r_bad.returncode, 1, f"expected refusal for {bad_args}, got {r_bad.stdout!r}")
             self.assertEqual(state_path.read_bytes(), before, f"refusal for {bad_args} mutated state")
 
-        for bad_env in ("0", "abc", "1" + "0" * 309, "1441"):
+        for bad_env in ("0", "abc", "1" + "0" * 309):
             r_env = cli(env_extra={"CAMPAIGN_MAX_BACKGROUND_HOLD_MINUTES": bad_env})
             self.assertEqual(r_env.returncode, 1, f"expected refusal for env={bad_env!r}")
             self.assertEqual(state_path.read_bytes(), before)
