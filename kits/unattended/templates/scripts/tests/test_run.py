@@ -4125,6 +4125,7 @@ class PgidCleanupTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix" and Path("/proc").is_dir(), "live /proc process-group test on Linux/WSL")
     def test_pgid_live_posix_exited_leader_with_tagged_child_cleans_up(self):
         # Spawn a new process group whose leader spawns a tagged sleeping child and exits immediately.
+        import select
         session = f"live-s13-{os.getpid()}"
         started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         env = dict(os.environ, **{self.run.TAG: session})
@@ -4136,27 +4137,32 @@ class PgidCleanupTests(unittest.TestCase):
         )
         leader = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
                                   start_new_session=True, env=env)
-        pgid = leader.pid
-        child_pid = None
+        child_fd = None
         try:
             out, _ = leader.communicate(timeout=15)
             pgid_s, child_s = out.strip().split()
             pgid, child_pid = int(pgid_s), int(child_s)
+            child_fd = os.pidfd_open(child_pid)
+            self.assertEqual(select.select([child_fd], [], [], 0)[0], [], "child must be alive before cleanup")
             self.assertFalse(Path(f"/proc/{pgid}").exists(), "leader should have exited")
             marker = {"session": session, "pgid": pgid, "started": started}
             self.assertEqual(self.run._pgid_for_cleanup(marker), pgid)
             left = self.run.end_run_processes(session, None, grace=0.2, marker=marker)
             self.assertEqual(left, [])
+            # Independently confirm the kernel observed this exact child terminate before teardown runs.
+            self.assertEqual(select.select([child_fd], [], [], 2.0)[0], [child_fd],
+                             "child process did not terminate during end_run_processes")
         finally:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except OSError:
-                pass
-            if child_pid is not None:
+            if child_fd is not None:
                 try:
-                    os.kill(child_pid, signal.SIGKILL)
+                    if not select.select([child_fd], [], [], 0)[0]:
+                        signal.pidfd_send_signal(child_fd, signal.SIGKILL)
                 except OSError:
                     pass
+                finally:
+                    os.close(child_fd)
+            if leader.poll() is None:
+                leader.kill()
             try:
                 leader.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
