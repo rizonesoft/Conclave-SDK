@@ -156,6 +156,8 @@ FAKE_CLI = textwrap.dedent('''\
         )
         ready_timeout = float(os.environ.get("FAKE_LINGER_READY_TIMEOUT", "10"))
         kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        if os.name != "nt" and os.environ.get("FAKE_LINGER_DETACH") == "1":
+            kw["start_new_session"] = True
         proc = subprocess.Popen(
             [sys.executable, "-c", holder, args[args.index("-o") + 1], ready],
             cwd=os.path.dirname(sys.executable),
@@ -333,17 +335,22 @@ class Harness(unittest.TestCase):
         entry["job"] = None  # close each job at most once
         token = entry.get("token")
         rev_pid_file = entry.get("reviewer_pid_file")
-        if proc is not None or job is not None:
-            _DISPATCH_HELPERS.kill_tree(proc, job)
-        if os.name != "nt" and token:
-            records = []
-            if rev_pid_file and rev_pid_file.exists():
-                for line in rev_pid_file.read_text(encoding="utf-8").splitlines():
-                    try:
-                        records.append(json.loads(line))
-                    except ValueError:
-                        pass
-            _kill_verified_posix_tree(records, token)
+        if os.name == "nt":
+            if proc is not None or job is not None:
+                _DISPATCH_HELPERS.kill_tree(proc, job)
+        else:
+            # Never signal an already-reaped POSIX PID via killpg (its PID may already be reused).
+            if proc is not None and proc.poll() is None:
+                _DISPATCH_HELPERS.kill_tree(proc, None)
+            if token:
+                records = []
+                if rev_pid_file and rev_pid_file.exists():
+                    for line in rev_pid_file.read_text(encoding="utf-8").splitlines():
+                        try:
+                            records.append(json.loads(line))
+                        except ValueError:
+                            pass
+                _kill_verified_posix_tree(records, token)
         if proc is not None:
             try:
                 proc.wait(timeout=10)
@@ -1032,18 +1039,20 @@ class Dispatch(Harness):
         child_pid_file.unlink(missing_ok=True)
         ok_res, ok_sum = self.dispatch(
             "--writer", "claude", "--prompt", str(self.prompt), codex="linger",
-            extra_env={"FAKE_LINGER_HOLD": "import sys, time; open(sys.argv[1], 'a'); open(sys.argv[2], 'w').close(); time.sleep(30)"},
+            extra_env={
+                "FAKE_LINGER_DETACH": "1",
+                "FAKE_LINGER_HOLD": "import sys, time; open(sys.argv[1], 'a'); open(sys.argv[2], 'w').close(); time.sleep(30)",
+            },
         )
         self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
         self.assertEqual(ok_sum["reviewer"], "sol")
         self.assertTrue(child_pid_file.exists())
         ok_holder_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-        self.addCleanup(kill_pid, ok_holder_pid)
         for _ in range(30):
             if not pid_alive(ok_holder_pid):
                 break
             time.sleep(0.1)
-        self.assertFalse(pid_alive(ok_holder_pid), "lingering holder must not survive completed dispatch cleanup")
+        self.assertFalse(pid_alive(ok_holder_pid), "detached lingering holder must not survive completed dispatch cleanup")
 
         # 2. A dead linger helper causes the fake reviewer to exit nonzero promptly with an early-exit diagnostic.
         started = time.monotonic()
@@ -1086,7 +1095,6 @@ class Dispatch(Harness):
         self.assertEqual(hung_sum["failover"][0]["reason"], "exited 1")
         self.assertTrue(child_pid_file.exists(), "linger must record helper pid")
         helper_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-        self.addCleanup(kill_pid, helper_pid)
         for _ in range(30):
             if not pid_alive(helper_pid):
                 break
@@ -1111,7 +1119,6 @@ class Dispatch(Harness):
         self.assertLess(time.monotonic() - started, 15, "outer timeout must fire well before inner 30s timeout")
         self.assertTrue(child_pid_file.exists(), "sleepchild must have started before outer timeout")
         grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-        self.addCleanup(kill_pid, grandchild_pid)
         rev_files = list(Path(self._tmp.name).glob("reviewer-*.pids"))
         self.assertTrue(rev_files, "fake reviewer must have recorded its pid")
         rev_pids = [json.loads(line)["pid"] for f in rev_files for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -1138,7 +1145,6 @@ class Dispatch(Harness):
                 self.dispatch("--writer", "claude", "--prompt", str(self.prompt), "--timeout", "30",
                               codex="sleepchild", outer_timeout=30)
         exc_child = int(child_pid_file.read_text(encoding="utf-8").strip())
-        self.addCleanup(kill_pid, exc_child)
         for _ in range(40):
             if not pid_alive(exc_child):
                 break
@@ -1148,7 +1154,6 @@ class Dispatch(Harness):
         # 3. Teardown cleanup kills an outstanding registered process and retires the entry.
         sleeper_kw = {"creationflags": _CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **sleeper_kw)
-        self.addCleanup(kill_pid, sleeper.pid)
         self._active_dispatches.append({"proc": sleeper, "job": None, "token": "td-tok", "reviewer_pid_file": None})
         self._cleanup_all_active_dispatches()
         self.assertEqual(self._active_dispatches, [])
@@ -1158,7 +1163,7 @@ class Dispatch(Harness):
             time.sleep(0.1)
         self.assertFalse(pid_alive(sleeper.pid), "outstanding process survived teardown cleanup")
 
-        # 4. POSIX PID-reuse guard: a recorded PID whose token does not match is never signaled.
+        # 4. POSIX PID-reuse guards: never signal mismatched token PIDs or an already-reaped dispatcher PID.
         if os.name != "nt":
             with unittest.mock.patch.object(os, "killpg") as mock_killpg, \
                     unittest.mock.patch.object(os, "kill") as mock_kill, \
@@ -1166,6 +1171,17 @@ class Dispatch(Harness):
                 _kill_verified_posix_tree([{"pid": 999999, "pgid": 999999, "token": "wrong-tok"}], "expected-tok")
                 mock_killpg.assert_not_called()
                 mock_kill.assert_not_called()
+            reaped = unittest.mock.MagicMock()
+            reaped.pid = 999998
+            reaped.poll.return_value = 0
+            reaped.stdout = None
+            reaped.stderr = None
+            with unittest.mock.patch.object(_DISPATCH_HELPERS, "kill_tree") as mock_kt, \
+                    unittest.mock.patch(f"{__name__}._kill_verified_posix_tree") as mock_verified:
+                self._cleanup_active_dispatch({"proc": reaped, "job": None, "token": "tok-reaped",
+                                               "reviewer_pid_file": None})
+                mock_kt.assert_not_called()
+                mock_verified.assert_called_once_with([], "tok-reaped")
 
         # 5. Template and SDK installed copy parity when running inside Conclave-SDK (works from either depth).
         repo_root = next((p for p in Path(__file__).resolve().parents if (p / "forge.py").is_file()), None)
