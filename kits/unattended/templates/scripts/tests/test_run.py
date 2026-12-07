@@ -2213,8 +2213,12 @@ class HeartbeatTickTest(unittest.TestCase):
         boot_before = self.run._epoch("2026-12-02T05:00:00Z")
         with unittest.mock.patch.object(self.run, "_boot_time", return_value=boot_after):
             self.assertIsNone(self.run._pgid_for_cleanup(marker))
-        with unittest.mock.patch.object(self.run, "_boot_time", return_value=boot_before):
-            self.assertEqual(self.run._pgid_for_cleanup(marker), 4321)
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=boot_before), \
+                unittest.mock.patch.object(self.run, "_same_uid", return_value=True), \
+                unittest.mock.patch.object(self.run.os, "listdir", return_value=[]):
+            # Unreadable or absent /proc/<pgid>/environ with no tagged group member fails closed.
+            with unittest.mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+                self.assertIsNone(self.run._pgid_for_cleanup(marker))
             # Same-boot recycled leader: live /proc/<pgid>/environ without our tag returns None.
             with unittest.mock.patch.object(Path, "read_bytes", return_value=b"HOME=/root\0"):
                 self.assertIsNone(self.run._pgid_for_cleanup(marker))
@@ -3922,6 +3926,205 @@ class StopCheckoutScope(unittest.TestCase):
                     self.assertEqual(run._inspect_session("demo-heartbeat")[0], "absent")
                 finally:
                     run.tmux("kill-server")
+
+
+class PgidCleanupTests(unittest.TestCase):
+    """Fail-closed /proc ownership verification for _pgid_for_cleanup and end_run_processes (D06 T04 §13)."""
+
+    def setUp(self):
+        self.run = load_run_module()
+        self.marker = {"session": "run-s13", "pgid": 4321, "started": "2026-12-07T06:00:00Z"}
+        self.boot_before = self.run._epoch("2026-12-07T05:00:00Z")
+
+    def test_unreadable_leader_recycled_pgid_returns_none_and_sends_no_signal(self):
+        # /proc/4321/environ raises PermissionError; /proc has only wrong-group and untagged processes.
+        tag_bytes = f"{self.run.TAG}={self.marker['session']}\0".encode()
+
+        def fake_read(path_self):
+            text = str(path_self).replace("\\", "/")
+            if text == "/proc/4321/environ":
+                raise PermissionError("non-dumpable recycled leader")
+            if text == "/proc/5000/environ":
+                return tag_bytes  # tagged process in a DIFFERENT pgid
+            if text == "/proc/5001/environ":
+                return b"HOME=/tmp\0"  # untagged process in same pgid
+            raise FileNotFoundError(text)
+
+        def fake_pgid(pid):
+            return {5000: 9999, 5001: 4321}.get(pid)
+
+        killed = []
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
+                unittest.mock.patch.object(self.run.os, "listdir", return_value=["4321", "5000", "5001"]), \
+                unittest.mock.patch.object(self.run, "_pid_pgid", side_effect=fake_pgid), \
+                unittest.mock.patch.object(self.run, "_same_uid", return_value=True), \
+                unittest.mock.patch.object(Path, "read_bytes", fake_read), \
+                unittest.mock.patch.object(self.run, "tagged", return_value=[]), \
+                unittest.mock.patch.object(self.run, "_group_alive", return_value=True), \
+                unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed.append((p, s)), create=True):
+            self.assertIsNone(self.run._pgid_for_cleanup(self.marker))
+            self.assertEqual(self.run.end_run_processes(self.marker["session"], None, grace=0, marker=self.marker), [])
+        self.assertEqual(killed, [])
+
+    def test_exited_leader_with_live_same_uid_tagged_child_returns_pgid(self):
+        # Leader 4321 exited (FileNotFoundError); /proc has a disappearing entry, wrong-pgid decoy,
+        # wrong-UID decoy, and a valid same-UID tagged child 5004 in pgid 4321.
+        tag_bytes = f"{self.run.TAG}={self.marker['session']}\0".encode()
+
+        def fake_read(path_self):
+            text = str(path_self).replace("\\", "/")
+            if text in ("/proc/4321/environ", "/proc/5001/environ"):
+                raise FileNotFoundError(text)
+            if text in ("/proc/5002/environ", "/proc/5003/environ", "/proc/5004/environ"):
+                return tag_bytes
+            raise FileNotFoundError(text)
+
+        def fake_pgid(pid):
+            return {5001: None, 5002: 8888, 5003: 4321, 5004: 4321}.get(pid)
+
+        def fake_same_uid(pid_str):
+            return pid_str != "5003"
+
+        killed = []
+        alive_calls = [0]
+
+        def fake_group_alive(_pgid):
+            alive_calls[0] += 1
+            return alive_calls[0] <= 2
+
+        sigkill = getattr(self.run.signal, "SIGKILL", 9)
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
+                unittest.mock.patch.object(self.run.os, "listdir", return_value=["5001", "5002", "5003", "5004"]), \
+                unittest.mock.patch.object(self.run, "_pid_pgid", side_effect=fake_pgid), \
+                unittest.mock.patch.object(self.run, "_same_uid", side_effect=fake_same_uid), \
+                unittest.mock.patch.object(Path, "read_bytes", fake_read), \
+                unittest.mock.patch.object(self.run, "tagged", return_value=[]), \
+                unittest.mock.patch.object(self.run, "_group_alive", side_effect=fake_group_alive), \
+                unittest.mock.patch.object(self.run.signal, "SIGKILL", sigkill, create=True), \
+                unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed.append((p, s)), create=True):
+            self.assertEqual(self.run._pgid_for_cleanup(self.marker), 4321)
+            left = self.run.end_run_processes(self.marker["session"], 4321, grace=0, marker=self.marker)
+            self.assertEqual(left, [])
+        self.assertEqual(killed, [(4321, sigkill)])
+
+    def test_pgid_same_uid_enforced_on_leader_and_tagged_pid_paths(self):
+        tag_bytes = f"{self.run.TAG}={self.marker['session']}\0".encode()
+        killed_pg, killed_pid = [], []
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
+                unittest.mock.patch.object(self.run, "_same_uid", return_value=False), \
+                unittest.mock.patch.object(self.run.os, "listdir", return_value=["4321", "6000"]), \
+                unittest.mock.patch.object(Path, "read_bytes", return_value=tag_bytes), \
+                unittest.mock.patch("builtins.open", unittest.mock.mock_open(read_data=tag_bytes)), \
+                unittest.mock.patch.object(self.run, "_group_alive", return_value=True), \
+                unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed_pg.append((p, s)), create=True), \
+                unittest.mock.patch.object(self.run.os, "kill", side_effect=lambda p, s: killed_pid.append((p, s))):
+            self.assertIsNone(self.run._pgid_for_cleanup(self.marker))
+            self.assertEqual(self.run.tagged(self.marker["session"]), [])
+            self.assertEqual(self.run.end_run_processes(self.marker["session"], None, grace=0, marker=self.marker), [])
+        self.assertEqual(killed_pg, [])
+        self.assertEqual(killed_pid, [])
+
+    def test_pgid_unreadable_proc_retains_marker_and_sends_no_signal_in_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "build").mkdir(parents=True)
+            marker = {
+                "session": "run-s13", "agent_session": "run-s13", "tmux_session": "demo-run",
+                "heartbeat_session": "demo-heartbeat", "tmux_socket": "/tmp/sock",
+                "agent": "claude", "model": "claude-opus-5-5", "writer": "claude",
+                "writer_model": "claude-opus-5-5", "pgid": 4321, "started": "2026-12-07T06:00:00Z",
+                "resumed": 0, "start_commit": "0" * 40, "run_started": "2026-12-07T06:00:00Z",
+                "ship_limit": None,
+            }
+            marker_path = root / self.run.MARKER
+            marker_path.write_text(json.dumps(marker), encoding="utf-8")
+            (root / "build" / "claude-campaign-ended.json").write_text(
+                json.dumps({"reason": "finished", "session_id": "run-s13"}), encoding="utf-8")
+            killed_pg, killed_pid = [], []
+            with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
+                    unittest.mock.patch.object(self.run.lib, "load_profile",
+                                               return_value={"agent": "claude", "model": "claude-opus-5-5", "name": "demo"}), \
+                    unittest.mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")), \
+                    unittest.mock.patch.object(self.run.os, "listdir", side_effect=PermissionError("/proc blocked")), \
+                    unittest.mock.patch.object(self.run, "_alive", return_value=False), \
+                    unittest.mock.patch.object(self.run, "_read_finished", return_value=(True, {"reason": "finished"}, None, None)), \
+                    unittest.mock.patch.object(self.run.lib, "tmux_socket_path", return_value="/tmp/sock"), \
+                    unittest.mock.patch.object(self.run.lib, "clear_claim") as mock_clear, \
+                    unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed_pg.append((p, s)), create=True), \
+                    unittest.mock.patch.object(self.run.os, "kill", side_effect=lambda p, s: killed_pid.append((p, s))):
+                with self.assertRaisesRegex(self.run.RunError, "cannot be verified"):
+                    self.run.start(root, out=io.StringIO())
+            self.assertTrue(marker_path.is_file(), "marker must be retained when /proc cannot be listed")
+            mock_clear.assert_not_called()
+            self.assertEqual(killed_pg, [])
+            self.assertEqual(killed_pid, [])
+
+    def test_pgid_ownership_lost_during_grace_period_withholds_sigkill(self):
+        # First ownership check (before grace) returns (4321, None); second check (right before SIGKILL) returns (None, None).
+        checks = iter([(4321, None), (None, None)])
+        killed = []
+        with unittest.mock.patch.object(self.run, "_pgid_cleanup_status", side_effect=lambda _m: next(checks)), \
+                unittest.mock.patch.object(self.run, "tagged", return_value=[]), \
+                unittest.mock.patch.object(self.run, "_group_alive", return_value=True), \
+                unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed.append((p, s)), create=True):
+            self.assertEqual(self.run.end_run_processes(self.marker["session"], 4321, grace=0, marker=self.marker), [])
+        self.assertEqual(killed, [])
+
+    def test_invalid_and_self_pgid_markers_refused_with_no_signal(self):
+        self_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else 7777
+        cases = [
+            {"session": "run-s13", "started": "2026-12-07T06:00:00Z"},
+            {"session": "run-s13", "pgid": True, "started": "2026-12-07T06:00:00Z"},
+            {"session": "run-s13", "pgid": False, "started": "2026-12-07T06:00:00Z"},
+            {"session": "run-s13", "pgid": 0, "started": "2026-12-07T06:00:00Z"},
+            {"session": "run-s13", "pgid": -5, "started": "2026-12-07T06:00:00Z"},
+            {"session": "run-s13", "pgid": self_pgrp, "started": "2026-12-07T06:00:00Z"},
+            {"session": "", "pgid": 4321, "started": "2026-12-07T06:00:00Z"},
+            {"pgid": 4321, "started": "2026-12-07T06:00:00Z"},
+        ]
+        killed = []
+        with unittest.mock.patch.object(self.run, "_boot_time", return_value=self.boot_before), \
+                unittest.mock.patch.object(self.run.os, "getpgrp", return_value=self_pgrp, create=True), \
+                unittest.mock.patch.object(self.run, "tagged", return_value=[]), \
+                unittest.mock.patch.object(self.run, "_group_alive", return_value=True), \
+                unittest.mock.patch.object(self.run.os, "killpg", side_effect=lambda p, s: killed.append((p, s)), create=True):
+            for bad_marker in cases:
+                with self.subTest(marker=bad_marker):
+                    self.assertIsNone(self.run._pgid_for_cleanup(bad_marker))
+                    self.assertEqual(self.run.end_run_processes(bad_marker.get("session", ""), None, grace=0, marker=bad_marker), [])
+        self.assertEqual(killed, [])
+
+    @unittest.skipUnless(os.name == "posix" and Path("/proc").is_dir(), "live /proc process-group test on Linux/WSL")
+    def test_pgid_live_posix_exited_leader_with_tagged_child_cleans_up(self):
+        # Spawn a new process group whose leader spawns a tagged sleeping child and exits immediately.
+        session = f"live-s13-{os.getpid()}"
+        env = dict(os.environ, **{self.run.TAG: session})
+        code = (
+            "import os, subprocess, sys; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL); "
+            "print(os.getpgrp(), c.pid, flush=True)"
+        )
+        leader = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
+                                  start_new_session=True, env=env)
+        out, _ = leader.communicate(timeout=15)
+        pgid_s, child_s = out.strip().split()
+        pgid, child_pid = int(pgid_s), int(child_s)
+        try:
+            self.assertFalse(Path(f"/proc/{pgid}").exists(), "leader should have exited")
+            marker = {"session": session, "pgid": pgid, "started": "2026-12-07T00:00:00Z"}
+            self.assertEqual(self.run._pgid_for_cleanup(marker), pgid)
+            left = self.run.end_run_processes(session, pgid, grace=0.2, marker=marker)
+            self.assertEqual(left, [])
+        finally:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
