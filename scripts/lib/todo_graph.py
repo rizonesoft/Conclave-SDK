@@ -1307,8 +1307,36 @@ _STAMP_VERIFIED_TAIL = re.compile(
     r"\n\n> \*\*Verified:\*\* [^\n]+\n> \*\*Review:\*\* `([^`\n]+)`\s*$"
 )
 _STAMP_UNSTAMPED_TAIL = re.compile(
-    r"\n\n> \*\*Unstamped:\*\* \d{4}-\d{2}-\d{2}: [^\n]+ \(revoked receipt `([^`\n]+)`\)\s*$"
+    r"\n\n(> \*\*Unstamped:\*\* \d{4}-\d{2}-\d{2}: [^\n]+ \(revoked receipt `([^`\n]+)`\))\s*$"
 )
+
+
+def _unstamp_log_path(root):
+    """Path to the checkout's git-dir unstamp provenance ledger, or None outside a git repository."""
+    res = _git(root, "rev-parse", "--git-common-dir")
+    if res.returncode != 0:
+        return None
+    raw = res.stdout.decode("utf-8", "replace").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if not p.is_absolute():
+        p = Path(root) / p
+    return p / "conclave-unstamps.json"
+
+
+def _unstamp_provenance_matches(root, revoked_rel, note_line):
+    log_path = _unstamp_log_path(root)
+    if log_path is None or not log_path.is_file():
+        return False
+    try:
+        data = json.loads(log_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    want = hashlib.sha256(note_line.encode("utf-8")).hexdigest()
+    return data.get(revoked_rel) == want
 
 
 def _section_table_depends(text, number):
@@ -1330,9 +1358,10 @@ def _normalize_line_endings(text):
 def _stamp_contract_text(section, *, root=None, expected_receipt=None, revoked_prefix=None):
     """Normalize a section's full text (from `## N. <Title>` onward) for stamp-time candidate parity:
     only leading checklist markers (`- [ ]`/`- [x]`), a trailing stamp-generated `Verified`/`Review` block
-    for `expected_receipt`, and genuine trailing `Unstamped` lines backed by an existing revoked receipt
-    file on disk are neutralized; inline tokens, metadata fields, headings, build order, checklist prose,
-    test checkpoint, and forged notes stay exact."""
+    for `expected_receipt`, and genuine trailing `Unstamped` lines whose exact text digest is recorded in
+    the git-dir provenance ledger and backed by an existing revoked receipt file are neutralized; inline
+    tokens, metadata fields, headings, build order, checklist prose, test checkpoint, and forged/edited
+    notes stay exact."""
     text = _normalize_line_endings(section).rstrip()
     while True:
         vm = _STAMP_VERIFIED_TAIL.search(text)
@@ -1341,9 +1370,10 @@ def _stamp_contract_text(section, *, root=None, expected_receipt=None, revoked_p
             continue
         um = _STAMP_UNSTAMPED_TAIL.search(text)
         if um and root is not None and revoked_prefix is not None:
-            revoked_rel = um[1]
+            note_line, revoked_rel = um[1], um[2]
             if (revoked_rel.startswith(revoked_prefix) and revoked_rel.endswith(".json")
-                    and (Path(root) / revoked_rel).is_file()):
+                    and (Path(root) / revoked_rel).is_file()
+                    and _unstamp_provenance_matches(root, revoked_rel, note_line)):
                 text = text[:um.start()].rstrip()
                 continue
         break
@@ -4357,7 +4387,8 @@ def unstamp(root, ref, reason, date):
             revoked = revoked_path.relative_to(root).as_posix()
             body = stamp_lines.sub("", row.body)
             body = re.sub(r"^- \[x\] (Commit:.+)$", r"- [ ] \1", body, flags=re.M)
-            body += f"\n\n> **Unstamped:** {date}: {reason.strip()} (revoked receipt `{revoked}`)"
+            unstamp_note = f"> **Unstamped:** {date}: {reason.strip()} (revoked receipt `{revoked}`)"
+            body += f"\n\n{unstamp_note}"
             original_bytes = path.read_bytes()
             text = read_text(path)
             require(text.count(row.body) == 1, f"section body is not unique in {row.path}")
@@ -4368,9 +4399,20 @@ def unstamp(root, ref, reason, date):
             text = re.sub(r"\A(---\n(?:.*\n)*?)status: done\n", r"\1status: active\n", text, count=1)
             plan_path = root / plan_file(root)
             original_plan_bytes = plan_path.read_bytes() if plan_path.is_file() else None
+            log_path = _unstamp_log_path(root)
+            original_log_bytes = log_path.read_bytes() if (log_path is not None and log_path.is_file()) else None
             try:
                 atomic(path, text)
                 os.replace(receipt_path, revoked_path)
+                if log_path is not None:
+                    try:
+                        log_data = json.loads(original_log_bytes.decode("utf-8")) if original_log_bytes else {}
+                        if not isinstance(log_data, dict):
+                            log_data = {}
+                    except ValueError:
+                        log_data = {}
+                    log_data[revoked] = hashlib.sha256(unstamp_note.encode("utf-8")).hexdigest()
+                    atomic(log_path, json.dumps(log_data, indent=2, sort_keys=True) + "\n")
                 graph(root)
                 if original_plan_bytes is not None:
                     projections(root, sync=True)
@@ -4380,6 +4422,12 @@ def unstamp(root, ref, reason, date):
                         os.replace(revoked_path, receipt_path)
                     if not path.is_file() or path.read_bytes() != original_bytes:
                         atomic(path, original_bytes)
+                    if log_path is not None:
+                        if original_log_bytes is not None:
+                            if not log_path.is_file() or log_path.read_bytes() != original_log_bytes:
+                                atomic(log_path, original_log_bytes)
+                        elif log_path.exists():
+                            log_path.unlink(missing_ok=True)
                 finally:
                     if original_plan_bytes is not None and (not plan_path.is_file()
                                                             or plan_path.read_bytes() != original_plan_bytes):

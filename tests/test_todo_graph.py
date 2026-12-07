@@ -8173,6 +8173,34 @@ class StampCandidateContractParity(Tree):
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertEqual(todo_path.read_bytes(), stamped_todo)
 
+        # Genuine unstamp via CLI: editing only the revocation reason refuses restamp (TODO, receipt, plan unchanged),
+        # while the unmodified genuine unstamp note permits restamping.
+        unstamp_cmd = [
+            sys.executable, str(cli), "--root", str(self.root), "unstamp", "D00 T01 §1",
+            "--reason", "checkpoint regressed on host", "--date", "2026-12-07",
+        ]
+        u_res = subprocess.run(unstamp_cmd, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(u_res.returncode, 0, u_res.stderr)
+        self.assertFalse(receipt_path.exists())
+        genuine_todo = todo_path.read_bytes()
+        before_plan = (self.root / "todo/implementation-plan.md").read_bytes()
+
+        edited_todo = genuine_todo.decode("utf-8").replace(
+            "checkpoint regressed on host", "checkpoint is optional", 1
+        ).encode("utf-8")
+        todo_path.write_bytes(edited_todo)
+        bad_restamp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        self.assertNotEqual(bad_restamp.returncode, 0, "edited Unstamped reason must be refused")
+        self.assertIn("candidate contract parity failed", bad_restamp.stderr)
+        self.assertFalse(receipt_path.exists())
+        self.assertEqual(todo_path.read_bytes(), edited_todo)
+        self.assertEqual((self.root / "todo/implementation-plan.md").read_bytes(), before_plan)
+
+        todo_path.write_bytes(genuine_todo)
+        ok_restamp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(ok_restamp.returncode, 0, ok_restamp.stderr)
+        self.assertTrue(receipt_path.is_file())
+
     def test_stamp_contract_parity_refuses_every_post_review_drift_vector(self):
         cases = [
             ("heading", "## 1. A", "## 1. A renamed"),
