@@ -2912,6 +2912,24 @@ class ThreePassStamp(Stamp):
     def replan_now(self, now="2026-10-25T00:00Z"):
         return tg.replan(self.root, "D00 T01 §1", "2026-10-25", now)
 
+    def test_replan_refuses_a_section_withdrawn_while_it_waited_for_the_lock(self):
+        self.chain(completion=("P2", True))
+        own = self.root / self.FILE
+        before = own.read_bytes()
+        real, calls = tg.graph, []
+
+        def withdrawing(root, *args, **kwargs):
+            rows = real(root, *args, **kwargs)
+            calls.append(1)
+            if len(calls) > 1:  # the graph read again under the lock: withdraw finished meanwhile
+                rows["D00 T01 §1"] = dataclasses.replace(rows["D00 T01 §1"], withdrawn=True)
+            return rows
+        with mock.patch.object(tg, "graph", withdrawing):
+            with self.assertRaises(tg.Refused) as ctx:
+                self.replan_now()
+        self.assertIn("is withdrawn", str(ctx.exception))
+        self.assertEqual(own.read_bytes(), before)
+
     def test_the_replan_route_keeps_the_chain_and_a_new_chain_stamps(self):
         # D00 T01 §9: a chain that cannot settle is re-planned. Followed end to end: the findings file is kept as
         # -chain1.md, Started is replaced (the old one in a dated note), the corrected section is committed, and a new
@@ -5239,7 +5257,7 @@ class ThreePassStamp(Stamp):
         self.assertEqual(self.stamp3(fixed, verdict="capped")["completion"]["filed"], ["D00 T01 §2"])
 
     def test_a_capped_gap_is_not_filed_to_a_closed_section_or_another_phase(self):
-        for field, value in (("done", True), ("phase", 99)):
+        for field, value in (("done", True), ("withdrawn", True), ("phase", 99)):
             with self.subTest(field):
                 _, fixed = self.capped_case(self.SHIP, notes="- Filed: D00 T01 §2 (gap 1, the P2 finding) because out of scope for this section")
                 real = tg.graph
@@ -5976,6 +5994,155 @@ class Withdraw(Tree):
         self.assertIn("is not withdrawn", again.stderr)
 
 
+class WithdrawEdges(Withdraw):
+    """Review findings on the first build of withdraw (2026-12-08): each holds."""
+
+    PATH = "todo/00-workspace/TODO-01-a.md"
+
+    def stamped_on(self, text, n, sha="a" * 40):
+        """Stamp §n of `text` in place: its row, its checklist and a Verified pair (receipt_ok is mocked by callers)."""
+        text = re.sub(r"^(\|\s*\d+\s*\|\s*§" + str(n) + r"\s*\|[^\n]*\|\s*)\[ \]", r"\1[x]", text, flags=re.M)
+        head, rest = text.split(f"## {n}. ", 1)
+        body, tail = (rest.split("\n## ", 1) + [""])[:2]
+        body = body.replace("- [ ] ", "- [x] ").rstrip("\n") + \
+            f"\n\n> **Verified:** 2026-12-08 | §{n} | {sha}\n> **Review:** `docs/reviews/x.json`\n"
+        return head + f"## {n}. " + body + ("\n## " + tail if tail else "")
+
+    def stamped_graph(self):
+        return mock.patch.object(tg, "_head_commits", return_value=set()), \
+            mock.patch.object(tg, "receipt_ok", return_value={})
+
+    def test_a_marker_spelled_with_extra_space_is_found_and_refused(self):
+        rows = [(1, "A", 0, "none", "--")]
+        self.write(self.tree(rows, withdrawn=[1], box=" ", mark=">  **Withdrawn:** 2026-12-08 | cancelled"))
+        self.refuses("withdrawn marker and row mark [-] must agree")
+        self.write(self.tree(rows, withdrawn=[1], mark=">  **Withdrawn:** 2026-12-08 | cancelled"))
+        self.refuses("a Withdrawn marker is one line")
+        self.write(self.tree(rows, withdrawn=[1], mark=self.MARK + "\n>  **Withdrawn:** 2026-12-09 | again"))
+        self.refuses("a Withdrawn marker is one line")
+
+    def test_a_marker_indented_before_its_quote_is_found_and_refused(self):
+        rows = [(1, "A", 0, "none", "--")]
+        self.write(self.tree(rows, withdrawn=[1], box=" ", mark=" > **Withdrawn:** 2026-12-08 | cancelled"))
+        self.refuses("withdrawn marker and row mark [-] must agree")
+        self.write(self.tree(rows, withdrawn=[1], mark="   > **Withdrawn:** 2026-12-08 | cancelled"))
+        self.refuses("a Withdrawn marker is one line")
+
+    def test_a_copy_of_the_row_outside_the_table_is_left_alone(self):
+        self.write(todo_file([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")],
+                             inputs="- i\n\n| 1 | §1 | A | -- | [ ] |"))
+        tg.graph(self.root)
+        tg.withdraw(self.root, "D00 T01 §1", "r", "2026-12-08")
+        text = (self.root / self.PATH).read_text(encoding="utf-8")
+        self.assertIn("- i\n\n| 1 | §1 | A | -- | [ ] |\n", text)
+        self.assertIn("| 1 | §1 | A | -- | [-] |\n| 2 | §2 | B | -- | [ ] |", text)
+        tg.unwithdraw(self.root, "D00 T01 §1")
+        self.assertIn("| 1 | §1 | A | -- | [ ] |\n| 2 | §2 | B | -- | [ ] |", (self.root / self.PATH).read_text(encoding="utf-8"))
+
+    def test_a_quoted_frontmatter_status_is_closed_and_reopened(self):
+        self.write(todo_file([(1, "A", 0, "none", "--")]).replace("status: active\n", 'status: "active"\n'))
+        tg.graph(self.root)
+        tg.withdraw(self.root, "D00 T01 §1", "r", "2026-12-08")
+        self.assertIn("\nstatus: done\n", (self.root / self.PATH).read_text(encoding="utf-8"))
+        path = self.root / self.PATH
+        path.write_text(path.read_text(encoding="utf-8").replace("status: done\n", 'status: "done"\n'), encoding="utf-8")
+        tg.graph(self.root)
+        tg.unwithdraw(self.root, "D00 T01 §1")
+        self.assertIn("\nstatus: active\n", path.read_text(encoding="utf-8"))
+        self.assertFalse(tg.graph(self.root)["D00 T01 §1"].withdrawn)
+
+    def test_a_reason_with_a_carriage_return_refuses(self):
+        self.write(todo_file([(1, "A", 0, "none", "--")]))
+        before = (self.root / self.PATH).read_bytes()
+        for reason in ("cancelled\rsecond", "cancelled\u2028second"):
+            with self.assertRaises(tg.Refused) as ctx:
+                tg.withdraw(self.root, "D00 T01 §1", reason, "2026-12-08")
+            self.assertIn("--reason must be one line", str(ctx.exception))
+        self.assertEqual((self.root / self.PATH).read_bytes(), before)
+
+    def test_the_last_open_section_of_an_inactive_file_is_not_withdrawn(self):
+        for status in ("draft", "blocked"):
+            with self.subTest(status):
+                self.write(todo_file([(1, "A", 0, "none", "--")], status=status))
+                before = (self.root / self.PATH).read_bytes()
+                with self.assertRaises(tg.Refused) as ctx:
+                    tg.withdraw(self.root, "D00 T01 §1", "r", "2026-12-08")
+                self.assertIn(f"is {status}: withdraw its last open section only from an active file", str(ctx.exception))
+                self.assertEqual((self.root / self.PATH).read_bytes(), before)
+        # One open section of several: the status is not touched, so an inactive file may withdraw it.
+        self.write(todo_file([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")], status="draft"))
+        tg.withdraw(self.root, "D00 T01 §1", "r", "2026-12-08")
+        self.assertIn("status: draft", (self.root / self.PATH).read_text(encoding="utf-8"))
+
+    def test_the_status_rewrite_stays_in_the_frontmatter_and_the_row_in_the_table(self):
+        # §2's body quotes a frontmatter line and §1's own row: a round trip leaves both, and the file, untouched.
+        text = todo_file([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")]).replace(
+            "## 2. B\n", "## 2. B\n\n```\nstatus: done\n| 1 | §1 | A | -- | [ ] |\n| 1 | §1 | A | -- | [-] |\n```\n", 1)
+        self.write(text)
+        tg.graph(self.root)
+        path = self.root / self.PATH
+        before = path.read_bytes()
+        tg.withdraw(self.root, "D00 T01 §1", "r", "2026-12-08")
+        after = path.read_text(encoding="utf-8")
+        self.assertIn("| 1 | §1 | A | -- | [-] |\n| 2 | §2 | B | -- | [ ] |\n", after)
+        self.assertIn("```\nstatus: done\n| 1 | §1 | A | -- | [ ] |\n| 1 | §1 | A | -- | [-] |\n```", after)
+        tg.unwithdraw(self.root, "D00 T01 §1")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_withdraw_writes_the_plan_when_there_was_none(self):
+        self.write(todo_file([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")]))
+        self.assertFalse((self.root / tg.PLAN).exists())
+        done = self.cli("withdraw", "D00 T01 §1", "--reason", "r")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((self.root / tg.PLAN).exists())
+        self.assertEqual(self.cli("plan", "--check").returncode, 0)
+
+    def test_a_failed_withdraw_removes_the_plan_it_created(self):
+        self.write(todo_file([(1, "A", 0, "none", "--")]))
+        real = tg.projections
+
+        def written_then_interrupted(root, sync=False):
+            real(root, sync=sync)  # the plan is written, describing the withdrawal, and then the process is cut short
+            self.assertTrue((self.root / tg.PLAN).exists())
+            raise OSError("disk full")
+        with mock.patch.object(tg, "projections", written_then_interrupted):
+            with self.assertRaises(OSError):
+                tg.withdraw(self.root, "D00 T01 §1", "r", "2026-12-08")
+        self.assertFalse((self.root / tg.PLAN).exists())
+        self.assertNotIn("Withdrawn", (self.root / self.PATH).read_text(encoding="utf-8"))
+
+    def test_unwithdraw_refuses_while_a_stamped_section_rests_on_it(self):
+        text = self.tree([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "§1"), (3, "C", 0, "none", "--")],
+                         withdrawn=[1])
+        self.write(self.stamped_on(text, 2))
+        head, receipt = self.stamped_graph()
+        with head, receipt:
+            self.assertTrue(tg.graph(self.root)["D00 T01 §2"].done)
+            before = (self.root / self.PATH).read_bytes()
+            with self.assertRaises(tg.Refused) as ctx:
+                tg.unwithdraw(self.root, "D00 T01 §1")
+        self.assertIn("stamped sections rest on D00 T01 §1: unstamp them before it is restored: D00 T01 §2",
+                      str(ctx.exception))
+        self.assertEqual((self.root / self.PATH).read_bytes(), before)
+
+    def test_suspects_stop_at_a_withdrawn_section(self):
+        # §2 (withdrawn) depends on §1; stamped §3 rests only on §2, so reopening §1 leaves §3 sound.
+        text = self.tree([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "§1"), (3, "C", 0, "none", "§2")],
+                         withdrawn=[2])
+        self.write(self.stamped_on(text, 3))
+        head, receipt = self.stamped_graph()
+        with head, receipt:
+            self.assertEqual(tg.suspects(self.root, "D00 T01 §1"), [])
+
+    def test_query_rounds_does_not_list_a_withdrawn_section_as_open(self):
+        self.write(self.tree([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")], withdrawn=[1]))
+        chain = [{"file": "docs/reviews/00-workspace/D00-T01-s1-chain1.md", "passes_returned": 1}]
+        with mock.patch.object(tg, "kept_chains", return_value=chain):
+            refs = [s["ref"] for s in tg.review_rounds(self.root)["sections"]]
+        self.assertNotIn("D00 T01 §1", refs)
+        self.assertIn("D00 T01 §2", refs)
+
+
 class QueryPlan(Tree):
     """`query plan`: the plan's names and every section's status, for readers that must not parse todo/."""
 
@@ -6526,6 +6693,22 @@ class Adoption(Tree):
                 self.refuses("adopted section changed since adoption: unstamp it first: D00 T01 §1")
                 todo.write_bytes(original)
                 receipt.write_bytes(receipt_bytes)
+        tg.graph(self.root)
+
+    def test_an_adopted_section_row_turned_to_withdrawn_refuses(self):
+        # An open box stays unstamp's to repair (test_unstamp_reopens_an_adopted_section_that_changed_or_whose_row_is_open);
+        # a withdrawn box on a stamped section would otherwise be counted as verified.
+        self.build()
+        tg.adopt_stamps(self.root, {"todo/00-workspace/TODO-02-b.md": 0})
+        tg.graph(self.root)
+        todo = self.root / "todo/00-workspace/TODO-01-a.md"
+        original = todo.read_bytes()
+        todo.write_bytes(original.replace("| 1 | §1 | A | -- | [x] |".encode(), "| 1 | §1 | A | -- | [-] |".encode()))
+        self.assertNotEqual(todo.read_bytes(), original)
+        with self.assertRaises(tg.Refused) as ctx:
+            tg.graph(self.root)
+        self.assertIn("an adopted section is stamped and is not withdrawn: unstamp it first", str(ctx.exception))
+        todo.write_bytes(original)
         tg.graph(self.root)
 
     def test_a_kit_format_adopted_section_is_frozen_too(self):

@@ -30,7 +30,7 @@ It prints the path, title, phase, needs, dependencies (met and unmet) and the se
 | 0 | Open, dependencies met, no waiting Need | Proceed to step 1. |
 | 1 | No such section | Stop; report the reference as unresolvable. |
 | 2 | No section reference in the input | Stop and ask which section. |
-| 3 | The section is already `[x]` | Hand to `review-todo-section` in audit stance. |
+| 3 | Closed: stamped `[x]` or withdrawn `[-]` | `[x]`: `review-todo-section`, audit stance. `[-]`: report it, stop. |
 | 4 | Waiting on deps, file status, or person Need | Stop at the gate and name what it waits on. |
 
 Use the printed `skill_arg` (`DNN TNN §N`) as the canonical form for the rest of the run, including the commit message and the review call.

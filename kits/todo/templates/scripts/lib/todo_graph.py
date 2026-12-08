@@ -79,7 +79,7 @@ FILED = re.compile(r"^- Filed: (D\d{2} T\d{2} §[1-9]\d*)(?![\w§]|\.\d)")
 # under `before_plan` in LEGACY_RECEIPTS, so dropping the fields from a new receipt does not dodge the checks.
 PIN = ".conclave/reviewers.toml"
 PLAN_KEYS = {"report", "candidate", "reviewer", "model", "effort", "lenses"}
-WITHDRAWN_LINE = re.compile(r"^(?:> )?\*\*Withdrawn:\*\*.*$", re.M)  # any line that opens as the marker
+WITHDRAWN_LINE = re.compile(r"^[ \t]*(?:>[ \t]*)?\*\*Withdrawn:\*\*.*$", re.M)  # any line that opens as the marker
 WITHDRAWN = re.compile(r"> \*\*Withdrawn:\*\* (\d{4}-\d{2}-\d{2}) \| (\S.*)")
 STARTED = re.compile(r"^(?:> )?\*\*Started:\*\* .+$", re.M)
 # The Corrected note replan writes, naming the chain it kept: a retry finds it whatever day it ran.
@@ -2517,6 +2517,10 @@ def _graph(root=ROOT, faults=None):
                     incomplete.add(relative)
                     unregistered[ref] = section_body
                     continue
+                # Its stamp is read from its body whatever its box says, so an open box is unstamp's to repair; but
+                # a withdrawal on a stamped section is a contradiction the graph would otherwise count as verified.
+                check(row[5] != "-" and not WITHDRAWN_LINE.search(section_body),
+                      f"an adopted section is stamped and is not withdrawn: unstamp it first: {ref}", ref)
                 phase = entry["phase"]  # adoption chose it (the phase map over the body's own), and the body is frozen
                 check(phase in phase_list, f"invalid Phase: {ref}", ref)
                 raw = re.search(r"^\*\*Needs:\*\*\s*(.+?)\s*$", section_body, re.M)
@@ -4099,6 +4103,7 @@ def replan(root, ref, date, now):
             require(ref in fresh_rows, "unresolved section: " + ref)
             fresh_row = fresh_rows[ref]
             require(not fresh_row.done, f"{ref} is stamped: a stamped section is reopened with unstamp, not re-planned")
+            require(not fresh_row.withdrawn, f"{ref} is withdrawn: restore it with unwithdraw, not re-plan it")
             fresh_started = STARTED.search(fresh_row.body)
             require(fresh_started is not None, f"{ref} has no '> **Started:**' line: re-plan a section whose build began")
             own = _contained_path(root, findings_rel, "findings file")
@@ -4388,7 +4393,7 @@ def review_rounds(root=ROOT):
             continue
         if not row.done or not row.receipt:
             # A section re-planned and not yet stamped: its kept chains are the history its new chain builds on.
-            chains = kept_chains(root, row.ref) if not row.done else []
+            chains = kept_chains(root, row.ref) if not row.closed else []
             if chains:
                 sections.append({"ref": row.ref, "open": True, "kept_chains": chains})
             continue
@@ -4438,7 +4443,7 @@ def capped_targets_ok(data, row, rows, stamped, ref):
     if stamped or data["completion"]["verdict"] != "capped":
         return
     for target in data["completion"]["filed"]:
-        require(target in rows and not rows[target].done and rows[target].phase == row.phase,
+        require(target in rows and not rows[target].closed and rows[target].phase == row.phase,
                 f"a capped section's gap is filed as an open section of its own phase, and {target} is not one: {ref}")
 
 
@@ -4781,9 +4786,9 @@ def unstamp(root, ref, reason, date):
 
 
 def _write_withdrawal(root, ref, action, edit):
-    """The one write `withdraw` and `unwithdraw` share: under the section's locks, `edit(row, text, siblings)` returns
-    the new text of its TODO file, which is written atomically and the plan synchronized; an error or an interrupt puts
-    the file and the plan back as they were."""
+    """The one write `withdraw` and `unwithdraw` share: under the section's locks, `edit(row, text, rows)` returns the
+    new text of its TODO file, which is written atomically and the plan synchronized (generated when it was missing);
+    an error or an interrupt puts the file and the plan back as they were."""
     root = Path(root)
     rows = graph(root)
     require(ref in rows, "unresolved section: " + ref)
@@ -4797,21 +4802,22 @@ def _write_withdrawal(root, ref, action, edit):
             require(ref in rows, "unresolved section: " + ref)
             row = rows[ref]
             original_bytes = path.read_bytes()
-            text = edit(row, read_text(path), [r for r in rows.values() if r.path == row.path and r.ref != ref])
+            text = edit(row, read_text(path), rows)
             plan_path = root / plan_file(root)
             original_plan_bytes = plan_path.read_bytes() if plan_path.is_file() else None
             try:
                 atomic(path, text)
                 graph(root)
-                if original_plan_bytes is not None:
-                    projections(root, sync=True)
+                projections(root, sync=True)
             except BaseException:  # an interrupt between writes must roll back as an error does
                 try:
                     if not path.is_file() or path.read_bytes() != original_bytes:
                         atomic(path, original_bytes)
                 finally:
-                    if original_plan_bytes is not None and (not plan_path.is_file()
-                                                            or plan_path.read_bytes() != original_plan_bytes):
+                    if original_plan_bytes is None:
+                        if plan_path.is_file():
+                            plan_path.unlink()
+                    elif not plan_path.is_file() or plan_path.read_bytes() != original_plan_bytes:
                         atomic(plan_path, original_plan_bytes)
                 raise
         finally:
@@ -4820,23 +4826,43 @@ def _write_withdrawal(root, ref, action, edit):
         _release_todo_lock(dispatch, repo_lock, repo_owned)
 
 
+def _rewrite_row(text, row, old, new, ref):
+    """Turn the section's Implementation Order row from `[old]` to `[new]`. Only the table the graph reads is searched,
+    `## Implementation Order` up to the next heading, so a row quoted anywhere else in the file is never touched."""
+    heading = "## Implementation Order\n"
+    require(text.count(heading) == 1, f"implementation row not found: {ref}")
+    before, after = text.split(heading, 1)
+    table, sep, rest = after.partition("\n## ")
+    line = re.compile(r"^(\|[ \t]*\d+[ \t]*\|[ \t]*§" + str(row.number) + r"[ \t]*\|[^\n]*\|[ \t]*)\["
+                      + re.escape(old) + r"\]([ \t]*\|)$", re.M)
+    require(len(line.findall(table)) == 1, f"implementation row not found: {ref}")
+    return before + heading + line.sub(lambda m: f"{m[1]}[{new}]{m[2]}", table) + sep + rest
+
+
 def withdraw(root, ref, reason, date):
     """Withdraw a section the operator cancelled: append its `> **Withdrawn:**` line and turn its row to `[-]` in one
     write, set the file `done` when every other section is closed, and sync the plan. A stamped section is refused (it
     is reopened with `unstamp`); the reason is the operator's, quoted."""
-    require(bool(reason.strip()) and "\n" not in reason, "--reason must be one line giving the operator's reason")
+    require(bool(reason.strip()) and len(reason.splitlines()) == 1,
+            "--reason must be one line giving the operator's reason")
     require(_valid_date(date), f"invalid date: {date}")
 
-    def edit(row, text, siblings):
+    def edit(row, text, rows):
         require(not row.done, f"{ref} is stamped: a stamped section is reopened with unstamp, not withdrawn")
         require(not row.withdrawn, f"{ref} is already withdrawn")
+        siblings = [r for r in rows.values() if r.path == row.path and r.ref != ref]
+        closes = all(r.closed for r in siblings)
+        # The last open section closes its file, which only an active file may do: a draft, blocked or superseded
+        # file keeps its status, and unwithdraw could not tell which one to give back.
+        require(not closes or row.status == "active",
+                f"{row.path} is {row.status}: withdraw its last open section only from an active file")
         require(text.count(row.body) == 1, f"section body is not unique in {row.path}")
         text = text.replace(row.body, f"{row.body}\n\n> **Withdrawn:** {date} | {reason.strip()}")
-        line = re.compile(r"^(\|\s*\d+\s*\|\s*§" + str(row.number) + r"\s*\|[^\n]*\|\s*)\[ \](\s*\|)$", re.M)
-        require(len(line.findall(text)) == 1, f"implementation row not found: {ref}")
-        text = line.sub(r"\1[-]\2", text)
-        if all(r.closed for r in siblings):
-            text = re.sub(r"\A(---\n(?:.*\n)*?)status: [a-z]+\n", r"\1status: done\n", text, count=1)
+        text = _rewrite_row(text, row, " ", "-", ref)
+        if closes:
+            text, n = re.subn(r"\A(---\n(?:(?!---\n).*\n)*?)status:[ \t]*\"?active\"?[ \t]*\n", r"\1status: done\n", text,
+                              count=1)
+            require(n == 1, f"frontmatter status not found: {row.path}")
         return text
 
     _write_withdrawal(root, ref, "withdraw", edit)
@@ -4845,16 +4871,16 @@ def withdraw(root, ref, reason, date):
 def unwithdraw(root, ref):
     """Restore a withdrawn section to open work: drop its `> **Withdrawn:**` line, turn its row back to `[ ]` and
     reopen its file when the withdrawal had closed it."""
-    def edit(row, text, siblings):
+    def edit(row, text, rows):
         require(row.withdrawn, f"{ref} is not withdrawn")
+        stamped = [r.ref for r in ordered(rows) if ref in r.depends and r.done]
+        require(not stamped, f"stamped sections rest on {ref}: unstamp them before it is restored: {', '.join(stamped)}")
         require(text.count(row.body) == 1, f"section body is not unique in {row.path}")
         body, n = re.subn(r"\n*^> \*\*Withdrawn:\*\*.*$", "", row.body, flags=re.M)
         require(n == 1, f"Withdrawn line not found: {ref}")
         text = text.replace(row.body, body)
-        line = re.compile(r"^(\|\s*\d+\s*\|\s*§" + str(row.number) + r"\s*\|[^\n]*\|\s*)\[-\](\s*\|)$", re.M)
-        require(len(line.findall(text)) == 1, f"implementation row not found: {ref}")
-        text = line.sub(r"\1[ ]\2", text)
-        return re.sub(r"\A(---\n(?:.*\n)*?)status: done\n", r"\1status: active\n", text, count=1)
+        text = _rewrite_row(text, row, "-", " ", ref)
+        return re.sub(r"\A(---\n(?:(?!---\n).*\n)*?)status:[ \t]*\"?done\"?[ \t]*\n", r"\1status: active\n", text, count=1)
 
     _write_withdrawal(root, ref, "unwithdraw", edit)
 
@@ -5025,7 +5051,8 @@ def suspects(root, ref):
         for row in ordered(rows):
             if current in row.depends and row.ref not in found:
                 found.append(row.ref)
-                frontier.append(row.ref)
+                if not row.withdrawn:  # settled() stops at a withdrawn section, so its dependents rest on nothing here
+                    frontier.append(row.ref)
     return [r for r in found if rows[r].done]
 
 

@@ -17,7 +17,7 @@ Review is mandatory and independent: the implementing session self-reviews, and 
 
 ## Step 0: resolve the argument
 
-Same front door as `process-todo-section`: `python scripts/todo-graph.py resolve "$ARGUMENTS"`. Exit 3 means the row is already `[x]`: that is the signal for audit stance, not an error.
+Same front door as `process-todo-section`: `python scripts/todo-graph.py resolve "$ARGUMENTS"`. Exit 3 means the row is closed. A stamped `[x]` row is the signal for audit stance, not an error; a withdrawn `[-]` row (the operator cancelled it) has no stamp to audit, so report the withdrawal and stop.
 
 ## Which review schedule applies
 

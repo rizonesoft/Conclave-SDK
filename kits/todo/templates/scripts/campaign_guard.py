@@ -444,7 +444,7 @@ def _end_locked(root: str, session: str, reason: str, ready: int | None, still_o
     if reason == "plan-done" and ready != 0:
         raise GuardError(f"plan-done needs nothing runnable; query ready reads {ready}")
     if reason == "plan-done" and still_open != 0:
-        raise GuardError(f"plan-done needs every row stamped; {still_open} still open, so end with a park")
+        raise GuardError(f"plan-done needs every row stamped or withdrawn; {still_open} still open, so end with a park")
     if reason == "stall":
         try:
             trips = int(_read_state(root).get("trips", 0))

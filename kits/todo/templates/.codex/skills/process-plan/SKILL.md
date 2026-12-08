@@ -103,7 +103,7 @@ python scripts/campaign_guard.py whoami --session "$CODEX_THREAD_ID" --generatio
 
 #### End
 
-Every way a run ends goes through `end`, never a direct delete. The reason needs its marker in the run file first: `closeout` a `## Closeout run=<run id>` heading, `park` a column-0 `PARKED <UTC> run=<run id> <reason>` line, `escalation` a `PARKED ... escalation: <cause>` line; `plan-done` needs every row stamped, `stall` two trips, and `operator-stop` nothing. Then confirm the (empty) job cancellation and that the guard is gone:
+Every way a run ends goes through `end`, never a direct delete. The reason needs its marker in the run file first: `closeout` a `## Closeout run=<run id>` heading, `park` a column-0 `PARKED <UTC> run=<run id> <reason>` line, `escalation` a `PARKED ... escalation: <cause>` line; `plan-done` needs every row stamped or withdrawn, `stall` two trips, and `operator-stop` nothing. Then confirm the (empty) job cancellation and that the guard is gone:
 
 ```sh
 python scripts/campaign_guard.py end --session "$CODEX_THREAD_ID" --reason <reason>
@@ -115,9 +115,9 @@ The last command prints `NO GUARD` once the run is released.
 
 ## 2. After a phase closeout or park
 
-`process-phase` ends in exactly one of three ways: the phase table is all `[x]` with a written closeout; every leftover is blocked here and it parked (a `PARKED` line and park record in its run file); or the operator paused it. A parked phase is not complete and not a stall. Do not call it either.
+`process-phase` ends in exactly one of three ways: the phase table is all `[x]` or `[-]` (withdrawn) with a written closeout; every leftover is blocked here and it parked (a `PARKED` line and park record in its run file); or the operator paused it. A parked phase is not complete and not a stall. Do not call it either.
 
-Re-run `python scripts/todo-graph.py query ready --have auto`. If another phase has a ready row this session can run (Needs within reach, as in the loop above), re-point the guard to it first (Run guard, Phase change), then start `process-phase` on it in the same turn, same session, same rules. If none does, end the run (Run guard, End): `plan-done` only when `query stats` shows `verified` equal to `total`; otherwise write a column-0 `PARKED <UTC> run=<run id> <one-line reason>` line and the park record (each leftover and what blocks it) in the current run file, commit it, then end with `park`. Then report which: plan done, or the leftovers and their blockers, with the run files named.
+Re-run `python scripts/todo-graph.py query ready --have auto`. If another phase has a ready row this session can run (Needs within reach, as in the loop above), re-point the guard to it first (Run guard, Phase change), then start `process-phase` on it in the same turn, same session, same rules. If none does, end the run (Run guard, End): `plan-done` only when `query stats` shows `verified` plus `withdrawn` equal to `total`; otherwise write a column-0 `PARKED <UTC> run=<run id> <one-line reason>` line and the park record (each leftover and what blocks it) in the current run file, commit it, then end with `park`. Then report which: plan done, or the leftovers and their blockers, with the run files named.
 
 ## Deny
 
