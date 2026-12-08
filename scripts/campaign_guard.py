@@ -373,14 +373,14 @@ def ready_rows(root: str, timeout: float = 300.0, phase: int | None = None) -> t
 
 
 def open_rows(root: str, timeout: float = 300.0) -> int | None:
-    """How many rows the plan still has open (not stamped), from `query stats`, or None when it cannot be read. A plan
+    """How many rows the plan still has open (not stamped or withdrawn), from `query stats`, or None when it cannot be read. A plan
     with nothing ready can still hold blocked rows: that is a park, not a finished plan."""
     try:
         proc = subprocess.run([sys.executable, os.path.join(root, "scripts", "todo-graph.py"), "query", "stats"],
                               capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=root,
                               timeout=max(timeout, 1.0))
         stats = json.loads(proc.stdout) if proc.returncode == 0 else None
-        return int(stats["total"]) - int(stats["verified"])
+        return int(stats["total"]) - int(stats["verified"]) - int(stats.get("withdrawn", 0))
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
         return None
 

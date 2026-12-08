@@ -66,6 +66,16 @@ def alive(pid):
     return True
 
 
+class OpenRows(unittest.TestCase):
+    def test_a_withdrawn_row_is_not_open(self):
+        def stats(out):
+            return mock.Mock(returncode=0, stdout=json.dumps(out))
+        with mock.patch.object(guard.subprocess, "run", return_value=stats({"total": 10, "verified": 6, "withdrawn": 3})):
+            self.assertEqual(guard.open_rows("."), 1)
+        with mock.patch.object(guard.subprocess, "run", return_value=stats({"total": 10, "verified": 6})):
+            self.assertEqual(guard.open_rows("."), 4)  # an older graph reports no withdrawn count
+
+
 class Workspace(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

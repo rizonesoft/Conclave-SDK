@@ -797,6 +797,11 @@ class ShipCountTest(unittest.TestCase):
         # git keeps quoting a name with a control character even with core.quotePath off.
         self.assertEqual(self.lib._unquote('"todo/02-caf\\303\\251/TODO-01-demo.md"'), "todo/02-café/TODO-01-demo.md")
 
+    def test_a_withdrawn_row_is_no_ship(self):
+        # `[-]` is the operator's cancellation (`todo-graph.py withdraw`): closed, but nothing shipped.
+        tip = self.commit("[-]", "[ ]", "withdraw §1")
+        self.assertEqual(self.lib.ships_between(self.root, self.base, tip), 0)
+
     def test_rows_outside_a_todo_files_order_table_ship_nothing(self):
         # Round 1 of D02 T02 §8: an example row in todo/README.md, or in a section's body, read as a ship.
         readme = self.root / "todo" / "README.md"

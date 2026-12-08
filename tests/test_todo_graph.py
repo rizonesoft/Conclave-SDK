@@ -5833,6 +5833,149 @@ class PlanTable(Tree):
         tg.projections(self.root, sync=True)
 
 
+class Withdraw(Tree):
+    """The operator cancels a section: `> **Withdrawn:**` in its body and `[-]` in its row, closed without a stamp."""
+
+    MARK = "> **Withdrawn:** 2026-12-08 | \"the client already knew\""
+
+    def tree(self, rows, withdrawn=(), mark=None, box="-"):
+        """A file of `rows` whose sections in `withdrawn` carry the marker and the `[-]` box (each overridable)."""
+        text = todo_file(rows)
+        for n in withdrawn:
+            text = re.sub(r"^(\|\s*\d+\s*\|\s*§" + str(n) + r"\s*\|[^\n]*\|\s*)\[ \]", r"\1[" + box + "]", text,
+                          flags=re.M)
+            body = f"## {n}. "
+            head, rest = text.split(body, 1)
+            title_and_body, tail = (rest.split("\n## ", 1) + [""])[:2]
+            marker = self.MARK if mark is None else mark
+            text = head + body + title_and_body.rstrip("\n") + (f"\n\n{marker}\n" if marker else "\n") \
+                + ("\n## " + tail if tail else "")
+        return text
+
+    def cli(self, *args):
+        if not (self.root / "scripts").exists():
+            shutil.copytree(SCRIPTS, self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        return subprocess.run([sys.executable, str(self.root / "scripts/todo-graph.py"), *args],
+                              capture_output=True, text=True, encoding="utf-8")
+
+    def test_a_matching_marker_and_row_mark_validate(self):
+        self.write(self.tree([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")], withdrawn=[1]))
+        rows = tg.graph(self.root)
+        self.assertTrue(rows["D00 T01 §1"].withdrawn)
+        self.assertFalse(rows["D00 T01 §1"].done)
+        self.assertFalse(rows["D00 T01 §2"].withdrawn)
+
+    def test_a_marker_and_a_row_mark_that_disagree_refuse(self):
+        self.write(self.tree([(1, "A", 0, "none", "--")], withdrawn=[1], box=" "))
+        self.refuses("withdrawn marker and row mark [-] must agree")
+        self.write(self.tree([(1, "A", 0, "none", "--")], withdrawn=[1], mark="  "))
+        self.refuses("withdrawn marker and row mark [-] must agree")
+
+    def test_an_empty_reason_a_bad_date_and_a_repeat_refuse(self):
+        rows = [(1, "A", 0, "none", "--")]
+        for bad in ("> **Withdrawn:** 2026-12-08 | ", "> **Withdrawn:** 2026-13-45 | why", "> **Withdrawn:** 2026-12-08",
+                    "> **Withdrawn:** 2026-12-08 | why\n> **Withdrawn:** 2026-12-09 | again"):
+            self.write(self.tree(rows, withdrawn=[1], mark=bad))
+            self.refuses("a Withdrawn marker is one line")
+
+    def test_a_withdrawn_section_with_a_verified_stamp_refuses(self):
+        stamped = self.tree([(1, "A", 0, "none", "--")], withdrawn=[1]).replace(
+            self.MARK, self.MARK + "\n\n> **Verified:** 2026-12-08 | §1 | " + "a" * 40 + "\n> **Review:** `docs/reviews/x.json`")
+        self.write(stamped)
+        self.refuses("a withdrawn section carries no Verified stamp")
+
+    def test_withdrawn_counts_as_closed_for_dependents_and_is_never_ready(self):
+        # §2 depends on the withdrawn §1 and §3 on §2: neither is blocked, and §1 is not offered.
+        self.write(self.tree([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "§1"), (3, "C", 0, "none", "§2"),
+                              (4, "D", 0, "none", "--")], withdrawn=[1]))
+        rows = tg.graph(self.root)
+        self.assertEqual({r: tg.disposition(rows[r], rows) for r in sorted(rows)},
+                         {"D00 T01 §1": 3, "D00 T01 §2": 0, "D00 T01 §3": 4, "D00 T01 §4": 0})
+        self.assertEqual(tg.plan_status(rows["D00 T01 §1"], rows), "withdrawn")
+        out = json.loads(self.cli("query", "ready").stdout)
+        self.assertEqual([r["ref"] for r in out], ["D00 T01 §2", "D00 T01 §4"])
+        stats = json.loads(self.cli("query", "stats").stdout)
+        self.assertEqual((stats["total"], stats["verified"], stats["withdrawn"], stats["ready"], stats["blocked"]),
+                         (4, 0, 1, 2, 1))
+
+    def test_a_file_of_stamped_and_withdrawn_sections_may_be_done(self):
+        self.write(self.tree([(1, "A", 0, "none", "--")], withdrawn=[1]).replace("status: active", "status: done"))
+        self.assertTrue(tg.graph(self.root)["D00 T01 §1"].withdrawn)
+        self.write(self.tree([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")], withdrawn=[1]).replace(
+            "status: active", "status: done"))
+        self.refuses("file status disagrees with stamps")
+
+    def test_a_deferral_owned_by_a_withdrawn_section_refuses(self):
+        text = self.tree([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")], withdrawn=[2]).replace(
+            "- [ ] Work.", "- [ ] Work.\n\n> **Deferred:** later -> XREF: §2\n", 1)
+        self.write(text)
+        self.refuses("is withdrawn and will never ship")
+
+    def test_withdraw_writes_the_marker_the_row_the_status_and_the_plan(self):
+        self.write(todo_file([(1, "A", 0, "none", "--")]))
+        self.cli("plan", "--sync")
+        done = self.cli("withdraw", "D00 T01 §1", "--reason", '"the client already knew"', "--date", "2026-12-08")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = (self.root / "todo/00-workspace/TODO-01-a.md").read_text(encoding="utf-8")
+        self.assertIn('\n\n> **Withdrawn:** 2026-12-08 | "the client already knew"\n', text)
+        self.assertIn("| 1 | §1 | A | -- | [-] |", text)
+        self.assertIn("status: done", text)
+        plan = (self.root / tg.PLAN).read_text(encoding="utf-8")
+        self.assertRegex(plan, r"\| \[-\]\s+\| D00 T01 §1")
+        self.assertIn("1 withdrawn, 0 ready to run now", plan)
+        self.assertEqual(self.cli("plan", "--check").returncode, 0)
+        self.assertTrue(tg.graph(self.root)["D00 T01 §1"].withdrawn)
+        again = self.cli("withdraw", "D00 T01 §1", "--reason", "x")
+        self.assertEqual(again.returncode, 2)
+        self.assertIn("already withdrawn", again.stderr)
+
+    def test_withdraw_refuses_an_empty_reason_a_bad_date_and_an_unknown_section(self):
+        self.write(todo_file([(1, "A", 0, "none", "--")]))
+        before = (self.root / "todo/00-workspace/TODO-01-a.md").read_bytes()
+        for args, fragment in ((("D00 T01 §1", "--reason", "  "), "--reason must be one line"),
+                               (("D00 T01 §1", "--reason", "r", "--date", "2026-13-01"), "invalid date"),
+                               (("D00 T01 §9", "--reason", "r"), "unresolved section")):
+            done = self.cli("withdraw", *args)
+            self.assertEqual(done.returncode, 2)
+            self.assertIn(fragment, done.stderr)
+        self.assertEqual((self.root / "todo/00-workspace/TODO-01-a.md").read_bytes(), before)
+
+    def test_a_stamped_section_cannot_be_withdrawn(self):
+        sha = "a" * 40
+        text = todo_file([(1, "A", 0, "none", "--")]).replace("[ ] |\n", "[x] |\n", 1).replace(
+            "- [ ] Work.\n- [ ] Commit", "- [x] Work.\n- [x] Commit").replace("status: active", "status: done").replace(
+            "\n## Verification", f"\n> **Verified:** 2026-12-08 | §1 | {sha}\n> **Review:** `docs/reviews/x.json`\n\n## Verification")
+        self.write(text)
+        with mock.patch.object(tg, "_head_commits", return_value=set()), \
+                mock.patch.object(tg, "receipt_ok", return_value={}):
+            self.assertTrue(tg.graph(self.root)["D00 T01 §1"].done)
+            before = (self.root / "todo/00-workspace/TODO-01-a.md").read_bytes()
+            with self.assertRaises(tg.Refused) as ctx:
+                tg.withdraw(self.root, "D00 T01 §1", "reason", "2026-12-08")
+        self.assertIn("is stamped", str(ctx.exception))
+        self.assertEqual((self.root / "todo/00-workspace/TODO-01-a.md").read_bytes(), before)
+
+    def test_stamp_and_replan_refuse_a_withdrawn_section(self):
+        self.write(self.tree([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")], withdrawn=[1]))
+        for call in (lambda: tg.stamp(self.root, "D00 T01 §1", "a" * 40, [], [], "2026-12-08"),
+                     lambda: tg.replan(self.root, "D00 T01 §1", "2026-12-08", "2026-12-08T00:00Z")):
+            with self.assertRaises(tg.Refused) as ctx:
+                call()
+            self.assertIn("is withdrawn", str(ctx.exception))
+
+    def test_unwithdraw_restores_the_file_byte_for_byte(self):
+        self.write(todo_file([(1, "A", 0, "none", "--"), (2, "B", 0, "none", "--")]))
+        path = self.root / "todo/00-workspace/TODO-01-a.md"
+        before = path.read_bytes()
+        self.assertEqual(self.cli("withdraw", "D00 T01 §1", "--reason", "r").returncode, 0)
+        self.assertNotEqual(path.read_bytes(), before)
+        done = self.cli("unwithdraw", "D00 T01 §1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(path.read_bytes(), before)
+        again = self.cli("unwithdraw", "D00 T01 §1")
+        self.assertIn("is not withdrawn", again.stderr)
+
+
 class QueryPlan(Tree):
     """`query plan`: the plan's names and every section's status, for readers that must not parse todo/."""
 
@@ -5867,7 +6010,8 @@ class QueryPlan(Tree):
         spec.loader.exec_module(cli)
 
         def row(ref, done=False, status="active", needs=(), depends=()):
-            return types.SimpleNamespace(ref=ref, done=done, status=status, needs=list(needs), depends=list(depends),
+            return types.SimpleNamespace(ref=ref, done=done, closed=done, withdrawn=False, status=status,
+                                         needs=list(needs), depends=list(depends),
                                          waiting=tuple(sorted(set(needs) & tg.WAITING)))
 
         rows = {r.ref: r for r in (row("D01 T01 §1", done=True, status="done"), row("D02 T01 §1", status="draft"),

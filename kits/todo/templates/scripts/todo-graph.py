@@ -10,7 +10,7 @@
     python scripts/todo-graph.py plan --sync | --check
     python scripts/todo-graph.py query ready | blocked | stats | deferred | adjacency | plan | rounds
     python scripts/todo-graph.py resolve 'D02 T01 §1'        # exit 0 ready, 1 no such section,
-                                                             # 2 no reference in input, 3 verified,
+                                                             # 2 no reference in input, 3 verified or withdrawn,
                                                              # 4 waiting; a pasted plan row works too
     python scripts/todo-graph.py classify 'D02 T01 §1' ...   # dispositions as JSON
     python scripts/todo-graph.py stamp 'D02 T01 §1' --sha <40-char commit> \
@@ -19,6 +19,8 @@
         --review '<round>:<report path>:<clean|fixed|stopped-at-33|stopped-low-severity>' --check '<command> -> <result>' \
         [--cap-outcome '<what was done when the review cap was reached>']   # required with a stopped verdict
     python scripts/todo-graph.py unstamp 'D02 T01 §1' --reason '<what regressed, and the repair section>'
+    python scripts/todo-graph.py withdraw 'D02 T01 §1' --reason '<the operator's words>'   # cancelled work: [-]
+    python scripts/todo-graph.py unwithdraw 'D02 T01 §1'     # put a withdrawn section back to open work
     python scripts/todo-graph.py audit-sample [--seed N] [--rate R]
 
 Format and rules: todo/README.md. Stdlib only.
@@ -35,7 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 from todo_graph import (ROOT, Refused, adjacency_report, adopt_stamps, atomic, audit_sample, deferrals,  # noqa: E402
                         disposition, extract_ref, filing_couplings, freeze_legacy, frozen_files, graph, longest_chain,
                         missing_needs, ordered, plan_config, plan_file, plan_status, projections, receipts_folder,
-                        replan, require, review_rounds, session_needs, settled, stamp, suspects, unstamp)
+                        replan, require, review_rounds, session_needs, settled, stamp, suspects, unstamp, unwithdraw,
+                        withdraw)
 
 
 def review_round(value):
@@ -110,6 +113,12 @@ def main():
     u.add_argument("ref")
     u.add_argument("--reason", required=True)
     u.add_argument("--date", default=date.today().isoformat())
+    wd = sub.add_parser("withdraw", help="the operator cancelled a section: mark it withdrawn (closed, never verified)")
+    wd.add_argument("ref")
+    wd.add_argument("--reason", required=True, help="one line, the operator's reason quoted")
+    wd.add_argument("--date", default=date.today().isoformat())
+    uw = sub.add_parser("unwithdraw", help="put a withdrawn section back to open work")
+    uw.add_argument("ref")
     au = sub.add_parser("audit-sample", help="draw stamped sections per writer for independent audit")
     au.add_argument("--seed", default="0", help="deterministic seed (for example phase-0)")
     au.add_argument("--rate", default=None, help="override [schedule].audit_rate (0..1)")
@@ -172,6 +181,14 @@ def main():
         for ref in suspects(target_root, args.ref):
             print(f"suspect until {args.ref} re-stamps: {ref}")
         return 0
+    if args.command == "withdraw":
+        withdraw(target_root, args.ref, args.reason, args.date)
+        print(f"withdrawn {args.ref}; plan synchronized")
+        return 0
+    if args.command == "unwithdraw":
+        unwithdraw(target_root, args.ref)
+        print(f"restored {args.ref}; plan synchronized")
+        return 0
     if args.command == "stamp":
         receipt = stamp(target_root, args.ref, args.sha, args.review, args.checks, args.date, sync_plan=True,
                         cap_outcome=args.cap_outcome, completion=args.completion, plan=args.plan)
@@ -226,6 +243,7 @@ def main():
     elif args.command == "query":
         if args.kind == "stats":
             result = {"total": len(rows), "verified": sum(r.done for r in rows.values()),
+                      "withdrawn": sum(r.withdrawn for r in rows.values()),
                       "ready": sum(state(r) == 0 for r in rows.values()),
                       "blocked": sum(state(r) == 4 for r in rows.values())}
         elif args.kind == "deferred":
