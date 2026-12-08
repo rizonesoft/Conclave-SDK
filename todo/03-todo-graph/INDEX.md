@@ -2,9 +2,4 @@
 
 | File | Scope | Status |
 | ---- | ----- | ------ |
-
-## Completed
-
-| File | Scope | Completed |
-| ---- | ----- | --------- |
-| TODO-01-project-shaped-graph.md | A project's shape from plan.json, every fault at once, adoption | 2026-11-13 |
+| TODO-01-project-shaped-graph.md | A project's shape from plan.json (§16 reopened it: withdrawn sections) | active |

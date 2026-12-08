@@ -90,25 +90,26 @@ Sections: 20 | Checklist items: 140
 
 ### Phase 3: Todo graph that takes a project's shape
 
-Sections: 15 | Checklist items: 103
+Sections: 16 | Checklist items: 112
 
-| Status | Reference   | Deliverable                                               | Needs | Items |
-| ------ | ----------- | --------------------------------------------------------- | ----- | ----- |
-| [x]    | D03 T01 §1  | Phase list read from `todo/plan.json`                     | none  | 6     |
-| [x]    | D03 T01 §2  | Needs values and waiting Needs read from `todo/plan.json` | none  | 6     |
-| [x]    | D03 T01 §3  | Caps read from `todo/plan.json`                           | none  | 6     |
-| [x]    | D03 T01 §4  | Receipts folder read from `todo/plan.json`                | none  | 9     |
-| [x]    | D03 T01 §7  | Plan path read from `todo/plan.json`                      | none  | 8     |
-| [x]    | D03 T01 §8  | Every validation fault in one run                         | none  | 7     |
-| [x]    | D03 T01 §5  | Adoption dry run on RasterFold and Impossible OS          | none  | 8     |
-| [x]    | D03 T01 §6  | Lift or leave decision for each RasterFold graph command  | none  | 7     |
-| [x]    | D03 T01 §9  | Pre-adoption stamps frozen at adoption                    | none  | 11    |
-| [x]    | D03 T01 §10 | Ready rows filtered by the hosts this session reaches     | none  | 6     |
-| [x]    | D03 T01 §11 | Root index that lists domains                             | none  | 7     |
-| [x]    | D03 T01 §12 | Validation git calls cached per run                       | none  | 6     |
-| [x]    | D03 T01 §13 | Section checks run when its table row cannot be read      | none  | 6     |
-| [x]    | D03 T01 §14 | Frozen files listed by `query frozen`                     | none  | 4     |
-| [x]    | D03 T01 §15 | Longest chain and filing couplings from `query sequence`  | none  | 6     |
+| Status | Reference   | Deliverable                                                        | Needs | Items |
+| ------ | ----------- | ------------------------------------------------------------------ | ----- | ----- |
+| [x]    | D03 T01 §1  | Phase list read from `todo/plan.json`                              | none  | 6     |
+| [x]    | D03 T01 §2  | Needs values and waiting Needs read from `todo/plan.json`          | none  | 6     |
+| [x]    | D03 T01 §3  | Caps read from `todo/plan.json`                                    | none  | 6     |
+| [x]    | D03 T01 §4  | Receipts folder read from `todo/plan.json`                         | none  | 9     |
+| [x]    | D03 T01 §7  | Plan path read from `todo/plan.json`                               | none  | 8     |
+| [x]    | D03 T01 §8  | Every validation fault in one run                                  | none  | 7     |
+| [x]    | D03 T01 §5  | Adoption dry run on RasterFold and Impossible OS                   | none  | 8     |
+| [x]    | D03 T01 §6  | Lift or leave decision for each RasterFold graph command           | none  | 7     |
+| [x]    | D03 T01 §9  | Pre-adoption stamps frozen at adoption                             | none  | 11    |
+| [x]    | D03 T01 §10 | Ready rows filtered by the hosts this session reaches              | none  | 6     |
+| [x]    | D03 T01 §11 | Root index that lists domains                                      | none  | 7     |
+| [x]    | D03 T01 §12 | Validation git calls cached per run                                | none  | 6     |
+| [x]    | D03 T01 §13 | Section checks run when its table row cannot be read               | none  | 6     |
+| [x]    | D03 T01 §14 | Frozen files listed by `query frozen`                              | none  | 4     |
+| [x]    | D03 T01 §15 | Longest chain and filing couplings from `query sequence`           | none  | 6     |
+| [ ]    | D03 T01 §16 | Withdrawn sections: an operator's cancellation, marked and counted | none  | 9     |
 
 ### Phase 4: Antigravity and Codex as writers
 
@@ -312,6 +313,6 @@ Sections: 4 | Checklist items: 33
 | [x]    | D06 T01 §3 | Retired GitHub repositories deleted      | attended | 9     |
 | [ ]    | D07 T02 §7 | Live proof on a staging site             | operator | 6     |
 
-Progress: 191/222 verified sections, 8 ready to run now.
+Progress: 191/223 verified sections, 9 ready to run now.
 
-Checklist: 1347/1492 items completed (includes Commit items).
+Checklist: 1347/1501 items completed (includes Commit items).

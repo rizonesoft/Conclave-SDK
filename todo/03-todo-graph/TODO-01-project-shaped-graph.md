@@ -2,7 +2,7 @@
 schema_version: 1
 id: project-shaped-graph
 domain: 03-todo-graph
-status: done
+status: active
 title: "TODO-01 -- Todo graph that takes a project's shape"
 ---
 
@@ -48,6 +48,7 @@ title: "TODO-01 -- Todo graph that takes a project's shape"
 | 13 | §13 | Section checks run when its table row cannot be read | §8 | [x] |
 | 14 | §14 | Frozen files listed by `query frozen` | -- | [x] |
 | 15 | §15 | Longest chain and filing couplings from `query sequence` | -- | [x] |
+| 16 | §16 | Withdrawn sections: an operator's cancellation, marked and counted | -- | [ ] |
 
 ## 1. Phase list read from `todo/plan.json`
 
@@ -520,6 +521,33 @@ RasterFold's `query sequence` (`scripts/todo-graph.py:2124` at `75be196`, with `
 
 > **Verified:** 2026-11-13 | §15 | 16b7ae730871a658ffeba18c8e4ab11210fb0283
 > **Review:** `docs/reviews/d03-t01-s15.json`
+
+## 16. Withdrawn sections: an operator's cancellation, marked and counted
+
+Work the operator cancels (the client already knew, the questions went stale) cannot honestly pass `stamp`, which needs a plan review, a round, a completion review and receipts, and a file-level `status: superseded` is too coarse for one section. A withdrawn section is marked in its body by one blockquote line, `> **Withdrawn:** YYYY-MM-DD | <reason, quoting the operator>`, and by `[-]` in its Implementation Order row. Decision recorded here: a withdrawn section counts as closed for dependency resolution (the operator chose to drop that work, so a dependent is not blocked by it), is never ready, is counted apart from verified in `query stats`, and a deferral whose owner is withdrawn is refused as an abandonment.
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Read the marker and the `[-]` box in `kits/todo/templates/scripts/lib/todo_graph.py` and refuse a mismatch, an empty reason, a bad date and a Verified stamp beside it. Done when: the validator tests for each refusal pass.
+2. Add `withdraw` and `unwithdraw` to `kits/todo/templates/scripts/todo-graph.py` and `todo_graph.py`, writing the body line and the row together and syncing the plan. Done when: a CLI test withdraws and restores a section and the plan check passes after each.
+3. Treat a withdrawn section as closed in `settled`, `disposition`, `plan_status`, `query stats`, the plan, the file status and the runner's open-row count. Done when: the ready, stats and plan tests pass.
+4. Document it in `kits/todo/templates/todo/README.md`, copy it over `todo/README.md` and run `python forge.py self-sync`. Done when: the two READMEs are identical and `python -m unittest tests.test_forge` passes.
+
+- [ ] Accept `[-]` in the `ROW` pattern of `todo_graph.py`, add `withdrawn` to `Section`, and read a `> **Withdrawn:**` line in `_graph`. Done when: a tree with a matching marker and `[-]` validates and the section reads `withdrawn`.
+- [ ] Refuse in `_graph` a marker without `[-]`, `[-]` without a marker, an empty reason, an invalid date, a repeated marker and a Verified or Review line beside it. Done when: one test per refusal fails before the change and passes after it.
+- [ ] Add `withdraw(root, ref, reason, date)` and `unwithdraw(root, ref, date)` to `todo_graph.py`: refuse a stamped, already withdrawn or unresolved section, write the body line and the row in one temporary-file-then-replace, sync the plan and roll back on an interrupt. Done when: the tests that withdraw, restore and refuse a stamped section pass.
+- [ ] Add the `withdraw` and `unwithdraw` subcommands to `todo-graph.py` with `--reason` and `--date`. Done when: a CLI test runs both and prints the result.
+- [ ] Count a withdrawn section as closed in `settled`, `disposition` (code 3), `plan_status` (`withdrawn`), `longest_chain`, the stale-deferral and stamped-on-open-dependency checks, the file `done` check and `stamp`'s file status. Done when: a dependent of a withdrawn section is ready, a withdrawn one is never ready, and a file of stamped and withdrawn sections can be `done`.
+- [ ] Show `[-]` in the generated plan's Status column and count withdrawn apart in its Progress line and in `query stats` (`withdrawn`). Done when: the plan and stats tests pass.
+- [ ] Count a withdrawn section as closed in `open_rows` of `kits/todo/templates/scripts/campaign_guard.py` and keep `ships_in_commit` of `kits/unattended/templates/scripts/lib/unattended.py` from counting `[-]` as a ship. Done when: tests in `tests/test_campaign_guard.py` and the unattended suite pass.
+- [ ] Document the marker, the commands and the dependency rule in `kits/todo/templates/todo/README.md`, copy it to `todo/README.md` and run `python forge.py self-sync`. Done when: `python -m unittest tests.test_forge` passes.
+- [ ] Commit: `todo: withdraw a section at the operator's word, marked, counted and closed for dependents`
+
+**Test checkpoint:** `python -m unittest tests.test_todo_graph -k Withdraw` ends `OK`; accepting a marker with no `[-]` box or letting `query ready` offer a withdrawn section fails it.
 
 ## Verification
 

@@ -15,6 +15,7 @@ Governing plans: [docs/plans/2026-11-11-sdk-audit-and-roadmap.md](../docs/plans/
 | 06 | 06-global/TODO-04-findings-triage.md | Every open finding scheduled, fixed or closed with its reason |
 | 06 | 06-global/TODO-05-smart-mechanics-kits.md | Oliver Grant mechanics: optional kit, budgeted, opt-in rollout |
 | 06 | 06-global/TODO-06-mechanics-judge.md | Mechanics judge daily cap, named keys and provider routing |
+| 03 | 03-todo-graph/TODO-01-project-shaped-graph.md | Todo graph (§16 reopened it: withdrawn sections) |
 
 ## Completed TODOs
 
@@ -25,7 +26,6 @@ Governing plans: [docs/plans/2026-11-11-sdk-audit-and-roadmap.md](../docs/plans/
 | 01 | 01-forge/TODO-01-install-record-and-update.md | Install record, diff, update and drift report | 2026-11-11 |
 | 01 | 01-forge/TODO-02-gates-and-skill-source.md | check-all, one installer, generated skill copies | 2026-11-15 |
 | 02 | 02-unattended/TODO-01-run-guard-three-agents.md | Campaign guard hooks for Antigravity and Codex | 2026-11-12 |
-| 03 | 03-todo-graph/TODO-01-project-shaped-graph.md | A project's shape, every fault at once, adoption | 2026-11-13 |
 | 04 | 04-tooling/TODO-01-lsp-kit.md | Server table, client, Claude plugin, MCP bridge, skill | 2026-11-15 |
 | 04 | 04-tooling/TODO-02-toolchain-kits.md | Tool pins, compile database, cache, clangd and skills | 2026-11-15 |
 | 04 | 04-tooling/TODO-03-cpp-memory-safety.md | Hardening policy, compile and image checks, doctor rows | 2026-11-17 |
