@@ -5,7 +5,7 @@ Compares writers (Claude and Gemini, normalizing `agy` to `gemini`) and exact wr
 across one or more repositories without ever writing inside a scanned repository.
 
     python3 scripts/writer-scorecard.py
-    python3 scripts/writer-scorecard.py --repo <path> [--repo <path> ...] --reviewer-model gpt-6.2-astra
+    python3 scripts/writer-scorecard.py --repo <path> [--repo <path> ...] --reviewer-model gpt-6.3-astra
     python3 scripts/writer-scorecard.py --since 2026-11-01 --until 2026-12-01T21:25:00Z --matched --json
 
 Exit 0 when every repository and record was read cleanly, 2 when any repository, layout, receipt, or findings file
