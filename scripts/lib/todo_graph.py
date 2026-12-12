@@ -1103,8 +1103,7 @@ def completion_record(root, completion, ref, stamp_sha, commits=None):
 
 def _other_family(dispatch, entry):
     """A review returned by a reviewer of another model family than the writer: not an outage, not a self-review."""
-    return bool(entry["reviewer"]) and entry["writer"] in dispatch.WRITER_FAMILY \
-        and dispatch.FAMILY.get(entry["cli"]) not in (None, dispatch.WRITER_FAMILY[entry["writer"]])
+    return bool(entry["reviewer"]) and dispatch.review_pin.counts_as_review(entry["writer"], entry["cli"])
 
 
 def section_text(text, number):
@@ -2086,8 +2085,33 @@ def three_pass_ok(root, data, ref, found, stamping=False):
             f"of the line it corrects, commit, and run another reconciliation, which the dispatcher then takes)")
 
 
+def governing_same_family(root, data, stamp_sha):
+    """The `same_family` opt-in of the pin that governs a receipt's reviews: the pin committed at its `schedule_sha`
+    (the stamped commit for a receipt without one). A pin that is missing or does not load opts nothing in."""
+    sha = data.get("schedule_sha") if isinstance(data.get("schedule_sha"), str) else stamp_sha
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{7,64}", sha):
+        return ()
+    shown = _git(root, "show", f"{sha}:{PIN}")
+    if shown.returncode != 0:
+        return ()
+    dispatch = review_dispatch()
+    try:
+        return tuple(dispatch.load_pin(PIN, data=shown.stdout).get("same_family", ()))
+    except dispatch.Refused:
+        return ()
+
+
 def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=None, surface=None, stamping=False):
-    """building: stamp's first pass over its arguments, before it adds rounds_spent and round_cap."""
+    """building: stamp's first pass over its arguments, before it adds rounds_spent and round_cap. With a `root`, every
+    family check runs under the governing pin's `same_family` (`governing_same_family`), so a Codex self-review counts
+    exactly when the pin the section ran under opted in, whatever the working tree's pin says now."""
+    if root is None or not isinstance(data, dict):
+        return _receipt_data_ok(data, ref, stamp_sha, root, building, commits, surface, stamping)
+    with review_dispatch().review_pin.governed_by(governing_same_family(root, data, stamp_sha)):
+        return _receipt_data_ok(data, ref, stamp_sha, root, building, commits, surface, stamping)
+
+
+def _receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=None, surface=None, stamping=False):
     require(isinstance(data, dict), f"receipt is not an object: {ref}")
     require(data.get("ref") == ref and data.get("implementation_sha") == stamp_sha,
             f"receipt does not match its stamp: {ref}")
@@ -2150,8 +2174,7 @@ def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=Non
                 for r in claimed:
                     e = reviewed.get(r["round"])
                     last = ([x.strip() for x in e["review"].splitlines() if x.strip()] or [""])[-1] if e else ""
-                    require(e is not None and e["writer"] in dispatch.WRITER_FAMILY
-                            and dispatch.FAMILY.get(e["cli"]) not in (None, dispatch.WRITER_FAMILY[e["writer"]])
+                    require(e is not None and dispatch.review_pin.counts_as_review(e["writer"], e["cli"])
                             and last == ("OVERALL: approve" if r["verdict"] == "clean" else "OVERALL: needs-attention"),
                             f"round {r['round']} is not a review returned by another model family with a verdict "
                             f"matching {r['verdict']} (clean needs OVERALL: approve, any other needs-attention) in "

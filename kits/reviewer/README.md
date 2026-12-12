@@ -15,11 +15,11 @@ Claude Code and Antigravity (Gemini 4 Neon, `gemini-4-neon-medium`) are the two 
 | --- | --- | --- | --- |
 | `astra` | `codex exec`, read-only sandbox | `gpt-6.3-astra` | `medium`, then `low` |
 
-A route names exactly one reviewer, never of the writer's own model family: the pin refuses anything else. A reviewer that cannot review is no review, and no other reviewer runs in its place.
+A route names exactly one reviewer, never of the writer's own model family: the pin refuses anything else, except that a pin with `same_family = ["codex"]` at its top may route the Codex writer to a Codex reviewer, so a Codex runner's campaign is reviewed by Codex. Only Codex may be named there, and a Codex review of Codex work counts only while the pin keeps the opt-in. A reviewer that cannot review is no review, and no other reviewer runs in its place.
 
 ## Updating existing projects
 
-Keep the Claude and Antigravity (Gemini 4 Neon) writer routes pointing to Astra. Remove the Codex writer route and unused Carbon reviewer from the project's pin. Restore medium plan/round effort and low completion/reconciliation effort without changing other lenses or limits. Remove Codex campaign shortcuts and keep the Claude and Gemini (Neon) writer shortcuts. Existing projects own their copies and are not changed by an SDK update.
+Keep the Claude and Antigravity (Gemini 4 Neon) writer routes pointing to Astra. Remove the Codex writer route and unused Carbon reviewer from the project's pin, unless the project runs Codex campaigns reviewed by Codex under `same_family = ["codex"]`. Restore medium plan/round effort and low completion/reconciliation effort without changing other lenses or limits. Remove Codex campaign shortcuts (except in such a project) and keep the Claude and Gemini (Neon) writer shortcuts. Existing projects own their copies and are not changed by an SDK update.
 
 ## The review schedule
 

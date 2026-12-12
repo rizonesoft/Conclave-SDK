@@ -1386,6 +1386,31 @@ class Stamp(Tree):
         return tg.stamp(self.root, *args, completion=completion or {"report": self.COMPLETION, "verdict": "complete"},
                         plan=plan, **kwargs)
 
+    def test_the_receipt_check_runs_under_the_governing_pins_same_family(self):
+        opted = self.PIN_TEXT.replace("schema_version = 1\n", 'schema_version = 1\nsame_family = ["codex"]\n', 1) \
+            .replace('claude = ["astra"]\n', 'claude = ["astra"]\ncodex = ["astra"]\n', 1)
+        self.assertNotEqual(opted, self.PIN_TEXT)
+        self.assertEqual(tg.governing_same_family(self.root, {}, self.sha), ())
+        (self.root / tg.PIN).write_text(opted, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qam", "opt in"], check=True)
+        opted_sha = self.head()
+        self.assertEqual(tg.governing_same_family(self.root, {}, opted_sha), ("codex",))
+        # The receipt's schedule_sha names the governing commit, whatever the stamped commit or working tree holds.
+        self.assertEqual(tg.governing_same_family(self.root, {"schedule_sha": self.sha}, opted_sha), ())
+        self.assertEqual(tg.governing_same_family(self.root, {"schedule_sha": opted_sha}, self.sha), ("codex",))
+        for bad in ("HEAD", "--output=x", None, "0" * 40):
+            self.assertEqual(tg.governing_same_family(self.root, {"schedule_sha": bad} if bad else {}, bad), ())
+        entry = {"reviewer": "astra", "writer": "codex", "cli": "codex", "review": "ok\nOVERALL: approve"}
+        seen = []
+        real = tg._receipt_data_ok
+        tg._receipt_data_ok = lambda *a: seen.append(tg.review_dispatch().returned_review(entry))
+        try:
+            tg.receipt_data_ok({"schedule_sha": opted_sha}, "ref", self.sha, root=self.root)
+            tg.receipt_data_ok({"schedule_sha": self.sha}, "ref", opted_sha, root=self.root)
+        finally:
+            tg._receipt_data_ok = real
+        self.assertEqual(seen, [True, False])
+
     def test_a_kept_chain_is_refused_as_plan_or_completion_under_a_rotation_pin(self):
         # D00 T01 §9: a section's earlier chain, kept as -chain<k>.md by replan, is closed.
         self.tick_work()
