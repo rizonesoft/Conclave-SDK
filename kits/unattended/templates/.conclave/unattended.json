@@ -3,7 +3,7 @@
   "name": null,
   "agent": "claude",
   "model": null,
-  "effort": null,
+  "effort": "medium",
   "prompt_file": "docs/unattended-prompt.md",
   "branch": "main",
   "skip_permissions": true,

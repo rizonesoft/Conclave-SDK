@@ -6,7 +6,9 @@ A run never restarts itself: it starts only when its operator starts it, and `st
 
 ## What it needs and how to install it
 
-It needs the `todo` kit (the run guard, `scripts/campaign_guard.py`, and the graph library the ship count reads, `scripts/lib/todo_graph.py`) and tmux, so the run lives on Linux and in WSL; on Windows the shortcuts start it through `wsl.exe`. It brings the `launchers` kit with it, whose `scripts/campaign-icon.py` draws each shortcut's icon, so installing this kit installs that one too (recorded under `launchers` in `.conclave/kits.json`). Install it after the todo kit with `python forge.py kit <project> unattended`, set `name`, `model` and `effort` in `.conclave/unattended.json` (the template leaves them `null`, and the loader refuses them until set, except Antigravity Orchestrator models `gemini-pro-orchestrator` and `gemini-pro-orchestrator-*`, which require `"effort": null`), and check the machine with `python forge.py doctor <project> unattended`. The SDK does not install this kit in itself (`SELF_KITS` in `forge.py`).
+It needs the `todo` kit (the run guard, `scripts/campaign_guard.py`, and the graph library the ship count reads, `scripts/lib/todo_graph.py`) and tmux, so the run lives on Linux and in WSL; on Windows the shortcuts start it through `wsl.exe`. It brings the `launchers` kit with it, whose `scripts/campaign-icon.py` draws each shortcut's icon, so installing this kit installs that one too (recorded under `launchers` in `.conclave/kits.json`). Install it after the todo kit with `python forge.py kit <project> unattended`, set `name` and `model` in `.conclave/unattended.json`, and check the machine with `python forge.py doctor <project> unattended`. The SDK does not install this kit in itself (`SELF_KITS` in `forge.py`).
+
+The template starts at medium effort. Use `"effort": "medium"` for every additional runner unless the operator requests a different effort. Antigravity Orchestrator models manage their own effort and require `"effort": null`.
 
 ## What it installs
 

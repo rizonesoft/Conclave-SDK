@@ -25,7 +25,7 @@ def install_as_the_page_says(target):
     path = target / ".conclave/unattended.json"
     profile = json.loads(path.read_text(encoding="utf-8"))
     (target / "docs/unattended-prompt.md").rename(target / "docs/project-run.md")
-    profile.update(name="demo-run", model="claude-opus-5-5", effort="max", idle_minutes=30, tick_seconds=120,
+    profile.update(name="demo-run", model="claude-opus-5-5", idle_minutes=30, tick_seconds=120,
                    prompt_file="docs/project-run.md", preflight=[{"name": "suite", "command": ["python3", "-m", "unittest"],
                                                             "timeout_seconds": 900}])
     path.write_text(json.dumps(profile), encoding="utf-8")
@@ -44,6 +44,8 @@ class InstalledUnattendedKitTest(unittest.TestCase):
 
     def test_a_fresh_install_set_up_as_the_page_says_passes_its_doctor_and_its_tests(self):
         install_as_the_page_says(self.target)
+        profile = json.loads((self.target / ".conclave/unattended.json").read_text(encoding="utf-8"))
+        self.assertEqual(profile["effort"], "medium")
         self.assertTrue((self.target / "docs/unattended-run.md").is_file(), "the operator's page is not installed")
         checks = self.checks()
         for agent_dir in (".agents", ".claude", ".codex"):

@@ -133,7 +133,7 @@ def load_profile(root, *, strict_model: bool = True) -> dict:
     must_set = ("name", "model") if orchestrator_intent else MUST_SET
     unset = [key for key in must_set if data[key] is None]
     if unset:
-        raise fault(unset[0], f"is null in the template; set {', '.join(unset)} for this project")
+        raise fault(unset[0], f"is null in the profile; set {', '.join(unset)} for this project")
     # A NUL cannot reach a program's arguments or a file name: refuse it here, not as a ValueError at launch.
     for key in ("model", "effort", "branch", "prompt_file"):
         if isinstance(data[key], str) and "\0" in data[key]:

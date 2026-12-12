@@ -73,21 +73,22 @@ class LoadProfileTest(unittest.TestCase):
     def test_the_template_set_for_a_project_loads(self):
         shutil.copyfile(PROMPT, self.root / "docs" / "unattended-prompt.md")
         configured = {**json.loads(TEMPLATE.read_text(encoding="utf-8")),
-                      "name": "impossible-os", "model": "claude-opus-5-5", "effort": "high"}
+                      "name": "impossible-os", "model": "claude-opus-5-5"}
         self.write(configured)
         loaded = unattended.load_profile(self.root)
         self.assertEqual(loaded, configured)
+        self.assertEqual(loaded["effort"], "medium")
         self.assertEqual((loaded["agent"], loaded["branch"], loaded["min_disk_gb"], loaded["min_ram_gb"],
                           loaded["tick_seconds"], loaded["idle_minutes"], loaded["stall_hours"]),
                          ("claude", "main", 20, 2, 300, 45, 6))
         self.assertEqual(loaded["prompt_file"], "docs/unattended-prompt.md")
 
     @in_kit_only
-    def test_the_shipped_template_unchanged_names_the_three_to_set(self):
+    def test_the_shipped_template_requires_only_name_and_model(self):
         self.write(TEMPLATE.read_text(encoding="utf-8"))
         message = self.refused("name", json.loads(TEMPLATE.read_text(encoding="utf-8")))
-        for key in ("name", "model", "effort"):
-            self.assertIn(key, message)
+        self.assertIn("name, model", message)
+        self.assertNotIn("effort", message)
         self.assertIn("set", message)
 
     def test_each_null_is_named(self):
