@@ -367,7 +367,9 @@ Only after the SDK has proven the rules do the kits ship them as defaults, so a 
 
 ## 8. Hand merges and census after the reviewer kit update
 
-> **Started:** 2026-12-14T13:48Z
+> **Started:** 2026-12-14T15:54Z
+
+**Corrected 2026-12-14:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-14T13:48Z; its review chain is kept as `docs/reviews/00-reviewer/D00-T05-s8-chain2.md`.
 
 **Corrected 2026-12-14:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-14T12:30Z; its review chain is kept as `docs/reviews/00-reviewer/D00-T05-s8-chain1.md`.
 
