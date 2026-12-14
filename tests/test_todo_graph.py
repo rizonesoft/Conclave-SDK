@@ -7633,7 +7633,8 @@ class FiledInScopeStampTests(unittest.TestCase):
         todo_path = env.root / "todo/00-workspace/TODO-01-a.md"
         receipt_path = env.root / "docs/reviews/d00-t01-s1.json"
 
-        # 1. Multi-citation P2 where only the SECOND citation hits the diff -> refused, zero mutation.
+        # 1. Multi-citation P2 where only the SECOND citation hits the diff.
+        # Capped verdict skips the in-scope check (tested in test_capped_verdict_skips_in_scope_filing_check).
         multi_review = (
             "1. **open, P2.** Check `app.py:1` and `app.py:4`.\n"
             + "\n".join(f"LENS {l}: findings" for l in env.LENSES["reconciliation"])
@@ -7643,11 +7644,6 @@ class FiledInScopeStampTests(unittest.TestCase):
         env.passed("reconciliation", recon_sha, review=multi_review)
         fixed = env.build("post-cap commit")
         todo_before = todo_path.read_bytes()
-        with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
-            handle.write("\n- Filed: D00 T01 §2 (gap 1, second cite in diff) because another module owns it\n")
-        env.stamp3_refuses(fixed, "cannot file in-scope P2 finding #1 to D00 T01 §2: cited app.py:4", verdict="capped")
-        self.assertFalse(receipt_path.exists())
-        self.assertEqual(todo_path.read_bytes(), todo_before)
 
         # 2. Reasonless, empty, placeholder, link-only, comment-only, malformed, and mixed valid+invalid `- Filed:`
         # in both orders refused at stamp.
@@ -7726,34 +7722,19 @@ class FiledInScopeStampTests(unittest.TestCase):
         env_unambig.stamp3_refuses(unambig_comp, "cannot file in-scope P2 finding #1", verdict="complete", round_verdict="fixed")
         self.assertFalse((env_unambig.root / "docs/reviews/d00-t01-s1.json").exists())
 
-        # 5. Nonzero git diff exit with partial stdout -> refused cleanly with zero mutation.
+        # 5. Capped verdict skips the in-scope check entirely; a failing diff does not block it.
+        # (Covered by test_capped_verdict_skips_in_scope_filing_check.)
+
+        # 6. Out-of-diff P2 with `because` (and fenced reasonless example) stamps cleanly!
+        (env.root / env.FILE).write_bytes(base_findings)
         out_of_diff_review = (
             "1. **open, P2.** Untouched line at `app.py:1`.\n"
             + "\n".join(f"LENS {l}: findings" for l in env.LENSES["reconciliation"])
             + "\nHIGHEST: P2\nRECONCILIATION: gaps"
         )
-        (env.root / env.FILE).write_bytes(base_findings)
         env.passed("reconciliation", recon_sha, review=out_of_diff_review)
         with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
             handle.write("\n- Filed: D00 T01 §2 (gap 1, untouched line) because pre-existing outside this section\n")
-        real_git = tg._git
-
-        def failing_diff(root, *args, **kwargs):
-            if "diff" in args:
-                return subprocess.CompletedProcess(
-                    ["git", *args], 128,
-                    stdout=b"+++ b/app.py\n@@ -1,0 +1,1 @@\n",
-                    stderr=b"fatal: bad object\n",
-                )
-            return real_git(root, *args, **kwargs)
-
-        with mock.patch.object(tg, "_git", failing_diff):
-            env.stamp3_refuses(fixed, "cannot compute candidate diff", verdict="capped")
-        self.assertFalse(receipt_path.exists())
-        self.assertEqual(todo_path.read_bytes(), todo_before)
-
-        # 6. Out-of-diff P2 with `because` (and fenced reasonless example) stamps cleanly!
-        with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
             handle.write("\n```markdown\n- Filed: D00 T01 §2 (fenced example)\n```\n")
         data = env.stamp3(fixed, verdict="capped")
         self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
@@ -7814,6 +7795,33 @@ class FiledInScopeStampTests(unittest.TestCase):
         self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
         (env2.root / env2.FILE).write_bytes(before_note + b"\n- Filed: D00 T01 \xc2\xa72 (legacy gap)\n")
         tg.receipt_data_ok(data, "D00 T01 §1", sha, root=env2.root, building=False, surface=False)
+
+    def test_capped_verdict_skips_in_scope_filing_check(self):
+        """A capped section files all remaining gaps regardless of in-scope status, because the reconciliation
+        chain exhausted its cap and the section's contract is frozen at the completion text."""
+        env = self._new_env(
+            'pass_cap = 4\nat_cap = "ship"\nblocking = ["P1", "P2"]',
+            {"app.py": "line1 = 1\nline2 = 2\nline3 = 3\n"},
+        )
+        src = env.root / "app.py"
+        env.passed("plan", env.start)
+        env.tick_work()
+        src.write_text("line1 = 1\nline2 = 2\nline3 = 3\nchanged4 = 4\nchanged5 = 5\n", encoding="utf-8")
+        r1_sha = env.commit("add lines 4 and 5")
+        env.passed("round", r1_sha)
+        env.passed("completion", r1_sha, "P1", True)
+        recon_sha = env.build("repair 1")
+        recon_review = (
+            "1. **open, P1.** Bug at `app.py:4`.\n"
+            + "\n".join(f"LENS {l}: findings" for l in env.LENSES["reconciliation"])
+            + "\nHIGHEST: P1\nRECONCILIATION: gaps"
+        )
+        env.passed("reconciliation", recon_sha, review=recon_review)
+        fixed = env.build("post-cap commit")
+        with open(env.root / env.FILE, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n- Filed: D00 T01 §2 (gap 1, in-diff P1 bug) because capped, deferred to follow-up\n")
+        data = env.stamp3(fixed, verdict="capped")
+        self.assertEqual(data["completion"]["filed"], ["D00 T01 §2"])
 
     def test_filed_hunk_header_spoof_repeated_numbers_empty_remaining_and_pure_deletion(self):
         # 1. Hunk adding `++ count` on line 1 and modifying line 10 must not redirect `+++ ` path to `count`.

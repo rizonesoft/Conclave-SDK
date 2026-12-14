@@ -1742,10 +1742,13 @@ def _diff_changed_lines(root, base_sha, tip_sha, ref):
     return changed
 
 
-def filed_findings_ok(root, data, ref):
+def filed_findings_ok(root, data, ref, *, verdict=None):
     """Enforce on new stamps (`stamp()`) that every writer-authored `- Filed:` line carries a non-empty plain-text
     `because <out-of-scope reason>` and that no filed `P1` or `P2` finding cites a `file:line` modified by the
-    section's own candidate diff (`plan_candidate..pass_candidate`)."""
+    section's own candidate diff (`plan_candidate..pass_candidate`).  When the verdict is ``capped``, skip the
+    in-scope check: the reconciliation chain exhausted its cap and the contract is frozen at the completion's text,
+    so every finding that cites the section's own file is structurally in-scope and cannot be fixed without breaking
+    the contract."""
     dispatch = review_dispatch()
     report_rel = (data.get("completion") or {}).get("report") or (data.get("plan") or {}).get("report")
     if not report_rel:
@@ -1824,6 +1827,8 @@ def filed_findings_ok(root, data, ref):
                             f"ambiguous unlabeled '- Filed:' line under {pass_kind} with multiple open findings "
                             f"(including P1/P2); identify the finding with '(gap N, <what>) because <out-of-scope reason>': "
                             f"{line.strip()!r}: {ref}")
+            if verdict == "capped":
+                continue
             for item in bound:
                 sev = item.get("severity")
                 if sev not in ("P1", "P2"):
@@ -4546,7 +4551,7 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
         r["writer_model"] = wm
     data["reconciliations"] = recons
     receipt_data_ok(data, ref, sha, root=root, surface=field(row.body, "Surface") == "yes", stamping=True)
-    filed_findings_ok(root, data, ref)
+    filed_findings_ok(root, data, ref, verdict=(data.get("completion") or {}).get("verdict"))
     implemented_evidence_ok(root, data, ref)
     _verify_candidate_contract(root, sha, row.path, row.number, ref, read_text(root / row.path))
     receipt_path = root / receipt
