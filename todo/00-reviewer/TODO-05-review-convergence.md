@@ -366,6 +366,8 @@ Only after the SDK has proven the rules do the kits ship them as defaults, so a 
 
 ## 8. Hand merges and census after the reviewer kit update
 
+> **Started:** 2026-12-14T12:30Z
+
 **Corrected 2026-12-01 (owner):** the unattended kit's run start now brings a project's kits up to date through `forge.py fleet-update`, so this section no longer updates each repository by hand. It keeps what that update cannot do: a kit with a file holding the project's own edits (a fine-tuned `.conclave/reviewers.toml`) is skipped whole and named for a hand merge, a repository that never starts a fresh run is never updated, and nothing measures the effect. The section was unbuilt, so its items are rewritten.
 
 The fix is done when every repository runs it. Each repository keeps its own pin choices and gets the caps unless its `AGENTS.md` says otherwise.
