@@ -4825,7 +4825,10 @@ def _write_withdrawal(root, ref, action, edit):
             require(ref in rows, "unresolved section: " + ref)
             row = rows[ref]
             original_bytes = path.read_bytes()
+            crlf = b"\r\n" in original_bytes
             text = edit(row, read_text(path), rows)
+            if crlf:
+                text = text.replace("\n", "\r\n")
             plan_path = root / plan_file(root)
             original_plan_bytes = plan_path.read_bytes() if plan_path.is_file() else None
             try:
