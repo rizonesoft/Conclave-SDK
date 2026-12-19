@@ -1,0 +1,13 @@
+{
+  "name": "conclave-marketplace",
+  "owner": {
+    "name": "rizonesoft"
+  },
+  "plugins": [
+    {
+      "name": "conclave",
+      "source": "./",
+      "description": "Plan and review progress for Conclave-SDK projects, display only"
+    }
+  ]
+}

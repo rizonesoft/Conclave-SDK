@@ -1,0 +1,165 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { PaneData } from '../types'
+
+const PANE = 'conclave'
+const REFRESH = 60_000
+
+const data = atom({ plugin: 'conclave', key: 'data' } as const, null, { shape: 'data-1' })
+const trouble = atom({ plugin: 'conclave', key: 'trouble' } as const, '', { shape: 'trouble-1' })
+
+async function refresh($: EngineInterface) {
+  try {
+    const ran = await $.process.run(['python', 'scripts/conclave-pane.py'], { timeoutMs: 10_000 })
+    if (ran.exitCode !== 0) {
+      const msg = ran.stderr.trim().slice(0, 200) || `exit ${ran.exitCode}`
+      await update($, trouble, () => `conclave-pane.py: ${msg}`)
+      return
+    }
+    const now = JSON.parse(ran.stdout) as PaneData
+    await update($, data, () => now)
+    await update($, trouble, () => '')
+  } catch (error) {
+    await update($, trouble, () => `Cannot refresh: ${String(error).slice(0, 200)}`)
+  }
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    if (!e.isInteractive) return started
+    await $.command.register({ name: 'conclave', description: 'Show plan and review progress' })
+    void $.ui.open({ id: PANE, title: 'Conclave' })
+    void refresh($)
+    void $.clock.every(REFRESH, () => void refresh($))
+    return started
+  })
+
+  on('command.run', { command: 'conclave' }, async $ => {
+    await $.ui.open({ id: PANE, title: 'Conclave' })
+    await refresh($)
+    return { text: 'Conclave pane opened.' }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Progress } = $.ui.resolve(e)
+    const now = await read($, data)
+    const bad = await read($, trouble)
+
+    if (!now) {
+      return (
+        <Box flexDirection="column">
+          <Text dimColor>{bad || 'Reading Conclave...'}</Text>
+        </Box>
+      )
+    }
+
+    const errors = now.errors.length > 0
+    const plan = now.plan
+    const run = now.run
+    const section = now.section
+    const review = now.review
+    const unattended = now.unattended
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        {bad !== '' && <Text color="error">{bad}</Text>}
+
+        {plan && (
+          <Box flexDirection="column">
+            <Text bold color="suggestion">Plan progress</Text>
+            <Progress
+              label={`${plan.verified} of ${plan.total} verified`}
+              value={plan.verified + plan.withdrawn}
+              max={plan.total}
+              valueText={`${plan.percent}%`}
+              color={plan.percent >= 90 ? 'success' : plan.percent >= 50 ? 'warning' : 'error'}
+            />
+            <Text dimColor>
+              {plural(plan.open, 'open')}, {plural(plan.withdrawn, 'withdrawn')}
+            </Text>
+          </Box>
+        )}
+        {!plan && <Text color="error">Plan data not available</Text>}
+
+        {run && (
+          <Box flexDirection="column">
+            <Text bold color="suggestion">Active run</Text>
+            <Text>
+              Phase {String(run.phase ?? '?')}, {run.scope} scope
+            </Text>
+            <Text dimColor>
+              Session {run.session}, run {run.run_id.slice(0, 8)}
+            </Text>
+          </Box>
+        )}
+        {!run && <Text dimColor>No active campaign run</Text>}
+
+        {section && (
+          <Box flexDirection="column">
+            <Text bold color="suggestion">Current section</Text>
+            <Text>{section.ref}: {section.title}</Text>
+            {section.items_total != null && (
+              <Progress
+                label="Checklist"
+                value={section.items_done ?? 0}
+                max={section.items_total}
+                valueText={`${section.items_done ?? 0}/${section.items_total}`}
+                color={section.items_done === section.items_total ? 'success' : 'warning'}
+              />
+            )}
+          </Box>
+        )}
+
+        {review && (
+          <Box flexDirection="column">
+            <Text bold color={review.spiral ? 'error' : 'suggestion'}>Review</Text>
+            <Text>
+              {plural(review.rounds_spent, 'round')} used
+              {review.round_cap != null && ` of ${review.round_cap}`}
+            </Text>
+            {(review.findings.P1 > 0 || review.findings.P2 > 0 || review.findings.P3 > 0) && (
+              <Text>
+                Findings:
+                {review.findings.P1 > 0 && <Text color="error"> {review.findings.P1} P1</Text>}
+                {review.findings.P2 > 0 && <Text color="warning"> {review.findings.P2} P2</Text>}
+                {review.findings.P3 > 0 && <Text dimColor> {review.findings.P3} P3</Text>}
+              </Text>
+            )}
+            {review.last_verdict && (
+              <Text dimColor>Last verdict: {review.last_verdict}</Text>
+            )}
+            {review.has_plan_review && <Text dimColor>Plan review: done</Text>}
+            {review.has_completion && <Text dimColor>Completion review: done</Text>}
+            {review.spiral && (
+              <Text color="error">Spiral: {review.spiral}</Text>
+            )}
+          </Box>
+        )}
+
+        {unattended && (
+          <Box flexDirection="column">
+            <Text bold color="warning">Unattended run</Text>
+            <Text>
+              Writer: {unattended.writer}
+              {unattended.writer_model && ` (${unattended.writer_model})`}
+            </Text>
+            {unattended.started && <Text dimColor>Started: {unattended.started}</Text>}
+          </Box>
+        )}
+
+        {errors && (
+          <Box flexDirection="column">
+            <Text color="error">Errors</Text>
+            {now.errors.map((err, i) => <Text color="error" key={`err-${i}`}>{err}</Text>)}
+          </Box>
+        )}
+
+        <Text dimColor>Checked {now.checked ?? 'not yet'}</Text>
+      </Box>
+    )
+  })
+}
