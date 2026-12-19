@@ -1,6 +1,6 @@
 {
   "name": "conclave",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Plan and review progress for Conclave-SDK projects, display only",
   "types": "./types/index.d.ts"
 }

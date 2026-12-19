@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 import type { PaneData } from './types'
 
@@ -26,6 +26,9 @@ type On = Parameters<Parameters<typeof test>[1]>[1]
 
 function setupMocks(on: On, response: PaneData) {
   on('command.register', () => ({ value: { command: 'conclave' } }))
+  on('process.hookEnv', () => ({ value: {} }))
+  on('fs.exists', () => ({ value: true }))
+  on('ui.panes', () => ({ value: [] }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('clock.every', () => ({ value: { id: 'test-timer' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -40,6 +43,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
   test(`renders plan progress on ${surface}`, async ($, on) => {
     setupMocks(on, PLAN_DATA)
     await $.session.start({ cwd: '/tmp/test', surface, isInteractive: true })
+    await $.command.run({ command: 'conclave', args: '' })
 
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /192 of 224/ })).toBeDefined()
@@ -50,6 +54,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
   test(`renders active run on ${surface}`, async ($, on) => {
     setupMocks(on, PLAN_DATA)
     await $.session.start({ cwd: '/tmp/test', surface, isInteractive: true })
+    await $.command.run({ command: 'conclave', args: '' })
 
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /Phase 0/ })).toBeDefined()
@@ -59,6 +64,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
   test(`renders review findings on ${surface}`, async ($, on) => {
     setupMocks(on, PLAN_DATA)
     await $.session.start({ cwd: '/tmp/test', surface, isInteractive: true })
+    await $.command.run({ command: 'conclave', args: '' })
 
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /2 rounds/ })).toBeDefined()
@@ -71,6 +77,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
   test(`shows errors when present on ${surface}`, async ($, on) => {
     setupMocks(on, EMPTY_DATA)
     await $.session.start({ cwd: '/tmp/test', surface, isInteractive: true })
+    await $.command.run({ command: 'conclave', args: '' })
 
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /Plan data not available/ })).toBeDefined()
@@ -85,6 +92,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     }
     setupMocks(on, spiralData)
     await $.session.start({ cwd: '/tmp/test', surface, isInteractive: true })
+    await $.command.run({ command: 'conclave', args: '' })
 
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /Spiral:/ })).toBeDefined()
@@ -95,6 +103,9 @@ for (const surface of ['terminal', 'desktop'] as const) {
   test(`does nothing in headless on ${surface}`, async ($, on) => {
     let processRan = false
     on('command.register', () => ({ value: { command: 'conclave' } }))
+    on('process.hookEnv', () => ({ value: {} }))
+    on('fs.exists', () => ({ value: true }))
+    on('ui.panes', () => ({ value: [] }))
     on('ui.open', () => ({ value: { isPlaced: true } }))
     on('clock.every', () => ({ value: { id: 'test-timer' } }))
     on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -113,6 +124,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     }
     setupMocks(on, withUnattended)
     await $.session.start({ cwd: '/tmp/test', surface, isInteractive: true })
+    await $.command.run({ command: 'conclave', args: '' })
 
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /Unattended run/ })).toBeDefined()
@@ -122,6 +134,9 @@ for (const surface of ['terminal', 'desktop'] as const) {
 
   test(`shows trouble when script exits non-zero on ${surface}`, async ($, on) => {
     on('command.register', () => ({ value: { command: 'conclave' } }))
+    on('process.hookEnv', () => ({ value: {} }))
+    on('fs.exists', () => ({ value: true }))
+    on('ui.panes', () => ({ value: [] }))
     on('ui.open', () => ({ value: { isPlaced: true } }))
     on('clock.every', () => ({ value: { id: 'test-timer' } }))
     on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -129,9 +144,100 @@ for (const surface of ['terminal', 'desktop'] as const) {
       value: { exitCode: 1, stdout: '', stderr: 'FileNotFoundError', isStdoutTruncated: false, isStderrTruncated: false },
     }))
     await $.session.start({ cwd: '/tmp/test', surface, isInteractive: true })
+    await $.command.run({ command: 'conclave', args: '' })
 
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /FileNotFoundError/ })).toBeDefined()
     await ui.unmount()
   })
 }
+
+// What the mod asks of the engine, counted.
+function counted(on: On, has: { script?: boolean; env?: Record<string, string>; panes?: { id: string }[] } = {}) {
+  const seen = { commands: 0, opens: 0, reads: 0, envs: 0, cwd: '' as string | undefined, looked: '', panes: has.panes ?? [] }
+  const clock = mock.clock(on)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('process.hookEnv', () => { seen.envs++; return { value: has.env ?? {} } })
+  on('fs.exists', (_, e) => { seen.looked = e.path; return { value: has.script ?? true } })
+  on('ui.panes', () => ({ value: seen.panes as never }))
+  on('ui.close', () => ({ value: undefined }))
+  on('command.register', () => { seen.commands++; return { value: { command: 'conclave' } } })
+  on('ui.open', () => { seen.opens++; seen.panes = [{ id: 'conclave' }]; return { value: { isPlaced: true } } })
+  on('process.run', (_, e) => {
+    seen.reads++
+    seen.cwd = e.init?.cwd
+    return { value: { exitCode: 0, stdout: JSON.stringify(PLAN_DATA), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  return { seen, clock }
+}
+const WINDOW = { cwd: '/tmp/test', surface: 'terminal', isInteractive: true } as const
+
+test('does nothing in a project without the script', async ($, on) => {
+  const { seen, clock } = counted(on, { script: false })
+  await $.session.start(WINDOW)
+  await clock.advance(180_000)
+  expect(seen.looked).toBe('/tmp/test/scripts/conclave-pane.py')
+  expect([seen.commands, seen.opens, seen.reads, seen.envs]).toEqual([0, 0, 0, 0])
+})
+
+test("leaves another mod's /conclave alone in a project without the script", async ($, on) => {
+  const { seen } = counted(on, { script: false })
+  on('command.run', () => ({ text: 'theirs' }))
+  await $.session.start(WINDOW)
+  const ran = await $.command.run({ command: 'conclave', args: '' })
+  expect(ran).toEqual({ text: 'theirs' })
+  expect([seen.opens, seen.reads]).toEqual([0, 0])
+})
+
+test('stops reading when the pane is gone without a close', async ($, on) => {
+  const { seen, clock } = counted(on)
+  await $.session.start(WINDOW)
+  await $.command.run({ command: 'conclave', args: '' })
+  seen.panes = []
+  await clock.advance(180_000)
+  expect(seen.reads).toBe(1)
+})
+
+test('does nothing in a terminal window nobody attends', async ($, on) => {
+  const { seen, clock } = counted(on, { env: { CLAUDE_CODE_SESSION_ATTENDED: '0' } })
+  await $.session.start(WINDOW)
+  await clock.advance(180_000)
+  expect([seen.commands, seen.opens, seen.reads]).toEqual([0, 0, 0])
+})
+
+test('opens and reads nothing until /conclave', async ($, on) => {
+  const { seen, clock } = counted(on)
+  await $.session.start(WINDOW)
+  await clock.advance(180_000)
+  expect([seen.commands, seen.opens, seen.reads]).toEqual([1, 0, 0])
+})
+
+// A test's `$` cannot close a pane, so a second plugin's command does.
+const CLOSER = {
+  name: 'closer',
+  register: (on: On) => {
+    on('command.run', { command: 'close-pane' }, async $ => {
+      await $.ui.close({ id: 'conclave' })
+      return { text: 'closed' }
+    })
+  },
+}
+
+test('reads the project while the pane is open and stops when it closes', { plugins: [CLOSER] }, async ($, on) => {
+  const { seen, clock } = counted(on)
+  await $.session.start(WINDOW)
+  await $.command.run({ command: 'conclave', args: '' })
+  expect([seen.opens, seen.reads, seen.cwd]).toEqual([1, 1, '/tmp/test'])
+  await clock.advance(60_000)
+  expect(seen.reads).toBe(2)
+  await $.command.run({ command: 'close-pane', args: '' })
+  await clock.advance(180_000)
+  expect(seen.reads).toBe(2)
+})
+
+test('a reload keeps reading for a pane left open', async ($, on) => {
+  const { seen, clock } = counted(on, { panes: [{ id: 'conclave' }] })
+  await $.session.start(WINDOW)
+  await clock.settle()
+  expect([seen.opens, seen.reads]).toEqual([0, 1])
+})
