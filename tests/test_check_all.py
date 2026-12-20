@@ -783,7 +783,7 @@ class RealTable(unittest.TestCase):
         self.assertEqual(overlay_suites, {
             "global-claude-hooks", "global-codex-hooks", "global-tests",
             "global-claude-ticktick", "global-codex-ticktick",
-            "plugin-claude-scripts", "plugin-codex-scripts",
+            "plugin-claude-scripts", "plugin-agy-watcher", "plugin-codex-scripts",
             "plugin-claude-bunny-net", "plugin-claude-domains-co-za",
             "plugin-codex-atera", "plugin-codex-conclave",
             "plugin-codex-domains-co-za", "plugin-codex-outlook-graph",
@@ -1054,10 +1054,10 @@ class RealTable(unittest.TestCase):
         self.assertEqual(len(forge.EXCLUDED_TESTS), 0)
 
     def test_real_plugin_suites_skip_without_overlay_and_command_symlink_escape_refused(self):
-        """All 8 real plugin-* suites skip cleanly when .private/ is absent, fail when .private/ is
+        """All 9 real plugin-* suites skip cleanly when .private/ is absent, fail when .private/ is
         incomplete, and refuse an escaping symlinked command test file before Node executes it."""
         real_plugin_suites = [s for s in forge.SUITES if s["name"].startswith("plugin-")]
-        self.assertEqual(len(real_plugin_suites), 8)
+        self.assertEqual(len(real_plugin_suites), 9)
         for s in real_plugin_suites:
             self.assertTrue(s.get("overlay"), s["name"])
             self.assertTrue(s["path"].startswith(".private/plugins/"), s["name"])
@@ -1069,9 +1069,9 @@ class RealTable(unittest.TestCase):
             outside.mkdir()
             self._init_git_root(root)
 
-            # 1. Absent .private/ -> all 8 real plugin-* suites report skipped
+            # 1. Absent .private/ -> all real plugin-* suites report skipped
             res = forge.check_all(suites=real_plugin_suites, root=root, excluded={})
-            self.assertEqual(len(res), 8)
+            self.assertEqual(len(res), len(real_plugin_suites))
             self.assertTrue(all(r["skipped"] and not r["passed"] for r in res))
 
             # 2. Incomplete .private/ -> fails closed naming missing overlay suite

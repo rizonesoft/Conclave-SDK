@@ -2820,7 +2820,7 @@ class ThreePassStamp(Stamp):
         return self.commit("pin")
 
     def passed(self, kind, candidate, top="none", gaps=False, lenses=None, reviewer="astra", review=None, notes="",
-               effort="medium", writer_model="claude-opus-4-6"):
+               effort="medium", writer_model="claude-opus-4-6", writer="claude"):
         """One returned pass as the dispatcher records it."""
         dispatch = tg.review_dispatch()
         self.clock += 1
@@ -2830,7 +2830,7 @@ class ThreePassStamp(Stamp):
             lines += ["PLAN: gaps" if gaps else "PLAN: complete"]
         lines += [f"OVERALL: {'needs-attention' if gaps else 'approve'}"] if kind in ("plan", "round") else \
             [f"{kind.upper()}: {'gaps' if gaps else 'complete'}"]
-        result = {"writer": "claude", "writer_model": writer_model, "reviewer": reviewer, "model": self.MODEL,
+        result = {"writer": writer, "writer_model": writer_model, "reviewer": reviewer, "model": self.MODEL,
                   "cli": self.CLI, "effort": effort,
                   "lenses": names, "failover": [], "review": review or "\n".join(["1. text.", *lines])}
         when = f"2026-10-23T00:00:{self.clock:02d}Z"
@@ -7399,20 +7399,7 @@ class WriterModelStampTests(ThreePassStamp):
         with self.assertRaisesRegex(tg.Refused, "lacks a valid Writer model"):
             self.stamp3(b1)
 
-        # 2. Mismatched intermediate reconciliation followed by matching terminal reconciliation is refused.
-        (self.root / self.FILE).unlink()
-        self.passed("plan", self.start, writer_model="claude-opus-4-6")
-        b2 = self.build("impl2")
-        self.passed("round", b2, writer_model="claude-opus-4-6")
-        self.passed("completion", b2, top="P2", gaps=True, writer_model="claude-opus-4-6")
-        b3 = self.build("fix1")
-        self.passed("reconciliation", b3, top="P2", gaps=True, writer_model="claude-sonnet-4-6")
-        b4 = self.build("fix2")
-        self.passed("reconciliation", b4, top="none", gaps=False, writer_model="claude-opus-4-6")
-        with self.assertRaisesRegex(tg.Refused, "different writer models"):
-            self.stamp3(b4, verdict="reconciled")
-
-        # 3. Two same-model reconciliations with a failed attempt between them -> accepted, exact ordered list.
+        # 2. Two same-model reconciliations with a failed attempt between them -> accepted, exact ordered list.
         (self.root / self.FILE).unlink()
         self.passed("plan", self.start, writer_model="claude-opus-4-6")
         b5 = self.build("impl3")
@@ -7440,13 +7427,13 @@ class WriterModelStampTests(ThreePassStamp):
         self.assertEqual([r["candidate"] for r in data["reconciliations"]], [b6, b7])
         self.assertTrue(all(r["writer_model"] == "claude-opus-4-6" for r in data["reconciliations"]))
 
-        # 4. Standalone validate rejects a receipt with one persisted reconciliation entry removed.
+        # 3. Standalone validate rejects a receipt with one persisted reconciliation entry removed.
         trimmed = {**data, "reconciliations": data["reconciliations"][:1]}
         receipt_path.write_text(json.dumps(trimmed, indent=2) + "\n", encoding="utf-8")
         with self.assertRaisesRegex(tg.Refused, "reconciliations do not match"):
             tg.graph(self.root)
 
-        # 5. Standalone validate rejects a receipt whose model fields agree with each other but disagree with findings.
+        # 4. Standalone validate rejects a receipt whose model fields agree with each other but disagree with findings.
         faked = json.loads(json.dumps(data))
         faked["writer_model"] = faked["plan"]["writer_model"] = faked["completion"]["writer_model"] = "claude-sonnet-4-6"
         faked["reviews"][0]["writer_model"] = "claude-sonnet-4-6"
@@ -7456,7 +7443,7 @@ class WriterModelStampTests(ThreePassStamp):
         with self.assertRaisesRegex(tg.Refused, "does not match findings"):
             tg.graph(self.root)
 
-        # 6. Restore valid receipt, verify identical retry succeeds, and test real interrupted-stamp retry through
+        # 5. Restore valid receipt, verify identical retry succeeds, and test real interrupted-stamp retry through
         # tg.stamp with a different valid model: refuses, preserves receipt bytes, and leaves TODO unstamped!
         receipt_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(self.stamp3(b7, verdict="reconciled"), data)
@@ -7470,6 +7457,59 @@ class WriterModelStampTests(ThreePassStamp):
             self.stamp3(b7, verdict="reconciled")
         self.assertEqual(receipt_path.read_bytes(), before_bytes)
         self.assertFalse(tg.graph(self.root)["D00 T01 §1"].done)
+
+    def test_a_section_moved_to_another_writer_part_way_stamps_with_each_pass_naming_its_own(self):
+        # ImpossibleSDK D07 T01 §39 (2026-12-20): planned and built by one agent, reconciled by another.
+        self.tearDown()
+        with mock.patch.object(type(self), "PIN_TEXT",
+                               THREE_PASS_PIN.replace('claude = ["astra"]', 'claude = ["astra"]\nagy = ["astra"]')):
+            self.setUp()
+        self._tick_work()
+        old, new = "gemini-4-neon-medium", "claude-opus-4-6"
+        self.passed("plan", self.start, writer_model=old, writer="agy")
+        built = self.build("impl")
+        self.passed("round", built, writer_model=old, writer="agy")
+        self.passed("completion", built, top="P2", gaps=True, writer_model=old, writer="agy")
+        first = self.build("fix1")
+        self.passed("reconciliation", first, top="P2", gaps=True, writer_model=new)
+        last = self.build("fix2")
+        self.passed("reconciliation", last, writer_model=new)
+        data = self.stamp3(last, verdict="reconciled")
+        self.assertEqual((data["plan"]["writer_model"], data["reviews"][0]["writer_model"],
+                          data["completion"]["writer_model"]), (old, old, old))
+        self.assertEqual([r["writer_model"] for r in data["reconciliations"]], [new, new])
+        self.assertEqual(data["writer_model"], new)  # the latest returned pass
+        # The receipt is still held to the findings: no pass may be credited to the other writer.
+        receipt = self.root / "docs/reviews/d00-t01-s1.json"
+        for part in ("plan", "completion", "reviews", None):
+            faked = json.loads(json.dumps(data))
+            target = faked if part is None else faked[part][0] if part == "reviews" else faked[part]
+            target["writer_model"] = old if part is None else new
+            receipt.write_text(json.dumps(faked, indent=2) + "\n", encoding="utf-8")
+            with self.subTest(part=part), self.assertRaisesRegex(tg.Refused, "does not match findings"):
+                tg.graph(self.root)
+
+    def test_a_pass_owns_the_notes_up_to_the_next_returned_reconciliation(self):
+        # An unreturned attempt's notes belong to the pass before it; a returned reconciliation's are its own.
+        for script in (REPO / "scripts/review-dispatch.py", REPO / "kits/reviewer/templates/scripts/review-dispatch.py"):
+            with self.subTest(script=script):
+                spec = importlib.util.spec_from_file_location("dispatch_under_test", script)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                notes = [{"writer_lines": [n], "writer_raw": [n], "returned": n == "returned"}
+                         for n in ("completion", "failed attempt", "returned", "later attempt")]
+                with mock.patch.object(module, "returned_one_pass", lambda entry, kind: entry["returned"]):
+                    tails = module._writer_tails_after({"reconciliations": notes[1:]}, notes[0])
+                self.assertEqual([t[0] for t in tails], [["completion"], ["failed attempt"]])
+
+    def test_passes_recorded_in_one_second_credit_the_later_stage(self):
+        self._tick_work()
+        self.passed("plan", self.start, writer_model="gemini-4-neon-medium")
+        built = self.build("impl")
+        self.passed("round", built, writer_model="gemini-4-neon-medium")
+        self.clock -= 1
+        self.passed("completion", built, writer_model="gpt-6")
+        self.assertEqual(self.stamp3(built)["writer_model"], "gpt-6")
 
     def test_writer_model_freeze_legacy_immutable_rev_and_replan_cutover(self):
         self._tick_work()

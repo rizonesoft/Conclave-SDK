@@ -6420,6 +6420,7 @@ SUITES: list[dict] = [
     {**_unittest_suite("global-claude-ticktick", ".private/global/claude/skills/process-ticktick-task/scripts", 300), "overlay": True},
     {**_unittest_suite("global-codex-ticktick", ".private/global/codex/skills/process-ticktick-task/scripts", 300), "overlay": True},
     {**_unittest_suite("plugin-claude-scripts", ".private/plugins/claude/scripts", 300), "overlay": True},
+    {**_unittest_suite("plugin-agy-watcher", ".private/plugins/agy/agy-watcher/hooks", 300), "overlay": True},
     {"name": "plugin-codex-scripts", "kind": "command", "path": ".private/plugins/codex/scripts", "timeout": 120,
      "argv": ["node", "--test", ".private/plugins/codex/scripts/check-approval-policy.test.mjs"], "overlay": True},
     # Offline plugin suites under .private/plugins/ (explicit test files run without external npm dependencies).
