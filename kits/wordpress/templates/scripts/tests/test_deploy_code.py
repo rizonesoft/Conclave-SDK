@@ -400,6 +400,65 @@ class StatefulFakeRemote:
 
 
 class DeployCodeTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("mv") and
+                         "--exchange" in subprocess.getoutput("mv --help"), "requires GNU mv exchange")
+    def test_native_plugin_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            wp = base / "wp"
+            parent = wp / "wp-content/plugins"
+            parent.mkdir(parents=True)
+            live = parent / "sample"
+            old = {"sample.php": (b"old", hashlib.sha256(b"old").hexdigest())}
+            new = {"sample.php": (b"new", hashlib.sha256(b"new").hexdigest())}
+            fault = []
+
+            def remote(kind, args, **kwargs):
+                cmd = args[0]
+                self.assertNotIn("python3", cmd)
+                result = subprocess.run(["bash", "-c", cmd], input=kwargs.get("input"),
+                                        env={**os.environ, "HOME": str(home)}, text=True, capture_output=True)
+                if fault and "mv --no-copy" in cmd:
+                    if fault.pop() == "lost":
+                        raise TimeoutError()
+                    result = subprocess.CompletedProcess(args, 1, "", "")
+                return result
+
+            with mock.patch.object(site_ssh, "run", side_effect=remote), mock.patch.object(
+                deploy_code, "_verify_remote_layout", return_value=(str(wp), str(parent.parent), str(parent))
+            ):
+                def publish(data, previous):
+                    return deploy_code.deploy_native({}, "sample", data, previous, io.StringIO())
+
+                self.assertEqual(publish(old, "absent"), 0)
+                prior = deploy_code.tree_digest(old)
+                with self.assertRaises(deploy_code.Refusal):
+                    publish(new, "absent")
+                self.assertEqual((live / "sample.php").read_bytes(), b"old")
+                fault.append("lost")
+                self.assertEqual(publish(new, prior), 0)
+                self.assertFalse(fault)
+                self.assertEqual((live / "sample.php").read_bytes(), b"new")
+                with mock.patch.object(deploy_code, "_hash_remote_tree", side_effect=deploy_code._hash_remote_tree) as read:
+                    original = read.side_effect
+
+                    def fail_once(pin, path, single):
+                        if path == str(live):
+                            read.side_effect = original
+                            raise deploy_code.Refusal("read-back failure", 1)
+                        return original(pin, path, single)
+
+                    read.side_effect = fail_once
+                    with self.assertRaises(deploy_code.Refusal):
+                        publish(old, deploy_code.tree_digest(new))
+                self.assertEqual((live / "sample.php").read_bytes(), b"new")
+                (live / "sample.php").write_bytes(b"other")
+                with self.assertRaises(deploy_code.Refusal):
+                    publish(old, deploy_code.tree_digest(new))
+                self.assertEqual((live / "sample.php").read_bytes(), b"other")
+
     def _make_plugin(self, root: Path, files: dict[str, bytes]) -> Path:
         src = root / "src" / "my-plugin"
         if src.exists():

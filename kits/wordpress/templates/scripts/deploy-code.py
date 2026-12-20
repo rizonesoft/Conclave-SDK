@@ -939,6 +939,74 @@ def deploy_live(pin: dict, kind: str, slug: str, manifest: dict[str, tuple[bytes
                 raise Refusal(f"deployed release verified, but failed to release deploy lock at {lock_dir}", 1)
 
 
+def tree_digest(manifest: dict[str, tuple[bytes, str]]) -> str:
+    """Hash the complete, byte-sorted GNU sha256sum inventory, relative to the plugin root."""
+    if any(any(c in name for c in "\\\n\r") for name in manifest):
+        raise Refusal("unsupported inventory name", 2)
+    lines = "".join(f"{manifest[name][1]}  ./{name}\n" for name in sorted(manifest))
+    return hashlib.sha256(lines.encode()).hexdigest()
+
+
+def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], previous: str, out) -> int:
+    """GNU coreutils on a single filesystem. Preserve the prior tree in private storage."""
+    if previous != "absent" and not HEX64.fullmatch(previous):
+        raise Refusal("expected absent or the previous plugin inventory SHA-256", 2)
+    expected = tree_digest(manifest)
+    wp, content, parent = _verify_remote_layout(pin, "plugin")
+    root = f"{_remote_home(pin)}/{STAGE_DIR_NAME}"
+    if _paths_overlap(root, wp):
+        raise Refusal("staging overlaps served content", 1)
+    live = f"{parent}/{slug}"
+    stage = f"{root}/release-{slug}-{secrets.token_hex(8)}"
+    lock = _acquire_lock(pin, root, "plugin", slug)
+    print(f"private={stage} previous={previous} intended={expected}", file=out, flush=True)
+
+    def run(script):
+        return site_ssh.run("ssh", ["bash -c " + shlex.quote(script)], timeout=REMOTE_TIMEOUT, pin=pin)
+
+    # Recheck the entire previous tree in the publishing shell, then verify both sides of the rename.
+    check = (
+        f"set -eo pipefail; export LC_ALL=C; exec 8<{shlex.quote(lock)}; flock -w 60 8; "
+        "digest() ( test ! -L \"$1\" || exit 1; if test ! -e \"$1\"; then echo absent; return; fi; "
+        "cd \"$1\" || exit 1; bad=$(find . ! -type d ! -type f -print -quit) || exit 1; test -z \"$bad\" || exit 1; "
+        "find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}' || exit 1; ); "
+        f"test ! -L {shlex.quote(content)}; test ! -L {shlex.quote(parent)}; "
+        f"live={shlex.quote(live)}; stage={shlex.quote(stage)}; "
+    )
+
+    def pair(before, after):
+        return f'a=$(digest "$live"); b=$(digest "$stage"); test "$a" = {before}; test "$b" = {after}; '
+
+    def matches(first, second):
+        result = run(check + pair(first, second) + "echo MATCH")
+        return result.returncode == 0 and _last_line(result.stdout) == "MATCH"
+
+    move = 'mv --no-copy -T ' + ("--no-clobber" if previous == "absent" else "--exchange")
+    try:
+        if not matches(previous, "absent"):
+            raise Refusal("unexpected plugin or staging tree", 1)
+        _upload_manifest(pin, stage, False, manifest)
+        _verify_hashes({k: v[1] for k, v in manifest.items()}, _hash_remote_tree(pin, stage, False), "staged")
+        try:
+            run(check + pair(previous, expected) + move + ' "$stage" "$live"')
+        except (TimeoutError, subprocess.TimeoutExpired, OSError):
+            pass  # A lost acknowledgement is resolved by inspecting both trees, never by repeating the move.
+        if not matches(expected, previous):
+            raise Refusal(f"publish unconfirmed, inspect {stage} and {live}", 1)
+        try:
+            _verify_hashes({k: v[1] for k, v in manifest.items()}, _hash_remote_tree(pin, live, False), "read-back")
+        except BaseException:
+            run(check + pair(expected, previous) + move + ' "$live" "$stage"')
+            if not matches(previous, expected):
+                raise Refusal(f"rollback unconfirmed, inspect {stage} and {live}", 1) from None
+            raise
+        print(f"verified {slug} files={len(manifest)} sha256={expected}", file=out)
+        return 0
+    finally:
+        if not _release_lock(pin, lock):
+            raise Refusal(f"inspect deployment lock {lock}", 1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Deploy a WordPress theme, plugin, or MU-plugin to the pinned site with SHA-256 read-back."
@@ -946,6 +1014,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kind", required=True, choices=tuple(KINDS), help="Target WordPress code type")
     parser.add_argument("--slug", required=True, help="Target theme/plugin directory slug or MU-plugin .php filename")
     parser.add_argument("--source", required=True, help="Local file (mu-plugin) or directory (theme/plugin) inside the repo")
+    parser.add_argument("--native-from", help="GNU mv plugin deployment from absent or the previous inventory SHA-256")
     parser.add_argument("--dry-run", action="store_true", help="Validate pin and local files and print planned transfers without SSH")
     parser.add_argument("--yes", action="store_true", help="Confirm live upload to the pinned WordPress site")
     return parser
@@ -960,6 +1029,10 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT, out=None, err=None
         pin = _load_pin(root=root)
         manifest = collect_manifest(args.kind, slug, args.source, root=root)
         dest_rel = f"{KINDS[args.kind]}/{slug}"
+        if args.native_from is not None:
+            if args.kind != "plugin" or (args.native_from != "absent" and not HEX64.fullmatch(args.native_from)):
+                raise Refusal("--native-from needs a plugin and absent or a previous SHA-256", 2)
+            print(f"inventory={tree_digest(manifest)}", file=out)
         if args.dry_run:
             print(f"dry-run: site={pin['url']} destination={dest_rel} files={len(manifest)}", file=out)
             for rel, (data, sha) in manifest.items():
@@ -967,6 +1040,8 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT, out=None, err=None
             return 0
         if not args.yes:
             raise Refusal("live deploy requires --yes (run with --dry-run to preview planned transfers)", 2)
+        if args.native_from is not None:
+            return deploy_native(pin, slug, manifest, args.native_from, out)
         return deploy_live(pin, args.kind, slug, manifest, out)
     except Refusal as error:
         _say(err, str(error))
