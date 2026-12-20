@@ -948,7 +948,7 @@ def tree_digest(manifest: dict[str, tuple[bytes, str]]) -> str:
 
 
 def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], previous: str, out) -> int:
-    """GNU coreutils on a single filesystem. Preserve the prior tree in private storage."""
+    """Stage privately, then rename on the destination mount. Keep both releases privately."""
     if previous != "absent" and not HEX64.fullmatch(previous):
         raise Refusal("expected absent or the previous plugin inventory SHA-256", 2)
     expected = tree_digest(manifest)
@@ -957,9 +957,11 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
     if _paths_overlap(root, wp):
         raise Refusal("staging overlaps served content", 1)
     live = f"{parent}/{slug}"
-    stage = f"{root}/release-{slug}-{secrets.token_hex(8)}"
+    token = secrets.token_hex(8)
+    stage = f"{root}/release-{slug}-{token}"
+    sibling = f"{parent}/.conclave-{token}"
     lock = _acquire_lock(pin, root, "plugin", slug)
-    print(f"private={stage} previous={previous} intended={expected}", file=out, flush=True)
+    print(f"private={stage} swap={sibling} previous={previous} intended={expected}", file=out, flush=True)
 
     def run(script):
         return site_ssh.run("ssh", ["bash -c " + shlex.quote(script)], timeout=REMOTE_TIMEOUT, pin=pin)
@@ -971,7 +973,8 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
         "cd \"$1\" || exit 1; bad=$(find . ! -type d ! -type f -print -quit) || exit 1; test -z \"$bad\" || exit 1; "
         "find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}' || exit 1; ); "
         f"test ! -L {shlex.quote(content)}; test ! -L {shlex.quote(parent)}; "
-        f"live={shlex.quote(live)}; stage={shlex.quote(stage)}; "
+        f"live={shlex.quote(live)}; source={shlex.quote(stage)}; dir={shlex.quote(sibling)}; "
+        'stage="$dir/tree"; test ! -L "$dir"; '
     )
 
     def pair(before, after):
@@ -987,19 +990,28 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
             raise Refusal("unexpected plugin or staging tree", 1)
         _upload_manifest(pin, stage, False, manifest)
         _verify_hashes({k: v[1] for k, v in manifest.items()}, _hash_remote_tree(pin, stage, False), "staged")
+        # Bind mounts may report identical devices yet reject rename with EXDEV.
+        prepare = 'mkdir -m 0700 "$dir"; cp -R "$source" "$stage"; chmod 0755 "$stage"; '
+        if previous != "absent":
+            prepare += 'cp -R "$live" "$source.previous"; test "$(digest "$source.previous")" = ' + previous + '; '
         try:
-            run(check + pair(previous, expected) + move + ' "$stage" "$live"')
+            run(check + pair(previous, "absent") + prepare + pair(previous, expected) + move + ' "$stage" "$live"')
         except (TimeoutError, subprocess.TimeoutExpired, OSError):
             pass  # A lost acknowledgement is resolved by inspecting both trees, never by repeating the move.
         if not matches(expected, previous):
-            raise Refusal(f"publish unconfirmed, inspect {stage} and {live}", 1)
+            raise Refusal(f"publish unconfirmed, inspect {stage}, {sibling} and {live}", 1)
         try:
             _verify_hashes({k: v[1] for k, v in manifest.items()}, _hash_remote_tree(pin, live, False), "read-back")
         except BaseException:
             run(check + pair(expected, previous) + move + ' "$live" "$stage"')
             if not matches(previous, expected):
-                raise Refusal(f"rollback unconfirmed, inspect {stage} and {live}", 1) from None
+                raise Refusal(f"rollback unconfirmed, inspect {sibling} and {live}", 1) from None
+            run(check + pair(previous, expected) + 'rm -rf -- "$stage" && rmdir "$dir"')
             raise
+        cleanup = 'rmdir "$dir"' if previous == "absent" else 'rm -rf -- "$stage" && rmdir "$dir"'
+        result = run(check + pair(expected, previous) + cleanup)
+        if result.returncode:
+            raise Refusal(f"published, inspect recovery directory {sibling}", 1)
         print(f"verified {slug} files={len(manifest)} sha256={expected}", file=out)
         return 0
     finally:

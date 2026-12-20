@@ -405,8 +405,9 @@ class DeployCodeTests(unittest.TestCase):
     def test_native_plugin_publish(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            home = base / "home"
-            home.mkdir()
+            # A private home and the served volume can have distinct mount points.
+            volume = "/dev/shm" if os.access("/dev/shm", os.W_OK | os.X_OK) else tmp
+            home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=volume)))
             wp = base / "wp"
             parent = wp / "wp-content/plugins"
             parent.mkdir(parents=True)
