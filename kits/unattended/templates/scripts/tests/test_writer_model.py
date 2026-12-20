@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -32,6 +33,9 @@ def load_run_module():
 class OneWriterModelPerCampaignTests(unittest.TestCase):
     def setUp(self):
         self.run = load_run_module()
+        # This fixture calls stop as an external operator, even when the suite runs inside a campaign.
+        self.enterContext(unittest.mock.patch.dict(os.environ))
+        os.environ.pop(self.run.INSIDE, None)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / ".conclave").mkdir(parents=True, exist_ok=True)

@@ -1903,6 +1903,7 @@ class HeartbeatTickTest(unittest.TestCase):
     """The heartbeat's decisions, with an injected clock and tmux answers, on any system."""
 
     def setUp(self):
+        self.enterContext(unittest.mock.patch.dict(os.environ, host_env(), clear=True))
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -3179,6 +3180,9 @@ class HostEnvTest(unittest.TestCase):
 
 
 class WriterModelLaunchAndResumeTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.dict(os.environ, host_env(), clear=True))
+
     def _make_root(self, tmp, model="claude-opus-4-6"):
         root = Path(tmp)
         (root / ".conclave").mkdir(parents=True, exist_ok=True)
@@ -3521,6 +3525,9 @@ class ConclaveHaveSanitizationTest(unittest.TestCase):
 
 class StopCheckoutScope(unittest.TestCase):
     """D06 T04 §9: tag started tmux sessions with resolved checkout root and scope stop/recovery by session_id."""
+
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.dict(os.environ, host_env(), clear=True))
 
     def _seed_checkout(self, base: Path, name: str, profile_name: str = "demo") -> Path:
         root = base / name
