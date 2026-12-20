@@ -960,15 +960,14 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
     token = secrets.token_hex(8)
     stage = f"{root}/release-{slug}-{token}"
     sibling = f"{parent}/.conclave-{token}"
-    lock = _acquire_lock(pin, root, "plugin", slug)
-    print(f"private={stage} swap={sibling} previous={previous} intended={expected}", file=out, flush=True)
 
     def run(script):
         return site_ssh.run("ssh", ["bash -c " + shlex.quote(script)], timeout=REMOTE_TIMEOUT, pin=pin)
 
+    lock = _acquire_lock(pin, root, "plugin", slug)
     # Recheck the entire previous tree in the publishing shell, then verify both sides of the rename.
     check = (
-        f"set -eo pipefail; export LC_ALL=C; exec 8<{shlex.quote(lock)}; flock -w 60 8; "
+        f"set -eo pipefail; export LC_ALL=C; exec 8<{shlex.quote(lock)}; flock -w 60 8; test /proc/self/fd/8 -ef {shlex.quote(lock)}; "
         "digest() ( test ! -L \"$1\" || exit 1; if test ! -e \"$1\"; then echo absent; return; fi; "
         "cd \"$1\" || exit 1; bad=$(find . ! -type d ! -type f -print -quit) || exit 1; test -z \"$bad\" || exit 1; "
         "find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}' || exit 1; ); "
@@ -986,6 +985,7 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
 
     move = 'mv --no-copy -T ' + ("--no-clobber" if previous == "absent" else "--exchange")
     try:
+        print(f"private={stage} swap={sibling} previous={previous} intended={expected}", file=out, flush=True)
         if not matches(previous, "absent"):
             raise Refusal("unexpected plugin or staging tree", 1)
         _upload_manifest(pin, stage, False, manifest)
@@ -999,6 +999,17 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
         except (TimeoutError, subprocess.TimeoutExpired, OSError):
             pass  # A lost acknowledgement is resolved by inspecting both trees, never by repeating the move.
         if not matches(expected, previous):
+            if previous != "absent":
+                # A writer may have changed the old release in the instant before exchange.
+                # Restore that exact displaced tree only while both sides still identify this exchange.
+                recover = (
+                    'a=$(digest "$live"); b=$(digest "$stage"); '
+                    f'if test "$a" = {expected} && test "$b" != absent && test "$b" != {expected} && test "$b" != {previous}; then '
+                    'test "$(digest "$live")" = "$a"; test "$(digest "$stage")" = "$b"; '
+                    'mv --no-copy -T --exchange "$live" "$stage"; '
+                    'test "$(digest "$live")" = "$b"; test "$(digest "$stage")" = "$a"; fi'
+                )
+                run(check + recover)
             raise Refusal(f"publish unconfirmed, inspect {stage}, {sibling} and {live}", 1)
         try:
             _verify_hashes({k: v[1] for k, v in manifest.items()}, _hash_remote_tree(pin, live, False), "read-back")
@@ -1015,7 +1026,13 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
         print(f"verified {slug} files={len(manifest)} sha256={expected}", file=out)
         return 0
     finally:
-        if not _release_lock(pin, lock):
+        # Never unlink an inode still held by a disconnected publisher.
+        quoted = shlex.quote(lock)
+        try:
+            released = run(f"exec 8<{quoted} && flock -n 8 && test /proc/self/fd/8 -ef {quoted} && rmdir {quoted}")
+        except (TimeoutError, subprocess.TimeoutExpired, OSError):
+            released = None
+        if not released or released.returncode:
             raise Refusal(f"inspect deployment lock {lock}", 1)
 
 

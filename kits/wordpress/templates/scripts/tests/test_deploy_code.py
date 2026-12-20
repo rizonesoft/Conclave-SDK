@@ -414,11 +414,25 @@ class DeployCodeTests(unittest.TestCase):
             live = parent / "sample"
             old = {"sample.php": (b"old", hashlib.sha256(b"old").hexdigest())}
             new = {"sample.php": (b"new", hashlib.sha256(b"new").hexdigest())}
+            import fcntl
             fault = []
+            lock = home / deploy_code.STAGE_DIR_NAME / "lock-plugin-sample.d"
+            pending = []
 
             def remote(kind, args, **kwargs):
                 cmd = args[0]
                 self.assertNotIn("python3", cmd)
+                if fault == ["edit"] and "mv --no-copy" in cmd:
+                    fault.clear()
+                    cmd = cmd.replace("mv --no-copy", 'printf other > "$live/sample.php"; mv --no-copy', 1)
+                if fault == ["running"] and "mv --no-copy" in cmd:
+                    fault.clear()
+                    fd = os.open(lock, os.O_RDONLY)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    pending.append(fd)
+                    raise TimeoutError()
+                if pending and "echo MATCH" in cmd:
+                    raise TimeoutError()
                 result = subprocess.run(["bash", "-c", cmd], input=kwargs.get("input"),
                                         env={**os.environ, "HOME": str(home)}, text=True, capture_output=True)
                 if fault and "mv --no-copy" in cmd:
@@ -438,6 +452,32 @@ class DeployCodeTests(unittest.TestCase):
                 with self.assertRaises(deploy_code.Refusal):
                     publish(new, "absent")
                 self.assertEqual((live / "sample.php").read_bytes(), b"old")
+                with self.subTest("evidence"):
+                    broken = mock.Mock()
+                    broken.write.side_effect = BrokenPipeError()
+                    with self.assertRaises(BrokenPipeError):
+                        deploy_code.deploy_native({}, "sample", new, prior, broken)
+                    self.assertFalse(lock.exists())
+                if lock.exists():
+                    lock.rmdir()
+                with self.subTest("disconnected publisher"):
+                    fault.append("running")
+                    try:
+                        with self.assertRaises((TimeoutError, deploy_code.Refusal)):
+                            publish(new, prior)
+                        self.assertTrue(lock.is_dir())
+                        with self.assertRaises(deploy_code.Refusal):
+                            publish(new, prior)
+                    finally:
+                        os.close(pending.pop())
+                        if lock.exists():
+                            lock.rmdir()
+                with self.subTest("edit at exchange"):
+                    fault.append("edit")
+                    with self.assertRaises(deploy_code.Refusal):
+                        publish(new, prior)
+                    self.assertEqual((live / "sample.php").read_bytes(), b"other")
+                (live / "sample.php").write_bytes(b"old")
                 fault.append("lost")
                 self.assertEqual(publish(new, prior), 0)
                 self.assertFalse(fault)
