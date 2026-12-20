@@ -361,15 +361,16 @@ def _paths_overlap(a: str, b: str) -> bool:
     return a == b or na.startswith(nb) or nb.startswith(na)
 
 
-def _acquire_lock(pin: dict, stage_root: str, kind: str, slug: str) -> str:
+def _acquire_lock(pin: dict, stage_root: str, kind: str, slug: str, owner: str = "") -> str:
     lock_dir = f"{stage_root}/lock-{kind}-{slug}.d"
     qroot = shlex.quote(stage_root)
     qlock = shlex.quote(lock_dir)
+    mark = f" && mkdir {shlex.quote(lock_dir + '/' + owner)}" if owner else ""
     cmd = (
         f"umask 077 && "
         f"if [ -L {qroot} ]; then echo ERR:stage-symlink; exit 1; fi; "
         f"if [ -e {qroot} ] && [ ! -d {qroot} ]; then echo ERR:type; exit 1; fi; "
-        f"mkdir -p {qroot} && chmod 0700 {qroot} && mkdir {qlock} && echo LOCKED"
+        f"mkdir -p {qroot} && chmod 0700 {qroot} && mkdir {qlock}{mark} && echo LOCKED"
     )
     done = site_ssh.run("ssh", [cmd], timeout=REMOTE_TIMEOUT, pin=pin)
     last = _last_line(done.stdout)
@@ -964,10 +965,11 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
     def run(script):
         return site_ssh.run("ssh", ["bash -c " + shlex.quote(script)], timeout=REMOTE_TIMEOUT, pin=pin)
 
-    lock = _acquire_lock(pin, root, "plugin", slug)
+    lock = _acquire_lock(pin, root, "plugin", slug, token)
+    marker = shlex.quote(f"{lock}/{token}")
     # Recheck the entire previous tree in the publishing shell, then verify both sides of the rename.
     check = (
-        f"set -eo pipefail; export LC_ALL=C; exec 8<{shlex.quote(lock)}; flock -w 60 8; test /proc/self/fd/8 -ef {shlex.quote(lock)}; "
+        f"set -eo pipefail; export LC_ALL=C; exec 8<{shlex.quote(lock)}; flock -w 60 8; test -d {marker}; "
         "digest() ( test ! -L \"$1\" || exit 1; if test ! -e \"$1\"; then echo absent; return; fi; "
         "cd \"$1\" || exit 1; bad=$(find . ! -type d ! -type f -print -quit) || exit 1; test -z \"$bad\" || exit 1; "
         "find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}' || exit 1; ); "
@@ -1029,7 +1031,7 @@ def deploy_native(pin: dict, slug: str, manifest: dict[str, tuple[bytes, str]], 
         # Never unlink an inode still held by a disconnected publisher.
         quoted = shlex.quote(lock)
         try:
-            released = run(f"exec 8<{quoted} && flock -n 8 && test /proc/self/fd/8 -ef {quoted} && rmdir {quoted}")
+            released = run(f"exec 8<{quoted} && flock -n 8 && rmdir {marker} && rmdir {quoted}")
         except (TimeoutError, subprocess.TimeoutExpired, OSError):
             released = None
         if not released or released.returncode:

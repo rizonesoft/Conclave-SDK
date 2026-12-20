@@ -422,6 +422,7 @@ class DeployCodeTests(unittest.TestCase):
             def remote(kind, args, **kwargs):
                 cmd = args[0]
                 self.assertNotIn("python3", cmd)
+                self.assertNotIn("/proc/", cmd)
                 if fault == ["edit"] and "mv --no-copy" in cmd:
                     fault.clear()
                     cmd = cmd.replace("mv --no-copy", 'printf other > "$live/sample.php"; mv --no-copy', 1)
@@ -459,7 +460,7 @@ class DeployCodeTests(unittest.TestCase):
                         deploy_code.deploy_native({}, "sample", new, prior, broken)
                     self.assertFalse(lock.exists())
                 if lock.exists():
-                    lock.rmdir()
+                    shutil.rmtree(lock)
                 with self.subTest("disconnected publisher"):
                     fault.append("running")
                     try:
@@ -471,7 +472,7 @@ class DeployCodeTests(unittest.TestCase):
                     finally:
                         os.close(pending.pop())
                         if lock.exists():
-                            lock.rmdir()
+                            shutil.rmtree(lock)
                 with self.subTest("edit at exchange"):
                     fault.append("edit")
                     with self.assertRaises(deploy_code.Refusal):
