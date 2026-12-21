@@ -682,7 +682,7 @@ class RunTest(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"STUB_RESUME_FAILS": "1"}), \
                 unittest.mock.patch.object(run, "_end_guard", return_value=refused):
             with self.assertRaises(run.RunError) as caught:
-                run.start(self.root, out=open(os.devnull, "w"), supervise=False)
+                run.start(self.root, out=io.StringIO(), supervise=False)
         self.assertIn("could not be ended", str(caught.exception))
         self.assertFalse(self.tmux_has("demo-run"), "a fresh session started beside the crashed run's guard")
         self.assertEqual(self.marker()["session"], first, "the marker lost the crashed session")
@@ -786,7 +786,7 @@ class RunTest(unittest.TestCase):
         run = self.run_module()
         with unittest.mock.patch.object(run.lib, "write_claim", side_effect=OSError(28, "No space left on device")):
             with self.assertRaises(run.RunError) as caught:
-                run.start(self.root, out=open(os.devnull, "w"), supervise=False)
+                run.start(self.root, out=io.StringIO(), supervise=False)
         self.assertIn("could not be written", str(caught.exception))
         self.assertFalse(self.tmux_has("demo-run"))
         self.assertTrue(gone(self.wait_child()), "the started agent's child outlived the failed start")
@@ -802,7 +802,7 @@ class RunTest(unittest.TestCase):
             return real(*args, check=check)
         with unittest.mock.patch.object(run, "tmux", failing):
             with self.assertRaises(run.RunError):
-                run.start(self.root, out=open(os.devnull, "w"), supervise=False)
+                run.start(self.root, out=io.StringIO(), supervise=False)
         self.assertFalse(self.tmux_has("demo-run"))
         self.assertFalse((self.root / "build" / "unattended-run.json").exists())
 
