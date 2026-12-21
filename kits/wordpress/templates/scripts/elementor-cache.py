@@ -50,15 +50,27 @@ PROBE = (
 )
 
 
+MAX_BYTES = 8 * 1024 * 1024
+MAX_BATCHES = 50
+MAX_REQUESTS = 6000
+
+
 def get(url):
     """(status, body, media type); status is None when there was no HTTP answer, or the address is not http(s)."""
     if urlsplit(url).scheme not in ("http", "https"):
         return None, "", ""
     try:
         with urlopen(Request(url, headers={"User-Agent": "conclave-elementor-cache-check"}), timeout=30) as reply:
-            return reply.status, reply.read().decode("utf-8", "replace"), reply.headers.get_content_type()
+            data = reply.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                return None, "", ""
+            return reply.status, data.decode("utf-8", "replace"), reply.headers.get_content_type()
     except HTTPError as error:
-        return error.code, error.read().decode("utf-8", "replace"), ""
+        with error:
+            data = error.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                return None, "", ""
+            return error.code, data.decode("utf-8", "replace"), ""
     except (URLError, TimeoutError, OSError):
         return None, "", ""
 
@@ -80,13 +92,15 @@ class Links(HTMLParser):
 def list_pages(url, fetch):
     """(addresses on this site, whether the list is complete)."""
     pages, number, host = [], 1, urlsplit(url).netloc
-    while True:
+    while number <= MAX_BATCHES:
         status, body, _ = fetch(f"{url}/?rest_route=/wp/v2/pages&per_page=100&page={number}&_fields=link")
         try:
             found = [item["link"] for item in json.loads(body)] if status == 200 else None
         except (ValueError, KeyError, TypeError):
             found = None
         # WordPress answers 400 past the last page, which a list of exactly 100 reaches.
+        if found is not None and len(found) > 100:
+            return pages, False
         if found is None:
             return pages, number > 1 and status == 400 and "rest_post_invalid_page_number" in body
         # Page data is public input: only this site's own addresses are read.
@@ -98,6 +112,7 @@ def list_pages(url, fetch):
         if len(found) < 100:
             return pages, True
         number += 1
+    return pages, False
 
 
 def check(url, fetch=get, out=print):
@@ -105,19 +120,31 @@ def check(url, fetch=get, out=print):
     url = url.rstrip("/")
     sheets, counts = set(), {"missing": 0, "unproved": 0}
 
+    remaining = MAX_REQUESTS
+
+    def bounded(address):
+        nonlocal remaining
+        if remaining <= 0:
+            return None, "", ""
+        remaining -= 1
+        return fetch(address)
+
     def read(page):
-        status, body, _ = fetch(page)
+        status, body, _ = bounded(page)
         if status != 200:
             counts["unproved"] += 1
             out(f"{page} answered {status}")
             return False
         # Each page's stylesheets are read before the next page: rendering another page rebuilds the ones they share.
         for href in Links(body).found:
+            if not remaining:
+                counts["unproved"] += 1
+                return False
             sheet = urljoin(page, href)
             if sheet in sheets:
                 continue
             sheets.add(sheet)
-            status, _, media = fetch(sheet)
+            status, _, media = bounded(sheet)
             if status == 200 and media == "text/css":
                 continue
             kind = "unproved" if status is None or status == 429 or status >= 500 else "missing"
@@ -127,7 +154,7 @@ def check(url, fetch=get, out=print):
 
     if not read(url + "/"):
         return 2
-    listed, complete = list_pages(url, fetch)
+    listed, complete = list_pages(url, bounded)
     pages = list(dict.fromkeys([url + "/"] + listed))
     if not complete:
         counts["unproved"] += 1

@@ -50,6 +50,24 @@ class CheckTests(unittest.TestCase):
         answers.update(over)
         return answers
 
+    def test_limit_external_reads_and_pagination(self):
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.status = 200
+        reply.read.return_value = b"12345"
+        with mock.patch.object(cache, "MAX_BYTES", 4, create=True), mock.patch.object(cache, "urlopen", return_value=reply):
+            self.assertIsNone(cache.get(SITE)[0])
+            reply.read.assert_called_once_with(5)
+        def fetch(url):
+            page = len(calls)
+            calls.append(url)
+            self.assertLess(page, 3)
+            return 200, json.dumps([{"link": f"{SITE}/{page}/{i}"} for i in range(100)]), "application/json"
+        calls = []
+        with mock.patch.object(cache, "MAX_BATCHES", 2, create=True):
+            self.assertFalse(cache.list_pages(SITE, fetch)[1])
+            self.assertEqual(len(calls), 2)
+
     def test_every_stylesheet_answering_passes(self):
         self.assertEqual(self.run_check(self.site()), (0, "pages 2, stylesheets 1, missing 0, not proved 0"))
 
