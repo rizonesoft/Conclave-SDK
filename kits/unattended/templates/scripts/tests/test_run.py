@@ -3311,7 +3311,7 @@ class WriterModelLaunchAndResumeTest(unittest.TestCase):
         import io
         run = load_run_module()
         with tempfile.TemporaryDirectory() as tmp:
-            root = self._make_root(tmp, model="opus")
+            root = self._make_root(tmp, model="claude-latest")
             with self.assertRaisesRegex(run.lib.ProfileError, "exact non-moving model id"):
                 run.start(root, supervise=False, out=io.StringIO())
             # Heartbeat tick and stop both accept pre-upgrade alias profiles via strict_model=False.

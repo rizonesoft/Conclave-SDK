@@ -436,7 +436,7 @@ class DesignCheckStepTests(unittest.TestCase):
 
     def test_the_prompt_runs_confined_and_ends_in_one_of_three_outcomes(self):
         prompt = self.PROMPT.read_text(encoding="utf-8")
-        confined = "claude -p --model claude-opus-5-5 --effort medium --restricted --strict-mcp-config --tools Read"
+        confined = "claude -p --model opus --effort medium --restricted --strict-mcp-config --tools Read"
         # Each platform's command on its own, so losing either one fails (D00 T03 §17 round 1).
         self.assertIn(confined + " < design-check-prompt.md", prompt)
         self.assertIn("Get-Content -Raw design-check-prompt.md | " + confined + "`", prompt)

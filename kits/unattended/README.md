@@ -57,4 +57,4 @@ Antigravity (`agy`, checked on `agy 1.5.20`; flags as `--name=value`): plain mod
 
 Compatibility: Antigravity Orchestrator models (`gemini-pro-orchestrator` and `gemini-pro-orchestrator-*`) manage reasoning effort across phases internally: both top-level `agent: "agy"` profiles and `runners.agy` entries in `.conclave/unattended.json` must keep `"effort": null` for those models, and the launcher never passes `--effort` to `agy`.
 
-Claude Code: `--model`, `--effort`, `--session-id` (the run's tag), `--resume <id>`, `--disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode`, `--dangerously-skip-permissions`, then `--` and the prompt (`--disallowedTools` takes a list, which would otherwise swallow the prompt).
+Claude Code: `--model` (a tier such as `opus` in the profile is resolved to its exact id at each fresh start, so a new model needs no profile edit), `--effort`, `--session-id` (the run's tag), `--resume <id>`, `--disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode`, `--dangerously-skip-permissions`, then `--` and the prompt (`--disallowedTools` takes a list, which would otherwise swallow the prompt).
