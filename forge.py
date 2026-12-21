@@ -210,6 +210,9 @@ TODO_SKILLS = (
 )
 WORDPRESS_PIN = ".conclave/wordpress-site.json"
 REVIEWER_PIN = ".conclave/reviewers.toml"
+# The unattended kit's run profile. The kit ships a form (name and model null) that every project fills in, so the
+# project's values are never something to merge with a changed form.
+RUN_PROFILE = ".conclave/unattended.json"
 AUTOMATIONS_DIR = ".conclave/automations"
 # The automations kit's runner, alert and installers: kit code, beside the project's own tasks.json and README.md.
 AUTOMATIONS_SCRIPTS = tuple(f"{AUTOMATIONS_DIR}/{name}" for name in ("run.py", "alert.py", "install.ps1", "install.sh"))
@@ -2623,6 +2626,10 @@ def _diff_kits(target_root: Path, kit_name: str | None, *, patch: bool) -> tuple
             entry = files.get(rel) if recorded_kit is not None else None
             state = _diff_state(None if project_bytes is None else file_digest(project_bytes), file_digest(kit_bytes),
                                 None if entry is None else entry["sha256"])
+            if rel == RUN_PROFILE and state in ("both-changed", "differs"):
+                # The form's default effort changed on 2026-12-12, and from then on every filled-in profile read as a
+                # hand merge, so fleet-update skipped the whole kit in every project. One the record never held is the project's too.
+                state = "project-changed"
             item = {"path": rel, "state": state}
             if patch and state in DIFF_PATCHED and project_bytes is not None:
                 item["patch"] = _text_patch(rel, project_bytes, kit_bytes)

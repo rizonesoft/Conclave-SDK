@@ -4359,6 +4359,33 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertIn("holds the project's own edits", result["detail"])
         self.assertFalse(any("RootedPin" in p for p in seen_paths), seen_paths)
 
+    def test_a_filled_in_run_profile_never_holds_the_unattended_kit_back(self):
+        forge.apply_kit(self.target, "unattended", agent="claude")
+        path = self.target / forge.RUN_PROFILE
+        profile = json.loads(path.read_text(encoding="utf-8"))
+        profile.update(name="demo", model="opus")
+        filled = (json.dumps(profile, indent=2) + "\n").encode("utf-8")
+        path.write_bytes(filled)
+        self.set_recorded(forge.RUN_PROFILE, b"the form an older kit shipped\n")
+        launcher = self.target / "scripts/unattended-run.py"
+        launcher.write_bytes(b"# an older launcher\n")
+        self.set_recorded("scripts/unattended-run.py", b"# an older launcher\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.target, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "older unattended kit"], cwd=self.target, check=True,
+                       capture_output=True)
+        states = self.states(forge.diff_project(self.target, "unattended"), "unattended")
+        self.assertEqual(states[forge.RUN_PROFILE], "project-changed")
+        result = forge.fleet_update_project(self.target, "unattended", test=False)
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertNotEqual(launcher.read_bytes(), b"# an older launcher\n")
+        self.assertEqual(path.read_bytes(), filled)
+        self.assertFalse(list(self.target.rglob("*" + forge.KIT_NEW)))
+        record = self.loaded()  # a project whose record never held the profile
+        del record["files"][forge.RUN_PROFILE]
+        (self.target / forge.RECORD).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        states = self.states(forge.diff_project(self.target, "unattended"), "unattended")
+        self.assertEqual(states[forge.RUN_PROFILE], "project-changed")
+
     def test_an_up_to_date_project_is_current(self):
         self.assertEqual(self.update()["outcome"], "current")
 

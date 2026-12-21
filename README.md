@@ -167,7 +167,7 @@ Paste the prompt from [`prompts/bootstrap-project-prompt.md`](prompts/bootstrap-
 | `identical` | The project's bytes are the kit's (line endings aside) |
 | `kit-newer` | Untouched since installed, and the kit has changed it since: safe to take |
 | `project-changed` | The project edited it and the kit has not changed: the edit is the project's |
-| `both-changed` | The project edited it and the kit changed it too: a hand merge |
+| `both-changed` | The project edited it and the kit changed it too: a hand merge (never the run profile) |
 | `project-removed` | Installed, then deleted by the project |
 | `project-only` | Installed, and the kit no longer ships it |
 | `differs` | No record entry (a kit installed before the record, or a file the project had first) |
