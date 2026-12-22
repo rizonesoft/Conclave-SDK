@@ -230,6 +230,21 @@ class LinkTests(Fixture):
                 self.assertEqual(self.load(self.link(url=value))["links"][0]["url"], value)
 
 
+class ServerTests(Fixture):
+    def where(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / ".conclave").mkdir()
+            (pathlib.Path(tmp) / ".conclave/local.toml").write_text(text, encoding="utf-8")
+            return launchers.server(tmp)
+
+    def test_where_the_project_lives(self):
+        self.assertIsNone(self.where('[vault]\nitem = "x"\n'))
+        self.assertEqual(self.where('[unattended]\nhost = "me@srv"\n'), {"host": "me@srv", "root": None})
+        for bad in ('host = "-oProxyCommand=x"', 'host = "a b"', 'host = "srv"\nroot = "shop"'):
+            with self.subTest(bad), self.assertRaises(launchers.ProfileError):
+                self.where(f"[unattended]\n{bad}\n")
+
+
 class ShowTests(Fixture):
     def run_show(self, *args, script=SCRIPT, cwd=None):
         return subprocess.run([sys.executable, str(script), "show", *args], capture_output=True, text=True,

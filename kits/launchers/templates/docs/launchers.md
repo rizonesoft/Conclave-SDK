@@ -59,6 +59,10 @@ The script always reads `.conclave/launchers.json` and the icon file relative to
 
 Changes to `.conclave/launchers.json` (such as renaming `title` or removing a link) take effect when you rerun the command, and a successful rerun deletes stale everyday links of the same project that the profile no longer names.
 
+### A project that lives on a server
+
+When `.conclave/local.toml` names the machine the project's runs live on (`[unattended] host`, see [A run on another machine](unattended-run.md#a-run-on-another-machine)), the agent shortcuts open the agent there too, over ssh in the project's folder on that machine. Rerun the script after changing it.
+
 ## How do I inspect the links?
 
 Run the same script in PowerShell 7 (`pwsh`) with `-Inspect` to read back this project's shortcuts (including hidden ones) without launching any link:
