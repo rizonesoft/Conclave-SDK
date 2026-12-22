@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -3152,6 +3153,150 @@ class ScheduledStartTest(unittest.TestCase):
                 unittest.mock.patch.object(run.lib, "load_profile", side_effect=AssertionError("it went on")):
             with self.assertRaisesRegex(run.UsageError, "scheduled task demo-nightly .*operator starts it"):
                 run.start(Path(tmp))
+
+
+class RunHostTest(unittest.TestCase):
+    """A project whose run lives on another machine (`[unattended] host` in .conclave/local.toml): the same commands,
+    so its desktop shortcuts too, reach the run there and start nothing here."""
+
+    def setUp(self):
+        self.run_module = load_run_module()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "demo project"
+        (self.root / ".conclave").mkdir(parents=True)
+        self.settings('[unattended]\nhost = "me@server"\n')
+
+    def settings(self, text):
+        (self.root / ".conclave" / "local.toml").write_text(text, encoding="utf-8")
+
+    def sent(self, *argv, code=0, env=None):
+        """(exit code, stderr, the ssh commands sent) of one command line."""
+        calls = []
+
+        def ssh(command, **_):
+            if command[0] != "ssh":  # git, asked what is not pushed: nothing to say in a folder that is no repository
+                return subprocess.CompletedProcess(command, 128, "", "")
+            calls.append(command)
+            return subprocess.CompletedProcess(command, code)
+
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("CONCLAVE_AUTOMATION", "CONCLAVE_UNATTENDED_RUN", "CONCLAVE_UNATTENDED_REMOTE")}
+        with unittest.mock.patch.object(self.run_module.subprocess, "run", ssh), \
+                unittest.mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                unittest.mock.patch.object(self.run_module.sys, "stderr", io.StringIO()) as err:
+            return self.run_module.main(["--root", str(self.root), *argv]), err.getvalue(), calls
+
+    def test_each_command_runs_in_the_same_folder_there_and_gives_its_exit_code(self):
+        for argv in (["start", "--agent", "agy", "--ships", "2"], ["attach", "--watch"], ["status"], ["stop"]):
+            with self.subTest(argv):
+                code, _, calls = self.sent(*argv, code=3)
+                self.assertEqual((code, len(calls)), (3, 1))
+                self.assertEqual((calls[0][0], calls[0][-2]), ("ssh", "me@server"))
+                shell = shlex.split(calls[0][-1])
+                self.assertEqual(shell[:2], ["bash", "-lc"])
+                self.assertIn(f"cd {shlex.quote(str(self.root.resolve()))} && ", shell[2])
+                self.assertTrue(shell[2].endswith("python3 scripts/unattended-run.py " + " ".join(argv)), shell[2])
+
+    def test_a_folder_of_its_own_there(self):
+        self.settings('[unattended]\nhost = "server"\nroot = "/srv/demo"\n')
+        self.assertIn("cd /srv/demo && ", shlex.split(self.sent("status")[2][0][-1])[2])
+
+    def test_the_machine_the_run_lives_on_runs_it_itself(self):
+        with unittest.mock.patch.object(self.run_module, "status", return_value=0) as status:
+            self.assertEqual(self.sent("status", env={"CONCLAVE_UNATTENDED_REMOTE": "1"})[::2], (0, []))
+            self.settings('[vault]\nname = "x"\n')
+            self.assertEqual(self.sent("status")[::2], (0, []))
+            (self.root / ".conclave" / "local.toml").unlink()
+            self.assertEqual(self.sent("status")[::2], (0, []))
+        self.assertEqual(status.call_count, 3)
+
+    def test_no_start_goes_out_from_a_scheduled_task_or_beside_a_run_marked_here(self):
+        code, err, calls = self.sent("start", env={"CONCLAVE_AUTOMATION": "nightly"})
+        self.assertEqual((code, calls), (2, []))
+        self.assertIn("scheduled task nightly", err)
+        (self.root / "build").mkdir()
+        (self.root / self.run_module.MARKER).write_text("{}", encoding="utf-8")
+        code, err, calls = self.sent("start")
+        self.assertEqual((code, calls), (2, []))
+        self.assertIn("a run is still marked on this machine", err)
+
+    def test_a_start_that_was_sent_works_on_what_was_pushed_and_never_moves_a_run_s_tree(self):
+        run = self.run_module
+        base = Path(self.root.parent)
+        origin, here, other = base / "origin", base / "here", base / "other"
+        git(base, "init", "-q", "--bare", "-b", "main", str(origin))
+        for clone in (here, other):
+            git(base, "clone", "-q", str(origin), str(clone))
+            git(clone, "config", "user.name", "t")
+            git(clone, "config", "user.email", "t@example.com")
+            git(clone, "checkout", "-q", "-B", "main")
+            if clone == here:
+                git(here, "commit", "-q", "--allow-empty", "-m", "one")
+                git(here, "push", "-q", "-u", "origin", "main")
+        git(other, "pull", "-q", "origin", "main")
+
+        def push():
+            git(other, "commit", "-q", "--allow-empty", "-m", "more")
+            git(other, "push", "-q", "origin", "main")
+
+        def head(clone):
+            return git(clone, "rev-parse", "HEAD").stdout
+
+        def caught_up(env):
+            with unittest.mock.patch.dict(os.environ, env), \
+                    unittest.mock.patch.object(run.lib, "load_profile", return_value={"branch": "main"}):
+                return run.catch_up(here.resolve(), io.StringIO())
+
+        push()
+        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": ""}))  # a start of this machine's own
+        self.assertNotEqual(head(here), head(other))
+        self.assertTrue(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
+        self.assertEqual(head(here), head(other))
+        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
+        push()
+        (here / run.MARKER).write_text("{}", encoding="utf-8")
+        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
+        (here / run.MARKER).unlink()
+        git(here, "checkout", "-q", "-b", "side")
+        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
+        self.assertNotEqual(head(here), head(other))
+
+    def test_a_start_names_the_work_here_that_the_run_there_will_not_have(self):
+        run, origin = self.run_module, self.root.parent / "origin"
+        git(self.root.parent, "init", "-q", "--bare", "-b", "main", str(origin))
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.name", "t")
+        git(self.root, "config", "user.email", "t@example.com")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "one")
+        git(self.root, "remote", "add", "origin", str(origin))
+        git(self.root, "push", "-q", "-u", "origin", "main")
+        self.assertIsNone(run.unsent(self.root))
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "two")
+        (self.root / "new.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(run.unsent(self.root), "1 commit(s) not pushed and 1 file(s) not committed")
+        with unittest.mock.patch.object(run, "unsent", return_value="work"):
+            code, err, calls = self.sent("start")
+        self.assertEqual((code, len(calls)), (0, 1))
+        self.assertIn("has work: the run on me@server works without them", err)
+
+    def test_a_run_does_not_stop_itself_through_the_host(self):
+        self.assertEqual(self.sent("stop", env={"CONCLAVE_UNATTENDED_RUN": "1"})[::2], (2, []))
+
+    def test_settings_that_cannot_be_used_start_nothing(self):
+        for text in ("[unattended\n", "[unattended]\nhost = 3\n", '[unattended]\nhost = "-oProxyCommand=x"\n',
+                     '[unattended]\nhost = "s"\nroot = "relative"\n'):
+            with self.subTest(text):
+                self.settings(text)
+                code, err, calls = self.sent("start")
+                self.assertEqual((code, calls), (2, []))
+                self.assertIn("local.toml", err)
+
+    def test_a_host_that_cannot_be_reached_is_said(self):
+        code, err, _ = self.sent("attach", code=255)
+        self.assertEqual(code, 255)
+        self.assertIn("me@server could not be reached", err)
 
 
 class DescribeTest(unittest.TestCase):

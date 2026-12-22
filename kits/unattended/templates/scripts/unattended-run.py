@@ -88,6 +88,8 @@ INSIDE = "CONCLAVE_UNATTENDED_RUN"  # set inside the run, so a run cannot stop i
 AUTOMATION = "CONCLAVE_AUTOMATION"  # set by the automations kit for a scheduled task: no run starts under it
 HAVE_ENV = "CONCLAVE_HAVE"
 ROOT_ENV = "CONCLAVE_UNATTENDED_ROOT"
+REMOTE = "CONCLAVE_UNATTENDED_REMOTE"  # set on a command another machine sent: it runs here, never sent on again
+LOCAL_SETTINGS = ".conclave/local.toml"
 UNATTENDED_STRIPPED_NEEDS = frozenset({"attended", "production"})
 
 
@@ -914,6 +916,40 @@ SDK_POINTER = Path.home() / ".conclave" / "config" / "sdk.json"
 SDK_POINTER_ENV = "CONCLAVE_SDK_POINTER"
 
 
+PULL_SECONDS = 180
+
+
+def catch_up(root: Path, out) -> bool:
+    """A start another machine sent works on what was pushed there: bring this checkout up to it, and say whether that
+    moved it. Only this project's own checkout, on the profile's branch, with no run marked in it; anything else is
+    left for the preflight to refuse. Under the launch lock, so the tree never moves under another start."""
+    if not os.environ.get(REMOTE):
+        return False
+    branch = lib.load_profile(root)["branch"]
+
+    def git(*args: str) -> str:
+        try:
+            done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=PULL_SECONDS,
+                                  stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                                  creationflags=lib.windowless())
+        except subprocess.TimeoutExpired:
+            raise RunError(f"git {args[0]} did not finish in {PULL_SECONDS}s, so the run was not started") from None
+        if done.returncode != 0:
+            raise RunError(f"git {args[0]} failed, so the run was not started: {(done.stderr or '').strip()[-300:]}")
+        return done.stdout.strip()
+
+    with lib.launch_lock(root):
+        if (root / MARKER).exists() or Path(git("rev-parse", "--show-toplevel")).resolve() != root \
+                or git("rev-parse", "--abbrev-ref", "HEAD") != branch:
+            return False
+        before = git("rev-parse", "HEAD")
+        git("pull", "--ff-only", "--quiet")
+        moved = git("rev-parse", "HEAD") != before
+    if moved:
+        print("start: this checkout was brought up to what was pushed", file=out, flush=True)
+    return moved
+
+
 def update_kits(root: Path, out) -> bool:
     """Bring every kit this project has up to date before a fresh start, through the SDK's `forge.py fleet-update`:
     each kit whose files are still standard is updated, tested and committed; one the project fine-tuned, or whose
@@ -1004,6 +1040,8 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         # run starts only when its operator starts it (owner decision 2026-11-12, D02 T02 §9).
         raise UsageError(f"start refused: it came from the scheduled task {task} ({AUTOMATION} is set), and a run "
                          "starts only when its operator starts it")
+    if catch_up(root, out) and argv is not None:  # the launcher itself may have moved: go on with the new one
+        os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), *argv], dict(os.environ))
     if update_kits(root, out) and argv is not None:
         # The launcher itself may be new: the start goes on in a fresh process on the code just committed. `argv`
         # is this start's own command line (main passes it; a start called in process has none and goes on here).
@@ -2487,7 +2525,8 @@ def status(root: Path, out=None) -> int:
     except OSError as exc:
         notice = f"{NEEDS_OPERATOR} cannot be read ({exc})"
     print(f"needs operator:\n{notice.rstrip()}" if notice else "needs operator: no", file=out)
-    print(f"shortcuts: {shortcut_state(root)}", file=out)
+    if not os.environ.get(REMOTE):  # the links and their record are on the machine that asked, which adds this line
+        print(f"shortcuts: {shortcut_state(root)}", file=out)
     return 0
 
 
@@ -2834,6 +2873,78 @@ def _ship_limit(text: str) -> int:
     return int(text)
 
 
+def run_host(root: Path) -> tuple[str, str] | None:
+    """(ssh destination, folder there) when this project's runs live on another machine: `[unattended] host` in
+    .conclave/local.toml, and `root` when the folder there has another path. None when they live here. The setting is
+    this machine's own (git ignores the file), so the machine it names has none and runs them itself."""
+    if os.environ.get(REMOTE):
+        return None
+    path = root / LOCAL_SETTINGS
+    try:
+        import tomllib
+        table = tomllib.loads(path.read_text(encoding="utf-8")).get("unattended")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"{LOCAL_SETTINGS} cannot be read ({exc}), so where the run lives is unknown") from None
+    if table is None:
+        return None
+    host = table.get("host") if isinstance(table, dict) else table
+    if host is None:
+        return None
+    folder = table.get("root", str(root)) if isinstance(table, dict) else None
+    # A leading dash would be read by ssh as an option.
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_][\w.@-]*", host):
+        raise UsageError(f"{LOCAL_SETTINGS}: [unattended] host is not an ssh destination such as \"me@server\"")
+    if not isinstance(folder, str) or not folder.startswith("/"):
+        raise UsageError(f"{LOCAL_SETTINGS}: [unattended] root is not a full path on {host}")
+    return host, folder
+
+
+def unsent(root: Path) -> str | None:
+    """The work in this checkout that a run on another machine would not have, None when there is none or git cannot
+    say: the start goes on either way."""
+    def lines(*args: str) -> int:
+        try:
+            done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=30,
+                                  creationflags=lib.windowless())
+        except (OSError, subprocess.TimeoutExpired):
+            return 0
+        return len(done.stdout.splitlines()) if done.returncode == 0 else 0
+
+    commits, files = lines("rev-list", "@{upstream}..HEAD"), lines("status", "--porcelain")
+    return f"{commits} commit(s) not pushed and {files} file(s) not committed" if commits or files else None
+
+
+def send(root: Path, host: str, folder: str, command: str, argv: list[str]) -> int:
+    """Run one of the operator's commands on the machine the run lives on, in its own terminal, and return its exit
+    code."""
+    if command == "start":
+        task = os.environ.get(AUTOMATION)
+        if task:
+            raise UsageError(f"start refused: it came from the scheduled task {task} ({AUTOMATION} is set), and a run "
+                             "starts only when its operator starts it")
+        if (root / MARKER).exists():
+            raise UsageError(f"start refused: a run is still marked on this machine ({MARKER}), and this project's runs "
+                             f"live on {host}: stop it here first, with {REMOTE}=1 before the stop command")
+        if left := unsent(root):
+            print(f"unattended-run: this machine's copy has {left}: the run on {host} works without them",
+                  file=sys.stderr, flush=True)
+    if command == "stop" and os.environ.get(INSIDE) == "1":
+        raise UsageError(f"stop refused inside the run ({INSIDE}=1): a run does not stop itself")
+    script = f"cd {shlex.quote(folder)} && {REMOTE}=1 exec python3 scripts/unattended-run.py {shlex.join(argv)}"
+    terminal = ["-t"] if sys.stdin is not None and sys.stdin.isatty() else []
+    # The alive messages end a connection that died without a word, after a minute.
+    code = subprocess.run(["ssh", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                           *terminal, host, f"bash -lc {shlex.quote(script)}"], creationflags=lib.windowless()).returncode
+    if code == 255:  # ssh's own failure, never the launcher's
+        print(f"unattended-run: {host} could not be reached, or the connection to it was lost; a run there goes on "
+              "without it", file=sys.stderr)
+    elif command == "status":
+        print(f"host: {host} ({folder})\nshortcuts: {shortcut_state(root)}", flush=True)
+    return code
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The launcher's command line, which docs/unattended-run.md's examples are checked against."""
     parser = argparse.ArgumentParser(description="Start, show, attach to and stop an unattended agent run.")
@@ -2870,6 +2981,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     root = Path(args.root).resolve()
     try:
+        if args.command in ("start", "status", "attach", "stop") and (away := run_host(root)):
+            words = sys.argv[1:] if argv is None else list(argv)
+            return send(root, *away, args.command, words[words.index(args.command):])
         if args.command == "start":
             return start(root, supervise=not args.no_heartbeat, ships=args.ships, agent=args.agent,
                          argv=sys.argv[1:] if argv is None else list(argv))

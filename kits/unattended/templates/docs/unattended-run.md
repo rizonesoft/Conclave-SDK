@@ -50,6 +50,18 @@ python3 scripts/unattended-run.py shortcut --remove --dir ~/Desktop
 
 Both find the project's own shortcuts by a mark they carry, so removal works whatever the profile, the icon or the distro now are, and leaves other projects' shortcuts alone.
 
+### A run on another machine
+
+A run can live on another machine, such as a server, while you go on starting, watching and stopping it from this one. Say where in `.conclave/local.toml` on this machine (git ignores that file):
+
+```toml
+[unattended]
+host = "me@server"        # an ssh destination that signs in with a key
+root = "/home/me/project" # only when the project's folder there has another path
+```
+
+`start`, `status`, `attach` and `stop` then run there over ssh, and so do the desktop shortcuts, which use the same commands. Nothing starts here: a `start` is refused while a run is still marked on this machine. A `start` first brings the checkout there up to what was pushed (only on the profile's branch, and never under a marked run), so push your work before it. Closing the window, or losing the connection, leaves the run going.
+
 ## Watch it
 
 ```bash
