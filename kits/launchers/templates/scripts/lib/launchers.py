@@ -27,7 +27,7 @@ SCHEMA_VERSION = 1
 KEYS = ("schema_version", "title", "icon", "agents", "skip_permissions", "links")
 AGENTS = ("claude", "codex", "agy")
 AGENT_LABELS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}  # the link each agent gets
-MARKS = ("wordpress", "site")
+MARKS = ("wordpress", "vscode", "site")
 TITLE_LIMIT = 60
 LABEL_LIMIT = 30
 FORBIDDEN = set('\\/:*?"<>|')  # what a Windows file name cannot hold, since a title and a label name a .lnk file
@@ -36,6 +36,8 @@ _HOST = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-
 _REST = r"(?::[0-9]{1,5})?(?:[/?#][^\s]*)?"
 HTTPS = re.compile(rf"https://{_HOST}{_REST}")
 HTTP_LOCAL = re.compile(rf"http://(?:localhost|{_HOST}\.(?:test|site)){_REST}", re.IGNORECASE)
+# A folder on a server, opened in VS Code over ssh.
+VSCODE = re.compile(rf"vscode://vscode-remote/ssh-remote\+(?:[A-Za-z0-9._-]+@)?{_HOST}/[^\s]*")
 
 
 class ProfileError(ValueError):
@@ -238,9 +240,10 @@ def load_profile(path, root=None, unset=False) -> dict:
                 raise fault(f"{here}.wsl", f"must be true or false, not {link['wsl']!r}")
         else:
             url = link["url"]
-            if not isinstance(url, str) or not (HTTPS.fullmatch(url) or HTTP_LOCAL.fullmatch(url)):
-                raise fault(f"{here}.url", f"must be an https:// address, or http:// on localhost or a .test or "
-                                           f".site name, with no whitespace, not {url!r}")
+            if not isinstance(url, str) or not any(kind.fullmatch(url) for kind in (HTTPS, HTTP_LOCAL, VSCODE)):
+                raise fault(f"{here}.url", f"must be an https:// address, http:// on localhost or a .test or .site "
+                                           f"name, or vscode://vscode-remote/ssh-remote+<server>/<folder>, with no "
+                                           f"whitespace, not {url!r}")
 
     return {"schema_version": version, "title": title, "icon": icon, "agents": list(agents),
             "skip_permissions": skip, "links": [dict(link) for link in links]}

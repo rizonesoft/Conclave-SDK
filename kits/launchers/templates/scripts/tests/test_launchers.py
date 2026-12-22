@@ -219,11 +219,13 @@ class LinkTests(Fixture):
     def test_url_rules(self):
         for value in ("http://example.com", "ftp://example.com", "https://", "https://exa mple.com",
                       "https://example.com/a b", "https://example.com\n", "example.com", "http://example.test.evil",
-                      7):
+                      "vscode://file/etc/passwd", "vscode://vscode-remote/wsl+Ubuntu/home/me", "vscode://evil.extension/run",
+                      "vscode://vscode-remote/ssh-remote+me@server", "vscode://vscode-remote/ssh-remote+-oProxyCommand=x/a", 7):
             with self.subTest(value=value):
                 self.refused(self.link(url=value), "links[1].url:")
         for value in ("https://example.com", "https://example.com:8443/wp-admin/?a=1#b", "http://localhost",
-                      "http://localhost:8080/x", "http://shop.test", "http://my-app.site/path"):
+                      "http://localhost:8080/x", "http://shop.test", "http://my-app.site/path",
+                      "vscode://vscode-remote/ssh-remote+me@app-srv/home/me/shop"):
             with self.subTest(value=value):
                 self.assertEqual(self.load(self.link(url=value))["links"][0]["url"], value)
 
