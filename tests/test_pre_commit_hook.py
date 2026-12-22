@@ -1432,6 +1432,7 @@ class PreCommitCommitMode(unittest.TestCase):
             base_env = os.environ.copy()
             base_env.update({
                 "GITHUB_WORKSPACE": repo_dir.as_posix(),
+                "GITHUB_REF": full_ctx["github.ref"],
                 "GITHUB_OUTPUT": out_file.as_posix(),
                 "RUNNER_TEMP": runner_tmp.as_posix(),
             })
@@ -1479,6 +1480,20 @@ class PreCommitCommitMode(unittest.TestCase):
         self.assertEqual(r_new.returncode, 0, r_new.stdout + r_new.stderr)
         self.assertIn("trusted-checker", hook_new)
         self.assertEqual(chk_new.returncode, 0, chk_new.stdout + chk_new.stderr)
+
+        # 3b. A new branch is checked for what it adds: a bad commit that main already holds does not fail it, its own does.
+        self.git(self.root, "update-ref", "refs/remotes/origin/main", clean_tip)
+        for tip, bad in ((clean_tip, None), (tip_sha, tip_sha)):
+            r_add, _, chk_add = run_workflow_event({
+                "github.event_name": "push", "github.event.before": "0" * 40, "github.sha": tip,
+                "github.ref": "refs/heads/contribute/one",
+            })
+            self.assertEqual(r_add.returncode, 0, r_add.stdout + r_add.stderr)
+            self.assertEqual(chk_add.returncode, 1 if bad else 0, chk_add.stdout + chk_add.stderr)
+            self.assertNotIn(bad_mid, chk_add.stderr)
+            if bad:
+                self.assertIn(bad, chk_add.stderr)
+        self.git(self.root, "update-ref", "refs/remotes/origin/main", base_sha)
 
         # 4. Force-push with missing displaced tip fails closed (never trusts candidate tip).
         r2, _, _ = run_workflow_event({
