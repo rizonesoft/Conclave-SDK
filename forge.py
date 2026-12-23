@@ -3749,12 +3749,21 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                     return result("failed", f"a live or unended unattended run ({RUN_MARKER}) started while tests "
                                             "ran; the project is as it was")
                 # Push directly to refs/heads/main with updateInstead and a lease on `base`: git atomically checks
-                # refs/heads/main == base and rejects dirty tracked edits, and can never advance any other branch.
+                # refs/heads/main == base, and can never advance any other branch. The push-to-checkout hook takes the
+                # update beside edits to other files, as a fast-forward does (without it git refuses over any edit),
+                # and refuses, moving nothing, when the update would write a file that holds one.
                 push_err = None
                 try:
+                    hooks = tree.parent / "publish-hooks"
+                    hooks.mkdir(exist_ok=True)
+                    hook = hooks / "push-to-checkout"
+                    hook.write_text("#!/bin/sh\ngit update-index -q --refresh >/dev/null\n"
+                                    'exec git read-tree -u -m HEAD "$1"\n', encoding="utf-8", newline="\n")
+                    hook.chmod(0o755)
                     moved = _git(
                         tree, "push",
-                        "--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack",
+                        f"--receive-pack=git -c core.hooksPath={shlex.quote(hooks.as_posix())} "
+                        "-c receive.denyCurrentBranch=updateInstead receive-pack",
                         f"--force-with-lease=refs/heads/main:{base}",
                         str(target), f"{new}:refs/heads/main",
                     )

@@ -3193,6 +3193,22 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertFalse(subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=self.target,
                                         capture_output=True, text=True).stdout.count("worktree ") > 1)
 
+    def test_edits_to_other_files_stay_and_never_hold_the_update_back(self):
+        # One agent's unsaved note kept every kit update out of a shared project (2026-12-23).
+        for name in ("notes.txt", "staged.txt"):
+            (self.target / name).write_text("committed\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.target, check=True, capture_output=True)
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        (self.target / "notes.txt").write_text("my own work\n")
+        (self.target / "staged.txt").write_text("staged work\n")
+        subprocess.run(["git", "add", "staged.txt"], cwd=self.target, check=True, capture_output=True)
+        result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertNotEqual((self.target / self.STANDARD).read_bytes(), self.old_standard)
+        self.assertEqual((self.target / "notes.txt").read_text(), "my own work\n")
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.target, capture_output=True,
+                                        text=True).stdout.splitlines(), [" M notes.txt", "M  staged.txt"])
+
     def test_uncommitted_sdk_changes_to_the_kit_skip_it(self):
         real = forge._git
 
