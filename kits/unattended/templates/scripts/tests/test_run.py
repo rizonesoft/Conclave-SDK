@@ -1528,6 +1528,8 @@ class RunTest(unittest.TestCase):
 
     def test_fifty_ticks_with_nudges_write_only_the_heartbeat_state(self):
         # The run's own state files exist first, as in a real run (the Stop hook writes the guard's state file).
+        self.write_profile(stall_hours=24)  # fifty ticks span more than the profile's own limit
+        git(self.root, "commit", "-qam", "a longer stall limit")
         self.assertEqual(self.launcher("start").returncode, 0)
         marker = self.marker()
         self.calls(1)
@@ -1543,7 +1545,7 @@ class RunTest(unittest.TestCase):
                 state = run.read_state(self.root, marker["session"])
                 self.assertEqual(run.tick(self.root, clock["now"], state, out), 0, out.getvalue()[-1500:])
                 run.lib.write_atomic(self.root / "build" / "unattended-heartbeat.json", json.dumps(state))
-                clock["now"] += idle if i % 5 == 4 else 1  # a nudge every fifth tick: under the stall limit
+                clock["now"] += idle if i % 5 == 4 else 1  # a nudge every fifth tick
         self.assertGreaterEqual(out.getvalue().count("heartbeat: nudged"), 8)
         self.assertIn("heartbeat-still", out.getvalue())
         after = {p.name for p in (self.root / "build").iterdir()}
@@ -1732,7 +1734,8 @@ class RunTest(unittest.TestCase):
         self.calls(1)
         run = self.run_module()
         now = time.time()
-        marker = {**self.marker(), "run_started": run._iso(now - 7 * 3600)}  # nothing shipped for seven hours
+        marker = {**self.marker(), "started": run._iso(now - 7 * 3600),
+                  "run_started": run._iso(now - 7 * 3600)}  # started, and nothing shipped, for seven hours
         (self.root / "build" / "unattended-run.json").write_text(json.dumps(marker), encoding="utf-8")
         state = run.read_state(self.root, marker["session"])
         with unittest.mock.patch.object(run, "tmux", self.idle_tmux(run, PROFILE["idle_minutes"] * 60, lambda: now)):
