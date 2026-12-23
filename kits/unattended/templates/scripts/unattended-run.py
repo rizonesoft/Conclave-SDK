@@ -51,16 +51,16 @@ MARKER = "build/unattended-run.json"
 # `agent_session` is the agent's own session id: the tag for Claude Code, and for Codex and Antigravity, which choose
 # their own, the id the run's guard records (None until then).
 # `start_commit` and `run_started` are the run's baseline (HEAD and the time of its fresh start, both kept by a resume,
-# where `started` is the resume's own time) and `ship_limit` its bound (`start --ships N`, None when unbounded).
+# where `started` is the resume's own time and `started_commit` the HEAD it found) and `ship_limit` its bound (`start --ships N`, None when unbounded).
 MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "model",
                "writer", "writer_model", "pgid", "started", "resumed", "start_commit", "run_started",
-               "ship_limit", "tmux_socket")
+               "ship_limit", "tmux_socket", "started_commit")
 # Keys a marker written before them lacks, read as unknown: the agent session before D02 T02 §6, the baseline and the
 # bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline), the model before
 # D00 T06 §2, and writer/writer_model before D00 T06 §8.
-# The socket before 2026-11-30 (None: the operator's default tmux server, where the kit then ran its runs).
+# `started_commit` before 2026-12-23. The socket before 2026-11-30 (None: the operator's default tmux server, where the kit then ran its runs).
 LEGACY_KEYS = ("agent_session", "model", "writer", "writer_model", "start_commit", "run_started", "ship_limit",
-               "tmux_socket")
+               "tmux_socket", "started_commit")
 GUARD = "build/claude-campaign-guard.json"
 HEALTH = "build/unattended-health.json"  # written by the heartbeat on every tick
 # What unattended-shortcut.ps1 last wrote (D02 T02 §12): its arguments, for -Refresh, and each link's command, which
@@ -1212,7 +1212,8 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
                   # A resume keeps the run's baseline (a run marked before D02 T02 §8 keeps having none); a fresh
                   # session, a fallback included, starts its own.
                   "start_commit": old["start_commit"] if resumed else head,
-                  "run_started": old["run_started"] if resumed else started, "ship_limit": limit}
+                  "run_started": old["run_started"] if resumed else started, "ship_limit": limit,
+                  "started_commit": head}
         try:
             lib.write_atomic(root / MARKER, json.dumps(marker, indent=2) + "\n")
             lib.write_claim(root, session, pid, profile["agent"], run_session, started=started)
@@ -1400,19 +1401,25 @@ def health_of(state: dict, now: float) -> dict:
             "last_nudge": _iso(state["last_nudge"]) if state.get("last_nudge") else None, "updated": _iso(now)}
 
 
-def _stall_clock(marker: dict, state: dict, now: float) -> tuple[float, bool]:
+def _stall_clock(root: Path, marker: dict, state: dict, now: float) -> tuple[float, bool]:
     """Since when nothing has shipped, and whether that is a ship's time rather than the start's. The clock is one time
-    in the heartbeat's state that only a new start or a new ship moves on, and never past now: a ship already there at a
-    start, or stamped by a clock that ran ahead, buys the run no time."""
+    in the heartbeat's state that only a new start or a new ship moves on, and never past now. Which ships are new, git
+    says and no clock: those not already in the commit this start or resume found (`started_commit`)."""
     last, clock = state.get("last_ship") or {}, state.get("stall_clock")
-    commit, stamp = last.get("commit"), _epoch(last.get("at"))
-    if isinstance(clock, dict) and clock.get("start") == marker["started"] and isinstance(clock.get("since"), (int, float)):
+    clock = clock if isinstance(clock, dict) else {}
+    commit, stamp, known = last.get("commit"), _epoch(last.get("at")), clock.get("ship")
+    if clock.get("start") == marker["started"] and isinstance(clock.get("since"), (int, float)):
         since, shipped = clock["since"], clock.get("shipped") is True
-        new = commit != clock.get("ship") and stamp is not None
+        new = commit != known and stamp is not None
     else:
         since, shipped = _epoch(marker["started"]) or _epoch(state.get("run_started")) or now, False
-        known = isinstance(clock, dict) and commit == clock.get("ship")  # counted before this start
-        new = stamp is not None and stamp <= now and not known
+        new = stamp is not None and stamp <= now and (marker["started_commit"] is not None or commit != known)
+    if new and marker["started_commit"]:
+        try:
+            new = not lib.is_ancestor(root, commit, marker["started_commit"])
+        except lib.ShipCountError as exc:
+            state["last_error"] = f"whether {commit} shipped since the start cannot be told ({exc}); asked again next tick"
+            new, commit = False, known if clock.get("start") == marker["started"] else None
     if new and min(stamp, now) > since:
         since, shipped = stamp, True
     since = min(since, now)
@@ -1427,7 +1434,7 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
     written); a run that is not stalled has its own notice removed. A write or removal that fails is recorded and tried
     again next tick."""
     last = state.get("last_ship")
-    since, shipped_since = _stall_clock(marker, state, now)
+    since, shipped_since = _stall_clock(root, marker, state, now)
     after_resume = bool(marker["resumed"]) and not shipped_since
     hours = (now - since) / 3600
     limit = profile["stall_hours"]

@@ -1581,6 +1581,7 @@ class RunTest(unittest.TestCase):
         head = git(self.root, "rev-parse", "HEAD").stdout.strip()
         self.assertEqual(self.launcher("start").returncode, 0)
         marker = self.marker()
+        self.assertEqual(marker["started_commit"], marker["start_commit"])
         self.assertEqual((marker["start_commit"], marker["run_started"], marker["ship_limit"]),
                          (head, marker["started"], None))
 
@@ -2457,7 +2458,7 @@ class HeartbeatShipsTest(unittest.TestCase):
                        "heartbeat_session": "demo-heartbeat", "agent": "claude", "pgid": 4242,
                        "started": self.run._iso(T0), "resumed": False, "start_commit": self.base,
                        "run_started": self.run._iso(T0), "ship_limit": None,
-                       "tmux_socket": self.run.lib.tmux_socket_path()}  # a run on this kit's server
+                       "started_commit": self.base, "tmux_socket": self.run.lib.tmux_socket_path()}  # a run on this kit's server
         self.write_marker()
         self.alive, self.ended, self.out = True, [], __import__("io").StringIO()
 
@@ -2477,6 +2478,8 @@ class HeartbeatShipsTest(unittest.TestCase):
 
     def write_marker(self, **changes):
         (self.root / "build").mkdir(exist_ok=True)
+        if "started" in changes:  # a start or a resume records the HEAD it finds
+            changes.setdefault("started_commit", git(self.root, "rev-parse", "HEAD").stdout.strip())
         (self.root / "build" / "unattended-run.json").write_text(json.dumps({**self.marker, **changes}),
                                                                  encoding="utf-8")
 
@@ -2832,6 +2835,39 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.tick(resumed + 4 * 3600, state)
         self.tick(resumed + 6 * 3600, state)
         self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_ship_from_before_a_resume_never_counts_however_late_it_is_first_seen(self):
+        state = self.state()
+        self.tick(T0, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 18 * 3600)  # the run dies before a heartbeat sees it
+        resumed = T0 + 15 * 3600  # the clock was corrected backwards, and the first heartbeat came late
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 4 * 3600, state)
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_later_commit_amended_never_makes_an_old_ship_new(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 18 * 3600)
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "notes")
+        self.tick(resumed + 60, state)
+        git(self.root, "commit", "-q", "--allow-empty", "--amend", "-m", "notes, reworded")
+        self.tick(resumed + 4 * 3600, state)
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_ship_git_cannot_place_is_asked_about_again(self):
+        state = self.state()
+        self.tick(T0 + 60, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 5 * 3600)
+        with unittest.mock.patch.object(self.run.lib, "is_ancestor",
+                                        side_effect=[True, self.run.lib.ShipCountError("busy")]):
+            self.tick(T0 + 5 * 3600 + 60, state)
+        self.tick(T0 + 5 * 3600 + 120, state)
+        self.tick(T0 + 7 * 3600, state)
+        self.assertIsNone(self.notice(), "the ship was never counted")
 
     def test_history_rewritten_back_to_an_earlier_ship_counts_from_that_one(self):
         state = self.state()
@@ -3326,6 +3362,7 @@ class ScheduledStartTest(unittest.TestCase):
                 run.start(Path(tmp))
 
 
+@unittest.skipUnless(os.name == "posix", "the commands are Linux's and WSL's: Windows is told to use WSL")
 class RunHostTest(unittest.TestCase):
     """A project whose run lives on another machine (`[unattended] host` in .conclave/local.toml): the same commands,
     so its desktop shortcuts too, reach the run there and start nothing here."""
