@@ -1344,16 +1344,16 @@ def read_state(root: Path, tag: str | None) -> dict:
 
 # The heartbeat's state for its run: the nudge throttle and the last error (§7); the one ship count the health file,
 # the limit and the stall clock all read (`base`, the commit it counts from; `ships`; `counted`, the last commit
-# counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle and whether it was alive.
+# counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle, what
+# the stall clock counts from (`stall_clock`: the start, the ship and the time) and whether it was alive.
 STATE_KEYS = ("last_nudge", "last_error", "ended", "base", "ships", "counted", "last_ship", "run_started",
-              "ship_limit", "stall_notice_at", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
+              "ship_limit", "stall_notice_at", "stall_clock", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
 STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find out why from git log, the gate log and "
                 "the test artifacts. Fix the cause in the layer that owns it, or record it and move to another "
                 "section. Never ask the operator a question.")
 AGY_STALL_PROMPT = ("The Gemini session looks stalled with uncommitted work. Continue with process-plan: inspect git "
                     "status, finish or commit the open section work, and keep going. Never ask the operator a question.")
 ECHO_WINDOW_SECONDS = 5
-CLOCK_SKEW_SECONDS = 300  # how far ahead of this clock a ship may be stamped and still be believed
 
 
 def _iso(epoch: float) -> str:
@@ -1406,14 +1406,18 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
     the stall notice, at most once per stall_hours (its throttle in the run's own state, moved only by a notice
     written); a run that is not stalled has its own notice removed. A write or removal that fails is recorded and tried
     again next tick."""
-    ship = _epoch((state.get("last_ship") or {}).get("at"))
-    if ship is not None and ship > now + CLOCK_SKEW_SECONDS:
-        ship = None  # stamped by a clock that ran ahead: it would hold the alarm back until that time comes
-    begun = _epoch(marker["started"]) or _epoch(state.get("run_started"))
+    last = state.get("last_ship")
+    ship, begun = _epoch((last or {}).get("at")), _epoch(marker["started"]) or _epoch(state.get("run_started"))
     since = max((t for t in (ship, begun) if t is not None), default=None)
     if since is None:
         return False
     after_resume = bool(marker["resumed"]) and since != ship
+    # A start or a ship may be stamped by a clock that ran ahead. It counts from when this heartbeat first saw it at the
+    # latest, and that time is kept, so a stamp still to come never holds the alarm back.
+    was, seen = state.get("stall_clock"), {"started": marker["started"], "ship": last["commit"] if last else None}
+    same = isinstance(was, dict) and {k: was.get(k) for k in seen} == seen
+    since = min(was["since"] if same else since, now)
+    state["stall_clock"] = {**seen, "since": since}
     hours = (now - since) / 3600
     limit = profile["stall_hours"]
     if hours < limit:
@@ -1421,10 +1425,9 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
         try:
             if notice.exists() and f"Run: {state['session']}\n" in notice.read_text(encoding="utf-8"):
                 notice.unlink()
-                noticed = state.get("stall_notice_at")  # None when the state was lost: then no cause is claimed
                 why = f"is within stall_hours ({limit})"
-                if noticed and since > noticed:
-                    why = "was resumed" if after_resume else "shipped" if since == ship else why
+                if isinstance(was, dict) and not same:  # with the state lost, no cause is claimed
+                    why = "was resumed" if after_resume else "shipped"
                 print(f"heartbeat: run {state['session']} {why}; the stall notice is removed", file=out)
             state["stall_notice_at"] = None
         except OSError as exc:
@@ -1432,7 +1435,6 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
         return False
     if state.get("stall_notice_at") and now - state["stall_notice_at"] < limit * 3600:
         return True
-    last = state.get("last_ship")
     shipped = f"the last ship was {last['commit']} at {last['at']}" if last else \
         f"nothing has shipped since the run started at {state.get('run_started')}"
     period = f"{hours:.1f} hours" + (" since the run was resumed" if after_resume else "")

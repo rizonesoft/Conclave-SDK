@@ -2757,16 +2757,37 @@ class HeartbeatShipsTest(unittest.TestCase):
                 self.assertIn(f"since the run was resumed at {self.run._iso(resumed)}", self.notice())
                 (self.root / "build" / "unattended-needs-operator.md").unlink()
 
-    def test_a_ship_stamped_in_the_future_does_not_hold_the_stall_back(self):
-        self.commit("[x]", "[ ]", "stamp §1", T0 + 30 * 3600)
+    def test_a_ship_stamped_in_the_future_counts_from_when_it_was_seen(self):
         state = self.state()
-        self.tick(T0 + 6 * 3600, state)
-        self.assertIn("# Nothing has shipped for 6.0 hours\n", self.notice())
-
-    def test_a_ship_stamped_seconds_ahead_is_believed(self):
-        self.commit("[x]", "[ ]", "stamp §1", T0 + 7 * 3600 + 20)
-        self.tick(T0 + 7 * 3600, self.state())
+        self.tick(T0 + 3600, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 30 * 3600)
+        self.tick(T0 + 2 * 3600, state)
+        self.tick(T0 + 8 * 3600 - 60, state)
         self.assertIsNone(self.notice())
+        self.tick(T0 + 8 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours\n", self.notice())
+        self.tick(T0 + 30 * 3600 + 60, state)  # its stamp has come: still no new work
+        self.assertIsNotNone(self.notice())
+        self.assertNotIn("the stall notice is removed", self.out.getvalue())
+
+    def test_a_start_or_a_resume_stamped_in_the_future_counts_from_when_it_was_seen(self):
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed):
+                self.write_marker(started=self.run._iso(T0 + 15 * 3600), resumed=resumed)
+                state = self.state()
+                self.tick(T0, state)
+                self.assertIsNone(self.notice())
+                self.tick(T0 + 6 * 3600, state)
+                self.assertIn("# Nothing has shipped for 6.0 hours", self.notice())
+                (self.root / "build" / "unattended-needs-operator.md").unlink()
+
+    def test_what_the_stall_clock_counts_from_survives_a_heartbeat_restart(self):
+        self.write_marker(started=self.run._iso(T0 + 15 * 3600))
+        state = self.state()
+        self.tick(T0, state)
+        self.run.lib.write_atomic(self.root / "build" / "unattended-heartbeat.json", json.dumps(state))
+        self.tick(T0 + 6 * 3600, self.state())
+        self.assertIn("# Nothing has shipped for 6.0 hours", self.notice())
 
     def test_a_removed_notice_claims_no_cause_when_the_state_was_lost(self):
         self.commit("[x]", "[ ]", "stamp §1", T0 + 600)
