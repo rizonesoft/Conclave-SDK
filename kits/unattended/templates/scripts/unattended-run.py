@@ -1409,9 +1409,12 @@ def _stall_clock(marker: dict, state: dict, now: float) -> tuple[float, bool]:
     if isinstance(clock, dict) and clock.get("start") == marker["started"] and isinstance(clock.get("since"), (int, float)):
         since, shipped = clock["since"], clock.get("shipped") is True
         new = commit != clock.get("ship") and stamp is not None
+        if commit is None and shipped:  # history was rewritten under the run: the ship it counted from is gone
+            since, shipped = _epoch(marker["started"]) or since, False
     else:
         since, shipped = _epoch(marker["started"]) or _epoch(state.get("run_started")) or now, False
-        new = stamp is not None and stamp <= now
+        known = isinstance(clock, dict) and commit == clock.get("ship")  # counted before this start
+        new = stamp is not None and stamp <= now and not known
     if new and min(stamp, now) > since:
         since, shipped = stamp, True
     since = min(since, now)

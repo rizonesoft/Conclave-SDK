@@ -2823,6 +2823,25 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.tick(resumed + 6 * 3600, state)
         self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
 
+    def test_a_ship_counted_before_a_resume_never_counts_after_it(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 18 * 3600)
+        self.tick(T0 + 18 * 3600 + 60, state)
+        resumed = T0 + 15 * 3600  # the clock was corrected backwards, and the first heartbeat came late
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 4 * 3600, state)
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_ship_rewritten_out_of_history_buys_no_time(self):
+        state = self.state()
+        base = git(self.root, "rev-parse", "HEAD")
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 5 * 3600)
+        self.tick(T0 + 5 * 3600 + 60, state)
+        git(self.root, "reset", "--hard", "-q", (base.stdout if hasattr(base, "stdout") else base).strip())
+        self.tick(T0 + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours\n", self.notice())
+
     def test_a_damaged_stall_clock_is_read_afresh(self):
         started = self.run._iso(T0)
         for damaged in ("x", [], {}, {"start": started}, {"start": started, "since": "soon"}, {"start": 5, "since": T0}):
