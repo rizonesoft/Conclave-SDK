@@ -32,6 +32,8 @@ The template starts at medium effort. Use `"effort": "medium"` for every additio
 The kit is built from RasterFold's unattended runner and Impossible OS's overnight supervisor. Left out on purpose, each being specific to its project: Impossible OS's machinery revert (`supervisor.py:108`, which reverts commits and depends on that project's frozen-file list), its webhook alert (`notify.sh:35`), its skill-deny check and its phase guard; RasterFold's `--repair` compile database rebuild, its scout roster check and its seed prompt. Left out by the owner's decision: both projects' restart of a dead run (Impossible OS's `heartbeat.sh` restart half, RasterFold's boot resume), since a run never restarts itself.
 ## Agent command lines
 
+A preflight check that queues itself through `bosun` waits a minute at most for a slot, then runs without one, so a full queue never refuses a start (an operator's own `BOSUN_MAX_WAIT` is kept).
+
 The launcher builds each agent's command only from flags the installed CLI's own help states. They were read on 2026-11-12 from Claude Code 2.1.322, `codex-cli 0.166.0` and `agy 1.5.5`, and the preflight fails a CLI older than that (`version` line). With `skip_permissions` false, no permission flag is passed to any of them.
 
 Codex, a fresh start (`codex [OPTIONS] [PROMPT]`) and a resume (`codex resume [OPTIONS] [SESSION_ID] [PROMPT]`):
