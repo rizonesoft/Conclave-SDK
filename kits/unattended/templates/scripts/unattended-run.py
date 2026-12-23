@@ -1345,7 +1345,7 @@ def read_state(root: Path, tag: str | None) -> dict:
 # The heartbeat's state for its run: the nudge throttle and the last error (§7); the one ship count the health file,
 # the limit and the stall clock all read (`base`, the commit it counts from; `ships`; `counted`, the last commit
 # counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle, what
-# the stall clock counts from (`stall_clock`: the start, the ship and the time) and whether it was alive.
+# the stall clock counts from (`stall_clock`: the last start and ship, each with its time) and whether it was alive.
 STATE_KEYS = ("last_nudge", "last_error", "ended", "base", "ships", "counted", "last_ship", "run_started",
               "ship_limit", "stall_notice_at", "stall_clock", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
 STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find out why from git log, the gate log and "
@@ -1400,6 +1400,17 @@ def health_of(state: dict, now: float) -> dict:
             "last_nudge": _iso(state["last_nudge"]) if state.get("last_nudge") else None, "updated": _iso(now)}
 
 
+def _seen(state: dict, kind: str, what: str, stamp: str, now: float) -> float | None:
+    """When this start or ship happened: its stamp, or when this heartbeat first saw it if that is earlier. A stamp from
+    a clock that ran ahead would otherwise hold the stall alarm back until its time came."""
+    kept = (state.get("stall_clock") or {}).get(kind)
+    at = kept[1] if kept and kept[0] == what else _epoch(stamp)
+    if at is not None:
+        at = min(at, now)
+        state["stall_clock"] = {**(state.get("stall_clock") or {}), kind: [what, at]}
+    return at
+
+
 def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out) -> bool:
     """Whether the run has shipped nothing for stall_hours, counted from its last ship or, when that is later, from its
     last start or resume (the marker's `started`): the time it was down is no stall. A stalled run gets
@@ -1407,17 +1418,12 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
     written); a run that is not stalled has its own notice removed. A write or removal that fails is recorded and tried
     again next tick."""
     last = state.get("last_ship")
-    ship, begun = _epoch((last or {}).get("at")), _epoch(marker["started"]) or _epoch(state.get("run_started"))
+    ship = _seen(state, "ship", last["commit"], last["at"], now) if last else None
+    begun = _seen(state, "start", marker["started"], marker["started"], now)
     since = max((t for t in (ship, begun) if t is not None), default=None)
     if since is None:
         return False
     after_resume = bool(marker["resumed"]) and since != ship
-    # A start or a ship may be stamped by a clock that ran ahead. It counts from when this heartbeat first saw it at the
-    # latest, and that time is kept, so a stamp still to come never holds the alarm back.
-    was, seen = state.get("stall_clock"), {"started": marker["started"], "ship": last["commit"] if last else None}
-    same = isinstance(was, dict) and {k: was.get(k) for k in seen} == seen
-    since = min(was["since"] if same else since, now)
-    state["stall_clock"] = {**seen, "since": since}
     hours = (now - since) / 3600
     limit = profile["stall_hours"]
     if hours < limit:
@@ -1426,7 +1432,7 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
             if notice.exists() and f"Run: {state['session']}\n" in notice.read_text(encoding="utf-8"):
                 notice.unlink()
                 why = f"is within stall_hours ({limit})"
-                if isinstance(was, dict) and not same:  # with the state lost, no cause is claimed
+                if since > (state.get("stall_notice_at") or now):  # with the state lost, no cause is claimed
                     why = "was resumed" if after_resume else "shipped"
                 print(f"heartbeat: run {state['session']} {why}; the stall notice is removed", file=out)
             state["stall_notice_at"] = None

@@ -2781,6 +2781,28 @@ class HeartbeatShipsTest(unittest.TestCase):
                 self.assertIn("# Nothing has shipped for 6.0 hours", self.notice())
                 (self.root / "build" / "unattended-needs-operator.md").unlink()
 
+    def test_a_resume_keeps_when_a_ship_stamped_in_the_future_was_seen(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 30 * 3600)
+        self.tick(T0, state)
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 300, state)
+        self.assertIsNone(self.notice())
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_notice_that_could_not_be_removed_keeps_its_reason(self):
+        state = self.state()
+        self.tick(T0 + 6 * 3600, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 6 * 3600 + 30)
+        with unittest.mock.patch.object(Path, "unlink", side_effect=OSError(16, "busy")):
+            self.tick(T0 + 6 * 3600 + 60, state)
+        self.assertIsNotNone(self.notice())
+        self.tick(T0 + 6 * 3600 + 120, state)
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 shipped; the stall notice is removed", self.out.getvalue())
+
     def test_what_the_stall_clock_counts_from_survives_a_heartbeat_restart(self):
         self.write_marker(started=self.run._iso(T0 + 15 * 3600))
         state = self.state()
