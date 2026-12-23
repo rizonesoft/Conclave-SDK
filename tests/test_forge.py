@@ -3227,13 +3227,20 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
 
     def test_a_project_with_its_own_receive_hook_keeps_it(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
-        hook = self.target / ".git" / "hooks" / "pre-receive"
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text("#!/bin/sh\nexit 1\n", newline="\n")
-        hook.chmod(0o755)
+        (self.target / "notes.txt").write_text("my own work\n")
         before = self.head()
-        self.assertEqual(self.update()["outcome"], "failed")
-        self.assertEqual(self.head(), before)
+        for folder, setting in ((self.target / ".git" / "hooks", None),
+                                (self.target / "own-hooks", "../own-hooks")):  # relative to .git, where git runs it
+            folder.mkdir(exist_ok=True)
+            hook = folder / "pre-receive"
+            hook.write_text("#!/bin/sh\nexit 1\n", newline="\n")
+            hook.chmod(0o755)
+            if setting:
+                subprocess.run(["git", "config", "core.hooksPath", setting], cwd=self.target, check=True)
+            with self.subTest(setting=setting):
+                self.assertEqual(self.update()["outcome"], "failed")
+                self.assertEqual(self.head(), before)
+            hook.unlink()
 
     def test_uncommitted_sdk_changes_to_the_kit_skip_it(self):
         real = forge._git

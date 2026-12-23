@@ -3575,23 +3575,20 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
             drainer.join(timeout=2)
 
 
-# How an update reaches a project that has unsaved edits: beside them, never over them. The names are compared because
-# read-tree alone takes a deleted file for one that is missing, and writes it back.
+# How an update reaches a project that has unsaved edits: beside them, never over them. read-tree refuses to write a
+# file that was edited, but takes a deleted one for missing and writes it back, so any unsaved deletion refuses first.
 PUBLISH_HOOK = """#!/bin/sh
 cd "$GIT_WORK_TREE" || exit 1
 git update-index -q --refresh >/dev/null
-new=$(git diff --no-renames --name-only HEAD "$1" --) || exit 1
-edited=$(git diff --no-renames --name-only HEAD --) || exit 1
-staged=$(git diff --no-renames --name-only --cached HEAD --) || exit 1
-both=$( { printf '%s\\n' "$new" | sort -u; printf '%s\\n%s\\n' "$edited" "$staged" | sort -u; } | sort | uniq -d | grep .)
-if [ -n "$both" ]; then
-    echo "the update writes files with unsaved changes: $both" >&2
+gone=$(git diff --no-renames --name-only --diff-filter=D --) || exit 1
+if [ -n "$gone" ]; then
+    echo "files are deleted here and the deletion is not committed: $gone" >&2
     exit 1
 fi
 exec git read-tree -u -m HEAD "$1"
 """
 RECEIVE_HOOKS = ("pre-receive", "update", "reference-transaction", "proc-receive", "post-receive", "post-update",
-                 "push-to-checkout")
+                 "push-to-checkout", "post-index-change")
 
 
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
@@ -3770,7 +3767,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                 # Push directly to refs/heads/main with updateInstead and a lease on `base`: git atomically checks
                 # refs/heads/main == base, and can never advance any other branch. The push-to-checkout hook takes the
                 # update beside edits to other files, as a fast-forward does (without it git refuses over any edit),
-                # and refuses, moving nothing, when the update would write a file that was edited or deleted. A project
+                # and refuses, moving nothing, over an edited file it would write or an unsaved deletion. A project
                 # with receive hooks of its own keeps them, and git's refusal over any edit.
                 push_err = None
                 try:
@@ -3779,8 +3776,10 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                     hook = hooks / "push-to-checkout"
                     hook.write_text(PUBLISH_HOOK, encoding="utf-8", newline="\n")
                     hook.chmod(0o755)
-                    own = _git(target, "rev-parse", "--path-format=absolute", "--git-path", "hooks").stdout.strip()
-                    beside = "" if any((Path(own) / name).exists() for name in RECEIVE_HOOKS) else \
+                    # git runs receive hooks from its own folder, where a relative core.hooksPath starts.
+                    git_dir = Path(_git(target, "rev-parse", "--absolute-git-dir").stdout.strip())
+                    own = _git(git_dir, "rev-parse", "--path-format=absolute", "--git-path", "hooks").stdout.strip()
+                    beside = "" if not own or any((Path(own) / name).exists() for name in RECEIVE_HOOKS) else \
                         f"-c core.hooksPath={shlex.quote(hooks.as_posix())} "
                     moved = _git(
                         tree, "push",
