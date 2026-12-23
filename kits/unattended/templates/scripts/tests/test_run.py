@@ -2858,6 +2858,29 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.tick(resumed + 6 * 3600, state)
         self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
 
+    def test_an_amended_later_commit_never_moves_a_ship_already_counted(self):
+        state = self.state()
+        self.tick(T0 + 60, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 8 * 3600)
+        self.tick(T0 + 2 * 3600, state)
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "notes")
+        self.tick(T0 + 8 * 3600, state)
+        self.assertIsNotNone(self.notice())
+        git(self.root, "commit", "-q", "--allow-empty", "--amend", "-m", "notes, reworded")
+        self.tick(T0 + 8 * 3600 + 60, state)
+        self.assertIsNotNone(self.notice(), "an old ship took the notice away")
+
+    def test_a_ship_stamped_ahead_and_found_on_the_first_look_counts_from_then(self):
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.commit("[x]", "[ ]", "stamp §1", resumed + 9 * 3600)
+        state = self.state()
+        self.tick(resumed + 5 * 3600, state)
+        self.tick(resumed + 7 * 3600, state)
+        self.assertIsNone(self.notice())
+        self.tick(resumed + 11 * 3600, state)
+        self.assertIsNotNone(self.notice())
+
     def test_a_ship_git_cannot_place_is_asked_about_again(self):
         state = self.state()
         self.tick(T0 + 60, state)
@@ -2890,7 +2913,7 @@ class HeartbeatShipsTest(unittest.TestCase):
 
     def test_a_damaged_stall_clock_is_read_afresh(self):
         started = self.run._iso(T0)
-        for damaged in ("x", [], {}, {"start": started}, {"start": started, "since": "soon"}, {"start": 5, "since": T0}):
+        for damaged in ("x", [], {}, {"start": started}, {"start": started, "since": "soon"}, {"start": started, "since": T0}, {"start": 5, "since": T0}):
             with self.subTest(damaged=damaged):
                 self.tick(T0 + 6 * 3600, {**self.state(), "stall_clock": damaged})
                 self.assertIsNotNone(self.notice())

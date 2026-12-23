@@ -1346,7 +1346,7 @@ def read_state(root: Path, tag: str | None) -> dict:
 # The heartbeat's state for its run: the nudge throttle and the last error (§7); the one ship count the health file,
 # the limit and the stall clock all read (`base`, the commit it counts from; `ships`; `counted`, the last commit
 # counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle, what
-# the stall clock counts from (`stall_clock`: the start, the last ship, the time and whether it is a ship's) and whether it was alive.
+# the stall clock counts from (`stall_clock`: the start, when it began, the last ship, the time and whether it is a ship's) and whether it was alive.
 STATE_KEYS = ("last_nudge", "last_error", "ended", "base", "ships", "counted", "last_ship", "run_started",
               "ship_limit", "stall_notice_at", "stall_clock", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
 STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find out why from git log, the gate log and "
@@ -1381,7 +1381,7 @@ def count_ships(root: Path, marker: dict, state: dict, now: float) -> None:
         run_started = state.get("run_started") or marker["started"]
     state["run_started"], state["ship_limit"] = run_started, marker["ship_limit"]
     if state.get("base") != base or not state.get("counted") or not lib.is_ancestor(root, state["counted"], head):
-        state.update(base=base, ships=0, counted=base, last_ship=None, stall_clock=None)
+        state.update(base=base, ships=0, counted=base, last_ship=None)
     if state["counted"] == head:
         return
     for sha, when, shipped in lib.ships_along(root, state["counted"], head):
@@ -1402,28 +1402,33 @@ def health_of(state: dict, now: float) -> dict:
 
 
 def _stall_clock(root: Path, marker: dict, state: dict, now: float) -> tuple[float, bool]:
-    """Since when nothing has shipped, and whether that is a ship's time rather than the start's. The clock is one time
-    in the heartbeat's state that only a new start or a new ship moves on, and never past now. Which ships are new, git
-    says and no clock: those not already in the commit this start or resume found (`started_commit`)."""
+    """Since when nothing has shipped, and whether that is a ship's time rather than the start's. Which ships are new,
+    git says and no clock: those not already in the commit this start or resume found (`started_commit`). The time is
+    worked out when the start or the last ship changes, never past now, and then kept in the heartbeat's state."""
     last, clock = state.get("last_ship") or {}, state.get("stall_clock")
     clock = clock if isinstance(clock, dict) else {}
     commit, stamp, known = last.get("commit"), _epoch(last.get("at")), clock.get("ship")
-    if clock.get("start") == marker["started"] and isinstance(clock.get("since"), (int, float)):
-        since, shipped = clock["since"], clock.get("shipped") is True
-        new = commit != known and stamp is not None
-    else:
-        since, shipped = _epoch(marker["started"]) or _epoch(state.get("run_started")) or now, False
-        new = stamp is not None and stamp <= now and (marker["started_commit"] is not None or commit != known)
-    if new and marker["started_commit"]:
-        try:
+    times = [clock.get(key) for key in ("began", "since")]
+    same_start = clock.get("start") == marker["started"] and all(isinstance(t, (int, float)) for t in times)
+    if same_start and commit == known:
+        return min(clock["since"], now), clock.get("shipped") is True
+    began = min(clock["began"] if same_start else
+                _epoch(marker["started"]) or _epoch(state.get("run_started")) or now, now)
+    since, shipped = began, False
+    try:
+        if commit is None or stamp is None:
+            new = False
+        elif marker["started_commit"]:
             new = not lib.is_ancestor(root, commit, marker["started_commit"])
-        except lib.ShipCountError as exc:
-            state["last_error"] = f"whether {commit} shipped since the start cannot be told ({exc}); asked again next tick"
-            new, commit = False, known if clock.get("start") == marker["started"] else None
-    if new and min(stamp, now) > since:
-        since, shipped = stamp, True
-    since = min(since, now)
-    state["stall_clock"] = {"start": marker["started"], "ship": commit, "since": since, "shipped": shipped}
+        else:  # a run started before the marker held it: a ship counted before this start is not new
+            new = same_start or (commit != known and stamp <= now)
+    except lib.ShipCountError as exc:
+        state["last_error"] = f"whether {commit} shipped since the start cannot be told ({exc}); asked again next tick"
+        return (min(clock["since"], now), clock.get("shipped") is True) if same_start else (began, False)
+    if new and min(stamp, now) > began:
+        since, shipped = min(stamp, now), True
+    state["stall_clock"] = {"start": marker["started"], "began": began, "ship": commit, "since": since,
+                            "shipped": shipped}
     return since, shipped
 
 
