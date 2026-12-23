@@ -1632,6 +1632,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         after = self.marker()
         self.assertTrue(after["resumed"])
+        self.assertEqual(after["started_commit"], git(self.root, "rev-parse", "HEAD").stdout.strip())
         self.assertEqual({k: after[k] for k in ("start_commit", "run_started", "ship_limit")},
                          {k: before[k] for k in ("start_commit", "run_started", "ship_limit")})
 
@@ -2891,6 +2892,25 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.tick(T0 + 5 * 3600 + 120, state)
         self.tick(T0 + 7 * 3600, state)
         self.assertIsNone(self.notice(), "the ship was never counted")
+
+    def test_no_alarm_rises_on_a_ship_git_cannot_place(self):
+        state = self.state()
+        self.tick(T0 + 60, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 5 * 3600)
+        with unittest.mock.patch.object(self.run.lib, "is_ancestor",
+                                        side_effect=[True, self.run.lib.ShipCountError("busy")]):
+            self.tick(T0 + 6 * 3600, state)
+        self.assertIsNone(self.notice())
+        self.tick(T0 + 11 * 3600, state)
+        self.assertIsNotNone(self.notice())
+
+    def test_a_clock_set_back_under_a_live_run_delays_no_alarm(self):
+        state = self.state()
+        self.tick(T0 + 60, state)
+        back = T0 - 15 * 3600
+        self.tick(back, state)
+        self.tick(back + 6 * 3600, state)
+        self.assertIsNotNone(self.notice())
 
     def test_history_rewritten_back_to_an_earlier_ship_counts_from_that_one(self):
         state = self.state()

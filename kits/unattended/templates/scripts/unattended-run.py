@@ -1410,8 +1410,10 @@ def _stall_clock(root: Path, marker: dict, state: dict, now: float) -> tuple[flo
     commit, stamp, known = last.get("commit"), _epoch(last.get("at")), clock.get("ship")
     times = [clock.get(key) for key in ("began", "since")]
     same_start = clock.get("start") == marker["started"] and all(isinstance(t, (int, float)) for t in times)
-    if same_start and commit == known:
-        return min(clock["since"], now), clock.get("shipped") is True
+    if same_start:  # a clock set back while the run lives moves both back with it, once
+        clock.update(began=min(clock["began"], now), since=min(clock["since"], now))
+        if commit == known:
+            return clock["since"], clock.get("shipped") is True
     began = min(clock["began"] if same_start else
                 _epoch(marker["started"]) or _epoch(state.get("run_started")) or now, now)
     since, shipped = began, False
@@ -1424,7 +1426,7 @@ def _stall_clock(root: Path, marker: dict, state: dict, now: float) -> tuple[flo
             new = same_start or (commit != known and stamp <= now)
     except lib.ShipCountError as exc:
         state["last_error"] = f"whether {commit} shipped since the start cannot be told ({exc}); asked again next tick"
-        return (min(clock["since"], now), clock.get("shipped") is True) if same_start else (began, False)
+        return now, False  # no alarm on a question git could not answer
     if new and min(stamp, now) > began:
         since, shipped = min(stamp, now), True
     state["stall_clock"] = {"start": marker["started"], "began": began, "ship": commit, "since": since,
