@@ -3591,6 +3591,21 @@ RECEIVE_HOOKS = ("pre-receive", "update", "reference-transaction", "proc-receive
                  "push-to-checkout", "post-index-change")
 
 
+def _has_receive_hooks(target: Path) -> bool:
+    """Whether a push into `target` would run hooks of its own; True as well when git cannot say. A relative
+    core.hooksPath starts where git runs the hook: its own folder for a push, the checkout for an index change."""
+    git_dir = _git(target, "rev-parse", "--absolute-git-dir")
+    if git_dir.returncode or not git_dir.stdout.strip():
+        return True
+    for start in (target, Path(git_dir.stdout.strip())):
+        found = _git(start, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+        if found.returncode or not found.stdout.strip():
+            return True
+        if any((Path(found.stdout.strip()) / name).exists() for name in RECEIVE_HOOKS):
+            return True
+    return False
+
+
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
                          run=None) -> dict:
     """`fleet-update` for one project and kit: bring the kit up to date, test it and commit it, or leave the project
@@ -3776,10 +3791,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                     hook = hooks / "push-to-checkout"
                     hook.write_text(PUBLISH_HOOK, encoding="utf-8", newline="\n")
                     hook.chmod(0o755)
-                    # git runs receive hooks from its own folder, where a relative core.hooksPath starts.
-                    git_dir = Path(_git(target, "rev-parse", "--absolute-git-dir").stdout.strip())
-                    own = _git(git_dir, "rev-parse", "--path-format=absolute", "--git-path", "hooks").stdout.strip()
-                    beside = "" if not own or any((Path(own) / name).exists() for name in RECEIVE_HOOKS) else \
+                    beside = "" if _has_receive_hooks(target) else \
                         f"-c core.hooksPath={shlex.quote(hooks.as_posix())} "
                     moved = _git(
                         tree, "push",

@@ -3241,6 +3241,16 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
                 self.assertEqual(self.update()["outcome"], "failed")
                 self.assertEqual(self.head(), before)
             hook.unlink()
+        folder = self.target / ".githooks"  # relative to the checkout, where an index change runs it
+        folder.mkdir()
+        subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=self.target, check=True)
+        self.assertFalse(forge._has_receive_hooks(self.target))
+        (folder / "post-index-change").write_text("#!/bin/sh\n")
+        self.assertTrue(forge._has_receive_hooks(self.target))
+        failed = subprocess.CompletedProcess([], 128, stdout="", stderr="fatal")
+        (folder / "post-index-change").unlink()
+        with unittest.mock.patch.object(forge, "_git", return_value=failed):
+            self.assertTrue(forge._has_receive_hooks(self.target))
 
     def test_uncommitted_sdk_changes_to_the_kit_skip_it(self):
         real = forge._git
