@@ -2746,6 +2746,7 @@ class HeartbeatShipsTest(unittest.TestCase):
                     self.commit("[x]", "[ ]", "stamp §1", T0 + 600)
                 resumed = T0 + 600 + 15 * 3600
                 self.write_marker(started=self.run._iso(resumed), resumed=True)
+                self.nudge.reset_mock()
                 state = self.state()
                 self.tick(resumed + 60, state)
                 self.assertIsNone(self.notice(), "the time the run was down was counted as a stall")
@@ -2800,6 +2801,17 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.assertIsNotNone(self.notice())
         self.tick(resumed + 6 * 3600 + 60, self.state())  # its memory is gone: the same ship, not a new one
         self.assertIsNotNone(self.notice())
+
+    def test_a_ship_stamped_in_the_future_and_first_seen_after_a_resume_buys_no_time(self):
+        state = self.state()
+        self.tick(T0, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 60 * 3600)  # the run dies before a heartbeat sees it
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 300, state)
+        self.assertIsNone(self.notice())
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
 
     def test_a_damaged_stall_clock_is_read_afresh(self):
         started = self.run._iso(T0)

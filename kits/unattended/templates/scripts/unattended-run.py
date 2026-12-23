@@ -1400,10 +1400,11 @@ def health_of(state: dict, now: float) -> dict:
             "last_nudge": _iso(state["last_nudge"]) if state.get("last_nudge") else None, "updated": _iso(now)}
 
 
-def _seen(state: dict, kind: str, what: str, stamp: str, now: float) -> float | None:
+def _seen(state: dict, kind: str, what: str, stamp: str, now: float, watched: bool = True) -> float | None:
     """When this start or ship happened: its stamp, or when this heartbeat first saw it if that is earlier. A stamp from
     a clock that ran ahead would otherwise hold the stall alarm back until its time came. None for a ship stamped ahead
-    that was there before this heartbeat's memory began: nothing says when it came, so it buys the run no time."""
+    that was there when this heartbeat first saw this start (`watched` is false): nothing says that it came after it, so
+    it buys the run no time."""
     clock = state.get("stall_clock")
     known = isinstance(clock, dict)
     kept = clock.get(kind) if known else None
@@ -1411,7 +1412,7 @@ def _seen(state: dict, kind: str, what: str, stamp: str, now: float) -> float | 
         at = kept[1]
     else:
         at = _epoch(stamp)
-        if kind == "ship" and not known and at is not None and at > now:
+        if not watched and at is not None and at > now:
             at = None
     at = None if at is None else min(at, now)
     state["stall_clock"] = {**(clock if known else {}), kind: [what, at]}
@@ -1425,7 +1426,10 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
     written); a run that is not stalled has its own notice removed. A write or removal that fails is recorded and tried
     again next tick."""
     last = state.get("last_ship")
-    ship = _seen(state, "ship", last["commit"], last["at"], now) if last else None
+    clock = state.get("stall_clock")
+    start = clock.get("start") if isinstance(clock, dict) else None
+    watched = isinstance(start, list) and start[:1] == [marker["started"]]
+    ship = _seen(state, "ship", last["commit"], last["at"], now, watched) if last else None
     begun = _seen(state, "start", marker["started"], marker["started"], now)
     since = max((t for t in (ship, begun) if t is not None), default=None)
     if since is None:
