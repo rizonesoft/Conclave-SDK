@@ -3612,7 +3612,8 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
     exactly as it was.
 
     The work happens in a throwaway git worktree of the project's HEAD: the update, its merges, the kit's tests (in a
-    process group of their own, through `bosun` when it is installed) and the commit. Only then does the project's
+    process group of their own, never through the `bosun` queue: they are one short process, and on 2026-12-23 a run's
+    start stood eighth in line behind hour-long builds, its wait counted as test time) and the commit. Only then does the project's
     `main` move, by a fast-forward that git refuses when `main` moved meanwhile or would overwrite a local edit. So the
     project's own tree is never half updated: a crash, a failed test or an edit made while the tests ran leaves it as
     it was. A project off main, or with a live unattended run, is skipped, and so is a kit whose SDK sources have
@@ -3743,8 +3744,6 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         summary = "not run"
         if tests:
             argv = [sys.executable, "-B", "-m", "unittest", *tests]
-            if shutil.which("bosun"):
-                argv = ["bosun", "run", "--", *argv]
             tests_dir = str(tree / "scripts" / "tests")
             test_env = dict(os.environ)
             test_env["PYTHONDONTWRITEBYTECODE"] = "1"

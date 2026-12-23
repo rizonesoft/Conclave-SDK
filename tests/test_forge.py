@@ -3126,6 +3126,21 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         with unittest.mock.patch.object(forge, "_kit_tests", return_value=["scripts.tests.test_x"]):
             return forge.fleet_update_project(self.target, "todo", run=lambda *a, **k: done)
 
+    def test_the_kits_tests_run_directly_and_never_wait_in_the_bosun_queue(self):
+        # 2026-12-23: a run's start stood eighth in the queue, behind hour-long builds, to run one short test.
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        ran = []
+
+        def run(argv, **_):
+            ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="OK\n", stderr="")
+
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["test_x"]), \
+                unittest.mock.patch.object(forge.shutil, "which", return_value="/usr/bin/bosun"):
+            result = forge.fleet_update_project(self.target, "todo", run=run)
+        self.assertEqual(result["outcome"], "committed", result)
+        self.assertEqual(ran, [[sys.executable, "-B", "-m", "unittest", "test_x"]])
+
     def test_a_standard_copy_an_older_kit_left_is_brought_up_to_date_tested_and_committed(self):
         # Both sides changed, but the project's copy is a version the SDK shipped: nothing of its own to keep.
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
