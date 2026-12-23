@@ -2904,6 +2904,15 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.tick(T0 + 11 * 3600, state)
         self.assertIsNotNone(self.notice())
 
+    def test_a_start_commit_git_has_lost_silences_no_alarm(self):
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 600)
+        self.write_marker(started=self.run._iso(T0 + 3600), resumed=True, started_commit="0" * 40)
+        state = self.state()
+        self.tick(T0 + 2 * 3600, state)
+        self.assertIn("git cannot tell", state["last_error"])
+        self.tick(T0 + 7 * 3600, state)
+        self.assertIsNotNone(self.notice())
+
     def test_a_clock_set_back_under_a_live_run_delays_no_alarm(self):
         state = self.state()
         self.tick(T0 + 60, state)

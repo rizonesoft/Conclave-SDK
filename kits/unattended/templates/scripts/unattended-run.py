@@ -1425,8 +1425,8 @@ def _stall_clock(root: Path, marker: dict, state: dict, now: float) -> tuple[flo
         else:  # a run started before the marker held it: a ship counted before this start is not new
             new = same_start or (commit != known and stamp <= now)
     except lib.ShipCountError as exc:
-        state["last_error"] = f"whether {commit} shipped since the start cannot be told ({exc}); asked again next tick"
-        return now, False  # no alarm on a question git could not answer
+        state["last_error"] = f"git cannot tell whether {commit} shipped since the start ({exc}); its time decides"
+        new = stamp > began
     if new and min(stamp, now) > began:
         since, shipped = min(stamp, now), True
     state["stall_clock"] = {"start": marker["started"], "began": began, "ship": commit, "since": since,
