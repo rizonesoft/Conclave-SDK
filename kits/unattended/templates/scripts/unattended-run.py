@@ -1402,12 +1402,19 @@ def health_of(state: dict, now: float) -> dict:
 
 def _seen(state: dict, kind: str, what: str, stamp: str, now: float) -> float | None:
     """When this start or ship happened: its stamp, or when this heartbeat first saw it if that is earlier. A stamp from
-    a clock that ran ahead would otherwise hold the stall alarm back until its time came."""
-    kept = (state.get("stall_clock") or {}).get(kind)
-    at = kept[1] if kept and kept[0] == what else _epoch(stamp)
-    if at is not None:
-        at = min(at, now)
-        state["stall_clock"] = {**(state.get("stall_clock") or {}), kind: [what, at]}
+    a clock that ran ahead would otherwise hold the stall alarm back until its time came. None for a ship stamped ahead
+    that was there before this heartbeat's memory began: nothing says when it came, so it buys the run no time."""
+    clock = state.get("stall_clock")
+    known = isinstance(clock, dict)
+    kept = clock.get(kind) if known else None
+    if isinstance(kept, list) and len(kept) == 2 and kept[0] == what and isinstance(kept[1], (int, float, type(None))):
+        at = kept[1]
+    else:
+        at = _epoch(stamp)
+        if kind == "ship" and not known and at is not None and at > now:
+            at = None
+    at = None if at is None else min(at, now)
+    state["stall_clock"] = {**(clock if known else {}), kind: [what, at]}
     return at
 
 
