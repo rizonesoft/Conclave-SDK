@@ -2833,6 +2833,16 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.tick(resumed + 6 * 3600, state)
         self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
 
+    def test_history_rewritten_back_to_an_earlier_ship_counts_from_that_one(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 3600)
+        self.tick(T0 + 3600 + 60, state)
+        self.commit("[x]", "[x]", "stamp §2", T0 + 5 * 3600)
+        self.tick(T0 + 5 * 3600 + 60, state)
+        git(self.root, "reset", "--hard", "-q", "HEAD~1")
+        self.tick(T0 + 7 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours\n", self.notice())
+
     def test_a_ship_rewritten_out_of_history_buys_no_time(self):
         state = self.state()
         base = git(self.root, "rev-parse", "HEAD")

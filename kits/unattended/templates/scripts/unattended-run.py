@@ -1380,7 +1380,7 @@ def count_ships(root: Path, marker: dict, state: dict, now: float) -> None:
         run_started = state.get("run_started") or marker["started"]
     state["run_started"], state["ship_limit"] = run_started, marker["ship_limit"]
     if state.get("base") != base or not state.get("counted") or not lib.is_ancestor(root, state["counted"], head):
-        state.update(base=base, ships=0, counted=base, last_ship=None)
+        state.update(base=base, ships=0, counted=base, last_ship=None, stall_clock=None)
     if state["counted"] == head:
         return
     for sha, when, shipped in lib.ships_along(root, state["counted"], head):
@@ -1409,8 +1409,6 @@ def _stall_clock(marker: dict, state: dict, now: float) -> tuple[float, bool]:
     if isinstance(clock, dict) and clock.get("start") == marker["started"] and isinstance(clock.get("since"), (int, float)):
         since, shipped = clock["since"], clock.get("shipped") is True
         new = commit != clock.get("ship") and stamp is not None
-        if commit is None and shipped:  # history was rewritten under the run: the ship it counted from is gone
-            since, shipped = _epoch(marker["started"]) or since, False
     else:
         since, shipped = _epoch(marker["started"]) or _epoch(state.get("run_started")) or now, False
         known = isinstance(clock, dict) and commit == clock.get("ship")  # counted before this start
@@ -1451,7 +1449,7 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
     shipped = f"the last ship was {last['commit']} at {last['at']}" if last else \
         f"nothing has shipped since the run started at {state.get('run_started')}"
     period = f"{hours:.1f} hours" + (" since the run was resumed" if after_resume else "")
-    resumed = f" at {marker['started']}" if after_resume else ""
+    resumed = f" at {_iso(since)}" if after_resume else ""
     text = (f"# Nothing has shipped for {period}\n\nRun: {state['session']}\n\n"
             "The unattended run is alive, but "
             f"no section has shipped for {period}{resumed} (stall_hours is {limit}): {shipped}. Read the run file, "
