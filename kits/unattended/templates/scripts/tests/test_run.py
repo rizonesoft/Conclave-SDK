@@ -2813,9 +2813,19 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.tick(resumed + 6 * 3600, state)
         self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
 
+    def test_a_clock_corrected_backwards_before_a_resume_keeps_the_resume_as_the_start(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 18 * 3600)
+        self.tick(T0 + 18 * 3600 + 60, state)
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 300, state)
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
     def test_a_damaged_stall_clock_is_read_afresh(self):
         started = self.run._iso(T0)
-        for damaged in ("x", [], {"start": [started]}, {"start": [started, "soon"]}, {"start": 5}):
+        for damaged in ("x", [], {}, {"start": started}, {"start": started, "since": "soon"}, {"start": 5, "since": T0}):
             with self.subTest(damaged=damaged):
                 self.tick(T0 + 6 * 3600, {**self.state(), "stall_clock": damaged})
                 self.assertIsNotNone(self.notice())

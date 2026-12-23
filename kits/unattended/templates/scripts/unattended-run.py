@@ -1345,7 +1345,7 @@ def read_state(root: Path, tag: str | None) -> dict:
 # The heartbeat's state for its run: the nudge throttle and the last error (§7); the one ship count the health file,
 # the limit and the stall clock all read (`base`, the commit it counts from; `ships`; `counted`, the last commit
 # counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle, what
-# the stall clock counts from (`stall_clock`: the last start and ship, each with its time) and whether it was alive.
+# the stall clock counts from (`stall_clock`: the start, the last ship, the time and whether it is a ship's) and whether it was alive.
 STATE_KEYS = ("last_nudge", "last_error", "ended", "base", "ships", "counted", "last_ship", "run_started",
               "ship_limit", "stall_notice_at", "stall_clock", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
 STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find out why from git log, the gate log and "
@@ -1400,23 +1400,23 @@ def health_of(state: dict, now: float) -> dict:
             "last_nudge": _iso(state["last_nudge"]) if state.get("last_nudge") else None, "updated": _iso(now)}
 
 
-def _seen(state: dict, kind: str, what: str, stamp: str, now: float, watched: bool = True) -> float | None:
-    """When this start or ship happened: its stamp, or when this heartbeat first saw it if that is earlier. A stamp from
-    a clock that ran ahead would otherwise hold the stall alarm back until its time came. None for a ship stamped ahead
-    that was there when this heartbeat first saw this start (`watched` is false): nothing says that it came after it, so
-    it buys the run no time."""
-    clock = state.get("stall_clock")
-    known = isinstance(clock, dict)
-    kept = clock.get(kind) if known else None
-    if isinstance(kept, list) and len(kept) == 2 and kept[0] == what and isinstance(kept[1], (int, float, type(None))):
-        at = kept[1]
+def _stall_clock(marker: dict, state: dict, now: float) -> tuple[float, bool]:
+    """Since when nothing has shipped, and whether that is a ship's time rather than the start's. The clock is one time
+    in the heartbeat's state that only a new start or a new ship moves on, and never past now: a ship already there at a
+    start, or stamped by a clock that ran ahead, buys the run no time."""
+    last, clock = state.get("last_ship") or {}, state.get("stall_clock")
+    commit, stamp = last.get("commit"), _epoch(last.get("at"))
+    if isinstance(clock, dict) and clock.get("start") == marker["started"] and isinstance(clock.get("since"), (int, float)):
+        since, shipped = clock["since"], clock.get("shipped") is True
+        new = commit != clock.get("ship") and stamp is not None
     else:
-        at = _epoch(stamp)
-        if not watched and at is not None and at > now:
-            at = None
-    at = None if at is None else min(at, now)
-    state["stall_clock"] = {**(clock if known else {}), kind: [what, at]}
-    return at
+        since, shipped = _epoch(marker["started"]) or _epoch(state.get("run_started")) or now, False
+        new = stamp is not None and stamp <= now
+    if new and min(stamp, now) > since:
+        since, shipped = stamp, True
+    since = min(since, now)
+    state["stall_clock"] = {"start": marker["started"], "ship": commit, "since": since, "shipped": shipped}
+    return since, shipped
 
 
 def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out) -> bool:
@@ -1426,15 +1426,8 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
     written); a run that is not stalled has its own notice removed. A write or removal that fails is recorded and tried
     again next tick."""
     last = state.get("last_ship")
-    clock = state.get("stall_clock")
-    start = clock.get("start") if isinstance(clock, dict) else None
-    watched = isinstance(start, list) and start[:1] == [marker["started"]]
-    ship = _seen(state, "ship", last["commit"], last["at"], now, watched) if last else None
-    begun = _seen(state, "start", marker["started"], marker["started"], now)
-    since = max((t for t in (ship, begun) if t is not None), default=None)
-    if since is None:
-        return False
-    after_resume = bool(marker["resumed"]) and since != ship
+    since, shipped_since = _stall_clock(marker, state, now)
+    after_resume = bool(marker["resumed"]) and not shipped_since
     hours = (now - since) / 3600
     limit = profile["stall_hours"]
     if hours < limit:
