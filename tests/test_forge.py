@@ -3208,6 +3208,32 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual((self.target / "notes.txt").read_text(), "my own work\n")
         self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.target, capture_output=True,
                                         text=True).stdout.splitlines(), [" M notes.txt", "M  staged.txt"])
+        self.assertEqual((self.target / "staged.txt").read_text(), "staged work\n")
+        self.assertEqual(subprocess.run(["git", "show", ":staged.txt"], cwd=self.target, capture_output=True,
+                                        text=True).stdout, "staged work\n")
+
+    def test_a_deleted_file_the_update_writes_stays_deleted_and_holds_it_back(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        before = self.head()
+
+        def during_tests(*a, **k):
+            (self.target / self.STANDARD).unlink()
+            return subprocess.CompletedProcess([], 0, stdout="OK\n", stderr="")
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["scripts.tests.test_x"]):
+            result = forge.fleet_update_project(self.target, "todo", run=during_tests)
+        self.assertEqual(result["outcome"], "failed", result)
+        self.assertEqual(self.head(), before)
+        self.assertFalse((self.target / self.STANDARD).exists())
+
+    def test_a_project_with_its_own_receive_hook_keeps_it(self):
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        hook = self.target / ".git" / "hooks" / "pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n", newline="\n")
+        hook.chmod(0o755)
+        before = self.head()
+        self.assertEqual(self.update()["outcome"], "failed")
+        self.assertEqual(self.head(), before)
 
     def test_uncommitted_sdk_changes_to_the_kit_skip_it(self):
         real = forge._git

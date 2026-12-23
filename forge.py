@@ -3575,6 +3575,25 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
             drainer.join(timeout=2)
 
 
+# How an update reaches a project that has unsaved edits: beside them, never over them. The names are compared because
+# read-tree alone takes a deleted file for one that is missing, and writes it back.
+PUBLISH_HOOK = """#!/bin/sh
+cd "$GIT_WORK_TREE" || exit 1
+git update-index -q --refresh >/dev/null
+new=$(git diff --no-renames --name-only HEAD "$1" --) || exit 1
+edited=$(git diff --no-renames --name-only HEAD --) || exit 1
+staged=$(git diff --no-renames --name-only --cached HEAD --) || exit 1
+both=$( { printf '%s\\n' "$new" | sort -u; printf '%s\\n%s\\n' "$edited" "$staged" | sort -u; } | sort | uniq -d | grep .)
+if [ -n "$both" ]; then
+    echo "the update writes files with unsaved changes: $both" >&2
+    exit 1
+fi
+exec git read-tree -u -m HEAD "$1"
+"""
+RECEIVE_HOOKS = ("pre-receive", "update", "reference-transaction", "proc-receive", "post-receive", "post-update",
+                 "push-to-checkout")
+
+
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
                          run=None) -> dict:
     """`fleet-update` for one project and kit: bring the kit up to date, test it and commit it, or leave the project
@@ -3751,18 +3770,21 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                 # Push directly to refs/heads/main with updateInstead and a lease on `base`: git atomically checks
                 # refs/heads/main == base, and can never advance any other branch. The push-to-checkout hook takes the
                 # update beside edits to other files, as a fast-forward does (without it git refuses over any edit),
-                # and refuses, moving nothing, when the update would write a file that holds one.
+                # and refuses, moving nothing, when the update would write a file that was edited or deleted. A project
+                # with receive hooks of its own keeps them, and git's refusal over any edit.
                 push_err = None
                 try:
                     hooks = tree.parent / "publish-hooks"
                     hooks.mkdir(exist_ok=True)
                     hook = hooks / "push-to-checkout"
-                    hook.write_text("#!/bin/sh\ngit update-index -q --refresh >/dev/null\n"
-                                    'exec git read-tree -u -m HEAD "$1"\n', encoding="utf-8", newline="\n")
+                    hook.write_text(PUBLISH_HOOK, encoding="utf-8", newline="\n")
                     hook.chmod(0o755)
+                    own = _git(target, "rev-parse", "--path-format=absolute", "--git-path", "hooks").stdout.strip()
+                    beside = "" if any((Path(own) / name).exists() for name in RECEIVE_HOOKS) else \
+                        f"-c core.hooksPath={shlex.quote(hooks.as_posix())} "
                     moved = _git(
                         tree, "push",
-                        f"--receive-pack=git -c core.hooksPath={shlex.quote(hooks.as_posix())} "
+                        f"--receive-pack=git {beside}"
                         "-c receive.denyCurrentBranch=updateInstead receive-pack",
                         f"--force-with-lease=refs/heads/main:{base}",
                         str(target), f"{new}:refs/heads/main",
