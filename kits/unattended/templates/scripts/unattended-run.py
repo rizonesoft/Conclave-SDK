@@ -1389,7 +1389,8 @@ def count_ships(root: Path, marker: dict, state: dict, now: float) -> None:
 
 
 def health_of(state: dict, now: float) -> dict:
-    """The health file's contents, from the run's state alone, so the ended run's last write needs no marker."""
+    """The health file's contents, from the run's state alone, so the ended run's last write needs no marker.
+    `hours_since_ship` is by the clock, the time a resumed run was down included: the stall is _stall's to judge."""
     since = _epoch((state.get("last_ship") or {}).get("at")) or _epoch(state.get("run_started"))
     return {"alive": bool(state.get("alive")), "run": state.get("session"), "writer": state.get("writer"),
             "writer_model": state.get("writer_model"), "ships": state.get("ships") or 0,
@@ -1398,13 +1399,18 @@ def health_of(state: dict, now: float) -> dict:
             "last_nudge": _iso(state["last_nudge"]) if state.get("last_nudge") else None, "updated": _iso(now)}
 
 
-def _stall(root: Path, state: dict, profile: dict, now: float, out) -> bool:
-    """Whether the run has shipped nothing for stall_hours. A stalled run gets the stall notice, at most once per
-    stall_hours (its throttle in the run's own state, moved only by a notice written); a run that is not stalled has
-    its own notice removed. A write or removal that fails is recorded and tried again next tick."""
-    since = _epoch((state.get("last_ship") or {}).get("at")) or _epoch(state.get("run_started"))
+def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out) -> bool:
+    """Whether the run has shipped nothing for stall_hours, counted from its last ship or, when that is later, from its
+    last start or resume (the marker's `started`): the time it was down is no stall. A stalled run gets
+    the stall notice, at most once per stall_hours (its throttle in the run's own state, moved only by a notice
+    written); a run that is not stalled has its own notice removed. A write or removal that fails is recorded and tried
+    again next tick."""
+    ship = _epoch((state.get("last_ship") or {}).get("at"))
+    begun = _epoch(marker["started"]) or _epoch(state.get("run_started"))
+    since = max((t for t in (ship, begun) if t is not None), default=None)
     if since is None:
         return False
+    after_resume = bool(marker["resumed"]) and since != ship
     hours = (now - since) / 3600
     limit = profile["stall_hours"]
     if hours < limit:
@@ -1412,7 +1418,10 @@ def _stall(root: Path, state: dict, profile: dict, now: float, out) -> bool:
         try:
             if notice.exists() and f"Run: {state['session']}\n" in notice.read_text(encoding="utf-8"):
                 notice.unlink()
-                print(f"heartbeat: run {state['session']} shipped; the stall notice is removed", file=out)
+                noticed = state.get("stall_notice_at") or 0
+                why = "shipped" if (ship or 0) > noticed else "was resumed" if after_resume and since > noticed \
+                    else f"is within stall_hours ({limit})"
+                print(f"heartbeat: run {state['session']} {why}; the stall notice is removed", file=out)
             state["stall_notice_at"] = None
         except OSError as exc:
             state["last_error"] = f"the stall notice could not be removed ({exc}); tried again next tick"
@@ -1422,14 +1431,16 @@ def _stall(root: Path, state: dict, profile: dict, now: float, out) -> bool:
     last = state.get("last_ship")
     shipped = f"the last ship was {last['commit']} at {last['at']}" if last else \
         f"nothing has shipped since the run started at {state.get('run_started')}"
-    text = (f"# Nothing has shipped for {hours:.1f} hours\n\nRun: {state['session']}\n\n"
+    period = f"{hours:.1f} hours" + (" since the run was resumed" if after_resume else "")
+    resumed = f" at {marker['started']}" if after_resume else ""
+    text = (f"# Nothing has shipped for {period}\n\nRun: {state['session']}\n\n"
             "The unattended run is alive, but "
-            f"no section has shipped for {hours:.1f} hours (stall_hours is {limit}): {shipped}. Read the run file, "
+            f"no section has shipped for {period}{resumed} (stall_hours is {limit}): {shipped}. Read the run file, "
             "git log and the gate logs, then attach (`python3 scripts/unattended-run.py attach`) or stop the run.\n")
     try:
         lib.write_atomic(root / NEEDS_OPERATOR, text)
         state["stall_notice_at"] = now
-        print(f"heartbeat: nothing has shipped for {hours:.1f} hours; {NEEDS_OPERATOR} written", file=out)
+        print(f"heartbeat: nothing has shipped for {period}; {NEEDS_OPERATOR} written", file=out)
     except OSError as exc:
         state["last_error"] = f"the stall notice could not be written ({exc}); tried again next tick"
         print(f"heartbeat: {state['last_error']}", file=out)
@@ -2265,7 +2276,7 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
         return _ended(root, marker, reason, state, now, out, gone=True)
     state["alive"] = True
     _flush_pending_agy_log(root, marker, state, out)
-    stalled = _stall(root, state, profile, now, out)
+    stalled = _stall(root, marker, state, profile, now, out)
     if state.get("writer") == "agy":
         guard = owned_guard(root, marker)
         run_file_rel = guard.get("run_file") if isinstance(guard, dict) else None

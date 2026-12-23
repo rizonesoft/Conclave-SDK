@@ -2738,6 +2738,43 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.tick(T0 + 3 * 3600 + 60, state)
         self.assertIn("stall_hours is 3", self.notice())
 
+    def test_a_resumed_runs_downtime_is_not_a_stall(self):
+        # Hotel School, 2026-12-23: resumed 15 hours after its last ship, it got a stall notice on its first tick.
+        for shipped in (False, True):
+            with self.subTest(shipped_before_the_stop=shipped):
+                if shipped:
+                    self.commit("[x]", "[ ]", "stamp §1", T0 + 600)
+                resumed = T0 + 600 + 15 * 3600
+                self.write_marker(started=self.run._iso(resumed), resumed=True)
+                state = self.state()
+                self.tick(resumed + 60, state)
+                self.assertIsNone(self.notice(), "the time the run was down was counted as a stall")
+                self.assertGreaterEqual(self.run.health_of(state, resumed + 60)["hours_since_ship"], 15)
+                self.tick(resumed + 6 * 3600, state)
+                self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+                self.assertIn(f"since the run was resumed at {self.run._iso(resumed)}", self.notice())
+                (self.root / "build" / "unattended-needs-operator.md").unlink()
+
+    def test_the_log_says_why_a_stall_notice_was_removed(self):
+        state = self.state()
+        self.tick(T0 + 6 * 3600, state)
+        resumed = T0 + 20 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 60, state)
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 was resumed; the stall notice is removed", self.out.getvalue())
+        self.assertNotIn("shipped; the stall notice", self.out.getvalue())
+        self.tick(resumed + 6 * 3600, state)
+        self.commit("[x]", "[ ]", "stamp §1", resumed + 6 * 3600 + 30)
+        self.tick(resumed + 6 * 3600 + 60, state)
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 shipped; the stall notice is removed", self.out.getvalue())
+        self.tick(resumed + 12 * 3600 + 60, state)
+        self.write_profile(stall_hours=9)
+        self.tick(resumed + 12 * 3600 + 120, state)
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 is within stall_hours (9); the stall notice is removed", self.out.getvalue())
+
     def test_another_runs_notice_is_not_removed_by_this_run(self):
         self.run.lib.write_atomic(self.root / "build" / "unattended-needs-operator.md", "# x\n\nRun: tag-0\n")
         self.tick(T0 + 60, self.state())
