@@ -1353,6 +1353,7 @@ STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find o
 AGY_STALL_PROMPT = ("The Gemini session looks stalled with uncommitted work. Continue with process-plan: inspect git "
                     "status, finish or commit the open section work, and keep going. Never ask the operator a question.")
 ECHO_WINDOW_SECONDS = 5
+CLOCK_SKEW_SECONDS = 300  # how far ahead of this clock a ship may be stamped and still be believed
 
 
 def _iso(epoch: float) -> str:
@@ -1406,6 +1407,8 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
     written); a run that is not stalled has its own notice removed. A write or removal that fails is recorded and tried
     again next tick."""
     ship = _epoch((state.get("last_ship") or {}).get("at"))
+    if ship is not None and ship > now + CLOCK_SKEW_SECONDS:
+        ship = None  # stamped by a clock that ran ahead: it would hold the alarm back until that time comes
     begun = _epoch(marker["started"]) or _epoch(state.get("run_started"))
     since = max((t for t in (ship, begun) if t is not None), default=None)
     if since is None:
@@ -1418,9 +1421,10 @@ def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out
         try:
             if notice.exists() and f"Run: {state['session']}\n" in notice.read_text(encoding="utf-8"):
                 notice.unlink()
-                noticed = state.get("stall_notice_at") or 0
-                why = "shipped" if (ship or 0) > noticed else "was resumed" if after_resume and since > noticed \
-                    else f"is within stall_hours ({limit})"
+                noticed = state.get("stall_notice_at")  # None when the state was lost: then no cause is claimed
+                why = f"is within stall_hours ({limit})"
+                if noticed and since > noticed:
+                    why = "was resumed" if after_resume else "shipped" if since == ship else why
                 print(f"heartbeat: run {state['session']} {why}; the stall notice is removed", file=out)
             state["stall_notice_at"] = None
         except OSError as exc:

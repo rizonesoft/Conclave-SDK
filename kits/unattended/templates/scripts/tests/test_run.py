@@ -2571,7 +2571,7 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.assertEqual((health["ships"], health["hours_since_ship"]), (1, 0.5))
         self.assertEqual(health["last_ship"], {"commit": shipped, "at": self.run._iso(T0 + 7200)})
 
-    def test_a_resume_before_the_first_ship_keeps_the_stall_clock(self):
+    def test_a_resume_before_the_first_ship_keeps_the_health_clock(self):
         self.write_marker(started=self.run._iso(T0 + 5000), resumed=True)  # `started` is the resume's own time
         self.run.heartbeat(self.root, once=True, clock=lambda: T0 + 7200, out=self.out)
         self.assertEqual(self.file("build/unattended-health.json")["hours_since_ship"], 2.0)
@@ -2739,7 +2739,7 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.assertIn("stall_hours is 3", self.notice())
 
     def test_a_resumed_runs_downtime_is_not_a_stall(self):
-        # Hotel School, 2026-12-23: resumed 15 hours after its last ship, it got a stall notice on its first tick.
+        # A run resumed 15 hours after its last ship got a stall notice on its first tick (2026-12-23).
         for shipped in (False, True):
             with self.subTest(shipped_before_the_stop=shipped):
                 if shipped:
@@ -2749,11 +2749,34 @@ class HeartbeatShipsTest(unittest.TestCase):
                 state = self.state()
                 self.tick(resumed + 60, state)
                 self.assertIsNone(self.notice(), "the time the run was down was counted as a stall")
+                self.assertEqual(self.nudge.call_args.args[-1], self.run.NUDGE_PROMPT)
                 self.assertGreaterEqual(self.run.health_of(state, resumed + 60)["hours_since_ship"], 15)
                 self.tick(resumed + 6 * 3600, state)
                 self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+                self.assertEqual(self.nudge.call_args.args[-1], self.run.STALL_PROMPT)
                 self.assertIn(f"since the run was resumed at {self.run._iso(resumed)}", self.notice())
                 (self.root / "build" / "unattended-needs-operator.md").unlink()
+
+    def test_a_ship_stamped_in_the_future_does_not_hold_the_stall_back(self):
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 30 * 3600)
+        state = self.state()
+        self.tick(T0 + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours\n", self.notice())
+
+    def test_a_ship_stamped_seconds_ahead_is_believed(self):
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 7 * 3600 + 20)
+        self.tick(T0 + 7 * 3600, self.state())
+        self.assertIsNone(self.notice())
+
+    def test_a_removed_notice_claims_no_cause_when_the_state_was_lost(self):
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 600)
+        self.tick(T0 + 8 * 3600, self.state())
+        self.assertIsNotNone(self.notice())
+        resumed = T0 + 20 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 60, self.state())  # a fresh state: the crash came before it was written
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 is within stall_hours (6); the stall notice is removed", self.out.getvalue())
 
     def test_the_log_says_why_a_stall_notice_was_removed(self):
         state = self.state()
