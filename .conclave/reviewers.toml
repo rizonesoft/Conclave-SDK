@@ -92,7 +92,7 @@ lenses = ["adversarial", "integration", "source-defect", "consistency", "quality
 
 [schedule.completion]
 effort = "low"
-lenses = ["plan-delivery", "record"]
+lenses = ["plan-delivery", "record", "excellence"]
 
 # Full reconciliation coverage restored after D00 T01 §10 (owner standing directive 2026-11-22: zero review quality
 # degradation): every reconciliation runs adversarial, integration, plan-delivery, and record at medium effort.

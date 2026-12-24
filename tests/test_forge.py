@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 import unittest.mock
 import uuid
@@ -6065,6 +6066,12 @@ class ProcessPlanAuditTests(unittest.TestCase):
         self.assertIn("github.event.repository.private == false", workflow)  # a private repository pays for its minutes
         self.assertIn("workflow_dispatch:", workflow)  # a kit roll is pushed with [skip ci]
         self.assertIn("python scripts/run-kit-tests.py", workflow)
+
+    def test_a_completion_review_compares_with_the_strongest_product(self):
+        # 2026-12-24: the lens block says "these lenses only", so the prompt's question about the competitor went unanswered.
+        for pin in (".conclave/reviewers.toml", "kits/reviewer/templates/.conclave/reviewers.toml"):
+            schedule = tomllib.loads((FORGE_ROOT / pin).read_text(encoding="utf-8"))["schedule"]
+            self.assertIn("excellence", schedule["completion"]["lenses"], pin)
 
     def test_the_audit_names_both_test_folders_in_every_agent_copy(self):
         for agent in (".agents", ".claude", ".codex"):

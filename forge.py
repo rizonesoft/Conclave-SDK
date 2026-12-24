@@ -6451,6 +6451,7 @@ SUITES: list[dict] = [
     _unittest_suite("kit-automations", "kits/automations/templates/scripts/tests", 1800),
     _unittest_suite("kit-reviewer", "kits/reviewer/templates/scripts/tests", 1800),
     _unittest_suite("kit-launchers", "kits/launchers/templates/scripts/tests", 600),
+    _unittest_suite("kit-todo", "kits/todo/templates/scripts/tests", 600),
     _unittest_suite("kit-unattended", "kits/unattended/templates/scripts/tests", 1800),
     _unittest_suite("kit-desktop-tests", "kits/desktop-tests/templates/scripts/tests", 600),
     _unittest_suite("kit-wordpress", "kits/wordpress/templates/scripts/tests", 1800),

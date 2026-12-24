@@ -31,7 +31,7 @@ The pin's `[schedule]` makes the dispatcher pick each pass's lenses and optional
 | --- | --- | --- |
 | Plan review (`--kind plan`) | Before the build | plan |
 | Round (`--kind round`) | After the build and its gates | the defect lenses: adversarial, integration and five more |
-| Completion review (`--kind completion`) | On the final candidate | plan-delivery, record |
+| Completion review (`--kind completion`) | On the final candidate | plan-delivery, record, excellence |
 | Reconciliation (`--kind reconciliation`) | After a pass with gaps | adversarial, integration, plan-delivery, record |
 
 The round's seven lenses are adversarial, integration, source-defect, consistency, quality, optimization and design (design only with `--surface`). The rules the pin and the dispatcher hold a three-pass section to:
