@@ -3165,6 +3165,66 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual((self.target / self.STANDARD).read_bytes(), tuned)
         self.assertEqual((self.head(), self.tree()), (before, files))
 
+    def merge(self, code=0):
+        done = subprocess.CompletedProcess([], code, stdout="Ran 1 test\nOK\n" if code == 0 else "FAILED\n", stderr="")
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=["scripts.tests.test_x"]):
+            return forge.fleet_update_project(self.target, "todo", run=lambda *a, **k: done, merge_own=True)
+
+    def test_merge_brings_the_kit_into_a_fine_tuned_copy_and_keeps_every_line_of_its_own(self):
+        # 2026-12-24: nine projects waited for a hand merge of files in which nothing clashed.
+        kit = pathlib.Path(forge._diff_kits(self.target, "todo", patch=False)[1]["todo"]["plan"][self.STANDARD]).read_bytes()
+        own = b"The project's own tuning.\n"
+        # The record names the version it began as, or the project's own history does; a CRLF file stays one.
+        for recorded, end in ((self.old_standard, b"\n"), (b"a version nobody knows\n", b"\n"), (self.old_standard, b"\r\n")):
+            with self.subTest(recorded=recorded[:20], end=end):
+                (self.target / ".gitattributes").write_text("* -text\n")
+                self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)
+                self.commit_bytes(self.STANDARD, (own + self.old_standard).replace(b"\n", end), recorded)
+                result = self.merge()
+                self.assertEqual(result["outcome"], "committed", result)
+                self.assertEqual((self.target / self.STANDARD).read_bytes(), (own + kit).replace(b"\n", end))
+                self.assertFalse(list(self.target.rglob("*" + forge.KIT_NEW)))
+                self.assertEqual(self.merge()["outcome"], "current")  # nothing is left to merge
+
+    def test_merge_never_guesses_what_a_copy_began_as(self):
+        shipped = {forge.file_digest(v): v for v in (b"original\nmid\nold\nother\n", b"local\nmid\nold\nother\n")}
+        self.assertIsNone(forge._began_as(self.target, self.STANDARD, "unknown", shipped))
+        self.assertIsNone(forge._merged_with_kit(b"local\nmid\nold\n", None, b"new\nmid\nold\nother\n"))
+
+    def test_a_merge_no_test_proves_is_not_committed(self):
+        self.commit_bytes(self.STANDARD, b"Own.\n" + self.old_standard, self.old_standard)
+        before = self.head()
+        with unittest.mock.patch.object(forge, "_kit_tests", return_value=[]):
+            result = forge.fleet_update_project(self.target, "todo", test=False, merge_own=True)
+        self.assertEqual((result["outcome"], self.head()), ("skipped", before), result)
+        self.assertIn("no tests to prove it", result["detail"])
+
+    def test_a_merge_that_a_filter_changes_on_its_way_in_is_not_committed(self):
+        self.commit_bytes(self.STANDARD, b"Own.\n" + self.old_standard, self.old_standard)
+        (self.target / ".gitattributes").write_text(f"{self.STANDARD} filter=drop\n")
+        for args in (["add", ".gitattributes"], ["commit", "-qm", "filter"], ["config", "filter.drop.clean", "sed /^Own/d"]):
+            subprocess.run(["git", *args], cwd=self.target, check=True, capture_output=True)
+        before = self.head()
+        result = self.merge()
+        self.assertEqual((result["outcome"], self.head()), ("skipped", before), result)
+        self.assertIn("while it was staged", result["detail"])
+
+    def test_merge_leaves_a_place_both_changed_to_a_hand_and_a_failed_test_undoes_it(self):
+        kit = pathlib.Path(forge._diff_kits(self.target, "todo", patch=False)[1]["todo"]["plan"][self.STANDARD]).read_bytes()
+        lines = self.old_standard.splitlines(keepends=True)
+        gone = next(i for i, line in enumerate(lines) if line.strip() and line not in kit.splitlines(keepends=True))
+        clash = b"".join([*lines[:gone], b"The project's own words here.\n", *lines[gone + 1:]])
+        self.commit_bytes(self.STANDARD, clash, self.old_standard)
+        before, files = self.head(), self.tree()
+        result = self.merge()
+        self.assertEqual(result["outcome"], "skipped", result)
+        self.assertIn("no clean merge", result["detail"])
+        self.assertEqual((self.head(), self.tree()), (before, files))
+        self.commit_bytes(self.STANDARD, b"The project's own tuning.\n" + self.old_standard, self.old_standard)
+        before, files = self.head(), self.tree()
+        self.assertEqual(self.merge(code=1)["outcome"], "failed")
+        self.assertEqual((self.head(), self.tree()), (before, files))
+
     def test_a_kit_whose_tests_fail_is_undone(self):
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
         before, files = self.head(), self.tree()

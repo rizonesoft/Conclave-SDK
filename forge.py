@@ -6,7 +6,7 @@
     python forge.py diff <target> [kit] [--patch]
     python forge.py update <target> [kit] [--only <path>]... [--no-scripts] [--kit-new] [--dry-run]
     python forge.py record <target> [kit] [--merged <path>]... [--dry-run]
-    python forge.py fleet-update [<target>...] [--kit <kit>]... [--scan <folder>]... [--jobs N] [--no-test]
+    python forge.py fleet-update [<target>...] [--kit <kit>]... [--scan <folder>]... [--jobs N] [--no-test | --merge]
     python forge.py drift [--projects <file>]
     python forge.py doctor <target> [base|todo|reviewer|automations|launchers|unattended|desktop-tests|lsp|toolchain-cpp|toolchain-web|laravel|wordpress] [--strict]
         (no kit named: the Laravel or WordPress kit when the project is one, else base, plus lsp when installed;
@@ -3284,8 +3284,8 @@ def _git(target: Path, *args: str, timeout: int = 600) -> subprocess.CompletedPr
                                        _decode_console(done.stdout), _decode_console(done.stderr))
 
 
-def _kit_history_digests(source: Path | RootedPin, cache: dict) -> set[str]:
-    """The digest of every committed version of the SDK file `source` (including `RootedPin` seeds transformed for
+def _kit_history_digests(source: Path | RootedPin, cache: dict) -> dict[str, bytes]:
+    """The digest, and with it the bytes, of every committed version of the SDK file `source` (including `RootedPin` seeds transformed for
     their project's `app_root`) that git could read, so a project copy holding one of them is known to carry no edit of
     its own. A commit whose blob cannot be read (one that deleted the file) adds nothing."""
     key = (source.seed, source.app_root) if isinstance(source, RootedPin) else source
@@ -3293,7 +3293,7 @@ def _kit_history_digests(source: Path | RootedPin, cache: dict) -> set[str]:
         seed = source.seed if isinstance(source, RootedPin) else source
         rel = Path(seed).resolve().relative_to(FORGE_ROOT).as_posix()
         commits = _git(FORGE_ROOT, "log", "--format=%H", "--", rel).stdout.split()
-        digests = set()
+        digests = {}
         for commit in commits:
             shown = subprocess.run(["git", "show", f"{commit}:{rel}"], cwd=FORGE_ROOT, capture_output=True, timeout=60)
             if shown.returncode == 0:
@@ -3303,9 +3303,41 @@ def _kit_history_digests(source: Path | RootedPin, cache: dict) -> set[str]:
                         data = source.format_bytes(data)
                     except (UnicodeDecodeError, json.JSONDecodeError, KeyError):
                         continue
-                digests.add(file_digest(data))
+                digests.setdefault(file_digest(data), data)
         cache[key] = digests
     return cache[key]
+
+
+def _began_as(tree: Path, rel: str, recorded: str | None, shipped: dict[str, bytes]) -> bytes | None:
+    """The kit version a project's fine-tuned copy began as: the one its record names, else the newest version in the
+    project's own history that the SDK shipped. Never a guess: from a wrong one a merge can drop the project's lines."""
+    if recorded in shipped:
+        return shipped[recorded]
+    for commit in _git(tree, "log", "--format=%H", "--", rel).stdout.split():
+        shown = subprocess.run(["git", "show", f"{commit}:{rel}"], cwd=tree, capture_output=True, timeout=60)
+        if shown.returncode == 0 and (digest := file_digest(shown.stdout)) in shipped:
+            return shipped[digest]
+    return None
+
+
+def _merged_with_kit(copy: bytes, began: bytes | None, kit: bytes) -> bytes | None:
+    """A project's fine-tuned copy with the kit's newer lines in it, or None when both changed the same place or it is
+    not known what the copy began as. Every line the project changed itself stays (owner rule, 2026-12-01)."""
+    if began is None or b"\0" in copy:
+        return None
+    crlf = copy.count(b"\r\n")
+    if crlf and crlf != copy.count(b"\n"):
+        return None  # both kinds of line ending in one file: which one a merged line gets is not for a tool
+    with tempfile.TemporaryDirectory(prefix="kit-merge-") as folder:
+        names = []
+        for name, data in (("project", copy), ("began", began), ("kit", kit)):
+            path = Path(folder) / name
+            path.write_bytes(data.replace(b"\r\n", b"\n"))
+            names.append(str(path))
+        done = subprocess.run(["git", "merge-file", "-p", *names], capture_output=True, timeout=60)
+    if done.returncode != 0:
+        return None
+    return done.stdout.replace(b"\n", b"\r\n") if crlf else done.stdout
 
 
 def _sdk_dirty_lines(status_stdout: str, *, input_roots: tuple[str, ...] = (),
@@ -3607,7 +3639,7 @@ def _has_receive_hooks(target: Path) -> bool:
 
 
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
-                         run=None) -> dict:
+                         run=None, merge_own: bool = False) -> dict:
     """`fleet-update` for one project and kit: bring the kit up to date, test it and commit it, or leave the project
     exactly as it was.
 
@@ -3621,7 +3653,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
 
     A project's fine-tuned mechanics take precedence over the kit (owner rule, 2026-12-01): a file both sides changed
     is replaced only when the project's copy is still standard, byte for byte a version the SDK once shipped. A copy
-    carrying the project's own edits is never written; the kit is skipped and named for a hand merge. Files the
+    carrying the project's own edits is never written; the kit is skipped and named for a hand merge. With `merge_own`
+    (`--merge`) it gets the kit's newer lines by a three-way merge that keeps every line of the project's own, and only a
+    copy where both changed the same place is still left for a hand; the kit's tests always run on such a merge. Files the
     project changed and the kit did not are left as they are, and a kit whose `update` holds a file back (a caller
     that still needs the old one) is skipped. Returns {"project", "outcome", "detail"}: committed, current, skipped or
     failed."""
@@ -3676,15 +3710,27 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                       if item.get("state") in ("unsafe", "unreadable")]
         if incomplete:
             return result("failed", f"{', '.join(incomplete)} is unsafe or unreadable; the project is as it was")
-        merge = []
+        merge, own, clash = [], {}, []
+        installed = (load_record(tree) or {}).get("files", {})
         for item in report["kits"][kit_name]["files"]:
             if item["state"] in ("both-changed", "differs"):
                 source = plan.get(item["path"])
-                digest = file_digest((tree / item["path"]).read_bytes())
-                if source is None or digest not in _kit_history_digests(source, cache):
+                copy = (tree / item["path"]).read_bytes()
+                if source is not None and merge_own and file_digest(copy) not in _kit_history_digests(source, cache):
+                    began = _began_as(tree, item["path"], installed.get(item["path"], {}).get("sha256"),
+                                      _kit_history_digests(source, cache))
+                    both = _merged_with_kit(copy, began, source.read_bytes())
+                    if both is None:
+                        clash.append(item["path"])
+                    else:
+                        own[item["path"]] = both
+                elif source is None or file_digest(copy) not in _kit_history_digests(source, cache):
                     return result("skipped", f"{item['path']} holds the project's own edits: merge it by hand "
                                              f"(forge.py update --kit-new, then record --merged)")
                 merge.append(item["path"])
+        if clash:
+            return result("skipped", f"{', '.join(clash)}: no clean merge (both changed the same place, or the version it began as is unknown): merge by hand "
+                                     f"(forge.py update --kit-new, then record --merged)")
         try:
             updated = update_project(tree, kit_name, kit_new=bool(merge), refresh_shortcuts=False)
         except (ValueError, OSError) as exc:
@@ -3699,7 +3745,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
                                      "update by hand")
         if merge:
             for rel in merge:
-                (tree / rel).write_bytes((tree / (rel + KIT_NEW)).read_bytes())
+                (tree / rel).write_bytes(own.get(rel) or (tree / (rel + KIT_NEW)).read_bytes())
             record_project(tree, kit_name, merged=merge)
         # Re-verify the SDK revision, kit directory (including untracked and git-ignored template inputs) and all
         # shared inputs after copying, then verify every staged blob byte-for-byte against `sdk_head`.
@@ -3731,16 +3777,22 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             omitted = [rel for rel in changed_files if rel not in staged]
             if omitted:
                 return result("skipped", f"{', '.join(omitted)} is ignored by the project's .gitignore; update by hand")
-        mismatch = _verify_written_against_sdk_head(tree, changed_files, plan, sdk_head)
+        mismatch = _verify_written_against_sdk_head(tree, [f for f in changed_files if f not in own], plan, sdk_head)
         if mismatch:
             return result("skipped", f"the SDK {kit_name} kit changed during update ({mismatch}); "
                                      "run fleet-update again")
+        for rel, both in own.items():  # a clean filter of the project's own could change it on its way in
+            blob = subprocess.run(["git", "show", f":{rel}"], cwd=tree, capture_output=True, timeout=60)
+            if blob.returncode != 0 or blob.stdout.replace(b"\r\n", b"\n") != both.replace(b"\r\n", b"\n"):
+                return result("skipped", f"{rel} was changed while it was staged: merge by hand")
         pre_tree_proc = _git(tree, "write-tree")
         if pre_tree_proc.returncode != 0 or not pre_tree_proc.stdout.strip():
             why = (pre_tree_proc.stderr or pre_tree_proc.stdout).strip()[-200:]
             return result("failed", f"could not hash the staged tree ({why}); the project is as it was")
         pre_tree = pre_tree_proc.stdout.strip()
-        tests = _kit_tests(tree, kit_name) if test else []
+        tests = _kit_tests(tree, kit_name) if test or own else []
+        if own and not tests:
+            return result("skipped", f"{', '.join(own)}: merged, but the {kit_name} kit has no tests to prove it: merge by hand")
         summary = "not run"
         if tests:
             argv = [sys.executable, "-B", "-m", "unittest", *tests]
@@ -3752,8 +3804,9 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             code, summary = _run_tests(argv, tree, run, env=test_env)
             if code != 0:
                 return result("failed", f"{kit_name} tests failed ({summary}); the project is as it was")
+        kept = f" Merged, with the project's own lines kept: {', '.join(own)}." if own else ""
         message = (f"kits: {kit_name} from Conclave-SDK {(sdk_head or 'unknown')[:8]}\n\n"
-                   f"Written by forge.py fleet-update. {kit_name} tests: {summary[:200]}.")
+                   f"Written by forge.py fleet-update. {kit_name} tests: {summary[:200]}.{kept}")
         committed = subprocess.run(["git", "commit", "-q", "-F", "-"], cwd=tree, input=message.encode("utf-8"),
                                    capture_output=True, timeout=600)
         if committed.returncode != 0:
@@ -3864,7 +3917,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
 
 
 def fleet_update_kits(target_root: Path, kits=None, *, test: bool = True, history_cache: dict | None = None,
-                      report=None) -> list[dict]:
+                      report=None, merge_own: bool = False) -> list[dict]:
     """`fleet_update_project` for each kit in `kits`, or every kit the project's record names, in install order: one
     commit per kit, so a kit that cannot be updated (its tests fail, or the project fine-tuned one of its files) is
     left as it was while the others go ahead. `report` is called with each result as it comes, so a commit is told
@@ -3877,7 +3930,7 @@ def fleet_update_kits(target_root: Path, kits=None, *, test: bool = True, histor
     results = []
     for name in names:
         try:
-            outcome = fleet_update_project(target, name, test=test, history_cache=cache)
+            outcome = fleet_update_project(target, name, test=test, history_cache=cache, merge_own=merge_own)
         except Exception as exc:  # one kit's surprise is its own failure, reported like any other
             outcome = {"project": target.as_posix(), "outcome": "failed",
                        "detail": f"{type(exc).__name__}: {exc}; the project is as it was"}
@@ -7151,7 +7204,10 @@ def main(argv: list[str] | None = None) -> int:
     p_fleet.add_argument("--scan", action="append", default=[], metavar="FOLDER",
                          help="Also every project with the kit up to two folders below FOLDER (repeatable)")
     p_fleet.add_argument("--jobs", type=int, default=1, help="Projects updated at once (default 1)")
-    p_fleet.add_argument("--no-test", action="store_true", help="Commit without running the kit's tests")
+    how = p_fleet.add_mutually_exclusive_group()  # a merge of two sides is only as good as the tests that ran on it
+    how.add_argument("--no-test", action="store_true", help="Commit without running the kit's tests")
+    how.add_argument("--merge", action="store_true", help="Merge the kit into files the project changed itself, keeping "
+                     "the project's own lines; a file where both changed the same place is still left for a hand merge")
 
     p_drift = sub.add_parser("drift", help="Report which listed projects have kit files to update or merge (exit 3 if any)")
     p_drift.add_argument("--projects", default=None, help=f"The project list (default: the SDK's {LOCAL} and {OVERLAY})")
@@ -7268,7 +7324,7 @@ def _run(args: argparse.Namespace) -> int:
                 outcomes.append(outcome)
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             list(pool.map(lambda p: fleet_update_kits(p, args.kit or None, test=not args.no_test, history_cache=cache,
-                                                      report=tell), projects))
+                                                      report=tell, merge_own=args.merge), projects))
         return 1 if any(o["outcome"] == "failed" for o in outcomes) else 0
 
     if args.command == "drift":
