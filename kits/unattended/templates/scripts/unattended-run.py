@@ -923,11 +923,14 @@ PULL_SECONDS = 180
 
 
 def catch_up(root: Path, out) -> bool:
-    """A start another machine sent works on what was pushed there: bring this checkout up to it, and say whether that
-    moved it. Only this project's own checkout, on the profile's branch, with no run marked in it; anything else is
-    left for the preflight to refuse. Under the launch lock, so the tree never moves under another start."""
+    """Every start works on what was pushed: bring this checkout up to it, and say whether that moved it. Only this
+    project's own checkout, on the profile's branch, with no run marked in it; anything else is left for the preflight
+    to refuse. Under the launch lock, so the tree never moves under another start.
+
+    A start of this machine's own (`_catch_up_here`) also leaves alone a tree with unsaved work, and a server that does
+    not answer never stops it."""
     if not os.environ.get(REMOTE):
-        return False
+        return False if os.environ.get(KITS_CHECKED) else _catch_up_here(root, out)
     branch = lib.load_profile(root)["branch"]
 
     def git(*args: str) -> str:
@@ -951,6 +954,51 @@ def catch_up(root: Path, out) -> bool:
     if moved:
         print("start: this checkout was brought up to what was pushed", file=out, flush=True)
     return moved
+
+
+def _catch_up_here(root: Path, out) -> bool:
+    """2026-12-24: one commit of a scheduled check stood on GitHub, and a start from the desktop said so only after 16
+    minutes of kit tests. So it is brought in before them, and where it cannot be, the start is refused at once."""
+    def git(*args: str) -> str | None:
+        try:
+            done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=PULL_SECONDS,
+                                  stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                                  creationflags=lib.windowless())
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    def ours() -> str | None:
+        """The commit this checkout stands at, or None when it may not be moved."""
+        if (root / MARKER).exists() or git("rev-parse", "--show-toplevel") != str(root) \
+                or git("rev-parse", "--abbrev-ref", "HEAD") != lib.load_profile(root)["branch"] \
+                or not git("rev-parse", "--abbrev-ref", "@{u}") \
+                or git("status", "--porcelain", "--untracked-files=all") != "":
+            return None
+        return git("rev-parse", "HEAD")
+
+    with lib.launch_lock(root):
+        before = ours()
+        if before is None:
+            return False
+        if git("fetch", "--quiet") is None:
+            print("start: GitHub did not answer, so this start works on what is here", file=out, flush=True)
+            return False
+        behind, ahead = git("rev-list", "--count", "HEAD..@{u}"), git("rev-list", "--count", "@{u}..HEAD")
+        if behind in (None, "0"):
+            return False
+        if ahead != "0":
+            raise RunError(f"{behind} commit(s) stand on {git('rev-parse', '--abbrev-ref', '@{u}')} and {ahead} only "
+                           "here: bring them together first (git pull --rebase); nothing was started")
+        pushed = git("rev-parse", "@{u}")
+        if ours() != before:  # the lock holds other starts back, not somebody who works here during the fetch
+            raise RunError("this checkout was changed while GitHub was read; nothing was started")
+        # Without the flag git overwrites, unsaid, a file it ignores here and a pushed commit now holds.
+        if git("merge", "--ff-only", "--no-overwrite-ignore", "--quiet", pushed or "@{u}") is None:
+            raise RunError(f"{behind} pushed commit(s) could not be brought in (git merge --ff-only "
+                           "--no-overwrite-ignore @{u} says why); nothing was started")
+    print(f"start: {behind} pushed commit(s) brought in", file=out, flush=True)
+    return True
 
 
 def update_kits(root: Path, out) -> bool:

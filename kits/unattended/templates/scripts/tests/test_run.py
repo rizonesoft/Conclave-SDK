@@ -3561,8 +3561,6 @@ class RunHostTest(unittest.TestCase):
                 return run.catch_up(here.resolve(), io.StringIO())
 
         push()
-        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": ""}))  # a start of this machine's own
-        self.assertNotEqual(head(here), head(other))
         self.assertTrue(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
         self.assertEqual(head(here), head(other))
         self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
@@ -3573,6 +3571,75 @@ class RunHostTest(unittest.TestCase):
         git(here, "checkout", "-q", "-b", "side")
         self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
         self.assertNotEqual(head(here), head(other))
+
+    def test_a_start_of_this_machine_brings_in_what_was_pushed_before_the_kits(self):
+        """2026-12-24: Wallpapers tested its kits for 16 minutes, and only then said that it was one commit behind."""
+        run, base = self.run_module, Path(self.root.parent)
+        origin, here, other = base / "origin", base / "here", base / "other"
+        git(base, "init", "-q", "--bare", "-b", "main", str(origin))
+        for clone in (here, other):
+            git(base, "clone", "-q", str(origin), str(clone))
+            git(clone, "config", "user.name", "t")
+            git(clone, "config", "user.email", "t@example.com")
+            git(clone, "checkout", "-q", "-B", "main")
+            if clone == here:
+                (here / ".gitignore").write_text("build/\n", encoding="utf-8")  # as in every project: the launch lock is there
+                git(here, "add", ".gitignore")
+                git(here, "commit", "-q", "-m", "one")
+                git(here, "push", "-q", "-u", "origin", "main")
+        git(other, "pull", "-q", "origin", "main")
+        out = io.StringIO()
+
+        def push():
+            git(other, "commit", "-q", "--allow-empty", "-m", "more")
+            git(other, "push", "-q", "origin", "main")
+
+        def level():
+            return git(here, "rev-parse", "HEAD").stdout == git(other, "rev-parse", "HEAD").stdout
+
+        def caught_up(**env):
+            with unittest.mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_REMOTE": "", run.KITS_CHECKED: "", **env}), \
+                    unittest.mock.patch.object(run.lib, "load_profile", return_value={"branch": "main"}):
+                return run.catch_up(here.resolve(), out)
+
+        self.assertFalse(caught_up())
+        push()
+        self.assertFalse(caught_up(**{run.KITS_CHECKED: "1"}))  # the kits were just tested on this tree
+        (here / "unsaved.txt").write_text("x", encoding="utf-8")
+        git(here, "config", "status.showUntrackedFiles", "no")
+        self.assertFalse(caught_up())  # somebody's work is never moved: the preflight names it
+        (here / "unsaved.txt").unlink()
+        (here / run.MARKER).parent.mkdir(exist_ok=True)
+        self.assertFalse(level())
+        self.assertTrue(caught_up())
+        self.assertTrue(level())
+        (here / "build" / "own.txt").write_text("mine", encoding="utf-8")  # ignored here, and now pushed by another
+        (other / "build").mkdir()
+        (other / "build" / "own.txt").write_text("theirs", encoding="utf-8")
+        git(other, "add", "-f", "build/own.txt")
+        push()
+        with self.assertRaisesRegex(run.RunError, "could not be brought in"):
+            caught_up()
+        self.assertEqual((here / "build" / "own.txt").read_text(encoding="utf-8"), "mine")
+        (here / "build" / "own.txt").unlink()
+        real = subprocess.run
+
+        def edited(args, *rest, **kept):
+            if "fetch" in args:
+                (here / "draft.txt").write_text("begun during the fetch", encoding="utf-8")
+            return real(args, *rest, **kept)
+
+        with unittest.mock.patch.object(run.subprocess, "run", side_effect=edited), \
+                self.assertRaisesRegex(run.RunError, "changed while GitHub was read"):
+            caught_up()
+        (here / "draft.txt").unlink()
+        self.assertFalse(level())
+        git(here, "commit", "-q", "--allow-empty", "-m", "mine")
+        with self.assertRaisesRegex(run.RunError, "1 commit.s. stand on origin/main and 1 only here"):
+            caught_up()
+        shutil.move(origin, base / "gone")
+        self.assertFalse(caught_up())
+        self.assertIn("GitHub did not answer", out.getvalue())
 
     def test_a_start_names_the_work_here_that_the_run_there_will_not_have(self):
         run, origin = self.run_module, self.root.parent / "origin"
