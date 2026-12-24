@@ -92,5 +92,5 @@ python3 scripts/ticket-login.py remove --yes
 ## Tests
 
 ```bash
-python3 -m unittest discover -s scripts/tests
+python3 scripts/run-kit-tests.py
 ```

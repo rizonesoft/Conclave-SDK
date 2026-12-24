@@ -21,8 +21,10 @@ templates/
   docs/
   scripts/
     design-lint.py
+    run-kit-tests.py
     tests/
       test_design_lint.py
+      test_run_kit_tests.py
     verify-agent-tiers.mjs
 ```
 
@@ -311,3 +313,7 @@ This kit is the only source of these files. When improving shared operating beha
 3. Projects are not updated: each owns the copy it took. Port the change into a project by hand only when that project wants it.
 
 Do not use symlinks between `.agents`, `.claude`, and `.codex`.
+
+## Running the installed kit tests
+
+Run `python scripts/run-kit-tests.py` from the project root for all tests in `scripts/tests`, or append test file paths to select files. The runner uses twice the CPU count up to eight processes. Set `--jobs N` to change concurrency and `--timeout SECONDS` to change the 300 second limit per process. It splits the unattended kit's slow `test_run.py` by class and runs up to four tests per group. An empty run, a count mismatch or a failed process fails the command.

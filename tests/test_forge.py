@@ -6062,12 +6062,13 @@ class ProcessPlanAuditTests(unittest.TestCase):
             workflow = (pathlib.Path(tmp) / ".github/workflows/kit-tests.yml").read_text(encoding="utf-8")
         self.assertIn("github.event.repository.private == false", workflow)  # a private repository pays for its minutes
         self.assertIn("workflow_dispatch:", workflow)  # a kit roll is pushed with [skip ci]
+        self.assertIn("python scripts/run-kit-tests.py", workflow)
 
     def test_the_audit_names_both_test_folders_in_every_agent_copy(self):
         for agent in (".agents", ".claude", ".codex"):
             text = (FORGE_ROOT / "kits/todo/templates" / agent / "skills/process-plan/SKILL.md").read_text(encoding="utf-8")
             audit = text.split("## 1. Audit the whole plan", 1)[1].split("## ", 1)[0]
-            self.assertIn("python -m unittest discover -s scripts/tests", audit, agent)
+            self.assertIn("python scripts/run-kit-tests.py", audit, agent)
             self.assertIn("python -m unittest discover -s tests/scripts", audit, agent)
 
 
