@@ -3638,6 +3638,21 @@ def _has_receive_hooks(target: Path) -> bool:
     return False
 
 
+def _freeze_older_receipts(tree: Path, base: str) -> str | None:
+    """Record the review receipts a project stamped before its kit asked for the writer's model, as that kit's own
+    `freeze-legacy` does, when this update brings the rule (2026-12-24: the new kit refused Berth's 84 sound receipts, and
+    so its own commit). Only from `base`, the commit before the rule: a later receipt must name its model. Returns the
+    reason when it could not be done."""
+    rule, graph = "before_writer_model", "scripts/lib/todo_graph.py"
+    if rule not in (tree / graph).read_text(encoding="utf-8") or rule in _git(tree, "show", f"{base}:{graph}").stdout:
+        return None
+    if not _git(tree, "ls-files", "--", "*/d[0-9][0-9]-t[0-9][0-9]-s*.json").stdout.strip():
+        return None
+    done = subprocess.run([sys.executable, "-B", "scripts/todo-graph.py", "freeze-legacy", "--rev", base], cwd=tree,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    return None if done.returncode == 0 else (done.stderr or done.stdout).strip()[-200:] or f"exit {done.returncode}"
+
+
 def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True, history_cache: dict | None = None,
                          run=None, merge_own: bool = False) -> dict:
     """`fleet-update` for one project and kit: bring the kit up to date, test it and commit it, or leave the project
@@ -3747,6 +3762,8 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             for rel in merge:
                 (tree / rel).write_bytes(own.get(rel) or (tree / (rel + KIT_NEW)).read_bytes())
             record_project(tree, kit_name, merged=merge)
+        if kit_name == "todo" and (why := _freeze_older_receipts(tree, base)):
+            return result("failed", f"the receipts from before the kit could not be recorded ({why}); the project is as it was")
         # Re-verify the SDK revision, kit directory (including untracked and git-ignored template inputs) and all
         # shared inputs after copying, then verify every staged blob byte-for-byte against `sdk_head`.
         after_dirty = _git(FORGE_ROOT, "status", "--porcelain", "--untracked-files=all", "--ignored",

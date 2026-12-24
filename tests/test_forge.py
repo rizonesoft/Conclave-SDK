@@ -3186,6 +3186,28 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
                 self.assertFalse(list(self.target.rglob("*" + forge.KIT_NEW)))
                 self.assertEqual(self.merge()["outcome"], "current")  # nothing is left to merge
 
+    def test_receipts_from_before_the_writer_model_rule_are_recorded_when_the_kit_brings_it(self):
+        # 2026-12-24: the new kit refused Berth's 84 receipts from November, and with them its own commit.
+        graph, frozen = "scripts/lib/todo_graph.py", self.target / "docs/reviews/legacy-receipts.json"
+        now = (self.target / graph).read_bytes()
+        (self.target / "docs/reviews").mkdir(parents=True, exist_ok=True)
+        (self.target / "docs/reviews/d01-t01-s1.json").write_text('{"ref": "D01 T01 §1"}\n', encoding="utf-8")
+        subprocess.run(["git", "add", "docs"], cwd=self.target, check=True)
+        old = now.replace(b"before_writer_model", b"before_something_else")
+        self.commit_bytes(graph, old, old)  # an install from before the rule
+        base = self.head().strip()
+        result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+        held = json.loads(frozen.read_text(encoding="utf-8"))
+        self.assertEqual(held["before_writer_model_rev"], base)
+        self.assertEqual(list(held["before_writer_model"]), ["D01 T01 §1"])
+        self.commit_bytes(self.STANDARD, self.old_standard, self.old_standard)  # the rule is there: nothing more is let through
+        (self.target / "docs/reviews/d01-t01-s2.json").write_text('{"ref": "D01 T01 §2"}\n', encoding="utf-8")
+        subprocess.run(["git", "add", "docs"], cwd=self.target, check=True)
+        subprocess.run(["git", "commit", "-qm", "later"], cwd=self.target, check=True, capture_output=True)
+        self.assertEqual(self.update()["outcome"], "committed")
+        self.assertEqual(json.loads(frozen.read_text(encoding="utf-8")), held)
+
     def test_merge_never_guesses_what_a_copy_began_as(self):
         shipped = {forge.file_digest(v): v for v in (b"original\nmid\nold\nother\n", b"local\nmid\nold\nother\n")}
         self.assertIsNone(forge._began_as(self.target, self.STANDARD, "unknown", shipped))
