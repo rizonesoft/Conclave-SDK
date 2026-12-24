@@ -49,6 +49,22 @@ class RunnerTest(unittest.TestCase):
         self.module("os._exit(0)")
         self.assertIn("crash", self.check(1))
 
+    def test_what_a_test_leaves_in_its_temporary_folder_goes_with_the_run(self):
+        # 2026-12-24: folders that tests left in /tmp had filled a disk with 122 GB.
+        self.module("""
+            import pathlib, tempfile
+            class Cases(unittest.TestCase):
+                def test_leaves(self):
+                    made = tempfile.mkdtemp()
+                    child = subprocess.run([sys.executable, "-c", "import tempfile; print(tempfile.mkdtemp())"],
+                                           capture_output=True, text=True, check=True).stdout.strip()
+                    pathlib.Path("made.txt").write_text(made + chr(10) + child)
+        """)
+        self.check(0)
+        made = (self.root / "made.txt").read_text().splitlines()
+        self.assertEqual(len(made), 2)
+        self.assertEqual([path for path in made if os.path.exists(path)], [])
+
     def test_mismatch(self):
         self.module("""
             class Cases(unittest.TestCase):
