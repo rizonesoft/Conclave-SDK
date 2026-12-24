@@ -5,21 +5,21 @@ import type { PaneData } from '../types'
 
 const PANE = 'conclave'
 const REFRESH = 60_000
-const SCRIPT = 'scripts/conclave-pane.py'
+const SCRIPT = 'conclave-pane.py' // ships with the mod and reads the project it is run in
 
 const data = atom({ plugin: 'conclave', key: 'data' } as const, null, { shape: 'data-1' })
 const trouble = atom({ plugin: 'conclave', key: 'trouble' } as const, '', { shape: 'trouble-1' })
 
 // This window's state, the module's own: a reload starts it over, and session.start reads the pane back.
 const win = {
-  root: '', // the project's folder, set only in a person's window on a project that has the script
+  root: '', // the project's folder, set only in a person's window on a Conclave project
   paneUp: false,
   timer: undefined as Timer | undefined,
 }
 
 async function refresh($: EngineInterface) {
   try {
-    const ran = await $.process.run(['python', SCRIPT], { cwd: win.root, timeoutMs: 10_000 })
+    const ran = await $.process.run(['python', `${$.plugin.root}/${SCRIPT}`], { cwd: win.root, timeoutMs: 10_000 })
     if (ran.exitCode !== 0) {
       const msg = ran.stderr.trim().slice(0, 200) || `exit ${ran.exitCode}`
       await update($, trouble, () => `conclave-pane.py: ${msg}`)
@@ -48,6 +48,21 @@ async function start($: EngineInterface) {
   await refresh($)
 }
 
+// A Conclave project has a .conclave folder and a plan, where todo/plan.json says or in its usual place (as conclave-pane.py).
+async function isProject($: EngineInterface, cwd: string) {
+  const is = async (path: string, kind: 'file' | 'dir') =>
+    (await $.fs.stat(`${cwd}/${path}`).catch(() => undefined))?.kind === kind
+  if (!(await is('.conclave', 'dir'))) return false
+  let plan = 'todo/implementation-plan.md'
+  if (await is('todo/plan.json', 'file')) {
+    try {
+      const named = JSON.parse(await $.fs.read(`${cwd}/todo/plan.json`))?.layout?.plan
+      if (typeof named === 'string' && named) plan = named
+    } catch {} // the script says that the file is unreadable, and reads the usual place too
+  }
+  return is(plan, 'file')
+}
+
 function stop() {
   win.timer?.cancel()
   win.timer = undefined
@@ -58,9 +73,9 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    // A person's window only, and only in a project that has the script. Attendance that can't be read counts as nobody.
+    // A person's window only, and only in a Conclave project. Attendance that can't be read counts as nobody.
     if (!e.isInteractive || e.surface === null) return started
-    if (!(await $.fs.exists(`${e.cwd}/${SCRIPT}`).catch(() => false))) return started
+    if (!(await isProject($, e.cwd))) return started
     const env = await $.process.hookEnv().catch(() => undefined)
     if (!env || env.CLAUDE_CODE_SESSION_ATTENDED === '0') return started
     win.root = e.cwd

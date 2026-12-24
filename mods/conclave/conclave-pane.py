@@ -22,9 +22,10 @@ def plan_path():
     if pj.exists():
         try:
             data = json.loads(pj.read_text(encoding="utf-8"))
-            layout = data.get("layout", {})
-            if isinstance(layout, dict) and "plan" in layout:
-                return Path(layout["plan"])
+            layout = data.get("layout") if isinstance(data, dict) else None
+            named = layout.get("plan") if isinstance(layout, dict) else None
+            if isinstance(named, str) and named:  # as isProject in hooks/register.tsx
+                return Path(named)
         except (json.JSONDecodeError, OSError) as exc:
             _errors.append(f"plan.json unreadable, using default plan path: {exc}")
     return Path("todo/implementation-plan.md")

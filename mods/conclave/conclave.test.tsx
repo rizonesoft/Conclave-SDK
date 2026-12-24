@@ -24,10 +24,13 @@ const EMPTY_DATA: PaneData = {
 
 type On = Parameters<Parameters<typeof test>[1]>[1]
 
+const stat = (kind: 'file' | 'dir' | 'other') => ({ value: { kind, size: 0, mtimeMs: 0, isLink: false, version: '1' } })
+
 function setupMocks(on: On, response: PaneData) {
   on('command.register', () => ({ value: { command: 'conclave' } }))
   on('process.hookEnv', () => ({ value: {} }))
-  on('fs.exists', () => ({ value: true }))
+  on('fs.stat', (_, e) => stat(e.path.endsWith('/.conclave') ? 'dir' : 'file'))
+  on('fs.read', () => ({ value: '{}' }))
   on('ui.panes', () => ({ value: [] }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('clock.every', () => ({ value: { id: 'test-timer' } }))
@@ -104,7 +107,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     let processRan = false
     on('command.register', () => ({ value: { command: 'conclave' } }))
     on('process.hookEnv', () => ({ value: {} }))
-    on('fs.exists', () => ({ value: true }))
+    on('fs.stat', (_, e) => stat(e.path.endsWith('/.conclave') ? 'dir' : 'file'))
+  on('fs.read', () => ({ value: '{}' }))
     on('ui.panes', () => ({ value: [] }))
     on('ui.open', () => ({ value: { isPlaced: true } }))
     on('clock.every', () => ({ value: { id: 'test-timer' } }))
@@ -135,7 +139,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
   test(`shows trouble when script exits non-zero on ${surface}`, async ($, on) => {
     on('command.register', () => ({ value: { command: 'conclave' } }))
     on('process.hookEnv', () => ({ value: {} }))
-    on('fs.exists', () => ({ value: true }))
+    on('fs.stat', (_, e) => stat(e.path.endsWith('/.conclave') ? 'dir' : 'file'))
+  on('fs.read', () => ({ value: '{}' }))
     on('ui.panes', () => ({ value: [] }))
     on('ui.open', () => ({ value: { isPlaced: true } }))
     on('clock.every', () => ({ value: { id: 'test-timer' } }))
@@ -152,13 +157,24 @@ for (const surface of ['terminal', 'desktop'] as const) {
   })
 }
 
+const PLAN = 'todo/implementation-plan.md'
+const PROJECT: Record<string, string> = { '.conclave': 'dir', [PLAN]: '# Plan' }
+const NAMED = '{"layout": {"plan": "docs/plan.md"}}'
+
 // What the mod asks of the engine, counted.
-function counted(on: On, has: { script?: boolean; env?: Record<string, string>; panes?: { id: string }[] } = {}) {
-  const seen = { commands: 0, opens: 0, reads: 0, envs: 0, cwd: '' as string | undefined, looked: '', panes: has.panes ?? [] }
+function counted(on: On, has: { files?: Record<string, string>; env?: Record<string, string>; panes?: { id: string }[] } = {}) {
+  const seen = { commands: 0, opens: 0, reads: 0, envs: 0, cwd: '' as string | undefined, argv: [] as readonly string[], panes: has.panes ?? [] }
   const clock = mock.clock(on)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.hookEnv', () => { seen.envs++; return { value: has.env ?? {} } })
-  on('fs.exists', (_, e) => { seen.looked = e.path; return { value: has.script ?? true } })
+  const files = has.files ?? PROJECT // 'dir' for a folder, otherwise the file's text
+  const at = (path: string) => files[path.replace('/tmp/test/', '')]
+  on('fs.stat', (_, e) => {
+    const found = at(e.path)
+    if (found === undefined) throw new Error('ENOENT')
+    return stat(found === 'dir' ? 'dir' : 'file')
+  })
+  on('fs.read', (_, e) => ({ value: at(e.path) ?? '' }))
   on('ui.panes', () => ({ value: seen.panes as never }))
   on('ui.close', () => ({ value: undefined }))
   on('command.register', () => { seen.commands++; return { value: { command: 'conclave' } } })
@@ -166,22 +182,46 @@ function counted(on: On, has: { script?: boolean; env?: Record<string, string>; 
   on('process.run', (_, e) => {
     seen.reads++
     seen.cwd = e.init?.cwd
+    seen.argv = e.argv
     return { value: { exitCode: 0, stdout: JSON.stringify(PLAN_DATA), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   return { seen, clock }
 }
 const WINDOW = { cwd: '/tmp/test', surface: 'terminal', isInteractive: true } as const
 
-test('does nothing in a project without the script', async ($, on) => {
-  const { seen, clock } = counted(on, { script: false })
-  await $.session.start(WINDOW)
-  await clock.advance(180_000)
-  expect(seen.looked).toBe('/tmp/test/scripts/conclave-pane.py')
-  expect([seen.commands, seen.opens, seen.reads, seen.envs]).toEqual([0, 0, 0, 0])
-})
+const OUTSIDE: [string, Record<string, string>][] = [
+  ['an empty folder', {}],
+  ['.conclave and no plan', { '.conclave': 'dir' }],
+  ['a plan and no .conclave', { [PLAN]: '# Plan' }],
+  ['a file named .conclave', { '.conclave': 'text', [PLAN]: '# Plan' }],
+  ['a plan.json whose plan is not there', { '.conclave': 'dir', 'todo/plan.json': NAMED, [PLAN]: '# Plan' }],
+]
+for (const [name, files] of OUTSIDE) {
+  test(`does nothing with ${name}`, async ($, on) => {
+    const { seen, clock } = counted(on, { files })
+    await $.session.start(WINDOW)
+    await clock.advance(180_000)
+    expect([seen.commands, seen.opens, seen.reads, seen.envs]).toEqual([0, 0, 0, 0])
+  })
+}
 
-test("leaves another mod's /conclave alone in a project without the script", async ($, on) => {
-  const { seen } = counted(on, { script: false })
+const INSIDE: [string, Record<string, string>][] = [
+  ['the usual place', PROJECT],
+  ['the place plan.json names', { '.conclave': 'dir', 'todo/plan.json': NAMED, 'docs/plan.md': '# Plan' }],
+  ['the usual place, plan.json unreadable', { ...PROJECT, 'todo/plan.json': '{' }],
+]
+for (const [name, files] of INSIDE) {
+  test(`a Conclave project has /conclave, read by the mod's own script: plan in ${name}`, async ($, on) => {
+    const { seen } = counted(on, { files })
+    await $.session.start(WINDOW)
+    await $.command.run({ command: 'conclave', args: '' })
+    expect([seen.commands, seen.reads, seen.cwd]).toEqual([1, 1, '/tmp/test'])
+    expect(seen.argv[1]).toMatch(/conclave\/conclave-pane\.py$/)
+  })
+}
+
+test("leaves another mod's /conclave alone outside a Conclave project", async ($, on) => {
+  const { seen } = counted(on, { files: {} })
   on('command.run', () => ({ text: 'theirs' }))
   await $.session.start(WINDOW)
   const ran = await $.command.run({ command: 'conclave', args: '' })
