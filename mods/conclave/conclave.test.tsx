@@ -51,6 +51,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /192 of 224/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /86%/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /32 open, 0 withdrawn$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Checked \d+:\d\d:\d\d/ })).toBeDefined()
     await ui.unmount()
   })
 

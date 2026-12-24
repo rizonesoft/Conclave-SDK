@@ -142,7 +142,7 @@ export const register: Register = on => {
               color={plan.percent >= 90 ? 'success' : plan.percent >= 50 ? 'warning' : 'error'}
             />
             <Text dimColor>
-              {plural(plan.open, 'open')}, {plural(plan.withdrawn, 'withdrawn')}
+              {plan.open} open, {plan.withdrawn} withdrawn
             </Text>
           </Box>
         )}
@@ -221,7 +221,7 @@ export const register: Register = on => {
           </Box>
         )}
 
-        <Text dimColor>Checked {now.checked ?? 'not yet'}</Text>
+        <Text dimColor>Checked {now.checked ? new Date(now.checked).toLocaleTimeString() : 'not yet'}</Text>
       </Box>
     )
   })
