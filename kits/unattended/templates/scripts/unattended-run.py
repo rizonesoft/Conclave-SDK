@@ -187,8 +187,7 @@ lib = _load("unattended_lib", HERE / "lib" / "unattended.py")
 
 def tmux(*args: str, check: bool = False) -> subprocess.CompletedProcess:
     try:
-        done = subprocess.run(lib.tmux_command(*args), capture_output=True, text=True, timeout=30,
-                              creationflags=lib.windowless())
+        done = lib.ask_tmux(*args)
     except (OSError, subprocess.SubprocessError) as exc:
         if check:
             raise RunError(f"tmux {args[0]} could not run: {exc}") from None
