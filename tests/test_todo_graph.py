@@ -4840,9 +4840,12 @@ class ThreePassStamp(Stamp):
             type(self).PIN_TEXT = THREE_PASS_PIN
 
     def test_a_reconciliation_must_have_been_eligible(self):
-        with self.subTest("after a completion that was complete"):
-            sha = self.chain(reconciliations=[("none", False)])
-            self.stamp3_refuses(sha, "", verdict="reconciled")
+        with self.subTest("after a completion that was complete, with no work changed since"):
+            self.chain()
+            (self.root / "docs/reviews/note.md").write_text("a note\n", encoding="utf-8")
+            sha = self.commit("a note among the records")
+            self.passed("reconciliation", sha)
+            self.stamp3_refuses(sha, "not one that was complete", verdict="reconciled")
         for label, pin, completion, recs, fragment in (
                 ("below the blocking levels", 'pass_cap = 45\nblocking = ["P1", "P2"]', ("P3", True),
                  [("none", False)], "below the pin's blocking levels"),
@@ -5675,8 +5678,11 @@ class ThreePassStamp(Stamp):
         if restore:
             todo.write_text(text, encoding="utf-8")
             restored = self.commit("restore the promise")
-        else:
+        elif change:
             restored = self.build("another repair")
+        else:  # nothing to review again: a note among the records
+            (self.root / "docs/reviews/note.md").write_text("a note\n", encoding="utf-8")
+            restored = self.commit("a note")
         if ask:
             ask("reconciliation", restored)
         self.passed("reconciliation", restored)
@@ -5722,9 +5728,11 @@ class ThreePassStamp(Stamp):
             with unittest.mock.patch.object(dispatch, "ROOT", self.root):
                 restored = self.restored_after_a_complete_reconciliation(ask=ask)
                 self.assertEqual(asked[-1], restored)
-                # The chain is settled now: the dispatcher takes no further pass.
+                # The chain is settled now: the dispatcher takes no further pass until the work changes again.
+                (self.root / "docs/reviews/note.md").write_text("a note\n", encoding="utf-8")
                 with self.assertRaises(dispatch.Refused):
-                    ask("reconciliation", self.build("one more"))
+                    ask("reconciliation", self.commit("a note"))
+                ask("reconciliation", self.build("repair of a red build"))
             data = self.stamp3(restored, verdict="reconciled")
             self.assertEqual((data["passes_spent"], data["completion"]["candidate"]), (5, restored))
             self.assertTrue(tg.graph(self.root)["D00 T01 §1"].done)
@@ -5836,6 +5844,113 @@ class ThreePassStamp(Stamp):
         todo.write_text(text.replace("- [x] Work.", "- [x] Other work.", 1), encoding="utf-8")
         changed = self.commit("another promise")
         self.assertNotEqual(tg.section_contract(self.root, changed, "D00 T01 §1"), before)
+
+    def test_a_repair_after_a_complete_pass_is_reconciled_once_more_and_stamps(self):
+        # Impossible Fonts D02 T02 §2, 2026-12-19: the build of the reviewed commit was red; its repair could be neither
+        # reviewed nor stamped. The same held for a section whose completion review was complete.
+        for reconciliations in ((("none", False), ("none", False)), (("none", False),)):
+            with self.subTest(passes=len(reconciliations)):
+                self.setUp_again()
+                failed = ("P2", True) if len(reconciliations) == 2 else ("none", False)
+                sha = self.chain(completion=failed, reconciliations=reconciliations)
+                self.assertEqual(self.stamp3(sha, "reconciled")["completion"]["candidate"], sha)
+
+    def test_a_pass_after_a_complete_one_needs_changed_work(self):
+        reviewed = self.chain(completion=("P2", True), reconciliations=[("none", False)])
+        todo = self.root / "todo/00-workspace/TODO-01-a.md"
+        todo.write_text(todo.read_text(encoding="utf-8").replace("- [x] Work.", "- [x] Work. **Corrected 2026-12-24:** a note.", 1),
+                        encoding="utf-8")
+        noted = self.commit("a note in todo/ alone")
+        self.assertFalse(tg.work_changed(self.root, reviewed, noted))
+        self.assertFalse(tg.work_changed(self.root, reviewed, reviewed))
+        self.passed("reconciliation", noted)
+        self.stamp3_refuses(noted, "may end RECONCILIATION: complete", "reconciled")
+        self.assertTrue(tg.work_changed(self.root, reviewed, self.build("repair")))
+        self.assertFalse(tg.work_changed(self.root, self.build("later"), reviewed), "an older commit repairs nothing")
+
+    def test_a_nonblocking_gap_after_a_complete_completion_never_stamps_complete(self):
+        sha = self.chain(reconciliations=[("P3", True)])
+        self.stamp3_refuses(sha, "the verdict is not complete")
+
+    def test_a_repair_after_the_last_pass_the_cap_allows_ships_capped(self):
+        for reconciliations, cap in (((("none", False),), 4), ((), 3)):
+            with self.subTest(cap=cap):
+                self.tearDown()
+                type(self).PIN_TEXT = THREE_PASS_PIN.replace("pass_cap = 45", f"pass_cap = {cap}")
+                try:
+                    self.setUp()
+                    self.chain(completion=("P2", True) if reconciliations else ("none", False),
+                               reconciliations=reconciliations)
+                    sha = self.build("repair of a red build")
+                    self.stamp3_refuses(sha, "", "capped")  # the change is named first
+                    with open(self.root / self.FILE, "a", encoding="utf-8", newline="") as handle:
+                        handle.write(f"\n- Implemented: repaired the build, in {sha[:8]} at work.txt:1; build -> ok\n")
+                    self.stamp3(sha, "capped")
+                finally:
+                    type(self).PIN_TEXT = THREE_PASS_PIN
+
+    def test_work_moved_into_the_records_is_changed_work(self):
+        before = self.build()
+        (self.root / "work.txt").rename(self.root / "docs/reviews/work.txt")
+        self.assertTrue(tg.work_changed(self.root, before, self.commit("moved")))
+
+    def test_a_host_need_filed_as_waiting_later_was_never_answered(self):
+        then = self.needs("windows-host")
+        (self.root / tg.PLAN_CONFIG).write_text(json.dumps({"waiting": ["operator", "windows-host"]}), encoding="utf-8")
+        self.assertFalse(tg.contract_kept(self.root, "D00 T01 §1", then, self.needs("none")))
+
+    def needs(self, value):
+        """Set §1's Needs line and commit it. Returns the commit."""
+        todo = self.root / "todo/00-workspace/TODO-01-a.md"
+        text = re.sub(r"\*\*Needs:\*\* .*", f"**Needs:** {value}", todo.read_text(encoding="utf-8"), count=1)
+        todo.write_text(text, encoding="utf-8")
+        return self.commit(f"Needs: {value}")
+
+    def test_a_waiting_need_answered_after_the_reviews_stamps(self):
+        # ImpossibleSDK D01 T01 §20, 2026-12-23: the operator gave the screen after the last pass.
+        self.start = self.needs("windows-host, operator")
+        sha = self.chain(completion=("P2", True), reconciliations=[("none", False)])
+        self.stamp3_refuses(sha, "still waiting on operator", "reconciled")
+        self.needs("windows-host")
+        self.stamp3(sha, "reconciled")
+
+    def test_any_other_change_of_the_needs_stays_a_changed_promise(self):
+        for before, after in (("windows-host, operator", "operator"), ("operator", "windows-host"),
+                              ("none", "windows-host"), ("windows-host, display-session", "windows-host")):
+            with self.subTest(before=before, after=after):
+                then = self.needs(before)
+                self.assertFalse(tg.contract_kept(self.root, "D00 T01 §1", then, self.needs(after)))
+        self.assertTrue(tg.contract_kept(self.root, "D00 T01 §1", self.needs("operator"), self.needs("none")))
+
+    def test_findings_of_another_section_before_the_plan_review_do_not_refuse_the_stamp(self):
+        # ImpossibleSDK D09 T02 §14, 2026-12-23: the one file between its Started line and its plan review's candidate.
+        other = self.root / "docs/reviews/00-workspace/D00-T01-s2.md"
+        other.write_text("# Review findings\n", encoding="utf-8")
+        self.start = self.commit("findings of section 2")
+        self.stamp3(self.chain())
+
+    def test_the_build_start_is_found_behind_a_merge_that_kept_the_other_side(self):
+        # ImpossibleSDK D07 T01 §12, 2026-12-23: reviewed commits merged with `-s ours` beside their rebased copies.
+        def git(*args):
+            done = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.strip()
+        todo = self.root / "todo/00-workspace/TODO-01-a.md"
+        begun = todo.read_text(encoding="utf-8")
+        line = "> **Started:** 2026-12-22T00:00Z"
+        text = re.sub(r"> \*\*Started:\*\* .*", line, begun, count=1)
+        main = git("rev-parse", "--abbrev-ref", "HEAD")
+        git("checkout", "-q", "-b", "reviewed")
+        todo.write_text(text, encoding="utf-8")
+        reviewed = self.commit("start, as reviewed")
+        git("checkout", "-q", main)
+        self.build("main moved on")
+        todo.write_text(text, encoding="utf-8")
+        landed = self.commit("start, rebased")
+        git("merge", "-q", "-s", "ours", "--no-edit", "reviewed")
+        body = tg.section_text(todo.read_text(encoding="utf-8"), 1)
+        found = tg.build_start(self.root, "todo/00-workspace/TODO-01-a.md", body, "D00 T01 §1")
+        self.assertEqual((found, found == landed), (reviewed, False))
 
     def test_a_section_that_began_under_rotation_is_held_to_it_after_the_switch(self):
         self.tearDown()
