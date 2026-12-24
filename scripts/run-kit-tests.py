@@ -167,7 +167,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--jobs", type=int, default=min(8, 2 * (os.cpu_count() or 1)))
-    parser.add_argument("--timeout", type=float, default=300, help="seconds per process")
+    parser.add_argument("--timeout", type=float, default=900, help="seconds per process: a healthy file took 351 on a busy PC")
     args = parser.parse_args()
     if args.jobs < 1 or not 0 < args.timeout < float("inf"):
         parser.error("jobs and timeout must be positive and finite")
