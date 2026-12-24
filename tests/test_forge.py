@@ -3706,6 +3706,15 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         result = self.update()
         self.assertEqual(result["outcome"], "committed", result)
 
+    def test_a_failed_run_names_its_tests(self):
+        """2026-12-24: "failures=1, skipped=93" alone cost ten more minutes to learn which test it was."""
+        fails = "".join(f"    def test_number_{n}(self): self.assertTrue({n > 5})\n" for n in range(7))
+        (self.target / "test_named.py").write_text(f"import unittest\nclass Some(unittest.TestCase):\n{fails}", encoding="utf-8")
+        code, said = forge._run_tests([sys.executable, "-B", "-m", "unittest", "test_named"], self.target)
+        self.assertEqual((1, "FAILED (failures=6): test_number_0, test_number_1, test_number_2, test_number_3, test_number_4 and 1 more"), (code, said))
+        code, said = forge._run_tests([sys.executable, "-B", "-m", "unittest", "test_named.Some.test_number_6"], self.target)
+        self.assertEqual((0, "OK"), (code, said))
+
     def test_posix_run_tests_reserves_and_releases_fd_before_teardown(self):
         events = []
         fake_proc = type("FakeProc", (), {

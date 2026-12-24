@@ -3418,6 +3418,16 @@ def _kit_tests(target: Path, kit_name: str) -> list[str]:
                   and (target / rel).is_file())
 
 
+def _said_last(text: str, most: int = 5) -> str:
+    """The last line of a test run and, when unittest says FAILED there, the tests it means: without their names every
+    failure cost a second run of the whole suite to find them (2026-12-24)."""
+    line = (text.strip().splitlines() or ["no output"])[-1]
+    if not line.startswith("FAILED"):
+        return line
+    names = list(dict.fromkeys(re.findall(r"^(?:FAIL|ERROR): (\w+)", text, re.M)))
+    return line + (f": {', '.join(names[:most])}" + (f" and {len(names) - most} more" if len(names) > most else "") if names else "")
+
+
 def _log_last_line(log, max_bytes: int = 65536, max_chars: int = 200) -> str:
     """The last non-empty line from the bounded tail of a test log file, reading at most `max_bytes` bytes and
     capping the returned summary line at `max_chars` characters."""
@@ -3426,7 +3436,7 @@ def _log_last_line(log, max_bytes: int = 65536, max_chars: int = 200) -> str:
     log.seek(max(0, end - max_bytes))
     data = log.read(max_bytes)
     text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
-    line = (text.strip().splitlines() or ["no output"])[-1]
+    line = _said_last(text)
     return line[:max_chars]
 
 
@@ -3499,7 +3509,7 @@ def _run_tests(argv: list[str], cwd: Path, run=None, env: dict[str, str] | None 
     if run is not None:
         done = run(argv, cwd=cwd, capture_output=True, text=True, timeout=FLEET_TEST_SECONDS)
         output = (done.stdout or "") + (done.stderr or "")
-        return done.returncode, (output.strip().splitlines() or ["no output"])[-1]
+        return done.returncode, _said_last(output)
     if os.name == "nt":
         job, k32 = _win_job_object()
         if not job:
