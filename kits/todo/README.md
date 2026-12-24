@@ -18,6 +18,8 @@ Additive overlay that brings the Conclave TODO system into a project for Gemini 
 | `scripts/ci_status.py` | The CI state of main: each watched workflow's latest verdict |
 | `scripts/merge_prs.py` | Merges dependency pull requests that pass every safety rule |
 | `.github/workflows/kit-tests.yml` | The kits' own tests on GitHub, in public repositories |
+| `scripts/run-kit-tests.py` | Runs the installed kits' own tests in parallel (`scripts/tests`) |
+| `scripts/hooks/.gitattributes` | The hooks check out with LF everywhere |
 | `scripts/hooks/pre-commit` | Runs `todo-graph.py validate` and `plan --check` on TODO commits |
 
 ## Reading the plan from another program
@@ -25,6 +27,10 @@ Additive overlay that brings the Conclave TODO system into a project for Gemini 
 `python scripts/todo-graph.py query plan` prints the plan as JSON: `title`, `acceptance` and `phases` (number to name) from `todo/plan.json`, and `sections`, every section in plan order with its `ref`, `path`, `title`, `phase`, `depends` and `status` (`verified`, `ready`, `blocked`, or `deferred` when its file is not active). A program that shows the plan reads this instead of parsing `todo/`; an unreadable `todo/plan.json` is refused with exit 2, as every other query.
 
 The plan's acceptance bar is the `acceptance` key of `todo/plan.json` (`null` in the kit), which the generated plan prints under its title. A new project can set it when it is created: `python forge.py init <project> --kit todo --acceptance "every screen in the SPEC works end to end"` writes it into the `todo/plan.json` the install creates, or into one still byte for byte the kit's, and leaves a project's own file alone (the result's `acceptance_applied` and `acceptance_reason` say which).
+
+## The kits' own tests
+
+`python scripts/run-kit-tests.py` runs every test in `scripts/tests`; append test file paths to run only those. It uses twice the CPU count, up to eight processes; `--jobs N` changes that and `--timeout SECONDS` the limit of 300 seconds per process. The unattended kit's slow `test_run.py` is split into groups of four tests at most. An empty run, a count mismatch or a failed process fails the command. It lives in this kit because the `kit-tests` workflow calls it: the `base` kit is copied once and never updated in a project.
 
 ## CI status and dependency merges
 

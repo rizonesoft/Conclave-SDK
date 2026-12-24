@@ -6060,6 +6060,8 @@ class ProcessPlanAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             forge.apply_kit(pathlib.Path(tmp), "todo")
             workflow = (pathlib.Path(tmp) / ".github/workflows/kit-tests.yml").read_text(encoding="utf-8")
+            # The runner comes with its workflow: a project never gets an update of the base kit.
+            self.assertTrue((pathlib.Path(tmp) / "scripts/run-kit-tests.py").is_file())
         self.assertIn("github.event.repository.private == false", workflow)  # a private repository pays for its minutes
         self.assertIn("workflow_dispatch:", workflow)  # a kit roll is pushed with [skip ci]
         self.assertIn("python scripts/run-kit-tests.py", workflow)
