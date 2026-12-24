@@ -4077,7 +4077,7 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(crlf_bytes)
         # The todo kit's own rule stages every hook with LF; the check is for a project that does not have it.
-        (dst.parent / ".gitattributes").unlink(missing_ok=True)
+        (dst.parent / ".gitattributes").write_text("* -text\n", encoding="utf-8")
         subprocess.run(["git", "add", rel], cwd=self.target, check=True, capture_output=True, creationflags=no_win)
         err = forge._verify_written_against_sdk_head(self.target, [rel], {rel: seed}, sdk_head)
         self.assertIsNotNone(err)
