@@ -4356,6 +4356,14 @@ class StopCheckoutScope(unittest.TestCase):
                 self.assertEqual(sessions_boot["demo-run"]["env"][run.ROOT_ENV], expected_b,
                                  "startup rollback must not kill replacement server's session $0")
 
+    def test_a_session_whose_server_exits_under_the_question_is_absent(self):
+        run = load_run_module()
+        replies = [subprocess.CompletedProcess(["tmux"], 1, "", said)
+                   for said in ("server exited unexpectedly\n", "no server running on /tmp/tmux-1000/default\n")]
+        with unittest.mock.patch.object(run.lib.time, "sleep"), \
+                unittest.mock.patch.object(run.lib.subprocess, "run", side_effect=replies):
+            self.assertEqual(run._inspect_session("demo-run"), ("absent", None, None))
+
     @unittest.skipUnless(shutil.which("tmux") is not None and sys.platform != "win32", "live tmux test requires POSIX tmux")
     def test_stop_checkout_live_tmux_production_launch_and_trailing_space_and_refusal(self):
         run = load_run_module()
