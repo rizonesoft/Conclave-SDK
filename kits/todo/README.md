@@ -17,6 +17,7 @@ Additive overlay that brings the Conclave TODO system into a project for Gemini 
 | `scripts/codex-hook-trust.py` | Approves that Codex hook through Codex's own app-server |
 | `scripts/ci_status.py` | The CI state of main: each watched workflow's latest verdict |
 | `scripts/merge_prs.py` | Merges dependency pull requests that pass every safety rule |
+| `.github/workflows/kit-tests.yml` | The kits' own tests on GitHub, in public repositories |
 | `scripts/hooks/pre-commit` | Runs `todo-graph.py validate` and `plan --check` on TODO commits |
 
 ## Reading the plan from another program

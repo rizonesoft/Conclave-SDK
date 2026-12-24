@@ -6047,10 +6047,23 @@ class UnattendedKitTests(unittest.TestCase):
 
 
 class ProcessPlanAuditTests(unittest.TestCase):
-    """process-plan's audit runs the kits' tests and the project's own: neither replaces the other (a project such as
+    """process-plan's audit proves the kits' tests and the project's own: neither replaces the other (a project such as
     a project may keep its script tests in tests/scripts, where kits install theirs under scripts/tests)."""
 
-    def test_the_audit_runs_both_test_folders_in_every_agent_copy(self):
+    def test_the_kits_tests_run_on_github_and_not_in_the_build_queue(self):
+        # 2026-12-24: every run began with scripts/tests, about 20 minutes of a build slot in each of ten projects.
+        for agent in (".agents", ".claude", ".codex"):
+            text = (FORGE_ROOT / "kits/todo/templates" / agent / "skills/process-plan/SKILL.md").read_text(encoding="utf-8")
+            audit = text.split("## 1. Audit the whole plan", 1)[1].split("## ", 1)[0]
+            self.assertNotIn("scripts/tests", audit.split("```")[1], agent)
+            self.assertIn("gh workflow run kit-tests.yml", audit, agent)
+        with tempfile.TemporaryDirectory() as tmp:
+            forge.apply_kit(pathlib.Path(tmp), "todo")
+            workflow = (pathlib.Path(tmp) / ".github/workflows/kit-tests.yml").read_text(encoding="utf-8")
+        self.assertIn("github.event.repository.private == false", workflow)  # a private repository pays for its minutes
+        self.assertIn("workflow_dispatch:", workflow)  # a kit roll is pushed with [skip ci]
+
+    def test_the_audit_names_both_test_folders_in_every_agent_copy(self):
         for agent in (".agents", ".claude", ".codex"):
             text = (FORGE_ROOT / "kits/todo/templates" / agent / "skills/process-plan/SKILL.md").read_text(encoding="utf-8")
             audit = text.split("## 1. Audit the whole plan", 1)[1].split("## ", 1)[0]
