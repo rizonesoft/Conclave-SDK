@@ -101,3 +101,7 @@ class RunnerTest(unittest.TestCase):
                 self.assertIn("timeout", output)
             time.sleep(1)
             self.assertFalse((self.root / "escaped").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

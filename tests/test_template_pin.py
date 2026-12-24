@@ -62,7 +62,8 @@ class TemplateRoutes(unittest.TestCase):
         for paths in ([], ["src/app.cpp"], ["docs/readme.md"]):
             self.assertEqual(review_pin.lenses_for(sched, "plan", paths, False), ["plan"])
             self.assertEqual(review_pin.lenses_for(sched, "round", paths, False), default_round)
-            self.assertEqual(review_pin.lenses_for(sched, "completion", paths, False), ["plan-delivery", "record"])
+            self.assertEqual(review_pin.lenses_for(sched, "completion", paths, False),
+                             ["plan-delivery", "record", "excellence"])
             self.assertEqual(review_pin.lenses_for(sched, "reconciliation", paths, False), default_rec)
 
         # Uncommenting the existing `# concurrency = ...` custom-lens example inside [schedule.lenses] loads cleanly.
@@ -85,13 +86,13 @@ class TemplateRoutes(unittest.TestCase):
             self.assertEqual(review_pin.lenses_for(enabled_sched, "round", matching, False),
                              default_round + ["thread-safety", "memory-safety"])
             self.assertEqual(review_pin.lenses_for(enabled_sched, "completion", matching, False),
-                             ["plan-delivery", "record"])
+                             ["plan-delivery", "record", "excellence"])
             self.assertEqual(review_pin.lenses_for(enabled_sched, "reconciliation", matching, False),
                              default_rec + ["thread-safety", "memory-safety"])
         outside = ["docs/readme.md"]
         self.assertEqual(review_pin.lenses_for(enabled_sched, "plan", outside, False), ["plan"])
         self.assertEqual(review_pin.lenses_for(enabled_sched, "round", outside, False), default_round)
-        self.assertEqual(review_pin.lenses_for(enabled_sched, "completion", outside, False), ["plan-delivery", "record"])
+        self.assertEqual(review_pin.lenses_for(enabled_sched, "completion", outside, False), ["plan-delivery", "record", "excellence"])
         self.assertEqual(review_pin.lenses_for(enabled_sched, "reconciliation", outside, False), default_rec)
 
         # README documents both opt-in lenses, placeholder prefixes, and the same [[schedule.conditional]] snippet.

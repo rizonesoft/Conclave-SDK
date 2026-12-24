@@ -136,6 +136,8 @@ def end_tree(proc):
 
 def reply(kind, lenses, top="none", gaps=False):
     lines = [f"LENS {name}: {'findings' if gaps else 'clean'}" for name in lenses] + [f"HIGHEST: {top}"]
+    if "excellence" in lenses:  # a lens that owes a line of its own
+        lines.append("COMPETITOR: Some Product 4.2")
     if kind == "reconciliation":
         lines.append("RECURRING: none")
     if kind == "plan":
@@ -250,7 +252,7 @@ class FreshInstall(unittest.TestCase):
         self.assertEqual(schedule["replan_cap"], 2)
         self.assertIs(schedule["finding_classes"], True)
         self.assertIs(schedule["threat_model"], True)
-        self.assertEqual(schedule["completion"]["lenses"], ["plan-delivery", "record"])
+        self.assertEqual(schedule["completion"]["lenses"], ["plan-delivery", "record", "excellence"])
         self.assertEqual(len(schedule["rounds"]), 1)
         owned = schedule["plan"]["lenses"] + schedule["rounds"][0]["lenses"] + schedule["completion"]["lenses"]
         self.assertEqual(len(owned), len(set(owned)), "a lens has one owner among plan, the round and completion")
