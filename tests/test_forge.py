@@ -3268,6 +3268,27 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual((self.target / self.STANDARD).read_bytes(), self.old_standard)
         self.assertEqual(self.head(), before)
 
+    def test_the_run_itself_may_take_its_review_kits_between_two_sections(self):
+        # On 2026-12-25 three runs could not take the reviewer that stands in when theirs is out of quota.
+        self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+        (self.target / "build").mkdir(exist_ok=True)
+        marker = self.target / forge.RUN_MARKER
+        for tag, text in (("run-1", "{}"), ("run-1", "[]"), ("run-1", "no json"), ("run-1", '{"session": "run-2"}'),
+                          ("", '{"session": ""}'), (None, '{"session": null}'), (None, '{"session": "run-1"}')):
+            marker.write_text(text)
+            with unittest.mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_TAG": tag or ""}):
+                if tag is None:
+                    del os.environ["CONCLAVE_UNATTENDED_TAG"]
+                self.assertEqual(self.update()["outcome"], "skipped", (tag, text))
+        marker.write_text('{"session": "run-1"}')
+        with unittest.mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_TAG": "run-1"}):
+            for kit in ("unattended", "base"):
+                result = forge.fleet_update_project(self.target, kit)
+                self.assertEqual(result["outcome"], "skipped", result)
+                self.assertIn("under its own run", result["detail"])
+            result = self.update()
+        self.assertEqual(result["outcome"], "committed", result)
+
     def test_work_in_progress_is_never_touched(self):
         # The update happens in a worktree of HEAD, and main moves only by a fast-forward git refuses over a local edit.
         self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")

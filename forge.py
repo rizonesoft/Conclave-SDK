@@ -3012,12 +3012,31 @@ def record_project(target_root: Path, kit_name: str | None = None, *, dry_run: b
     return {"target": target.as_posix(), "dry_run": dry_run, "recorded": recorded, "skipped": skipped}
 
 
-# Where a project marks a live unattended run: a project with one is never updated under it.
+# Where a project marks a live unattended run: nobody else updates a project under it.
 RUN_MARKER = "build/unattended-run.json"
+# What the run itself may take between two sections: files it reads anew each time, never the runner that carries it.
+RUN_MAY_UPDATE = ("todo", "reviewer")
 RUN_LAUNCH_LOCK = "build/unattended-launch.lock"
 SDK_TEST_RUNNER = FORGE_ROOT / "scripts" / "run-kit-tests.py"
 FLEET_TEST_SECONDS = 3600
 FLEET_TEST_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _held_by_a_run(target: Path, kit_name: str) -> str | None:
+    """Why a live unattended run keeps this kit from being updated, or None. The run's own agent, known by the tag that
+    the runner gives every process of a run, may take RUN_MAY_UPDATE: on 2026-12-25 three runs of many hours could not take the reviewer that
+    stands in when theirs is out of quota."""
+    if not (target / RUN_MARKER).exists():
+        return None
+    try:
+        run = json.loads((target / RUN_MARKER).read_text(encoding="utf-8"))["session"]
+    except (OSError, ValueError, KeyError, TypeError):
+        run = None
+    if not run or run != os.environ.get("CONCLAVE_UNATTENDED_TAG"):
+        return f"a live or unended unattended run ({RUN_MARKER}); update it after the run ends"
+    if kit_name not in RUN_MAY_UPDATE:
+        return f"the {kit_name} kit is not updated under its own run; it is taken when the run ends"
+    return None
 
 
 @contextlib.contextmanager
@@ -3675,7 +3694,8 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
     `main` move, by a fast-forward that git refuses when `main` moved meanwhile or would overwrite a local edit. So the
     project's own tree is never half updated: a crash, a failed test or an edit made while the tests ran leaves it as
     it was. A project off main, or with a live unattended run, is skipped, and so is a kit whose SDK sources have
-    uncommitted changes (a project commit names the SDK commit its bytes came from).
+    uncommitted changes (a project commit names the SDK commit its bytes came from). Only the run's own agent may take
+    the todo and the reviewer kit, between two sections.
 
     A project's fine-tuned mechanics take precedence over the kit (owner rule, 2026-12-01): a file both sides changed
     is replaced only when the project's copy is still standard, byte for byte a version the SDK once shipped. A copy
@@ -3695,8 +3715,8 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
         return result("skipped", "not a git repository")
     if _git(target, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "main":
         return result("skipped", "not on main")
-    if (target / RUN_MARKER).exists():
-        return result("skipped", f"a live or unended unattended run ({RUN_MARKER}); update it after the run ends")
+    if held := _held_by_a_run(target, kit_name):
+        return result("skipped", held)
     base = _git(target, "rev-parse", "HEAD").stdout.strip()
     _git(target, "worktree", "prune")  # a worktree an earlier update lost in a crash
     scratch = Path(tempfile.mkdtemp(prefix="fleet-update-"))
@@ -3859,7 +3879,7 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             with _fleet_publish_lock(target):
                 if _git(target, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "main":
                     return result("failed", "HEAD moved off main while tests ran; the project is as it was")
-                if (target / RUN_MARKER).exists():
+                if _held_by_a_run(target, kit_name):
                     return result("failed", f"a live or unended unattended run ({RUN_MARKER}) started while tests "
                                             "ran; the project is as it was")
                 # Push directly to refs/heads/main with updateInstead and a lease on `base`: git atomically checks
