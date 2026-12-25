@@ -3141,7 +3141,9 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
                 unittest.mock.patch.object(forge.shutil, "which", return_value="/usr/bin/bosun"):
             result = forge.fleet_update_project(self.target, "todo", run=run)
         self.assertEqual(result["outcome"], "committed", result)
-        self.assertEqual(ran, [[sys.executable, "-B", "-m", "unittest", "test_x"]])
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(ran[0][:4], [sys.executable, "-B", str(forge.SDK_TEST_RUNNER), "--jobs"])
+        self.assertEqual(pathlib.Path(ran[0][-1]).parts[-3:], ("scripts", "tests", "test_x.py"))
 
     def test_a_standard_copy_an_older_kit_left_is_brought_up_to_date_tested_and_committed(self):
         # Both sides changed, but the project's copy is a version the SDK shipped: nothing of its own to keep.
@@ -3715,6 +3717,19 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual((1, "FAILED (failures=6): test_number_0, test_number_1, test_number_2, test_number_3, test_number_4 and 1 more"), (code, said))
         code, said = forge._run_tests([sys.executable, "-B", "-m", "unittest", "test_named.Some.test_number_6"], self.target)
         self.assertEqual((0, "OK"), (code, said))
+        tests = self.target / "scripts" / "tests"
+        tests.mkdir(parents=True, exist_ok=True)
+        (self.target / "test_named.py").replace(tests / "test_named.py")
+        (self.target / "scripts" / "own_tool.py").write_text("ANSWER = 42", encoding="utf-8")
+        (tests / "test_fine.py").write_text("import unittest\nfrom scripts.own_tool import ANSWER\nclass Fine(unittest.TestCase):\n"
+                                            "    def test_it(self): self.assertEqual(ANSWER, 42)\n", encoding="utf-8")
+        beside = [sys.executable, "-B", str(forge.SDK_TEST_RUNNER)]
+        code, said = forge._run_tests([*beside, str(tests / "test_named.py"), str(tests / "test_fine.py")], self.target)
+        self.assertEqual(1, code)
+        self.assertRegex(said, r"^8 tests run, 6 failures, 0 errors, .*: test_number_0, .* and 1 more$")
+        code, said = forge._run_tests([*beside, str(tests / "test_fine.py")], self.target)
+        self.assertEqual(0, code)  # and the project's own scripts are the ones imported
+        self.assertRegex(said, "^1 tests run, 0 failures, 0 errors")
 
     def test_posix_run_tests_reserves_and_releases_fd_before_teardown(self):
         events = []
@@ -3946,8 +3961,7 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         subprocess.run(["git", "commit", "-qam", "pre-ledger reviewer"], cwd=self.target, check=True,
                        capture_output=True, creationflags=no_win)
         with unittest.mock.patch.object(
-                forge, "_kit_tests",
-                return_value=["test_review_ledger.Pure.test_a_class_in_prose_or_quoted_output_is_not_read"]):
+                forge, "_kit_tests", return_value=["test_review_ledger"]):
             result = forge.fleet_update_project(self.target, "reviewer")
         self.assertEqual(result["outcome"], "committed", result)
         self.assertFalse((self.target / "scripts" / "tests" / "__pycache__").exists())

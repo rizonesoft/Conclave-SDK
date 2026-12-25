@@ -3015,6 +3015,7 @@ def record_project(target_root: Path, kit_name: str | None = None, *, dry_run: b
 # Where a project marks a live unattended run: a project with one is never updated under it.
 RUN_MARKER = "build/unattended-run.json"
 RUN_LAUNCH_LOCK = "build/unattended-launch.lock"
+SDK_TEST_RUNNER = FORGE_ROOT / "scripts" / "run-kit-tests.py"
 FLEET_TEST_SECONDS = 3600
 FLEET_TEST_MAX_BYTES = 16 * 1024 * 1024
 
@@ -3422,7 +3423,7 @@ def _said_last(text: str, most: int = 5) -> str:
     """The last line of a test run and, when unittest says FAILED there, the tests it means: without their names every
     failure cost a second run of the whole suite to find them (2026-12-24)."""
     line = (text.strip().splitlines() or ["no output"])[-1]
-    if not line.startswith("FAILED"):
+    if not line.startswith("FAILED") and not re.match(r"\d+ tests run, (?!0 failures, 0 errors)", line):
         return line
     names = list(dict.fromkeys(re.findall(r"^(?:FAIL|ERROR): (\w+)", text, re.M)))
     return line + (f": {', '.join(names[:most])}" + (f" and {len(names) - most} more" if len(names) > most else "") if names else "")
@@ -3822,7 +3823,10 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             return result("skipped", f"{', '.join(own)}: merged, but the {kit_name} kit has no tests to prove it: merge by hand")
         summary = "not run"
         if tests:
-            argv = [sys.executable, "-B", "-m", "unittest", *tests]
+            # Side by side: one after the other the reviewer kit held a build slot for 12 minutes in each project,
+            # for tests that take 73 seconds this way (2026-12-25).
+            argv = [sys.executable, "-B", str(SDK_TEST_RUNNER), "--jobs", "4", "--timeout", str(FLEET_TEST_SECONDS),
+                    *(str(tree / "scripts" / "tests" / f"{name}.py") for name in tests)]
             tests_dir = str(tree / "scripts" / "tests")
             test_env = dict(os.environ)
             test_env["PYTHONDONTWRITEBYTECODE"] = "1"
