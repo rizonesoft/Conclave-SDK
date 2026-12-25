@@ -715,15 +715,18 @@ def atomic_write(path, text):
 # past Python's digit limit raises). A review is at most MAX_OUTPUT_BYTES, so it has at most MAX_OUTPUT_BYTES + 1 lines,
 # and the count's width follows from that: whatever `record` writes, the reader reads.
 ROUND_HEADING = re.compile(r"^## Round ([0-9]{1,6}): (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
-# `Type` is the review type Office's rounds recorded from 2026-11-08 until its pin's `type` key went: read, never written.
-ROUND_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped|Type): (\S.*)$")
+# Fields that projects' own dispatchers of November 2026 wrote before they took this one: read as they stand, at most
+# once each, never written and never what makes a pass count. Without them those files take no further round.
+FORMER = "Type|Policy|Execution|Attempt reviewer|Attempt model|Attempt cli"
+FORMER_KEYS = {name.lower().replace(" ", "_") for name in FORMER.split("|")}
+ROUND_LINE = re.compile(rf"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped|{FORMER}): (\S.*)$")
 # The one-pass completion review, recorded beside the rounds and never counted as one. It always carries Lines, Digest
 # and the Candidate commit it reviewed; the writer's notes after it (its `- Filed:` lines) run to the next `## ` line.
 COMPLETION_HEADING = re.compile(r"^## Completion review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
 PLAN_HEADING = re.compile(r"^## Plan review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
 RECONCILIATION_HEADING = re.compile(
     r"^## Reconciliation review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
-COMPLETION_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
+COMPLETION_LINE = re.compile(rf"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped|{FORMER}): (\S.*)$")
 WRITER_MODEL_ENV = "CONCLAVE_WRITER_MODEL"
 WRITER_MODEL = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}\Z")
 WRITER_MODEL_CONTEXT_SUFFIX = re.compile(r"\[[0-9]+[kKmM]\]\Z")
@@ -938,10 +941,10 @@ def _read_findings(text):
                 if sealed is not None or not DIGEST.fullmatch(value):
                     return None, head
                 sealed = value
-            elif key == "type":
-                if "type" in entry or not LENS_NAME.fullmatch(value):
+            elif key in FORMER_KEYS:
+                if key in entry:
                     return None, head
-                entry["type"] = value
+                entry[key] = value
             elif entry[key] is not None or (key == "candidate" and not CANDIDATE.fullmatch(value)):
                 return None, head
             elif key == "writer_model":
