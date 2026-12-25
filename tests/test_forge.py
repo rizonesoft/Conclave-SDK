@@ -3098,6 +3098,10 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
+        self.suite_program = forge._suite_program
+        here = unittest.mock.patch.object(forge, "_suite_program", return_value=None)  # never this computer's own server
+        here.start()
+        self.addCleanup(here.stop)
         forge.apply_kit(self.target, "todo", agent="claude")
         (self.target / ".gitignore").write_text("build/\n", encoding="utf-8")  # where a run's marker lives
         for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
@@ -3144,6 +3148,31 @@ class FleetUpdateTests(KitFixture, unittest.TestCase):
         self.assertEqual(len(ran), 1)
         self.assertEqual(ran[0][:4], [sys.executable, "-B", str(forge.SDK_TEST_RUNNER), "--jobs"])
         self.assertEqual(pathlib.Path(ran[0][-1]).parts[-3:], ("scripts", "tests", "test_x.py"))
+
+    def test_a_long_suite_runs_on_the_server_and_only_a_pass_there_counts(self):
+        # 2026-12-25: on a full computer the reviewer kit's tests took 23 minutes in each project, on the server 3.
+        names = [f"test_{n}" for n in "abcd"]
+        for there, outcome, ran_here in ((0, "committed", 0), (1, "committed", 1), (69, "committed", 1), (1, "failed", 1)):
+            with self.subTest(there=there, outcome=outcome):
+                self.commit_bytes(self.STANDARD, self.old_standard, b"an even older recorded install\n")
+                ran = []
+
+                def tests(argv, cwd, run=None, env=None):
+                    ran.append(argv)
+                    if argv[:2] == ["/usr/bin/bosun", "suite"]:
+                        return there, "4 test files, 0 failed, on somebody@a-server in 9 s"
+                    return (1, "FAILED") if outcome == "failed" else (0, "OK")
+
+                with unittest.mock.patch.object(forge, "_kit_tests", return_value=names), \
+                        unittest.mock.patch.object(forge, "_run_tests", tests), \
+                        unittest.mock.patch.object(forge, "_suite_program", return_value="/usr/bin/bosun"):
+                    result = forge.fleet_update_project(self.target, "todo")
+                self.assertEqual(result["outcome"], outcome, result)
+                self.assertEqual(ran[0], ["/usr/bin/bosun", "suite", *(f"scripts/tests/{n}.py" for n in names)])
+                self.assertEqual(len(ran) - 1, ran_here)
+                said = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=self.target, capture_output=True, text=True).stdout
+                self.assertNotIn("a-server", said)  # a public repository names no machine
+        self.assertIsNone(self.suite_program(1))
 
     def test_a_standard_copy_an_older_kit_left_is_brought_up_to_date_tested_and_committed(self):
         # Both sides changed, but the project's copy is a version the SDK shipped: nothing of its own to keep.

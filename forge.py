@@ -3438,6 +3438,11 @@ def _kit_tests(target: Path, kit_name: str) -> list[str]:
                   and (target / rel).is_file())
 
 
+def _suite_program(files: int) -> str | None:
+    """`bosun`, whose `suite` runs test files on another machine, when a kit has enough of them to be worth the way there."""
+    return shutil.which("bosun") if files > 3 and os.name != "nt" else None
+
+
 def _said_last(text: str, most: int = 5) -> str:
     """The last line of a test run and, when unittest says FAILED there, the tests it means: without their names every
     failure cost a second run of the whole suite to find them (2026-12-24)."""
@@ -3852,7 +3857,12 @@ def fleet_update_project(target_root: Path, kit_name: str, *, test: bool = True,
             test_env["PYTHONDONTWRITEBYTECODE"] = "1"
             test_env["PYTHONPATH"] = tests_dir + (os.pathsep + test_env["PYTHONPATH"]
                                                   if test_env.get("PYTHONPATH") else "")
-            code, summary = _run_tests(argv, tree, run, env=test_env)
+            code, bosun = 1, _suite_program(len(tests)) if run is None else None
+            if bosun:  # 3 minutes there, where a full computer here took 23. Only a pass counts: any other answer is tested here
+                code, _ = _run_tests([bosun, "suite", *(f"scripts/tests/{name}.py" for name in tests)], tree)
+                summary = f"{len(tests)} files passed through bosun suite"
+            if code != 0:
+                code, summary = _run_tests(argv, tree, run, env=test_env)
             if code != 0:
                 return result("failed", f"{kit_name} tests failed ({summary}); the project is as it was")
         kept = f" Merged, with the project's own lines kept: {', '.join(own)}." if own else ""
