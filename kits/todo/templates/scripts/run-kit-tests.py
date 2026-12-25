@@ -38,6 +38,7 @@ def cases(suite):
 def worker(path, selection, report):
     if os.name == "nt":
         windows_job()
+    sys.path.append(str(Path(__file__).resolve().parents[1]))  # a project's test may import its own `scripts.x`
     if selection == "total":
         data = unittest.TestLoader().discover(str(path)).countTestCases()
     else:

@@ -3472,7 +3472,7 @@ class ControlCommandTest(unittest.TestCase):
     def test_a_refused_preflight_leaves_its_fail_lines_in_the_file(self):
         script = self.project / "refuses.py"
         script.write_text("print('PASS git'); print('FAIL room: 2 GB free'); print('FAIL agent: too old'); raise SystemExit(1)")
-        real = subprocess.Popen
+        real = subprocess.Popen  # window-exempt: a mock wrapper; the script under test passes its own flags
         with unittest.mock.patch.object(self.run.subprocess, "Popen",
                                         lambda args, **kw: real([sys.executable, str(script)], **kw)), \
                 unittest.mock.patch.object(self.run, "effective_conclave_have", return_value=""):
@@ -3669,7 +3669,7 @@ class RunHostTest(unittest.TestCase):
             caught_up()
         self.assertEqual((here / "build" / "own.txt").read_text(encoding="utf-8"), "mine")
         (here / "build" / "own.txt").unlink()
-        real = subprocess.run
+        real = subprocess.run  # window-exempt: a mock wrapper; the script under test passes its own flags
 
         def edited(args, *rest, **kept):
             if "fetch" in args:
