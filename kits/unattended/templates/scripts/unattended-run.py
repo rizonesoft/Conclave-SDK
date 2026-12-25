@@ -342,7 +342,12 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
                             creationflags=lib.windowless())
     deadline = time.monotonic() + limit
     spoken = locale.getpreferredencoding(False)  # the preflight's own output encoding
-    pending, overran = b"", False
+    pending, overran, spoke = b"", False, []
+
+    def say(line: str) -> None:
+        spoke.append(line)
+        print(line, file=out, flush=True)
+
     try:
         with proc.stdout as pipe:
             while True:
@@ -359,9 +364,9 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
                     break
                 *lines, pending = (pending + chunk).split(b"\n")
                 for line in lines:
-                    print(line.decode(spoken, "replace").rstrip(), file=out, flush=True)
+                    say(line.decode(spoken, "replace").rstrip())
             if pending:
-                print(pending.decode(spoken, "replace").rstrip(), file=out, flush=True)
+                say(pending.decode(spoken, "replace").rstrip())
         if not overran:
             try:
                 proc.wait(timeout=max(0, deadline - time.monotonic()))
@@ -378,9 +383,12 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
     if hung:  # it arrived as the preflight ended: the operator who closed the window starts nothing
         raise SystemExit(129)
     if overran:
-        print(f"FAIL preflight: ran past {limit}s; it and its checks were ended", file=out, flush=True)
-        return 1
-    return proc.returncode
+        say(f"FAIL preflight: ran past {limit}s; it and its checks were ended")
+    code = 1 if overran else proc.returncode
+    if code:
+        keep_start_failure(root, "; ".join([line for line in spoke if line.startswith("FAIL")] or spoke[-1:]
+                                           or ["the preflight failed without a word"]))
+    return code
 
 
 def _end_preflight(proc: subprocess.Popen, tag: str) -> None:
@@ -2895,20 +2903,46 @@ RUNNER_LABEL = {"claude": "Claude", "codex": "Codex", "agy": "Gemini"}
 DESKTOP_MARK = "X-Conclave-Project"
 
 
+# A window whose run failed waits for Enter so that the reason can be read, and closes by itself after 10 minutes, so
+# that nobody finds a desk full of dead windows. The wait ends well either way: Windows Terminal keeps the tab of a
+# command that failed. A refused start's reason stays in START_FAILED.
+CLOSES = "Press Enter to close. It closes by itself in 10 minutes."
+WAIT = "read -r -t 600 _ || true"
+START_FAILED = "build/unattended-start-failed.txt"
+
+
+def keep_start_failure(root: Path, why: str) -> None:
+    """The reason a start was refused, where it can be read after its window closed. A folder that cannot be written
+    (a drive gone, a full disk) leaves the printed reason alone."""
+    try:
+        (root / START_FAILED).parent.mkdir(exist_ok=True)
+        lib.write_atomic(root / START_FAILED, f"{time.strftime('%Y-%m-%d %H:%M:%S')} {why}\n")
+    except OSError:
+        pass
+
+
+def forget_start_failure(root: Path) -> None:
+    """A new start: the reason of an older refusal goes. One that cannot be removed never holds the start up."""
+    try:
+        (root / START_FAILED).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def start_command(agent: str) -> str:
     """The shell command every launcher of the run runs in the project (the Linux entry here, the Windows shortcut
     through wsl.exe): start the run on `agent`, then attach to it with keyboard and mouse (a run already going is
     just attached, its start refused); when there is no run to attach to, say so and wait for Enter."""
     return (f"python3 scripts/unattended-run.py start --agent {agent}; "
             "python3 scripts/unattended-run.py attach || "
-            "{ echo 'The run did not start: the reason is above. Press Enter to close.'; read -r _; }")
+            f"{{ echo 'The run did not start: the reason is above. {CLOSES}'; {WAIT}; }}")
 
 
 def watch_command() -> str:
     """The shell command the Windows "Watch run" shortcut runs in the project: attach with keyboard and mouse (detach
     with Ctrl-b d, and the window closes); when there is no run to watch, say so and wait for Enter."""
     return ("python3 scripts/unattended-run.py attach || "
-            "{ echo 'There is no run to watch: the reason is above. Press Enter to close.'; read -r _; }")
+            f"{{ echo 'There is no run to watch: the reason is above. {CLOSES}'; {WAIT}; }}")
 
 
 def stop_command() -> str:
@@ -2917,7 +2951,7 @@ def stop_command() -> str:
     # No double quote: the Windows command line between PowerShell and wsl.exe strips them.
     return ("read -r -p 'Stop the unattended run? Type y and press Enter: ' answer; "
             "case $answer in y) python3 scripts/unattended-run.py stop;; *) echo 'Not stopped.';; esac; "
-            "echo 'Press Enter to close.'; read -r _")
+            f"echo '{CLOSES}'; {WAIT}")
 
 
 def desktop_entry(root: Path, profile: dict, agent: str) -> str:
@@ -3031,8 +3065,10 @@ def send(root: Path, host: str, folder: str, command: str, argv: list[str]) -> i
     code = subprocess.run(["ssh", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
                            *terminal, host, f"bash -lc {shlex.quote(script)}"], creationflags=lib.windowless()).returncode
     if code == 255:  # ssh's own failure, never the launcher's
-        print(f"unattended-run: {host} could not be reached, or the connection to it was lost; a run there goes on "
-              "without it", file=sys.stderr)
+        why = f"{host} could not be reached, or the connection to it was lost; a run there goes on without it"
+        print(f"unattended-run: {why}", file=sys.stderr)
+        if command == "start":
+            keep_start_failure(root, why)
     elif command == "status":
         print(f"host: {host} ({folder})\nshortcuts: {shortcut_state(root)}", flush=True)
     return code
@@ -3073,6 +3109,8 @@ def main(argv: list[str] | None = None) -> int:
         print("unattended-run: the run lives in tmux, on Linux and in WSL: run this in WSL", file=sys.stderr)
         return 1
     root = Path(args.root).resolve()
+    if args.command == "start":
+        forget_start_failure(root)
     try:
         if args.command in ("start", "status", "attach", "stop") and (away := run_host(root)):
             words = sys.argv[1:] if argv is None else list(argv)
@@ -3094,12 +3132,11 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         sys.stdout, sys.stderr = Unfailing(sys.stdout), Unfailing(sys.stderr)
         return stop(root)
-    except UsageError as exc:
+    except (UsageError, RunError, lib.ProfileError, lib.LaunchError) as exc:
         print(f"unattended-run: {exc}", file=sys.stderr)
-        return 2
-    except (RunError, lib.ProfileError, lib.LaunchError) as exc:
-        print(f"unattended-run: {exc}", file=sys.stderr)
-        return 1
+        if args.command == "start":
+            keep_start_failure(root, str(exc))
+        return 2 if isinstance(exc, UsageError) else 1
 
 
 if __name__ == "__main__":
