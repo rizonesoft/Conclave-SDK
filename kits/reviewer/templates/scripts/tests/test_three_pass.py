@@ -765,6 +765,18 @@ class Caps(ThreePass):
         self.refused("reconciliation", again, "has spent its 5 review passes (pass_cap) and ships (at_cap)")
         del last
 
+    def test_a_long_chain_is_asked_whether_its_mechanism_is_the_fault(self):
+        # 2026-12-25: 15 reconciliations hardened an HTML parser that the section never needed, and no pass said so.
+        self.base = self.commit("room", {".conclave/reviewers.toml": PIN.replace("pass_cap = 5", "pass_cap = 12")})
+        self.gaps_until_refused(["P2"] * 6)  # the completion and five reconciliations
+        asked = [c["stdin"] for c in self.calls()]
+        self.assertFalse([a for a in asked if "MECHANISM:" in a], "a chain of the usual length is left alone")
+        last = self.commit("repair 6", {"src/app/a.py": "x = 60\n"})
+        self.resolve(last)
+        self.ok("reconciliation", last, gaps=True, top="P2")
+        self.assertIn("MECHANISM: replace, <", self.calls()[-1]["stdin"])
+        self.assertIn("5 reconciliations have returned", self.calls()[-1]["stdin"])
+
     def test_a_pin_that_holds_at_the_cap_keeps_the_section_blocked(self):
         self.base = self.commit("hold", {".conclave/reviewers.toml": PIN.replace("pass_cap = 5",
                                                                                  'pass_cap = 4\nat_cap = "hold"')})

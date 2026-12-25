@@ -1252,6 +1252,24 @@ THREAT_MODEL_RUBRIC = (
 )
 
 
+MECHANISM_FROM = 5  # returned reconciliations; 9 in 10 sections need 3 or fewer (431 sections, 2026-12-25)
+
+
+def mechanism_block(returned):
+    """The prompt section a long chain gets, or "" while it is short. On 2026-12-25 a section took 15 reconciliations
+    of a script that looked for a name in the project's own seven pages: each repair taught its HTML parser one more
+    trick, and no pass asked whether it needed a parser. Advice to both sides; no reply is refused over it."""
+    if returned < MECHANISM_FROM:
+        return ""
+    return (f"\n\n## Is it the mechanism? (asked by scripts/review-dispatch.py: {returned} reconciliations have returned)"
+            "\n\nWhen each repair closes what was named and the next pass finds its neighbour, the mechanism is the "
+            "fault, not the case. Before the gaps write one line, `MECHANISM: keep, <why>` or `MECHANISM: replace, <the "
+            "simplest design in which this whole class of gaps cannot exist, and what it may delete>`. Look at who "
+            "really produces the input and what the section is for: a scan of the project's own files needs no defence "
+            "against an attacker who cannot write them. Such a design keeps every result the section promises. Where the "
+            "section's text demands the mechanism itself, say that it needs `todo-graph.py replan`.\n")
+
+
 def severity_rubric(schedule=None):
     """The severity rubric appended to a pass: base `SEVERITY_RUBRIC`, plus `THREAT_MODEL_RUBRIC` when the pin
     enables `threat_model = true`."""

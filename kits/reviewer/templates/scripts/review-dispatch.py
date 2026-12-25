@@ -532,11 +532,12 @@ def run(argv, stdin_text, timeout, watched):
 
 
 def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=None, threat_model_text=None,
-           done_when_text=None, stand_in=None):
+           done_when_text=None, stand_in=None, returned=0):
     """Run the writer's one reviewer, and the pin's [fallback] when that one returned no review (`stand_in` says which
     of the two a call is; None, for both in turn). Returns the summary dict: `reviewer` is None when no review came
     back, and `failover` names each reviewer that returned none and why. `plan` is the scheduled step (see `scheduled`):
-    its effort replaces the reviewer's, and its lenses are appended to the prompt and recorded.
+    its effort replaces the reviewer's, and its lenses are appended to the prompt and recorded. `returned` is how many
+    reconciliations the section's chain holds: a long one is asked whether the mechanism is wrong.
 
     Under the three-pass policy a reply is a review only when it is complete: it ends with the verdict lines of its
     kind and carries one `LENS <name>:` line per scheduled lens. An incomplete reply is returned with `reviewer` None
@@ -549,7 +550,7 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
         if name is None:
             raise Refused(f"the reviewer pin has no route for writer {writer!r}")
         first = review(pin, writer, prompt_path, timeout, plan, kind, ledger, threat_model_text, done_when_text,
-                       stand_in=False) if stand_in is None else None
+                       stand_in=False, returned=returned) if stand_in is None else None
         if first is not None:
             # The pin's [fallback] reads the pass only when its own reviewer returned none: an incomplete reply is
             # that reviewer's to send again.
@@ -557,7 +558,7 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
                 return first
             renew_section_lock(timeout)
             second = review(pin, writer, prompt_path, timeout, plan, kind, ledger, threat_model_text, done_when_text,
-                            stand_in=True)
+                            stand_in=True, returned=returned)
             return {**second, "failover": first["failover"] + second["failover"]}
     try:
         prompt = Path(prompt_path).read_text(encoding="utf-8")
@@ -593,6 +594,8 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
         prompt = prompt.rstrip("\n") + review_pin.class_rule(schedule)
         if kind == "reconciliation":
             prompt = prompt.rstrip("\n") + ledger_block(ledger or empty_ledger())
+    if three_pass and kind == "reconciliation":
+        prompt = prompt.rstrip("\n") + review_pin.mechanism_block(returned)
     if kind in ("plan", "round", "completion", "reconciliation") and threat_model_text:
         prompt = prompt.rstrip("\n") + review_pin.threat_model_block(threat_model_text, kind=kind)
     if kind == "completion" and done_when_text:
@@ -6300,9 +6303,13 @@ def main(argv=None):
         if three_pass and review_pin.finding_classes(schedule) and args.kind == "reconciliation" and args.record:
             ledger = build_ledger(existing_findings(Path(args.record), "reconciliation"),
                                   schedule.get("blocking", list(review_pin.SEVERITIES)), repo_root=ROOT)
+        returned = 0
+        if three_pass and args.kind == "reconciliation" and args.record:
+            chain = read_findings(existing_findings(Path(args.record), "reconciliation"))
+            returned = sum(returned_one_pass(e, "reconciliation") for e in (chain or {}).get("reconciliations", []))
         threat_model_text = check_section_threat_model(args.kind, args.record, args.candidate, schedule) if three_pass else None
         result = review(pin, args.writer, args.prompt, args.timeout, plan, args.kind, ledger,
-                        threat_model_text=threat_model_text, done_when_text=done_when_text)
+                        threat_model_text=threat_model_text, done_when_text=done_when_text, returned=returned)
         result["writer_model"] = writer_model
     except (Refused, Unrecorded, OSError) as exc:
         print("review-dispatch refused: " + str(exc), file=sys.stderr)
