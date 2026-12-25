@@ -1270,8 +1270,9 @@ class ForgeProvisionTests(unittest.TestCase):
     def test_reviewer_kit_dispatcher_tests_pass(self):
         tests = FORGE_ROOT / "kits/reviewer/templates/scripts/tests"
         # The suite drives a fake reviewer through real git repositories for the three-pass order (about five
-        # minutes on Windows, where each reviewer process tree is ended with taskkill); the limit only catches a hang.
-        result = run_kit_suite(tests, 900)
+        # minutes on Windows, where each reviewer process tree is ended with taskkill); the limit only catches a hang:
+        # six minutes on a free computer passed 15 on one with three test runs and eight agents at work.
+        result = run_kit_suite(tests, 1800)
         self.assertTrue(result["passed"], suite_failure(result))
 
     def test_automations_kit_install_doctor_and_detection(self):
