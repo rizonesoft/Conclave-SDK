@@ -715,7 +715,8 @@ def atomic_write(path, text):
 # past Python's digit limit raises). A review is at most MAX_OUTPUT_BYTES, so it has at most MAX_OUTPUT_BYTES + 1 lines,
 # and the count's width follows from that: whatever `record` writes, the reader reads.
 ROUND_HEADING = re.compile(r"^## Round ([0-9]{1,6}): (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
-ROUND_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
+# `Type` is the review type Office's rounds recorded from 2026-11-08 until its pin's `type` key went: read, never written.
+ROUND_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped|Type): (\S.*)$")
 # The one-pass completion review, recorded beside the rounds and never counted as one. It always carries Lines, Digest
 # and the Candidate commit it reviewed; the writer's notes after it (its `- Filed:` lines) run to the next `## ` line.
 COMPLETION_HEADING = re.compile(r"^## Completion review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
@@ -937,6 +938,10 @@ def _read_findings(text):
                 if sealed is not None or not DIGEST.fullmatch(value):
                     return None, head
                 sealed = value
+            elif key == "type":
+                if "type" in entry or not LENS_NAME.fullmatch(value):
+                    return None, head
+                entry["type"] = value
             elif entry[key] is not None or (key == "candidate" and not CANDIDATE.fullmatch(value)):
                 return None, head
             elif key == "writer_model":

@@ -860,6 +860,9 @@ class Dispatch(Harness):
         self.assertRegex(text, r"\n- Digest: [0-9a-f]{16}\n")
         self.assertEqual(len(module.read_rounds(text)), 1)
         self.assertIsNone(module.read_rounds(text.replace("needs-attention", "approve")))
+        typed = text.replace("- Lines: ", "- Type: adversarial\n- Lines: ")  # Office's rounds of November 2026 name their type
+        self.assertEqual(module.read_rounds(typed)[0]["type"], "adversarial")
+        self.assertIsNone(module.read_rounds(typed.replace("- Type: adversarial", "- Type: adversarial\n- Type: adversarial")))
         # A CRLF checkout of the same file still reads, and its digest still matches.
         self.assertEqual(len(module.read_rounds(text.replace("\n", "\r\n"))), 1)
 
