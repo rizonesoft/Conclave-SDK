@@ -72,6 +72,7 @@ a review outside a section, take the files from `--paths`. The summary of a retu
 import argparse
 import unicodedata
 import atexit
+import calendar
 import contextlib
 import ctypes
 from datetime import datetime, timezone
@@ -83,6 +84,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -240,6 +242,9 @@ def command(reviewer, executable, prompt, prompt_path, output_path, timeout, eff
     if cli == "claude":
         return [executable, "-p", "--model", model, *(["--effort", effort] if effort else []),
                 "--permission-mode", "plan"], prompt
+    if cli == "opencode":  # the prompt on stdin, so no shim and no length limit comes between
+        return [executable, "run", "--standalone", "--archived", "--format", "json", "--model",
+                model + (f"#{effort}" if effort else "")], prompt
     text = prompt
     # A Windows .cmd or .bat shim re-parses its arguments through cmd.exe, so prose there could become commands:
     # it only ever gets a pointer to the prompt file. So does a prompt too long for a command line.
@@ -274,6 +279,191 @@ def agy_flags_missing(help_text, *, need_effort=False):
 # folder takes a write), and the deny rules refuse the agent's own file-writing, file-editing and MCP tools.
 # `--settings` is never saved; it is a file, so a Windows .cmd shim never re-parses JSON as commands.
 AGY_REVIEW_SETTINGS = {"permissions": {"deny": ["write_file(*)", "edit_file(*)", "mcp(*)"]}}
+
+
+# An OpenCode reviewer has no sandbox. Its rules (the last that fits decides) let it read, and ask git for history through
+# a shell that is no shell: OPENCODE_GIT_GATE, which takes one git command, holds it to the options named there and starts
+# git itself, so no quote, wildcard or redirect means anything and git writes no file and runs no program (2026-12-25).
+OPENCODE_VERBS = ("log", "show", "diff", "blame", "grep")
+OPENCODE_CONFIG = {"share": "disabled", "autoupdate": False, "permissions": [
+    {"action": "*", "resource": "*", "effect": "deny"},
+    *({"action": tool, "resource": "*", "effect": "allow"} for tool in ("read", "glob", "grep")),
+    *({"action": "shell", "resource": f"git {verb} *", "effect": "allow"} for verb in OPENCODE_VERBS),
+    *({"action": "shell", "resource": f"*{part}*", "effect": "deny"} for part in ("`", "$(", ">", "|", "&", ";", "\n")),
+    {"action": "read", "resource": "*.env*", "effect": "deny"},
+    {"action": "external_directory", "resource": "*", "effect": "deny"}]}
+OPENCODE_GIT_GATE = r'''
+import os, re, shlex, sys
+LONG = {
+    "log": "oneline stat numstat shortstat summary name-only name-status patch no-patch unified reverse all branches tags graph "
+           "decorate no-decorate max-count skip since until after before author committer grep all-match invert-grep "
+           "regexp-ignore-case extended-regexp fixed-strings perl-regexp follow first-parent merges no-merges format pretty date "
+           "abbrev abbrev-commit no-abbrev-commit color no-color word-diff ignore-all-space ignore-space-change "
+           "ignore-space-at-eol ignore-blank-lines find-renames find-copies no-renames diff-filter function-context raw "
+           "full-index minimal patience histogram diff-algorithm text root topo-order date-order cc no-ext-diff no-textconv "
+           "pickaxe-regex pickaxe-all cherry-pick left-right ancestry-path not merge-base cached staged exit-code quiet",
+    "blame": "porcelain line-porcelain show-name show-number show-email date abbrev root reverse first-parent",
+    "grep": "line-number ignore-case fixed-strings extended-regexp basic-regexp perl-regexp word-regexp files-with-matches "
+            "files-without-match name-only count cached heading break and or not all-match max-depth context after-context "
+            "before-context only-matching invert-match column show-function function-context text max-count full-name quiet",
+}
+LONG["show"] = LONG["diff"] = LONG["log"]
+FORMATS = ("", "oneline", "short", "medium", "full", "fuller", "reference", "email", "raw")
+SHORT = {"log": r"-(\d+|[nUMC]\d*%?|[pswbaimctzuERFPWqr]+|[SGL].*)", "blame": r"-([wslfnect]+|[MC]\d*|L.*)",
+         "grep": r"-([nilcwEFGPhHIaovqpWLz]+|[ABCm]\d*|\d+|e.*)"}
+SHORT["show"] = SHORT["diff"] = SHORT["log"]
+
+
+def refuse(why):
+    sys.exit("refused: " + why + ". One git log, show, diff, blame or grep command that only reads, and nothing after it.")
+
+
+if len(sys.argv) != 3 or sys.argv[1] != "-c":
+    refuse("not a single command")
+try:
+    words = shlex.split(sys.argv[2])
+except ValueError as exc:
+    refuse(str(exc))
+if len(words) < 2 or words[0] != "git" or words[1] not in LONG:
+    refuse("not a command that reads history")
+verb, rest, paths = words[1], words[2:], False
+for word in rest:
+    if paths and word.startswith("-"):
+        refuse("a path that starts like an option")  # an option before "--" may have taken it as its value
+    if word == "--":
+        paths = True
+    elif not paths and word.startswith("--"):
+        if word[2:].partition("=")[0] not in LONG[verb].split():
+            refuse("option " + word)
+        name, _, value = word[2:].partition("=")
+        if name in ("format", "pretty") and value not in FORMATS and "%" not in value:
+            refuse("a format of that name")  # git looks an unknown name up in its settings, where it can hold anything
+    elif not paths and word.startswith("-") and word != "-":
+        if not re.fullmatch(SHORT[verb], word, re.S):
+            refuse("option " + word)
+    elif verb == "diff" and (word.startswith(("/", "~", "-")) or ".." in word.split("/")):
+        refuse("a path outside the repository")  # git diff reads any two files of the computer
+    if verb in ("log", "show") and re.search("%[-+ ]?G", word):
+        refuse("a format that starts the signature checker")
+os.environ.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+own = {"blame": ["--no-textconv"], "grep": ["--no-textconv", "--no-ext-grep"]}.get(verb, ["--no-ext-diff", "--no-textconv"])
+os.execvp("git", ["git", "--no-pager", "-c", "log.showSignature=false", "-c", "format.pretty=medium",
+                  "-c", "core.fsmonitor=false", verb, *own, *rest])
+'''
+OPENCODE_RULES = "\n\n## Your tools here\n\nRead, glob and grep, and in the shell one `git log`, `git show`, `git diff`, `git blame` or " \
+                 "`git grep` command at a time, without pipes or redirects. Everything else is refused; do not retry it. " \
+                 "Never open or search a `.env` file.\n"
+# Its events carry what each tool returned, so they are longer than a review.
+OPENCODE_MAX_BYTES = 40_000_000
+# OpenCode is paid by the call, from the credits that come with a plan each month. What may still be spent this
+# month, divided by the days left, is what one day may spend; then the next stand-in reviews. Each computer keeps its own
+# count, so two of them stay inside the smallest plan's $100.
+OPENCODE_MONTH_USD = 45.0
+OPENCODE_EXPECTED_USD = 1.0  # what must be left of the day for a review to start
+OPENCODE_REVIEW_USD = 3.0  # a review that has cost this much is stopped; what is set aside for it until it says what it cost
+
+
+def opencode_unfit():
+    """Why OpenCode cannot review on this computer, or None: the gate that holds it to reading is proven on Linux only."""
+    return None if sys.platform == "linux" else "OpenCode reviews on Linux and WSL only"
+
+
+def opencode_env(scratch):
+    """The reviewer's environment: these rules, the gate as its shell, and nothing a reviewed repository would add."""
+    gate, shell = Path(scratch) / "git-gate.py", Path(scratch) / "git-gate"
+    gate.write_text(OPENCODE_GIT_GATE, encoding="utf-8")
+    shell.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(gate))} \"$@\"\n", encoding="utf-8")
+    shell.chmod(0o700)
+    return {**os.environ, "SHELL": str(shell), "OPENCODE_CONFIG_CONTENT": json.dumps({**OPENCODE_CONFIG, "shell": str(shell)}),
+            "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
+
+
+def opencode_count(review_id, usd=None):
+    """Write in this month's count what a review cost, under one lock for the whole computer. Without `usd` it is about to
+    start: the most it may cost is set aside, when the month still holds that and today's share a usual review. Returns why it was not written, or None. A count that cannot be read or written allows nothing:
+    this is money."""
+    import fcntl  # Linux and WSL, the only places OpenCode stands in
+    now = time.localtime()
+    path = Path.home() / ".conclave" / f"opencode-reviews-{time.strftime('%Y-%m', now)}.jsonl"
+    today = time.strftime("%Y-%m-%d", now)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+", encoding="utf-8") as handle:
+            for wait in range(51):
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if wait == 50:
+                        raise
+                    time.sleep(0.2)
+            handle.seek(0)
+            spent = {}
+            for line in handle.read().splitlines():
+                entry = json.loads(line)
+                spent[entry["id"]] = (entry["day"], float(entry["usd"]))
+            before = sum(cost for day, cost in spent.values() if day < today)
+            left = calendar.monthrange(now.tm_year, now.tm_mon)[1] - now.tm_mday + 1
+            may = max(0.0, OPENCODE_MONTH_USD - before) / left
+            used = sum(cost for day, cost in spent.values() if day == today)
+            if usd is None:
+                usd = OPENCODE_REVIEW_USD
+                if used + OPENCODE_EXPECTED_USD > may or before + used + usd > OPENCODE_MONTH_USD:
+                    return f"${used:.2f} of today's ${may:.2f} for OpenCode reviews is used or set aside"
+            handle.write(json.dumps({"id": review_id, "day": today, "usd": round(usd, 4)}) + "\n")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return f"the count of what OpenCode costs cannot be kept in {path}: {exc}"
+    return None
+
+
+class OpenCodeEvents:
+    """What OpenCode's event lines say, read as they come: the text of its last message, what it cost, whether it ended."""
+
+    def __init__(self, path):
+        self.path, self.at, self.rest = path, 0, b""
+        self.cost, self.message, self.texts, self.ended, self.error = 0.0, None, [], None, None
+
+    def read(self):
+        """Take in the whole lines that were added, and say why the review must stop now, or None."""
+        if self.path.is_file():
+            with open(self.path, "rb") as handle:
+                handle.seek(self.at)
+                added = handle.read(max(0, OPENCODE_MAX_BYTES - self.at))
+            self.at += len(added)
+            *lines, self.rest = (self.rest + added).split(b"\n")
+            for line in lines:
+                self.take(line)
+        return f"stopped at ${self.cost:.2f}, more than one review may cost" if self.cost >= OPENCODE_REVIEW_USD else None
+
+    def take(self, line):
+        try:
+            event = json.loads(line)
+            part = event.get("part") or {}
+            if event["type"] == "text":
+                if part["messageID"] != self.message:
+                    self.message, self.texts = part["messageID"], []
+                part["text"].encode("utf-8")  # half a character raises here, a ValueError
+                self.texts.append(part["text"])
+            elif event["type"] == "step_finish":
+                cost = float(part["cost"])
+                if not 0 <= cost < 1000:
+                    raise ValueError("cost")
+                self.cost, self.ended = self.cost + cost, (part["messageID"], part["reason"])
+            elif event["type"] == "error":
+                self.error = re.sub(r"\s+", " ", json.dumps(event.get("error"), ensure_ascii=False))[:300]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            if line.strip():
+                self.error = self.error or "an event it wrote cannot be read"
+
+    def reply(self):
+        """(the review, why there is none)."""
+        if self.error:
+            return "", f"OpenCode failed: {self.error}"
+        if self.ended is None or self.ended[1] != "stop":
+            return "", f"OpenCode stopped before its end ({self.ended[1] if self.ended else 'no step finished'})"
+        text = "\n\n".join(self.texts) if self.message == self.ended[0] else ""
+        return ("", f"returned more than {MAX_OUTPUT_BYTES} bytes") if len(text.encode("utf-8")) > MAX_OUTPUT_BYTES else (text, None)
 
 
 def agy_settings_path(output_path):
@@ -452,7 +642,7 @@ def read_exec_status(fd, limit=CLEANUP_SECONDS):
         chunks.append(chunk)
 
 
-def run(argv, stdin_text, timeout, watched):
+def run(argv, stdin_text, timeout, watched, env=None, most=MAX_OUTPUT_BYTES, stop=None):
     """Run one reviewer in its own process group (on Windows, suspended inside a kill-on-close job object and resumed
     once it is in the job), watching the size of every file it writes while it runs, so neither a hang nor a flood of
     output can take the dispatcher or the disk down. The group or job, with every descendant, is ended afterwards
@@ -484,7 +674,7 @@ def run(argv, stdin_text, timeout, watched):
                     launch = [sys.executable, "-c", REVIEWER_GATE, str(gate_read), str(status_write), *argv]
                     passed = (gate_read, status_write)
                 try:
-                    process = subprocess.Popen(launch, cwd=ROOT,
+                    process = subprocess.Popen(launch, cwd=ROOT, env=env,
                                                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                                                stdout=output, stderr=errors or subprocess.DEVNULL, pass_fds=passed,
                                                **group)
@@ -514,10 +704,13 @@ def run(argv, stdin_text, timeout, watched):
                 threading.Thread(target=feed, args=(process.stdin, stdin_text), daemon=True).start()
             deadline = time.monotonic() + timeout
             while process.poll() is None:
-                if any(path.is_file() and path.stat().st_size > MAX_OUTPUT_BYTES for path in watched):
-                    return None, f"returned more than {MAX_OUTPUT_BYTES} bytes"
+                if any(path.is_file() and path.stat().st_size > most for path in watched):
+                    return None, f"returned more than {most} bytes"
                 if time.monotonic() > deadline:
                     return None, "timed out"
+                why = stop() if stop else None
+                if why:
+                    return None, why
                 try:
                     # Wakes the moment the reviewer exits, and otherwise after one poll interval.
                     process.wait(timeout=POLL_SECONDS)
@@ -541,15 +734,15 @@ def run(argv, stdin_text, timeout, watched):
                 errors.close()
     if process.returncode != 0:
         return None, f"exited {process.returncode}"
-    if any(path.is_file() and path.stat().st_size > MAX_OUTPUT_BYTES for path in watched):
-        return None, f"returned more than {MAX_OUTPUT_BYTES} bytes"
+    if any(path.is_file() and path.stat().st_size > most for path in watched):
+        return None, f"returned more than {most} bytes"
     return process.returncode, None
 
 
 def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=None, threat_model_text=None,
            done_when_text=None, stand_in=None, returned=0):
     """Run the writer's one reviewer, and the pin's [fallback] when that one returned no review (`stand_in` says which
-    of the two a call is; None, for both in turn). Returns the summary dict: `reviewer` is None when no review came
+    entry of it a call runs, False for the writer's own; None, for all in turn). Returns the summary dict: `reviewer` is None when no review came
     back, and `failover` names each reviewer that returned none and why. `plan` is the scheduled step (see `scheduled`):
     its effort replaces the reviewer's, and its lenses are appended to the prompt and recorded. `returned` is how many
     reconciliations the section's chain holds: a long one is asked whether the mechanism is wrong.
@@ -569,12 +762,14 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
         if first is not None:
             # The pin's [fallback] reads the pass only when its own reviewer returned none: an incomplete reply is
             # that reviewer's to send again.
-            if first["reviewer"] or "incomplete" in first or review_pin.fallback_for(pin, writer) is None:
-                return first
-            renew_section_lock(timeout)
-            second = review(pin, writer, prompt_path, timeout, plan, kind, ledger, threat_model_text, done_when_text,
-                            stand_in=True, returned=returned)
-            return {**second, "failover": first["failover"] + second["failover"]}
+            for entry in review_pin.fallbacks_for(pin, writer):
+                if first["reviewer"] or "incomplete" in first:
+                    break
+                renew_section_lock(timeout)
+                then = review(pin, writer, prompt_path, timeout, plan, kind, ledger, threat_model_text, done_when_text,
+                              stand_in=entry, returned=returned)
+                first = {**then, "failover": first["failover"] + then["failover"]}
+            return first
     try:
         prompt = Path(prompt_path).read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -583,7 +778,7 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
         raise Refused("the review prompt is empty")
     if "\0" in prompt:
         raise Refused("the review prompt contains a NUL byte; no reviewer can be given it")
-    reviewer = pin["fallback"] if stand_in else pin["reviewers"][name]
+    reviewer = stand_in or pin["reviewers"][name]
     # With a schedule the step alone decides, so the record always shows what the schedule says and the stamp can
     # replay it: a step without an effort passes none, whatever the reviewer's own. Without a schedule the reviewer's
     # effort runs. With neither, no effort is passed and the CLI's own configuration decides.
@@ -623,6 +818,8 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
     scheduled_fields = {"effort": effort, "lenses": lenses} if plan else {}
 
     def none(reason):
+        if stand_in:  # each stand-in is named "fallback", so the reason says which one it was
+            reason = f"{reviewer['model']} via {reviewer['cli']}: {reason}"
         return {"writer": writer, "reviewer": None, "failover": [{"reviewer": name, "reason": reason}], "review": None,
                 **scheduled_fields}
 
@@ -630,6 +827,13 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
     executable = find_cli(reviewer["cli"])
     if executable is None:
         return none(f"{reviewer['cli']} is not installed")
+    opencode = reviewer["cli"] == "opencode"
+    if opencode:
+        review_id = os.urandom(8).hex()
+        refused = opencode_unfit() or opencode_count(review_id)
+        if refused:
+            return none(refused)
+        prompt += OPENCODE_RULES
     text = None
     tmp = Path(tempfile.mkdtemp())
     try:
@@ -645,9 +849,20 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
         if reviewer["cli"] == "agy":
             agy_settings_path(message_path).write_text(json.dumps(AGY_REVIEW_SETTINGS), encoding="utf-8")
         stderr_path = tmp / "stderr.txt"
-        _, problem = run(argv, stdin_text, timeout, [stdout_path, message_path, stderr_path])
+        events = OpenCodeEvents(stdout_path) if opencode else None
+        limits = {"env": opencode_env(tmp), "most": OPENCODE_MAX_BYTES, "stop": events.read} if opencode else {}
+        _, problem = run(argv, stdin_text, timeout, [stdout_path, message_path, stderr_path], **limits)
         said = ""
-        if problem is None:
+        if opencode:
+            events.read()  # a review that ended by itself stands, whatever its last step cost: it is paid
+            text, why = events.reply()
+            # One that was cut off or failed never said what its last step cost. A count that cannot be written keeps what
+            # was set aside.
+            ended = problem is None and events.error is None
+            opencode_count(review_id, events.cost if ended else min(events.cost + OPENCODE_EXPECTED_USD, OPENCODE_REVIEW_USD))
+            if why and (problem is None or events.error):
+                problem = why
+        elif problem is None:
             # Codex writes its final message to the -o file; stdout carries its progress, not the review.
             source = message_path if reviewer["cli"] == "codex" else stdout_path
             text = decode_reply(source.read_bytes()) if source.is_file() else ""

@@ -67,7 +67,7 @@ class CheckPinContract(unittest.TestCase):
                     self.assertEqual(list(report["routes"]), list(pin["routes"]), f"{name}: route order")
                     if "routes" in want:  # a fixture that names its routes: the three-route template pin (D00 T02 §1)
                         self.assertEqual(report["routes"], want["routes"], f"{name}: the routes it promises")
-                    self.assertEqual(set(report["clis"]), {"codex", "agy", "claude"}, name)
+                    self.assertEqual(set(report["clis"]), {"codex", "agy", "claude", "opencode"}, name)
                     self.assertTrue(all(isinstance(v, bool) for v in report["clis"].values()), name)
                 elif "error_prefix" in want:
                     self.assertEqual(set(report), {"ok", "error"}, name)
@@ -90,7 +90,7 @@ class CheckPinContract(unittest.TestCase):
                        **{k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}}
                 run = check_pin(DISPATCHER, PINS / "valid-shipped.toml", env=env, cwd=tmp)
                 self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertEqual(json.loads(run.stdout)["clis"], {cli: cli == present for cli in ("codex", "agy", "claude")})
+                self.assertEqual(json.loads(run.stdout)["clis"], {cli: cli == present for cli in ("codex", "agy", "claude", "opencode")})
 
     def test_a_dispatcher_without_check_pin_prints_no_contract_object(self):
         # A dispatcher from before --check-pin (b7c649b) exits 2 like a refusal, so a reader tells them

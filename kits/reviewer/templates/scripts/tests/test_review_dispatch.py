@@ -145,6 +145,26 @@ FAKE_CLI = textwrap.dedent('''\
         text = "I could not read the candidate commit.\\n\\nCOMPLETION: blocked"
     if name == "codex":
         open(args[args.index("-o") + 1], "w").write(text)
+    elif name == "opencode":  # as the real one (2.6.7): a line of JSON for each event, the review in its last message
+        def say(kind, message, **part):
+            print(json.dumps({"type": kind, "part": {"messageID": message, **part}}, ensure_ascii=False), flush=True)
+        with open(os.environ["FAKE_LOG"] + ".env", "w") as log:
+            log.write(json.dumps({k: v for k, v in os.environ.items() if k.startswith("OPENCODE_") or k == "SHELL"}))
+        say("text", "m1", text="I read the change first.")
+        say("tool_use", "m1", tool="read", state={"output": "x" * 100})
+        say("step_finish", "m1", reason="tool-calls", cost=0.25)
+        if mode == "error":
+            print(json.dumps({"type": "error", "error": {"name": "ProviderAuthError", "message": "no key"}}))
+            sys.exit(0)
+        if mode == "hang":
+            time.sleep(30)
+        if mode == "odd":
+            say("step_finish", ["m1"], reason="stop", cost={"usd": 1})
+        if mode == "dear":
+            say("step_finish", "m1", reason="tool-calls", cost=2.9)
+            time.sleep(30)
+        say("text", "m2", text=text + os.environ.get("FAKE_MORE", ""))
+        say("step_finish", "m2", reason="length" if mode == "long" else "stop", cost=0.5)
     else:
         print(text)
     if mode == "linger":
@@ -326,6 +346,7 @@ class Harness(unittest.TestCase):
         self.codex = write_launcher(self.bin, "codex", fake)
         self.agy = write_launcher(self.bin, "agy", fake)
         self.claude = write_launcher(self.bin, "claude", fake)
+        self.opencode = write_launcher(self.bin, "opencode", fake)
         self.log = Path(self._tmp.name) / "calls.jsonl"
         self.scratch = Path(self._tmp.name) / "scratch"
         self.scratch.mkdir()
@@ -865,7 +886,7 @@ class Dispatch(Harness):
         self.assertRegex(text, r"\n- Digest: [0-9a-f]{16}\n")
         self.assertEqual(len(module.read_rounds(text)), 1)
         self.assertIsNone(module.read_rounds(text.replace("needs-attention", "approve")))
-        typed = text.replace("- Lines: ", "- Type: adversarial\n- Lines: ")  # Office's rounds of November 2026 name their type
+        typed = text.replace("- Lines: ", "- Type: adversarial\n- Lines: ")  # the rounds of one project of November 2026 name their type
         self.assertEqual(module.read_rounds(typed)[0]["type"], "adversarial")
         self.assertIsNone(module.read_rounds(typed.replace("- Type: adversarial", "- Type: adversarial\n- Type: adversarial")))
         # Resolute's, Steward's and Gluon's name the attempt; a pass that returned nothing stays one that does not count.
@@ -2003,6 +2024,180 @@ class Fallback(MultiCli):
         self.assertIn("incomplete", summary)
         self.assertEqual([f["reviewer"] for f in summary["failover"]], ["astra"])
         self.assertEqual([c["cli"] for c in self.calls()], ["codex"])
+
+
+@unittest.skipUnless(sys.platform == "linux", "OpenCode stands in on Linux and WSL only")
+class OpenCodeStandsIn(MultiCli):
+    """OpenCode reviews between the routed reviewer and the last stand-in, held to reading and to the month's credits."""
+
+    PIN = MultiCli.PIN.replace('gemini = ["sonnet"]', 'agy = ["sonnet"]') + textwrap.dedent("""
+        [[fallback]]
+        cli = "opencode"
+        model = "openai/gpt-6.3-astra"
+
+        [[fallback]]
+        cli = "agy"
+        model = "gemini-4-neon-high"
+    """)
+
+    def ask(self, *more, writer="claude", spent=None, **modes):
+        home = Path(self._tmp.name) / "home"
+        self.count = home / ".conclave" / time.strftime("opencode-reviews-%Y-%m.jsonl")
+        if spent is not None:
+            self.count.parent.mkdir(parents=True, exist_ok=True)
+            self.count.write_text(spent, encoding="utf-8")
+        return self.dispatch("--writer", writer, "--prompt", str(self.prompt), *more,
+                             extra_env={"HOME": str(home), "USERPROFILE": str(home)}, **modes)
+
+    def cost(self):
+        last = {}
+        for line in self.count.read_text(encoding="utf-8").splitlines():
+            entry = json.loads(line)
+            last[entry["id"]] = entry["usd"]
+        return sum(last.values())
+
+    def test_it_reviews_when_codex_returns_none_and_its_last_message_is_the_review(self):
+        result, summary = self.ask(codex="fail")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((summary["reviewer"], summary["cli"], summary["model"]), ("fallback", "opencode", "openai/gpt-6.3-astra"))
+        self.assertEqual(summary["review"], "VERDICT: needs-attention, calc.py:2 subtracts. (opencode)")
+        self.assertEqual([c["cli"] for c in self.calls()], ["codex", "opencode"])
+        call = self.calls()[1]
+        self.assertIn("Review calc.py", call["stdin"])
+        self.assertEqual(call["argv"][:2] + call["argv"][-1:], ["run", "--standalone", "openai/gpt-6.3-astra"])
+        self.assertAlmostEqual(self.cost(), 0.75)
+
+    def test_it_is_held_to_reading_whatever_the_reviewed_repository_says(self):
+        self.ask(codex="fail")
+        env = json.loads(Path(str(self.log) + ".env").read_text())
+        self.assertEqual(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+        rules = json.loads(env["OPENCODE_CONFIG_CONTENT"])["permissions"]
+
+        def may(action, resource):  # the last rule that fits decides, as in OpenCode
+            import fnmatch
+            fits = [r["effect"] for r in rules if r["action"] in ("*", action)
+                    and fnmatch.fnmatchcase(resource, r["resource"].replace("[", "[[]"))]
+            return fits[-1] == "allow"
+
+        for command in ("git log --oneline -3", "git show HEAD:calc.py", "git grep -n 'a b'"):
+            self.assertTrue(may("shell", command), command)
+        for command in ("git log -1 > x", "git log -1; touch x", "git log -1 && touch x", "git log -1 | tee x", "git log\ntouch x",
+                        "git log $(touch x)", "git log `touch x`", "rm x", "git push", "git -c alias.x=!sh x"):
+            self.assertFalse(may("shell", command), command)
+        self.assertTrue(env["SHELL"].endswith("git-gate"))
+        self.assertEqual(json.loads(env["OPENCODE_CONFIG_CONTENT"])["shell"], env["SHELL"])
+        self.assertTrue(may("read", "calc.py") and may("grep", "x"))
+        for action, resource in (("read", ".env"), ("read", "app/.env.local"), ("write", "x"), ("edit", "x"),
+                                 ("external_directory", "/home/x"), ("webfetch", "https://example.com")):
+            self.assertFalse(may(action, resource), f"{action} {resource}")
+
+    def test_its_shell_only_reads_the_repository_s_history(self):
+        module, repo = self.module(), Path(self._tmp.name) / "history"
+        repo.mkdir()
+        outside = Path(self._tmp.name) / "outside.txt"
+        outside.write_text("canary\n", encoding="utf-8")
+        run = lambda *a, **k: subprocess.run(a, cwd=repo, capture_output=True, text=True, timeout=30, **k)
+        run("git", "init", "-q")
+        (repo / "a b.txt").write_text("one\n", encoding="utf-8")
+        (repo / "--output=globbed").write_text("x\n", encoding="utf-8")
+        run("git", "add", "-A")
+        run("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "first")
+        run("git", "config", "gpg.program", str(self.bin / "codex"))
+        run("git", "config", "diff.external", "touch ran; true")
+        run("git", "config", "log.showSignature", "true")
+        run("git", "config", "pretty.mine", "%G?")
+        run("git", "config", "format.pretty", "mine")
+        (repo / "a b.txt").write_text("two\n", encoding="utf-8")
+        shell = module.opencode_env(self._tmp.name)["SHELL"]
+        before = sorted(p.name for p in repo.iterdir())
+        for command, says in (("git log --oneline -1", "first"), ("git show 'HEAD:a b.txt'", "one"), ("git diff HEAD", "+two"),
+                              ("git blame -L1,1 'a b.txt'", "two"), ("git grep -nE 'one|two'", "two"),
+                              ("git log -1 --format=%s -- 'a b.txt'", "first"), ("git log -n 1 --stat", "first")):
+            with self.subTest(command=command):
+                done = run(shell, "-c", command)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(says, done.stdout)
+        for command in ("git log --output=x", "git log --outpu=x", "git diff --o*", "git log --out''put=x", "git diff --ext-diff",
+                        "git diff 'a b.txt' ../outside.txt", f"git diff 'a b.txt' {outside}", f"git diff\t{outside}\t{outside}",
+                        f"git diff -- {outside} {outside}", "git diff --no-index a b", "git log -O../outside.txt",
+                        "git log --show-signature", "git log --format=%G?", "git log --format '%GK'", "git show --textconv",
+                        f"git blame --contents {outside} 'a b.txt'", "git grep -nO'touch ran' one", "git grep --open-files-in-pager=sh one",
+                        "git grep --no-index canary ..", "git grep -f ../outside.txt", "git -c alias.x=!sh x", "git push", "sh -c ls",
+                        "git log --oneline 'unclosed", "",
+                        "git grep -e -- -f../outside.txt", "git log --since -- --output=x", "git log --pretty=mine", "git log --format=%+G?"):
+            with self.subTest(command=command):
+                done = run(shell, "-c", command)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("refused: ", done.stderr)
+                self.assertNotIn("canary", done.stdout)
+        run(shell, "-c", "git log -1; touch ran > ran && touch ran")
+        self.assertEqual(sorted(p.name for p in repo.iterdir()), before)
+        self.assertFalse(self.log.exists(), "the signature checker ran")
+
+    def test_when_it_fails_too_the_next_one_reviews_and_both_are_named(self):
+        for mode, why in (("fail", "exited 3"), ("error", "no key"), ("long", "stopped before its end (length)"), ("empty", "returned no review"),
+                          ("odd", "cannot be read"), ("dear", "stopped at $3.15")):
+            with self.subTest(mode=mode):
+                result, summary = self.ask(codex="fail", opencode=mode, spent="")
+                self.assertEqual((result.returncode, summary["cli"]), (0, "agy"), result.stdout + result.stderr)
+                self.assertEqual([f["reviewer"] for f in summary["failover"]], ["astra", "fallback"])
+                self.assertIn(why, summary["failover"][1]["reason"])
+                self.assertIn("openai/gpt-6.3-astra via opencode: ", summary["failover"][1]["reason"])
+
+    def test_a_review_that_quotes_a_line_separator_arrives_whole(self):
+        home = str(Path(self._tmp.name) / "home")
+        _, summary = self.dispatch("--writer", "claude", "--prompt", str(self.prompt), codex="fail",
+                                   extra_env={"HOME": home, "FAKE_MORE": " a\u2028b"})
+        self.assertTrue(summary["review"].endswith("a\u2028b"), summary)
+
+    def test_the_month_s_credits_are_spread_over_the_days_left(self):
+        import calendar
+        now = time.localtime()
+        left = calendar.monthrange(now.tm_year, now.tm_mon)[1] - now.tm_mday + 1
+        today = time.strftime("%Y-%m-%d", now)
+        for used, asked in ((45 / left - 1, "opencode"), (45 / left - 0.99, "agy")):
+            with self.subTest(used=used):
+                _, summary = self.ask(codex="fail", spent=json.dumps({"id": "a", "day": today, "usd": used}) + "\n")
+                self.assertEqual(summary["cli"], asked)
+        self.assertIn("is used or set aside", summary["failover"][1]["reason"])
+
+    def test_a_count_that_cannot_be_read_spends_nothing(self):
+        _, summary = self.ask(codex="fail", spent="half a li")
+        self.assertEqual(summary["cli"], "agy")
+        self.assertIn("cannot be kept", summary["failover"][1]["reason"])
+
+    def test_reviews_side_by_side_do_not_spend_the_same_dollar(self):
+        module = self.module()
+        with unittest.mock.patch.object(module.Path, "home", return_value=Path(self._tmp.name)), \
+                unittest.mock.patch.object(module, "OPENCODE_MONTH_USD", 45.0), \
+                unittest.mock.patch.object(module.time, "localtime", return_value=time.strptime("2026-12-31", "%Y-%m-%d")):
+            got = [module.opencode_count(str(n)) for n in range(16)]
+            self.assertEqual([n for n, why in enumerate(got) if why], [15])  # each may still cost $3
+            module.opencode_count("0", 0.5)
+            self.assertIn("set aside", module.opencode_count("16"))
+            module.opencode_count("1", 0.5)
+            self.assertIsNone(module.opencode_count("17"))
+
+    def test_a_count_that_another_review_holds_is_not_waited_for_for_ever(self):
+        import fcntl
+        module, path = self.module(), Path(self._tmp.name) / ".conclave" / time.strftime("opencode-reviews-%Y-%m.jsonl")
+        path.parent.mkdir()
+        with open(path, "a") as held, unittest.mock.patch.object(module.Path, "home", return_value=Path(self._tmp.name)), \
+                unittest.mock.patch.object(module.time, "sleep"):
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertIn("cannot be kept", module.opencode_count("a"))
+
+    def test_a_review_that_was_cut_off_counts_one_step_more_than_it_said(self):
+        _, summary = self.ask("--timeout", "2", codex="fail", opencode="hang")
+        self.assertEqual((summary["cli"], summary["failover"][1]["reason"]), ("agy", "openai/gpt-6.3-astra via opencode: timed out"))
+        self.assertEqual(self.cost(), 1.25)
+
+    def test_the_scheduled_effort_goes_with_the_model(self):
+        (self.repo / ".conclave/reviewers.toml").write_text(self.PIN + Fallback.SCHEDULE, encoding="utf-8")
+        _, summary = self.ask("--kind", "round", codex="fail", opencode="say",
+                              say="1. **P3.** Small.\nLENS adversarial: findings\nHIGHEST: P3\nOVERALL: approve")
+        self.assertEqual((summary["cli"], summary["effort"]), ("opencode", "medium"))
+        self.assertEqual(self.calls()[1]["argv"][-1], "openai/gpt-6.3-astra#medium")
 
 
 class SeverityRubricDispatch(Harness):

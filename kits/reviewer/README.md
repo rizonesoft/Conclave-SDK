@@ -15,7 +15,15 @@ Claude Code and Antigravity (Gemini 4 Neon, `gemini-4-neon-medium`) are the two 
 | --- | --- | --- | --- |
 | `astra` | `codex exec`, read-only sandbox | `gpt-6.3-astra` | `medium`, then `low` |
 
-A route names exactly one reviewer, never of the writer's own model family: the pin refuses anything else, except that a pin with `same_family = ["codex"]` at its top may route the Codex writer to a Codex reviewer, so a Codex runner's campaign is reviewed by Codex. Only Codex may be named there, and a Codex review of Codex work counts only while the pin keeps the opt-in. A reviewer that cannot review is no review, and no other reviewer runs in its place unless the pin has a [fallback] (`cli`, `model`, optional `effort`), which reviews a pass whose own reviewer returned none, never an incomplete reply and never work of its own model family.
+A route names exactly one reviewer, never of the writer's own model family: the pin refuses anything else, except that a pin with `same_family = ["codex"]` at its top may route the Codex writer to a Codex reviewer, so a Codex runner's campaign is reviewed by Codex. Only Codex may be named there, and a Codex review of Codex work counts only while the pin keeps the opt-in. A reviewer that cannot review is no review, and no other reviewer runs in its place unless the pin has a [fallback] (`cli`, `model`, optional `effort`), which reviews a pass whose own reviewer returned none, never an incomplete reply and never work of its own model family. Up to three `[[fallback]]` tables are tried in their order, for example OpenCode and then Gemini.
+
+### OpenCode as a stand-in
+
+`cli = "opencode"` with `model = "openai/gpt-6.3-astra"` runs the same reviewer as Codex on an OpenAI API key, for the days when Codex's weekly allowance is used up. It can only stand in, never be a route's own reviewer, and only with an OpenAI model.
+
+- It needs Linux or WSL, and OpenCode 2.6.7 or newer with an OpenAI key signed in (`opencode auth import`), on each computer that reviews.
+- It has no sandbox. The dispatcher's own rules hold it to reading: its shell is a small gate that runs one `git log`, `show`, `diff`, `blame` or `grep` command with options that only read, and the reviewed repository's OpenCode settings are not read. Its read tool is refused a `.env` file, but a search that names one is not, so keep secrets out of a folder you would not show to Codex either.
+- Each review costs money, about $0.70 for one section. `OPENCODE_MONTH_USD` (45) is what one computer may spend in a calendar month, divided over the days that are left; a review starts only when $1.00 of the day's share is free and the month still holds $3.00, and is stopped when it has cost $3.00. Otherwise the next stand-in reviews. The count is kept in `~/.conclave/opencode-reviews-<month>.jsonl`; when it cannot be read or written, no OpenCode review starts.
 
 ## Updating existing projects
 
@@ -181,7 +189,7 @@ python3 scripts/review_pin.py --caps                        # pass_cap, at_cap, 
 python3 scripts/review-dispatch.py --check-pin --json [--pin .conclave/reviewers.toml]
 ```
 
-`--check-pin --json` prints `{"ok": true, "schema_version": 1, "reviewers": {...}, "routes": {...}, "schedule": {...}, "clis": {"codex": true, "agy": false, "claude": true}}` and exits 0: `reviewers`, `routes` and `schedule` are exactly what the pin holds (`schedule` only when the pin has one, with every key of either shape), and `clis` says which reviewer CLIs are on `PATH`. A CLI is looked for only in the absolute directories on `PATH`, never in the working directory, so a `codex.cmd` committed to the reviewed repository is neither counted nor run. A refused or missing pin prints `{"ok": false, "error": "<message>"}`, the message a review run would refuse with, and exits 2. Without `--json` it prints `ok` or `refused: <message>`.
+`--check-pin --json` prints `{"ok": true, "schema_version": 1, "reviewers": {...}, "routes": {...}, "schedule": {...}, "clis": {"codex": true, "agy": false, "claude": true, "opencode": false}}` and exits 0: `reviewers`, `routes` and `schedule` are exactly what the pin holds (`schedule` only when the pin has one, with every key of either shape), and `clis` says which reviewer CLIs are on `PATH`. A CLI is looked for only in the absolute directories on `PATH`, never in the working directory, so a `codex.cmd` committed to the reviewed repository is neither counted nor run. A refused or missing pin prints `{"ok": false, "error": "<message>"}`, the message a review run would refuse with, and exits 2. Without `--json` it prints `ok` or `refused: <message>`.
 
 To read the recorded passes back without running a reviewer:
 

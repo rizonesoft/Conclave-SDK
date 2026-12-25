@@ -280,6 +280,17 @@ class DoctorCheck(unittest.TestCase):
         self.assertNotIn("reviewer-flags:astra", checks)
         self.assertEqual(checks["reviewer:astra"], "setup_required")  # codex not on this PATH: no flags check for it
 
+    def test_doctor_names_each_stand_in_and_whether_it_can_review_here(self):
+        project = self.dir / "project"
+        project.mkdir()
+        forge.apply_kit(project, "reviewer")
+        pin = project / ".conclave/reviewers.toml"
+        pin.write_text(pin.read_text(encoding="utf-8") + '\n[[fallback]]\ncli = "agy"\nmodel = "gemini-4-neon-high"\n'
+                       '\n[[fallback]]\ncli = "opencode"\nmodel = "openai/gpt-6.3-astra"\n', encoding="utf-8")
+        with self.path_with_only_the_stub():
+            checks = {c["name"]: c["status"] for c in forge.doctor_repo(project, "reviewer")["checks"]}
+        self.assertEqual((checks["reviewer:fallback:agy"], checks["reviewer:fallback:opencode"]), ("ok", "setup_required"))
+
     def test_doctor_probes_the_cli_on_path_not_one_in_the_working_directory(self):
         # Found by Antigravity's review of D00 T02 §2: shutil.which looks in the working directory first on Windows.
         project = self.dir / "project"

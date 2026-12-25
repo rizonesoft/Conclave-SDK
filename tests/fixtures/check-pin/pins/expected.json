@@ -48,7 +48,7 @@
   "refused-bad-cli.toml": {
     "exit": 2,
     "ok": false,
-    "error": "reviewer 'astra' needs cli = one of codex, agy, claude"
+    "error": "reviewer 'astra' needs cli = one of codex, agy, claude, opencode"
   },
   "refused-bad-model.toml": {
     "exit": 2,

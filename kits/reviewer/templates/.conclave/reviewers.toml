@@ -34,10 +34,16 @@ effort = "medium"
 claude = ["astra"]
 agy = ["astra"]
 
-# The one reviewer that stands in when a writer's own returned no review (not
-# for an incomplete reply, and never for a writer of its own model family).
-# Off until uncommented.
-# [fallback]
+# Who stands in when a writer's own reviewer returned no review (not for an
+# incomplete reply, and never for a writer of its own model family). One
+# [fallback], or up to three [[fallback]] tried in their order. OpenCode runs
+# OpenAI's models on an API key and costs money for each review, within the
+# month's limit the kit's README describes. Off until uncommented.
+# [[fallback]]
+# cli = "opencode"
+# model = "openai/gpt-6.3-astra"
+#
+# [[fallback]]
 # cli = "agy"
 # model = "gemini-4-neon-high"
 

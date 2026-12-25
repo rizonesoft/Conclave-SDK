@@ -61,9 +61,9 @@ PIN = Path(__file__).resolve().parents[1] / ".conclave" / "reviewers.toml"
 # under either name, never both, and a review asked for under one name finds the route under the other.
 WRITERS = ("claude", "codex", "agy", "gemini")
 ALIASES = {"agy": "gemini", "gemini": "agy"}
-CLIS = ("codex", "agy", "claude")
+CLIS = ("codex", "agy", "claude", "opencode")
 # A reviewer is not of the writer's own model family: its CLI names the family, and so does the writer.
-FAMILY = {"codex": "openai", "agy": "google", "claude": "anthropic"}
+FAMILY = {"codex": "openai", "agy": "google", "claude": "anthropic", "opencode": "openai"}
 WRITER_FAMILY = {"claude": "anthropic", "codex": "openai", "agy": "google", "gemini": "google"}
 # The one exception: a pin's `same_family = ["codex"]` lets Codex review a Codex runner's work, so a campaign can run
 # on Codex alone. Only Codex may be named there; every other writer is always reviewed by another family.
@@ -125,8 +125,12 @@ EFFORTS = {
     "codex": ("low", "medium", "high", "xhigh"),
     "claude": ("low", "medium", "high", "xhigh", "max"),
     "agy": ("low", "medium", "high", "xhigh", "max"),
+    "opencode": ("low", "medium", "high", "xhigh"),
 }
 MODEL = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
+# OpenCode names the provider with the model, and runs the models of many: only OpenAI's may review through it, so the
+# CLI alone says the family, as for every other one.
+OPENCODE_MODEL = re.compile(r"^openai/[a-z0-9][a-z0-9.-]*$")
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 THREE_PASS = "three-pass"
 FALLBACK = "fallback"  # the name a findings file gives the reviewer that stood in
@@ -204,7 +208,10 @@ def check_reviewer_cli(name, entry):
 
 def check_reviewer_model(name, entry):
     model = entry.get("model")
-    if not isinstance(model, str) or not MODEL.fullmatch(model):
+    if entry.get("cli") == "opencode":
+        if not isinstance(model, str) or not OPENCODE_MODEL.fullmatch(model):
+            raise Refused(f"reviewer {name!r}: an OpenCode reviewer's model must be one of OpenAI's (openai/...)")
+    elif not isinstance(model, str) or not MODEL.fullmatch(model):
         raise Refused(f"reviewer {name!r} has a malformed model")
 
 
@@ -239,13 +246,30 @@ def check_reviewer(name, entry):
     check_reviewer_family(name, entry)
 
 
-def check_fallback(entry):
-    """The one reviewer that stands in when a writer's own returned no review ([fallback]; owner, 2026-12-25)."""
-    check_reviewer(FALLBACK, entry)
+def stand_ins(pin):
+    """The entries of the pin's fallback, in the order they are tried: one [fallback] table, or up to three [[fallback]]."""
+    held = pin.get("fallback") or []
+    return held if isinstance(held, list) else [held]
 
 
-def check_fallback_efforts(entry, schedule):
+def check_fallback(held):
+    """Who stands in when a writer's own reviewer returned no review ([fallback]; owner, 2026-12-25)."""
+    entries = held if isinstance(held, list) else [held]
+    if not 1 <= len(entries) <= 3:
+        raise Refused("[[fallback]] takes one to three reviewers")
+    for entry in entries:
+        check_reviewer(FALLBACK, entry)
+    if len({(entry["cli"], entry["model"]) for entry in entries}) != len(entries):
+        raise Refused("[[fallback]] names one reviewer twice")
+
+
+def check_fallback_efforts(held, schedule):
     """A stand-in runs each pass at the scheduled effort and the stamp holds the pass to it, so it must take them all."""
+    for entry in held if isinstance(held, list) else [held]:
+        check_stand_in_efforts(entry, schedule)
+
+
+def check_stand_in_efforts(entry, schedule):
     if entry["cli"] == "agy":
         check_agy_effort(FALLBACK, entry["model"], schedule)
     for effort in schedule_efforts(schedule):
@@ -276,6 +300,8 @@ def check_route(writer, chain, reviewers, same_family=()):
     if chain[0] not in reviewers:
         raise Refused(f"route {writer!r} must list a defined reviewer")
     cli = reviewers[chain[0]]["cli"]
+    if cli == "opencode":  # paid by the call, and the census that replays a route does not know its rules
+        raise Refused(f"route {writer!r} names {chain[0]}, which runs through OpenCode; it can only stand in ([fallback])")
     if FAMILY[cli] == WRITER_FAMILY[writer] and not counts_as_review(writer, cli, same_family):
         raise Refused(f"route {writer!r} names {chain[0]}, of the writer's own family; "
                       f"a review comes from a different family"
@@ -510,11 +536,15 @@ def route_for(pin, writer):
     return chain[0] if chain else None
 
 
+def fallbacks_for(pin, writer):
+    """The entries that review `writer`'s work, in turn, when its own reviewer returned none: those of the pin's fallback
+    that are not of the writer's own model family."""
+    return [entry for entry in stand_ins(pin) if counts_as_review(writer, entry["cli"], pin.get("same_family", ()))]
+
+
 def fallback_for(pin, writer):
-    """The entry that reviews `writer`'s work when its own reviewer returned none, or None: no [fallback] in the pin, or
-    one of the writer's own model family."""
-    entry = pin.get("fallback")
-    return entry if entry and counts_as_review(writer, entry["cli"], pin.get("same_family", ())) else None
+    """The first of them, or None."""
+    return next(iter(fallbacks_for(pin, writer)), None)
 
 
 def _one_of(value, allowed):

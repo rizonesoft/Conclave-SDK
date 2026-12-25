@@ -1254,16 +1254,20 @@ def committed_pin(root, sha, ref):
 
 def stood_in(entry, routed, writer, pin, root, sha, ref):
     """Whether the pin's [fallback] reviewed this pass because the routed reviewer returned none: the findings name both.
-    A section that began before its pin had one is held to the pin at the stamped commit."""
+    A section that began before its pin had one is held to the pin at the stamped commit. Which of several stand-ins it was
+    does not matter: their order is a matter of cost, and a pin that gains one leaves the reviews already made standing."""
     dispatch = review_dispatch()
-    fallback_for = getattr(dispatch.review_pin, "fallback_for", None)
-    if fallback_for is None or routed not in [s["reviewer"] for s in entry["skipped"]]:
+    fallbacks_for = getattr(dispatch.review_pin, "fallbacks_for", None)
+    if fallbacks_for is None:  # a reviewer kit from before a pin could name several
+        fallback_for = getattr(dispatch.review_pin, "fallback_for", lambda pin, writer: None)
+        def fallbacks_for(pin, writer):
+            return [entry for entry in (fallback_for(pin, writer),) if entry]
+    if routed not in [s["reviewer"] for s in entry["skipped"]]:
         return False
     if "fallback" not in pin:
         pin = {**pin, "fallback": committed_pin(root, sha, ref).get("fallback")}
-    stand_in = fallback_for(pin, writer)
-    return stand_in is not None and (entry["reviewer"], entry["cli"], entry["model"]) == \
-        (dispatch.review_pin.FALLBACK, stand_in["cli"], stand_in["model"])
+    return entry["reviewer"] == dispatch.review_pin.FALLBACK and \
+        (entry["cli"], entry["model"]) in [(s["cli"], s["model"]) for s in fallbacks_for(pin, writer)]
 
 
 def pin_schedule(root, sha, ref):

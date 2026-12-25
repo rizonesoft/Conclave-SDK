@@ -1054,6 +1054,29 @@ class Fallback(Cases):
                 (found,) = review_pin.faults(data=text.encode("utf-8"))
                 self.assertIn(needle, found)
 
+    TWO = '\n[[fallback]]\ncli = "opencode"\nmodel = "openai/gpt-6.3-astra"\n\n[[fallback]]\ncli = "agy"\nmodel = "gemini-4-neon-high"\n'
+
+    def test_several_stand_ins_load_in_their_order_each_for_the_writers_it_may_review(self):
+        for base in (HEAD, ROTATION, THREE_PASS):
+            pin = load(base + self.TWO)
+            self.assertEqual(review_pin.faults(data=(base + self.TWO).encode("utf-8")), [])
+            self.assertEqual([e["cli"] for e in review_pin.fallbacks_for(pin, "claude")], ["opencode", "agy"])
+            self.assertEqual([e["cli"] for e in review_pin.fallbacks_for(pin, "agy")], ["opencode"])
+            self.assertEqual([e["cli"] for e in review_pin.fallbacks_for(pin, "codex")], ["agy"])
+            self.assertEqual(review_pin.fallback_for(pin, "claude")["cli"], "opencode")
+
+    def test_opencode_reviews_with_openai_s_models_only_and_never_as_the_routed_reviewer(self):
+        for model in ("anthropic/claude-opus-5-6", "gpt-6.3-astra", "opencode/big-pickle", "openai/x#high"):
+            self.refuses(HEAD + self.TWO.replace("openai/gpt-6.3-astra", model), "must be one of OpenAI's")
+        routed = HEAD.replace('cli = "codex"', 'cli = "opencode"').replace('model = "gpt-', 'model = "openai/gpt-')
+        self.assertNotEqual(routed, HEAD)
+        self.refuses(routed, "it can only stand in")
+
+    def test_the_same_stand_in_twice_or_more_than_three_refuse(self):
+        one = '\n[[fallback]]\ncli = "agy"\nmodel = "gemini-4-neon-high"\n'
+        self.refuses(HEAD + one * 2, "names one reviewer twice")
+        self.refuses(HEAD + "".join(one.replace("neon-high", f"neon-{n}") for n in range(4)), "one to three")
+
     def test_a_fallback_that_cannot_run_the_scheduled_efforts_refuses(self):
         # The stamp holds every pass to the scheduled effort, so such a stand-in's review could never close a section.
         orchestrator = THREE_PASS + self.SOUND.replace("gemini-4-neon-high", "gemini-pro-orchestrator")
