@@ -30,6 +30,11 @@ effort = "medium"
 claude = ["astra"]
 agy = ["astra"]
 
+# Stands in when a writer's own reviewer returned no review, never for a writer of its own model family (Derick, 2026-12-25).
+[fallback]
+cli = "agy"
+model = "gemini-4-neon-high"
+
 # The review schedule: three passes per section. Decision 2026-11-11: new
 # installs start on three-pass, the shape the projects built on this SDK run.
 #   - before the build, one plan review (--kind plan);
