@@ -2022,6 +2022,7 @@ def three_pass_ok(root, data, ref, found, stamping=False):
     redesign_fn = getattr(dispatch, "redesign_needed", None)
     terminal_fn = getattr(dispatch, "terminal_recurrence", None)
     before_strict = root is not None and receipts_before_strict_redesign(root).get(ref) == receipt_digest(data)
+    from_before = not stamping and receipts_before_writer_model(root).get(ref) == receipt_digest(data)
     supports_reject = False
     if redesign_fn is not None:
         import inspect
@@ -2132,6 +2133,8 @@ def three_pass_ok(root, data, ref, found, stamping=False):
             notes += [line for line in nonblank if FILED.match(line) or IMPLEMENTED.match(line)]
             for _first, body in dispatch._iter_implemented_items(lines):
                 shas = _capped_implemented_shas(dispatch, body, doc_ref_defs, root)
+                if from_before and not shas:
+                    continue  # stamped before a fix line had to name exactly one commit, and frozen as it was
                 require(bool(shas) and all(
                     full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)
                     for full in shas
