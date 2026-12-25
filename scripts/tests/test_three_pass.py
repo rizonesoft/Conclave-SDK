@@ -1605,13 +1605,15 @@ class ResolutionGuard(ThreePass):
             line = "- Implemented: fixed " + " ".join(["deadbeef"] * 12) + " at src/app/a.py:1; unittest -> 1 passed"
             self.assertFalse(module._has_resolution_entry([line]))
         self.assertEqual(len(calls), 1, f"expected 1 deduplicated git lookup, got {len(calls)}")
+        # The limits below are this process's own time, and four times what an idle machine needs: a busy one ran 0.70 s
+        # against 0.45 s on the clock (2026-12-25), while a quadratic scan takes many times the limit.
         # Linear-time reference definition collection (no quadratic rescan across adjacent definitions).
         many = [f"[r{k}]: /commit/{k}" for k in range(2000)]
-        t0 = time.monotonic()
+        t0 = time.process_time()
         defs = module._collect_ref_defs(many)
-        elapsed = time.monotonic() - t0
+        elapsed = time.process_time() - t0
         self.assertEqual(len(defs), 2000)
-        self.assertLess(elapsed, 0.25, f"_collect_ref_defs took {elapsed:.3f}s on 2000 consecutive definitions")
+        self.assertLess(elapsed, 1.0, f"_collect_ref_defs took {elapsed:.3f}s on 2000 consecutive definitions")
         # Iterative reference check must not hit RecursionError on a long reference list.
         with unittest.mock.patch.object(module, "ROOT", self.repo):
             long_refs = f"- Implemented: {repaired[:8]} " + " ".join(["HEAD"] * 1050)
@@ -1620,32 +1622,32 @@ class ResolutionGuard(ThreePass):
             self.assertIsInstance(module._has_resolution_entry([nested_qual]), bool)
         # Linear-time bracket scanning on deeply nested literal brackets (fails quadratic copy regression).
         small_brackets = "[" * 16000 + "x" + "]" * 16000
-        t0 = time.monotonic()
+        t0 = time.process_time()
         self.assertEqual(module._unwrap_markdown_links(small_brackets, set()), small_brackets)
-        t_small = time.monotonic() - t0
+        t_small = time.process_time() - t0
         nested_brackets = "[" * 128000 + "x" + "]" * 128000
-        t0 = time.monotonic()
+        t0 = time.process_time()
         self.assertEqual(module._unwrap_markdown_links(nested_brackets, set()), nested_brackets)
-        t_large = time.monotonic() - t0
-        self.assertLess(t_large, 0.45, f"_unwrap_markdown_links took {t_large:.3f}s on 128k nested brackets")
+        t_large = time.process_time() - t0
+        self.assertLess(t_large, 1.8, f"_unwrap_markdown_links took {t_large:.3f}s on 128k nested brackets")
         self.assertLess(
             t_large,
-            max(t_small * 16, 0.25),
+            max(t_small * 16, 1.0),
             f"_unwrap_markdown_links scaled super-linearly: 16k={t_small:.4f}s, 128k={t_large:.4f}s",
         )
         # Linear-time www. prefix detection on repeated embedded "www." tokens (fails quadratic slice regression).
         www_repeat = "x" + ("www." * 16000)
-        t0 = time.monotonic()
+        t0 = time.process_time()
         self.assertEqual(module._split_plain_revspecs(www_repeat), [www_repeat])
-        t_www = time.monotonic() - t0
-        self.assertLess(t_www, 0.10, f"_split_plain_revspecs took {t_www:.3f}s on 16k repeated www. tokens")
+        t_www = time.process_time() - t0
+        self.assertLess(t_www, 0.4, f"_split_plain_revspecs took {t_www:.3f}s on 16k repeated www. tokens")
         # Linear-time opener deactivation when unmatched "[" or "![" precede repeated links.
         for prefix in ("[", "!["):
             many_links = (prefix * 8000) + ("[x](d)" * 8000)
-            t0 = time.monotonic()
+            t0 = time.process_time()
             self.assertEqual(module._unwrap_markdown_links(many_links, set()), (prefix * 8000) + ("x" * 8000))
-            t_links = time.monotonic() - t0
-            self.assertLess(t_links, 0.25, f"_unwrap_markdown_links took {t_links:.3f}s on 8k {prefix}+links")
+            t_links = time.process_time() - t0
+            self.assertLess(t_links, 1.0, f"_unwrap_markdown_links took {t_links:.3f}s on 8k {prefix}+links")
 
     def test_reconciliation_accepts_filed_and_writer_note_including_stamp_exemption(self):
         cases = (
@@ -2444,9 +2446,9 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             "class-a",
         )
         # Gap 12 (Reconciliation 11/12): _split_code_span_list must stay O(n) on comma-heavy spans (fails quadratic).
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         self.assertEqual(len(m._split_code_span_list("," * 80000)), 1)
-        self.assertLess(time.perf_counter() - t0, 0.25, "_split_code_span_list regressed to quadratic scanning")
+        self.assertLess(time.process_time() - t0, 1.0, "_split_code_span_list regressed to quadratic scanning")
         self.assertEqual(
             m._parse_item_citations({"lines": ["Both `Dockerfile:12, .github/workflows/tests.yml:1` fail."]}),
             ([("Dockerfile", 12), (".github/workflows/tests.yml", 1)], False),
@@ -2999,10 +3001,10 @@ class PlanSelfCheckTests(ThreePass):
         ]
         for label, payload in adversarial:
             with self.subTest(payload=label):
-                t0 = time.perf_counter()
+                t0 = time.process_time()
                 out = rd._visible_markdown_text(payload)
-                elapsed = time.perf_counter() - t0
-                self.assertLess(elapsed, 0.5, f"{label} took {elapsed:.3f}s")
+                elapsed = time.process_time() - t0
+                self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.3f}s")
                 if label == "nested_links_4k":
                     self.assertEqual(out, "TODO")
 
@@ -3389,9 +3391,9 @@ class FiledBecauseResolutionTests(ThreePass):
         spec = importlib.util.spec_from_file_location("rd_filed_lin", self.repo / "scripts/review-dispatch.py")
         rd = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rd)
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         self.assertFalse(rd._filed_line_has_because("- Filed: D00 T01 §2 " + ("[" * 16000)))
-        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertLess(time.process_time() - t0, 2.0)
 
 
 class ImplementedEvidenceTests(ThreePass):
