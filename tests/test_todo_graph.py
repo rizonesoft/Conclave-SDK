@@ -5381,6 +5381,9 @@ class ThreePassStamp(Stamp):
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         tg.freeze_legacy(self.root, self.commit("a receipt from before the rule"))
         self.assertTrue(tg.graph(self.root)["D00 T01 §1"].done)
+        report.write_text(report.read_text(encoding="utf-8").replace(fixed, "0" * 40), encoding="utf-8", newline="")
+        with self.assertRaisesRegex(tg.Refused, "is not a commit after the last reviewed one"):
+            tg.graph(self.root)  # the frozen digest holds the receipt alone: a line changed since is judged as new
 
     def test_a_capped_section_keeps_its_promise_even_with_no_reconciliation(self):
         _, fixed = self.capped_case('pass_cap = 3\nat_cap = "ship"', reconciled=False)

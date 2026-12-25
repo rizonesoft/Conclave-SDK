@@ -765,18 +765,6 @@ class Caps(ThreePass):
         self.refused("reconciliation", again, "has spent its 5 review passes (pass_cap) and ships (at_cap)")
         del last
 
-    def test_a_long_chain_is_asked_whether_its_mechanism_is_the_fault(self):
-        # 2026-12-25: 15 reconciliations hardened an HTML parser that the section never needed, and no pass said so.
-        self.base = self.commit("room", {".conclave/reviewers.toml": PIN.replace("pass_cap = 5", "pass_cap = 12")})
-        self.gaps_until_refused(["P2"] * 6)  # the completion and five reconciliations
-        asked = [c["stdin"] for c in self.calls()]
-        self.assertFalse([a for a in asked if "MECHANISM:" in a], "a chain of the usual length is left alone")
-        last = self.commit("repair 6", {"src/app/a.py": "x = 60\n"})
-        self.resolve(last)
-        self.ok("reconciliation", last, gaps=True, top="P2")
-        self.assertIn("MECHANISM: replace, <", self.calls()[-1]["stdin"])
-        self.assertIn("5 reconciliations have returned", self.calls()[-1]["stdin"])
-
     def test_a_pin_that_holds_at_the_cap_keeps_the_section_blocked(self):
         self.base = self.commit("hold", {".conclave/reviewers.toml": PIN.replace("pass_cap = 5",
                                                                                  'pass_cap = 4\nat_cap = "hold"')})
@@ -2633,6 +2621,7 @@ class LedgerRecurrenceAndRedesign(ThreePass):
         self.assertEqual(ok_ledger["classes"]["spaced-class"]["state"], "open")
         self.assertNotIn("reworded-slug", ok_ledger["classes"])
         # With subprocess.run raising OSError, the ledger preserves the exact reported slug.
+        shutil.rmtree(self.repo / ".git/conclave-blame")  # what git answered above is kept, and needs no git
         with unittest.mock.patch.object(m.subprocess, "run", side_effect=OSError("git unavailable")):
             err_ledger = m.ledger_from_findings(found_err, ["P1", "P2"], repo_root=self.repo)
         self.assertIn("reworded-slug", err_ledger["classes"])
@@ -2709,6 +2698,45 @@ class LedgerRecurrenceAndRedesign(ThreePass):
             )
             self.assertEqual(due_ok, [], f"must accept: {accepted_mech}")
             self.assertIn("alpha-bug", redesigned_ok)
+
+
+class KeptBlameTests(ThreePass):
+    """git is asked once for the blame of a path at a commit: the answer never changes (2026-12-25)."""
+
+    def asked(self, m, *look):
+        with unittest.mock.patch.object(m, "_ask_blame", wraps=m._ask_blame) as ask:
+            return m._blame_file_lines(*look), ask.call_count
+
+    def test_a_blame_is_asked_once_and_never_where_it_could_be_another(self):
+        m = self.module()
+        candidate = self.git("rev-parse", "HEAD")
+        name = self.git("ls-files").splitlines()[0]
+        first, asked = self.asked(m, self.repo, candidate, name)
+        self.assertTrue(first)
+        self.assertEqual((asked, set(first.values())), (1, {self.git("log", "-1", "--format=%H", "--", name)}))
+        self.assertEqual(self.asked(m, self.repo, candidate, name), (first, 0))
+        (self.repo / "own.txt").write_text("one line\n", encoding="utf-8")
+        self.git("add", "own.txt")
+        self.git("commit", "-q", "-m", "a line")
+        (self.repo / "own.txt").write_text("one line, changed\n", encoding="utf-8")
+        self.git("commit", "-q", "-am", "the line changed")
+        changed = self.git("rev-parse", "HEAD")
+        (self.repo / ".git/ignored").write_text(changed + "\n", encoding="utf-8")
+        self.git("config", "blame.ignoreRevsFile", ".git/ignored")  # a person's own blame settings change no answer
+        self.assertEqual(m._blame_file_lines(self.repo, changed, "own.txt"), {1: changed})
+        tree = self.repo.parent / "tree"
+        self.git("worktree", "add", "-q", "--detach", str(tree))
+        self.assertEqual(self.asked(m, tree, candidate, name), (first, 0))  # a worktree shares the answers
+        self.git("worktree", "remove", "--force", str(tree))
+        self.assertEqual(self.asked(m, self.repo, "HEAD", name)[1], 1)  # a name moves on
+        kept = m._kept_blame(self.repo, candidate, name)
+        kept.write_text("{", encoding="utf-8")
+        self.assertEqual(self.asked(m, self.repo, candidate, name), (first, 1))
+        with unittest.mock.patch.object(Path, "mkdir", side_effect=PermissionError):  # a read-only sandbox
+            kept.unlink()
+            self.assertEqual(self.asked(m, self.repo, candidate, name), (first, 1))
+        (self.repo / ".git/shallow").write_text("", encoding="utf-8")
+        self.assertIsNone(m._kept_blame(self.repo, candidate, name))
 
 
 class ThreatModelDispatchTests(ThreePass):

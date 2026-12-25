@@ -829,6 +829,16 @@ def receipts_before_writer_model(root):
     return _frozen(root, "before_writer_model")
 
 
+def _report_as_frozen(root, report, text):
+    """Whether a findings file still reads as it did at the commit the older receipts were frozen from: the digest in
+    LEGACY_RECEIPTS covers the receipt alone, so only the text of that commit vouches for the lines under it."""
+    rev = json.loads(read_text(Path(root) / receipts_folder(root) / LEGACY_RECEIPTS)).get("before_writer_model_rev")
+    if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-f]{40}", rev):
+        return False
+    then = subprocess.run(["git", "-C", str(root), "show", f"{rev}:{report}"], capture_output=True, timeout=30)
+    return then.returncode == 0 and then.stdout.decode("utf-8", "replace").replace("\r\n", "\n") == text.replace("\r\n", "\n")
+
+
 LIVE_RECEIPT_FILE = re.compile(r"^d(\d{2})-t(\d{2})-s([1-9]\d*)\.json$")
 
 
@@ -2133,8 +2143,8 @@ def three_pass_ok(root, data, ref, found, stamping=False):
             notes += [line for line in nonblank if FILED.match(line) or IMPLEMENTED.match(line)]
             for _first, body in dispatch._iter_implemented_items(lines):
                 shas = _capped_implemented_shas(dispatch, body, doc_ref_defs, root)
-                if from_before and not shas:
-                    continue  # stamped before a fix line had to name exactly one commit, and frozen as it was
+                if not shas and from_before and _report_as_frozen(root, data["completion"]["report"], raw_text):
+                    continue  # stamped before a fix line had to name exactly one commit, and unchanged since
                 require(bool(shas) and all(
                     full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)
                     for full in shas

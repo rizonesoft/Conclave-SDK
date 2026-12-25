@@ -177,6 +177,19 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(resumed[-2:], ["--", run.RESUME_PROMPT])
         self.assertNotIn("--session-id", resumed)
 
+    def test_a_run_with_its_own_servers_only(self):
+        run = load_run_module()
+        lean = {**PROFILE, "own_servers_only": True}
+        wanted = ["--settings", '{"disableClaudeAiConnectors":true}', "--strict-mcp-config"]
+        for resume in (None, "sid-1"):
+            argv = run.agent_command(self.root, lean, "sid-1", resume)
+            at = argv.index("--settings")
+            self.assertEqual(argv[at:at + 4], [*wanted, "--dangerously-skip-permissions"])
+        (self.root / ".mcp.json").write_text("{}", encoding="utf-8")
+        argv = run.agent_command(self.root, lean, "sid-1", None)
+        self.assertEqual(argv[at:at + 6], [*wanted, "--mcp-config", str(self.root / ".mcp.json"), "--dangerously-skip-permissions"])
+        self.assertNotIn("--settings", run.agent_command(self.root, {**PROFILE, "own_servers_only": False}, "sid-1", None))
+
     CLAUDE_ONLY = ("--session-id", "--resume", "--disallowedTools", "--effort", "--dangerously-skip-permissions")
 
     def test_the_codex_command_from_the_profile(self):

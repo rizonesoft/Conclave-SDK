@@ -72,6 +72,7 @@ a review outside a section, take the files from `--paths`. The summary of a retu
 import argparse
 import unicodedata
 import atexit
+import contextlib
 import ctypes
 from datetime import datetime, timezone
 import hashlib
@@ -1869,8 +1870,52 @@ def _record_repair_commits(found, entry, next_entry, pass_items, repo_root, comm
                 commit_classes.setdefault(full, set()).update(matched_classes)
 
 
+def _kept_blame(repo_root, candidate, rel_path):
+    """The file that keeps the blame of a path at a commit, in the repository's own git folder, or None. That answer never
+    changes, and asking git for all of them again took five of the eight seconds of every plan query in the SDK's
+    repository, and more than two minutes on a Windows build machine (2026-12-25). Only for a full commit id, and not in a
+    shallow copy, whose blame ends where its history does."""
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate):
+        return None
+    try:
+        folder = Path(repo_root) / ".git"
+        if folder.is_file():  # a worktree: its folder names the one they all share
+            folder = Path(repo_root) / folder.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+            folder = folder / (folder / "commondir").read_text(encoding="utf-8").strip()
+        if not (folder / "objects").is_dir() or (folder / "shallow").exists():
+            return None
+    except (OSError, ValueError):
+        return None
+    return folder / "conclave-blame" / candidate / (hashlib.sha256(str(rel_path).encode("utf-8")).hexdigest()[:24] + ".json")
+
+
 def _blame_file_lines(repo_root, candidate, rel_path):
-    done = _git_in(repo_root, "blame", "--porcelain", candidate, "--", rel_path)
+    kept = _kept_blame(repo_root, candidate, rel_path)
+    if kept is not None:
+        try:
+            return {int(line): sha for line, sha in json.loads(kept.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, AttributeError):
+            pass  # not kept yet, or not readable: ask git
+    lines_map = _ask_blame(repo_root, candidate, rel_path)
+    if kept is not None and lines_map:
+        part = None
+        try:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            handle, part = tempfile.mkstemp(dir=kept.parent)
+            with open(handle, "w", encoding="utf-8") as out:
+                json.dump(lines_map, out)
+            os.replace(part, kept)
+        except OSError:  # a reviewer's read-only sandbox, or another process with the file open
+            if part is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(part)
+    return lines_map
+
+
+def _ask_blame(repo_root, candidate, rel_path):
+    # One answer for a commit on every machine: no replaced commits, and none of a person's own blame settings.
+    done = _git_in(repo_root, "--no-replace-objects", "-c", "diff.algorithm=default", "blame",
+                   "--ignore-revs-file", "", "--no-textconv", "--porcelain", candidate, "--", rel_path)
     lines_map = {}
     if done and done.returncode == 0 and done.stdout:
         expect_header = True
