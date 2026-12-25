@@ -1703,13 +1703,13 @@ def _item_citations(item):
     return _parse_item_citations(item)[0]
 
 
-def _git_in(repo_root, *args, timeout=15):
+def _git_in(repo_root, *args, timeout=15, env=None):
     if any("\x00" in str(a) for a in args):
         return None
     try:
         return subprocess.run(
             ["git", *args], cwd=repo_root, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout,
+            encoding="utf-8", errors="replace", timeout=timeout, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1914,8 +1914,11 @@ def _blame_file_lines(repo_root, candidate, rel_path):
 
 def _ask_blame(repo_root, candidate, rel_path):
     # One answer for a commit on every machine: no replaced commits, and none of a person's own blame settings.
-    done = _git_in(repo_root, "--no-replace-objects", "-c", "diff.algorithm=default", "blame",
-                   "--ignore-revs-file", "", "--no-textconv", "--porcelain", candidate, "--", rel_path)
+    look = ("--no-replace-objects", "-c", "diff.algorithm=default", "blame",
+            "--ignore-revs-file", "", "--no-textconv", "--porcelain", candidate, "--", rel_path)
+    done = _git_in(repo_root, *look)
+    if done and done.returncode:  # a person's blame.ignoreRevsFile that this repository lacks stops git altogether
+        done = _git_in(repo_root, *look, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
     lines_map = {}
     if done and done.returncode == 0 and done.stdout:
         expect_header = True
@@ -3378,7 +3381,7 @@ def _extract_exit_statuses(result_clean):
 _GAP_PREFIX_RE = re.compile(r"\b(?:gaps?|findings?)\s+#?\d+\b|#\d+\b", re.IGNORECASE)
 _STRUCTURAL_WORD_RE = re.compile(r"^(?:in|at|on|and|to|of|for)$", re.IGNORECASE)
 _NON_PATH_LABELS = frozenset({"gap", "finding", "note", "line", "step", "pass", "round", "exit", "rc", "status", "code", "http", "https", "mailto", "urn"})
-_HEX_ENGLISH_WORDS = frozenset({"acceded", "defaced", "effaced", "facaded"})
+_HEX_ENGLISH_WORDS = frozenset({"acceded", "defaced", "ed25519", "effaced", "facaded"})  # ed25519: the signature
 _FILE_LINE_TOKEN_RE = re.compile(r"(?:^|(?<=[\s,;`'\"(\[]))([^\s,;`'\"()\[\]]+):(-?\d+)(?=$|[\s,.;:`'\")\]])")
 _MALFORMED_FILE_LINE_RE = re.compile(r"(?:^|(?<=[\s,;`'\"(\[]))([^\s,;`'\"()\[\]]+):(-?\d+[A-Za-z_][^\s,.;:`'\")\]]*)(?=$|[\s,.;:`'\")\]])")
 

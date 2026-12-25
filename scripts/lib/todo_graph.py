@@ -830,13 +830,14 @@ def receipts_before_writer_model(root):
 
 
 def _report_as_frozen(root, report, text):
-    """Whether a findings file still reads as it did at the commit the older receipts were frozen from: the digest in
-    LEGACY_RECEIPTS covers the receipt alone, so only the text of that commit vouches for the lines under it."""
+    """The commit the older receipts were frozen from when a findings file still reads as it did there, else None: the
+    digest in LEGACY_RECEIPTS covers the receipt alone, so only the text of that commit vouches for the lines under it."""
     rev = json.loads(read_text(Path(root) / receipts_folder(root) / LEGACY_RECEIPTS)).get("before_writer_model_rev")
     if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-f]{40}", rev):
-        return False
+        return None
     then = subprocess.run(["git", "-C", str(root), "show", f"{rev}:{report}"], capture_output=True, timeout=30)
-    return then.returncode == 0 and then.stdout.decode("utf-8", "replace").replace("\r\n", "\n") == text.replace("\r\n", "\n")
+    same = then.returncode == 0 and then.stdout.decode("utf-8", "replace").replace("\r\n", "\n") == text.replace("\r\n", "\n")
+    return rev if same else None
 
 
 LIVE_RECEIPT_FILE = re.compile(r"^d(\d{2})-t(\d{2})-s([1-9]\d*)\.json$")
@@ -2139,17 +2140,20 @@ def three_pass_ok(root, data, ref, found, stamping=False):
         raw_text = (Path(root) / data["completion"]["report"]).read_bytes().decode("utf-8")
         doc_ref_defs = dispatch._collect_ref_defs(raw_text.splitlines())
         fixes, notes = [], []
+        # Before these rules a stamp named the reviewed commit itself, its fix came after it, and a fix line could name
+        # the commit it replaced as well. An older receipt that is unchanged since is held to what was asked then.
+        frozen = from_before and _report_as_frozen(root, data["completion"]["report"], raw_text)
+        end = frozen if frozen and sha == last else sha
         for nonblank, raw in dispatch._writer_tails_after(found, chain[-1][1]):
             lines = nonblank if raw is None else raw
             notes += [line for line in nonblank if FILED.match(line) or IMPLEMENTED.match(line)]
             for _first, body in dispatch._iter_implemented_items(lines):
                 shas = _capped_implemented_shas(dispatch, body, doc_ref_defs, root)
-                if not shas and from_before and _report_as_frozen(root, data["completion"]["report"], raw_text):
-                    # Stamped before a fix line had to name exactly one commit, and unchanged since: its fix is among them.
+                if not shas and frozen:
                     shas = [full for full in _capped_implemented_shas(dispatch, body, doc_ref_defs, root, several=True)
-                            if full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)]
+                            if full != last and is_ancestor(root, last, full) and is_ancestor(root, full, end)]
                 require(bool(shas) and all(
-                    full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)
+                    full != last and is_ancestor(root, last, full) and is_ancestor(root, full, end)
                     for full in shas
                 ), f"the {verdict} section's fix ({_first!r}) is not a commit after the last reviewed one and at or "
                    f"before the stamped one: {ref}")
@@ -2172,7 +2176,7 @@ def three_pass_ok(root, data, ref, found, stamping=False):
             silent = [n for n in owed if not any(re.search(rf"\b(?:gap|finding) {n}\b", line, re.I) for line in notes)]
             require(not silent, f"completion verdict completed needs each finding of the last returned review named "
                                 f"as 'gap <N>' on an '- Implemented:' line (missing: {', '.join(silent)}): {ref}")
-            require(sha in fixes, f"completion verdict completed stamps the newest fix's commit, not {sha}: {ref}")
+            require(sha in fixes or end != sha, f"completion verdict completed stamps the newest fix's commit, not {sha}: {ref}")
             require(contract_kept(root, ref, last, sha),
                     f"the section's contract changed after the last review: {ref} (restore the reviewed text)")
     require(last == sha or (verdict in ("capped", "completed") and is_ancestor(root, last, sha)),

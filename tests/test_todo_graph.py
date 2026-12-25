@@ -5390,6 +5390,22 @@ class ThreePassStamp(Stamp):
         with self.assertRaisesRegex(tg.Refused, "is not a commit after the last reviewed one"):
             tg.graph(self.root)  # frozen with a commit that does not exist: no fix is shown
 
+    def test_a_frozen_older_receipt_may_name_the_reviewed_commit_with_its_fix_after_it(self):
+        """Updates D00 T04 §7 (2026-12-25): stamped before a completed section had to name its newest fix."""
+        reviewed, fixed = self.capped_case("pass_cap = 3\n" + self.BELOW, reconciled=False)
+        data = self.stamp3(fixed, verdict="completed")
+        path, todo = self.root / "docs/reviews/d00-t01-s1.json", self.root / "todo/00-workspace/TODO-01-a.md"
+        data["implementation_sha"] = reviewed
+        todo.write_text(todo.read_text(encoding="utf-8").replace(fixed, reviewed), encoding="utf-8", newline="")
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(tg.Refused, "is not a commit after the last reviewed one and at or before the stamped one"):
+            tg.graph(self.root)
+        for record in (data, data["plan"], data["completion"], *data["reviews"]):
+            record.pop("writer_model", None)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tg.freeze_legacy(self.root, self.commit("a receipt from before the rule"))
+        self.assertTrue(tg.graph(self.root)["D00 T01 §1"].done)
+
     def test_a_capped_section_keeps_its_promise_even_with_no_reconciliation(self):
         _, fixed = self.capped_case('pass_cap = 3\nat_cap = "ship"', reconciled=False)
         todo = self.root / "todo/00-workspace/TODO-01-a.md"
