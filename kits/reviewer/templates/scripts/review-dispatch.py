@@ -72,7 +72,6 @@ a review outside a section, take the files from `--paths`. The summary of a retu
 import argparse
 import unicodedata
 import atexit
-import calendar
 import contextlib
 import ctypes
 from datetime import datetime, timezone
@@ -121,6 +120,7 @@ review_layout = _load_beside("review_layout")  # the findings folder, todo/plan.
 # The pin's rules, under the names this module has always offered them by (the todo kit's stamp reads them here).
 Refused, load_pin, PIN = review_pin.Refused, review_pin.load_pin, review_pin.PIN
 WRITERS, CLIS, FAMILY, WRITER_FAMILY = review_pin.WRITERS, review_pin.CLIS, review_pin.FAMILY, review_pin.WRITER_FAMILY
+OPENCODE = review_pin.OPENCODE_MODELS  # the names OpenCode reviews under, one for each family
 EFFORTS, LENSES, THREE_PASS = review_pin.EFFORTS, review_pin.LENSES, review_pin.THREE_PASS
 highest, returned_review, scheduled = review_pin.highest, review_pin.returned_review, review_pin.scheduled
 lens_block, check_schedule, check_step = review_pin.lens_block, review_pin.check_schedule, review_pin.check_step
@@ -186,6 +186,7 @@ def find_cli(name):
     committed to that repository would be reported as installed and run as the reviewer. Relative PATH entries are
     dropped for the same reason. On Windows the search is done here, by PATHEXT, so no Python version adds the directory.
     """
+    name = "opencode" if name in OPENCODE else name
     directories = [d for d in os.environ.get("PATH", "").split(os.pathsep) if fully_qualified(d)]
     if os.name != "nt":
         return shutil.which(name, path=os.pathsep.join(directories))
@@ -242,7 +243,7 @@ def command(reviewer, executable, prompt, prompt_path, output_path, timeout, eff
     if cli == "claude":
         return [executable, "-p", "--model", model, *(["--effort", effort] if effort else []),
                 "--permission-mode", "plan"], prompt
-    if cli == "opencode":  # the prompt on stdin, so no shim and no length limit comes between
+    if cli in OPENCODE:  # the prompt on stdin, so no shim and no length limit comes between
         return [executable, "run", "--standalone", "--archived", "--format", "json", "--model",
                 model + (f"#{effort}" if effort else "")], prompt
     text = prompt
@@ -355,10 +356,13 @@ OPENCODE_RULES = "\n\n## Your tools here\n\nRead, glob and grep, and in the shel
                  "Never open or search a `.env` file.\n"
 # Its events carry what each tool returned, so they are longer than a review.
 OPENCODE_MAX_BYTES = 40_000_000
-# OpenCode is paid by the call, from the credits that come with a plan each month. What may still be spent this
-# month, divided by the days left, is what one day may spend; then the next stand-in reviews. Each computer keeps its own
-# count, so two of them stay inside the smallest plan's $100.
-OPENCODE_MONTH_USD = 45.0
+# OpenCode is paid by the call. What may still be spent this month, divided by the days left, is what one day may spend;
+# then the next stand-in reviews. Each provider has its own limit and its own count, one for all the computers that review:
+# ~/.conclave/opencode-count-host names the one that keeps it, as ssh takes it, or says "here" on that one. A computer
+# that does not say so spends nothing: a count of its own would be a second limit.
+OPENCODE_MONTH_USD = {"opencode": 120.0, "opencode-gemini": 100.0}
+# A month that may cost more: Google's opening credit is there until it is used, but its last day is not known.
+OPENCODE_ONE_MONTH_USD = {("opencode-gemini", "2026-12"): 300.0}
 OPENCODE_EXPECTED_USD = 1.0  # what must be left of the day for a review to start
 OPENCODE_REVIEW_USD = 3.0  # a review that has cost this much is stopped; what is set aside for it until it says what it cost
 
@@ -379,42 +383,61 @@ def opencode_env(scratch):
             "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
 
 
-def opencode_count(review_id, usd=None):
-    """Write in this month's count what a review cost, under one lock for the whole computer. Without `usd` it is about to
-    start: the most it may cost is set aside, when the month still holds that and today's share a usual review. Returns why it was not written, or None. A count that cannot be read or written allows nothing:
-    this is money."""
-    import fcntl  # Linux and WSL, the only places OpenCode stands in
-    now = time.localtime()
-    path = Path.home() / ".conclave" / f"opencode-reviews-{time.strftime('%Y-%m', now)}.jsonl"
-    today = time.strftime("%Y-%m-%d", now)
+OPENCODE_COUNTER = r'''
+import calendar, fcntl, json, sys, time
+from pathlib import Path
+name, review_id, today, usd = sys.argv[1:5]
+month, expected, most = map(float, sys.argv[5:8])
+path = Path.home() / ".conclave" / f"{name}-reviews-{today[:7]}.jsonl"
+path.parent.mkdir(parents=True, exist_ok=True)
+with open(path, "a+", encoding="utf-8") as handle:
+    for wait in range(51):
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if wait == 50:
+                sys.exit("another review holds it")
+            time.sleep(0.2)
+    handle.seek(0)
+    spent = {}
+    for line in handle.read().splitlines():
+        entry = json.loads(line)
+        spent[entry["id"]] = (entry["day"], float(entry["usd"]))
+    if usd == "start":
+        year, number, day = map(int, today.split("-"))
+        before = sum(cost for when, cost in spent.values() if when < today)
+        used = sum(cost for when, cost in spent.values() if when >= today)
+        may = max(0.0, month - before) / (calendar.monthrange(year, number)[1] - day + 1)
+        if used + expected > may or before + used + most > month:
+            print(f"${used:.2f} of today's ${may:.2f} for {name} reviews is used or set aside")
+            sys.exit()
+        usd = most
+    handle.write(json.dumps({"id": review_id, "day": today, "usd": round(float(usd), 4)}) + "\n")
+'''
+
+
+def opencode_count(name, review_id, day, usd=None):
+    """Write in the count of reviews through `name` what one cost, under one lock. `day` is the UTC day it started, so every
+    computer counts in the same month and a review stays in the one it began in. Without `usd` it is about to start: the most
+    it may cost is set aside, when the month still holds that and today's share a usual review. Returns why it was not
+    written, or None. A count that cannot be read, written or reached allows nothing: this is money."""
+    keeper = Path.home() / ".conclave" / "opencode-count-host"
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a+", encoding="utf-8") as handle:
-            for wait in range(51):
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if wait == 50:
-                        raise
-                    time.sleep(0.2)
-            handle.seek(0)
-            spent = {}
-            for line in handle.read().splitlines():
-                entry = json.loads(line)
-                spent[entry["id"]] = (entry["day"], float(entry["usd"]))
-            before = sum(cost for day, cost in spent.values() if day < today)
-            left = calendar.monthrange(now.tm_year, now.tm_mon)[1] - now.tm_mday + 1
-            may = max(0.0, OPENCODE_MONTH_USD - before) / left
-            used = sum(cost for day, cost in spent.values() if day == today)
-            if usd is None:
-                usd = OPENCODE_REVIEW_USD
-                if used + OPENCODE_EXPECTED_USD > may or before + used + usd > OPENCODE_MONTH_USD:
-                    return f"${used:.2f} of today's ${may:.2f} for OpenCode reviews is used or set aside"
-            handle.write(json.dumps({"id": review_id, "day": today, "usd": round(usd, 4)}) + "\n")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        return f"the count of what OpenCode costs cannot be kept in {path}: {exc}"
-    return None
+        host = keeper.read_text(encoding="utf-8").strip() if keeper.exists() else ""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]*", host):
+            return f"{keeper} does not say which computer keeps the count of what OpenCode costs"
+        month = OPENCODE_ONE_MONTH_USD.get((name, day[:7]), OPENCODE_MONTH_USD[name])
+        words = ["-I", "-B", "-", name, review_id, day, "start" if usd is None else str(usd),
+                 *map(str, (month, OPENCODE_EXPECTED_USD, OPENCODE_REVIEW_USD))]
+        argv = [sys.executable, *words] if host == "here" else \
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, shlex.join(["python3", *words])]
+        done = subprocess.run(argv, input=OPENCODE_COUNTER, capture_output=True, text=True, timeout=40)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return f"the count of what OpenCode costs cannot be kept: {exc}"
+    if done.returncode:
+        return f"the count of what OpenCode costs cannot be kept: {(done.stderr.strip().splitlines() or ['no reason given'])[-1][:300]}"
+    return done.stdout.strip() or None
 
 
 class OpenCodeEvents:
@@ -827,10 +850,10 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
     executable = find_cli(reviewer["cli"])
     if executable is None:
         return none(f"{reviewer['cli']} is not installed")
-    opencode = reviewer["cli"] == "opencode"
+    opencode = reviewer["cli"] in OPENCODE
     if opencode:
-        review_id = os.urandom(8).hex()
-        refused = opencode_unfit() or opencode_count(review_id)
+        review_id, day = os.urandom(8).hex(), time.strftime("%Y-%m-%d", time.gmtime())
+        refused = opencode_unfit() or opencode_count(reviewer["cli"], review_id, day)
         if refused:
             return none(refused)
         prompt += OPENCODE_RULES
@@ -859,7 +882,8 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
             # One that was cut off or failed never said what its last step cost. A count that cannot be written keeps what
             # was set aside.
             ended = problem is None and events.error is None
-            opencode_count(review_id, events.cost if ended else min(events.cost + OPENCODE_EXPECTED_USD, OPENCODE_REVIEW_USD))
+            cut = max(events.cost, min(events.cost + OPENCODE_EXPECTED_USD, OPENCODE_REVIEW_USD))
+            opencode_count(reviewer["cli"], review_id, day, events.cost if ended else cut)
             if why and (problem is None or events.error):
                 problem = why
         elif problem is None:

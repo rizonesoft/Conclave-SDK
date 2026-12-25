@@ -61,9 +61,10 @@ PIN = Path(__file__).resolve().parents[1] / ".conclave" / "reviewers.toml"
 # under either name, never both, and a review asked for under one name finds the route under the other.
 WRITERS = ("claude", "codex", "agy", "gemini")
 ALIASES = {"agy": "gemini", "gemini": "agy"}
-CLIS = ("codex", "agy", "claude", "opencode")
+CLIS = ("codex", "agy", "claude", "opencode", "opencode-gemini")
 # A reviewer is not of the writer's own model family: its CLI names the family, and so does the writer.
-FAMILY = {"codex": "openai", "agy": "google", "claude": "anthropic", "opencode": "openai"}
+FAMILY = {"codex": "openai", "agy": "google", "claude": "anthropic", "opencode": "openai",
+          "opencode-gemini": "google"}
 WRITER_FAMILY = {"claude": "anthropic", "codex": "openai", "agy": "google", "gemini": "google"}
 # The one exception: a pin's `same_family = ["codex"]` lets Codex review a Codex runner's work, so a campaign can run
 # on Codex alone. Only Codex may be named there; every other writer is always reviewed by another family.
@@ -126,11 +127,15 @@ EFFORTS = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
     "agy": ("low", "medium", "high", "xhigh", "max"),
     "opencode": ("low", "medium", "high", "xhigh"),
+    "opencode-gemini": ("low", "medium", "high", "xhigh"),
 }
 MODEL = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
-# OpenCode names the provider with the model, and runs the models of many: only OpenAI's may review through it, so the
-# CLI alone says the family, as for every other one.
-OPENCODE_MODEL = re.compile(r"^openai/[a-z0-9][a-z0-9.-]*$")
+# OpenCode names the provider with the model, and runs the models of many. It stands in the pin under one name for each
+# family that may review through it, so the CLI alone says the family, as for every other one.
+OPENCODE_MODELS = {
+    "opencode": ("OpenAI's (openai/...)", re.compile(r"^openai/[a-z0-9][a-z0-9.-]*$")),
+    "opencode-gemini": ("Google's (google/gemini-...)", re.compile(r"^google/gemini-[a-z0-9.-]*$")),
+}
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 THREE_PASS = "three-pass"
 FALLBACK = "fallback"  # the name a findings file gives the reviewer that stood in
@@ -208,9 +213,10 @@ def check_reviewer_cli(name, entry):
 
 def check_reviewer_model(name, entry):
     model = entry.get("model")
-    if entry.get("cli") == "opencode":
-        if not isinstance(model, str) or not OPENCODE_MODEL.fullmatch(model):
-            raise Refused(f"reviewer {name!r}: an OpenCode reviewer's model must be one of OpenAI's (openai/...)")
+    if _one_of(entry.get("cli"), OPENCODE_MODELS):
+        whose, pattern = OPENCODE_MODELS[entry["cli"]]
+        if not isinstance(model, str) or not pattern.fullmatch(model):
+            raise Refused(f"reviewer {name!r}: the model of cli = {entry['cli']} must be one of {whose}")
     elif not isinstance(model, str) or not MODEL.fullmatch(model):
         raise Refused(f"reviewer {name!r} has a malformed model")
 
@@ -300,7 +306,7 @@ def check_route(writer, chain, reviewers, same_family=()):
     if chain[0] not in reviewers:
         raise Refused(f"route {writer!r} must list a defined reviewer")
     cli = reviewers[chain[0]]["cli"]
-    if cli == "opencode":  # paid by the call, and the census that replays a route does not know its rules
+    if cli in OPENCODE_MODELS:  # paid by the call, and the census that replays a route does not know its rules
         raise Refused(f"route {writer!r} names {chain[0]}, which runs through OpenCode; it can only stand in ([fallback])")
     if FAMILY[cli] == WRITER_FAMILY[writer] and not counts_as_review(writer, cli, same_family):
         raise Refused(f"route {writer!r} names {chain[0]}, of the writer's own family; "

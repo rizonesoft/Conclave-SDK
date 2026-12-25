@@ -5238,7 +5238,7 @@ def _doctor_reviewer(target_root: Path, add_check) -> None:
         probed: dict[str, dict] = {}
         for stand_in in module.review_pin.stand_ins(pin):
             found = module.find_cli(stand_in["cli"])
-            unfit = (module.opencode_unfit() if stand_in["cli"] == "opencode" else None) or \
+            unfit = (module.opencode_unfit() if stand_in["cli"] in module.OPENCODE else None) or \
                 (None if found else f"{stand_in['cli']} CLI not installed")
             add_check(f"reviewer:{module.review_pin.FALLBACK}:{stand_in['cli']}", "setup_required" if unfit else "ok",
                       f"{unfit}; it cannot stand in" if unfit else f"{stand_in['model']} via {found}")

@@ -1068,6 +1068,10 @@ class Fallback(Cases):
     def test_opencode_reviews_with_openai_s_models_only_and_never_as_the_routed_reviewer(self):
         for model in ("anthropic/claude-opus-5-6", "gpt-6.3-astra", "opencode/big-pickle", "openai/x#high"):
             self.refuses(HEAD + self.TWO.replace("openai/gpt-6.3-astra", model), "must be one of OpenAI's")
+        gemini = self.TWO.replace("opencode", "opencode-gemini")
+        self.refuses(HEAD + gemini, "must be one of Google's")
+        self.refuses(HEAD + gemini.replace("openai/gpt-6.3-astra", "google/gemma-4"), "must be one of Google's")
+        load(HEAD + gemini.replace("openai/gpt-6.3-astra", "google/gemini-4-neon"))
         routed = HEAD.replace('cli = "codex"', 'cli = "opencode"').replace('model = "gpt-', 'model = "openai/gpt-')
         self.assertNotEqual(routed, HEAD)
         self.refuses(routed, "it can only stand in")

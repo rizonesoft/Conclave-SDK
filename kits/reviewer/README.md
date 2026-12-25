@@ -19,11 +19,12 @@ A route names exactly one reviewer, never of the writer's own model family: the 
 
 ### OpenCode as a stand-in
 
-`cli = "opencode"` with `model = "openai/gpt-6.3-astra"` runs the same reviewer as Codex on an OpenAI API key, for the days when Codex's weekly allowance is used up. It can only stand in, never be a route's own reviewer, and only with an OpenAI model.
+`cli = "opencode"` with `model = "openai/gpt-6.3-astra"` runs the same reviewer as Codex on an OpenAI API key, for the days when Codex's weekly allowance is used up. It can only stand in, never be a route's own reviewer. `cli = "opencode-gemini"` with `model = "google/gemini-4-neon"` does the same with a Google key, for the days when Antigravity's allowance is used up too; it never reviews what Gemini wrote.
 
 - It needs Linux or WSL, and OpenCode 2.6.7 or newer with an OpenAI key signed in (`opencode auth import`), on each computer that reviews.
 - It has no sandbox. The dispatcher's own rules hold it to reading: its shell is a small gate that runs one `git log`, `show`, `diff`, `blame` or `grep` command with options that only read, and the reviewed repository's OpenCode settings are not read. Its read tool is refused a `.env` file, but a search that names one is not, so keep secrets out of a folder you would not show to Codex either.
-- Each review costs money, about $0.70 for one section. `OPENCODE_MONTH_USD` (45) is what one computer may spend in a calendar month, divided over the days that are left; a review starts only when $1.00 of the day's share is free and the month still holds $3.00, and is stopped when it has cost $3.00. Otherwise the next stand-in reviews. The count is kept in `~/.conclave/opencode-reviews-<month>.jsonl`; when it cannot be read or written, no OpenCode review starts.
+- Each review costs money, about $0.70 for one section. `OPENCODE_MONTH_USD` (OpenAI 120, Google 100) is what all computers together may spend with each provider in a calendar month, divided over the days that are left; a review starts only when $1.00 of the day's share is free and the month still holds $3.00, and is stopped when it has cost $3.00. Otherwise the next stand-in reviews.
+- One computer keeps the count, in `~/.conclave/<cli>-reviews-<month>.jsonl`. That computer's `~/.conclave/opencode-count-host` says `here`; on every other computer that reviews, the file names it (one line, `user@host`, reached with `ssh` and a key). Without that file, or when the count cannot be read, written or reached, no OpenCode review starts.
 
 ## Updating existing projects
 
@@ -189,7 +190,7 @@ python3 scripts/review_pin.py --caps                        # pass_cap, at_cap, 
 python3 scripts/review-dispatch.py --check-pin --json [--pin .conclave/reviewers.toml]
 ```
 
-`--check-pin --json` prints `{"ok": true, "schema_version": 1, "reviewers": {...}, "routes": {...}, "schedule": {...}, "clis": {"codex": true, "agy": false, "claude": true, "opencode": false}}` and exits 0: `reviewers`, `routes` and `schedule` are exactly what the pin holds (`schedule` only when the pin has one, with every key of either shape), and `clis` says which reviewer CLIs are on `PATH`. A CLI is looked for only in the absolute directories on `PATH`, never in the working directory, so a `codex.cmd` committed to the reviewed repository is neither counted nor run. A refused or missing pin prints `{"ok": false, "error": "<message>"}`, the message a review run would refuse with, and exits 2. Without `--json` it prints `ok` or `refused: <message>`.
+`--check-pin --json` prints `{"ok": true, "schema_version": 1, "reviewers": {...}, "routes": {...}, "schedule": {...}, "clis": {"codex": true, "agy": false, "claude": true, "opencode": false, "opencode-gemini": false}}` and exits 0: `reviewers`, `routes` and `schedule` are exactly what the pin holds (`schedule` only when the pin has one, with every key of either shape), and `clis` says which reviewer CLIs are on `PATH`. A CLI is looked for only in the absolute directories on `PATH`, never in the working directory, so a `codex.cmd` committed to the reviewed repository is neither counted nor run. A refused or missing pin prints `{"ok": false, "error": "<message>"}`, the message a review run would refuse with, and exits 2. Without `--json` it prints `ok` or `refused: <message>`.
 
 To read the recorded passes back without running a reviewer:
 

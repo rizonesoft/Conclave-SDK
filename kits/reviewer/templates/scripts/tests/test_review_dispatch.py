@@ -2042,12 +2042,18 @@ class OpenCodeStandsIn(MultiCli):
 
     def ask(self, *more, writer="claude", spent=None, **modes):
         home = Path(self._tmp.name) / "home"
-        self.count = home / ".conclave" / time.strftime("opencode-reviews-%Y-%m.jsonl")
+        self.count = home / ".conclave" / time.strftime("opencode-reviews-%Y-%m.jsonl", time.gmtime())
+        self.count.parent.mkdir(parents=True, exist_ok=True)
+        self.keeps_the_count(home)
         if spent is not None:
-            self.count.parent.mkdir(parents=True, exist_ok=True)
             self.count.write_text(spent, encoding="utf-8")
         return self.dispatch("--writer", writer, "--prompt", str(self.prompt), *more,
                              extra_env={"HOME": str(home), "USERPROFILE": str(home)}, **modes)
+
+    @staticmethod
+    def keeps_the_count(home):
+        (home / ".conclave").mkdir(exist_ok=True)
+        (home / ".conclave/opencode-count-host").write_text("here\n", encoding="utf-8")
 
     def cost(self):
         last = {}
@@ -2145,21 +2151,41 @@ class OpenCodeStandsIn(MultiCli):
                 self.assertIn("openai/gpt-6.3-astra via opencode: ", summary["failover"][1]["reason"])
 
     def test_a_review_that_quotes_a_line_separator_arrives_whole(self):
-        home = str(Path(self._tmp.name) / "home")
+        home = Path(self._tmp.name) / "home"
+        home.mkdir()
+        self.keeps_the_count(home)
         _, summary = self.dispatch("--writer", "claude", "--prompt", str(self.prompt), codex="fail",
-                                   extra_env={"HOME": home, "FAKE_MORE": " a\u2028b"})
+                                   extra_env={"HOME": str(home), "FAKE_MORE": " a\u2028b"})
         self.assertTrue(summary["review"].endswith("a\u2028b"), summary)
 
     def test_the_month_s_credits_are_spread_over_the_days_left(self):
         import calendar
-        now = time.localtime()
+        now = time.gmtime()
         left = calendar.monthrange(now.tm_year, now.tm_mon)[1] - now.tm_mday + 1
         today = time.strftime("%Y-%m-%d", now)
-        for used, asked in ((45 / left - 1, "opencode"), (45 / left - 0.99, "agy")):
+        for used, asked in ((120 / left - 1, "opencode"), (120 / left - 0.99, "agy")):
             with self.subTest(used=used):
                 _, summary = self.ask(codex="fail", spent=json.dumps({"id": "a", "day": today, "usd": used}) + "\n")
                 self.assertEqual(summary["cli"], asked)
         self.assertIn("is used or set aside", summary["failover"][1]["reason"])
+
+    def test_gemini_reviews_through_it_from_a_limit_of_its_own(self):
+        """A Google model on Google's credit: another family, so it never reviews Gemini, and another count."""
+        pin = self.repo / ".conclave/reviewers.toml"
+        pin.write_text(self.PIN.replace('cli = "opencode"', 'cli = "opencode-gemini"')
+                            .replace("openai/gpt-6.3-astra", "google/gemini-4-neon"), encoding="utf-8")
+        summary = self.ask(codex="fail")[1]
+        self.assertEqual((summary["cli"], summary["model"]), ("opencode-gemini", "google/gemini-4-neon"))
+        self.assertEqual([c["cli"] for c in self.calls()], ["codex", "opencode"])
+        self.assertFalse(self.count.exists())
+        self.assertTrue(self.count.with_name(self.count.name.replace("opencode-", "opencode-gemini-")).exists())
+        module = self.module()
+        self.keeps_the_count(Path(self._tmp.name))
+        self.assertFalse(module.review_pin.counts_as_review("gemini", "opencode-gemini", ()))
+        with unittest.mock.patch.dict(os.environ, {"HOME": self._tmp.name}):
+            for day, share in (("2026-12-31", 300), ("2027-01-31", 100)):
+                module.opencode_count("opencode-gemini", "a", day, share - 0.5)
+                self.assertIn(f"of today's ${share}.00", module.opencode_count("opencode-gemini", "b", day))
 
     def test_a_count_that_cannot_be_read_spends_nothing(self):
         _, summary = self.ask(codex="fail", spent="half a li")
@@ -2168,29 +2194,66 @@ class OpenCodeStandsIn(MultiCli):
 
     def test_reviews_side_by_side_do_not_spend_the_same_dollar(self):
         module = self.module()
-        with unittest.mock.patch.object(module.Path, "home", return_value=Path(self._tmp.name)), \
-                unittest.mock.patch.object(module, "OPENCODE_MONTH_USD", 45.0), \
-                unittest.mock.patch.object(module.time, "localtime", return_value=time.strptime("2026-12-31", "%Y-%m-%d")):
-            got = [module.opencode_count(str(n)) for n in range(16)]
-            self.assertEqual([n for n, why in enumerate(got) if why], [15])  # each may still cost $3
-            module.opencode_count("0", 0.5)
-            self.assertIn("set aside", module.opencode_count("16"))
-            module.opencode_count("1", 0.5)
-            self.assertIsNone(module.opencode_count("17"))
+        self.keeps_the_count(Path(self._tmp.name))
+        with unittest.mock.patch.dict(os.environ, {"HOME": self._tmp.name}), \
+                unittest.mock.patch.object(module, "OPENCODE_MONTH_USD", {"opencode": 12.0}):
+            got = [module.opencode_count("opencode", str(n), "2026-12-31") for n in range(5)]
+            self.assertEqual([n for n, why in enumerate(got) if why], [4])  # each may still cost $3
+            module.opencode_count("opencode", "0", "2026-12-31", 0.5)
+            self.assertIn("set aside", module.opencode_count("opencode", "5", "2026-12-31"))
+            module.opencode_count("opencode", "1", "2026-12-31", 0.5)
+            self.assertIsNone(module.opencode_count("opencode", "6", "2026-12-31"))
 
     def test_a_count_that_another_review_holds_is_not_waited_for_for_ever(self):
         import fcntl
-        module, path = self.module(), Path(self._tmp.name) / ".conclave" / time.strftime("opencode-reviews-%Y-%m.jsonl")
-        path.parent.mkdir()
-        with open(path, "a") as held, unittest.mock.patch.object(module.Path, "home", return_value=Path(self._tmp.name)), \
-                unittest.mock.patch.object(module.time, "sleep"):
+        module, path = self.module(), Path(self._tmp.name) / ".conclave/opencode-reviews-2026-12.jsonl"
+        self.keeps_the_count(Path(self._tmp.name))
+        with open(path, "a") as held, unittest.mock.patch.dict(os.environ, {"HOME": self._tmp.name}), \
+                unittest.mock.patch.object(module, "OPENCODE_COUNTER", module.OPENCODE_COUNTER.replace("sleep(0.2)", "sleep(0)")):
             fcntl.flock(held, fcntl.LOCK_EX)
-            self.assertIn("cannot be kept", module.opencode_count("a"))
+            self.assertIn("another review holds it", module.opencode_count("opencode", "a", "2026-12-31"))
+
+    def test_all_computers_spend_from_one_count(self):
+        """The one that keeps it is asked over ssh: here a stand-in that runs what it is given, in that computer's home."""
+        there, here = Path(self._tmp.name) / "there", Path(self._tmp.name) / "here"
+        (here / ".conclave").mkdir(parents=True)
+        there.mkdir()
+        self.keeps_the_count(there)
+        ssh = self.bin / "ssh"
+        ssh.write_text(f'#!/bin/sh\n[ "$5" = me@keeper ] || exit 255\nHOME={there} exec sh -c "$6"\n', encoding="utf-8")
+        ssh.chmod(0o755)
+        module, host = self.module(), here / ".conclave/opencode-count-host"
+        path = os.pathsep.join([str(self.bin), str(self.python_dir()), "/usr/bin", "/bin"])
+        with unittest.mock.patch.object(module, "OPENCODE_MONTH_USD", {"opencode": 6.0}), \
+                unittest.mock.patch.dict(os.environ, {"HOME": str(there), "PATH": path}):
+            self.assertIsNone(module.opencode_count("opencode", "a", "2026-12-31"))
+            os.environ["HOME"] = str(here)
+            host.write_text("me@keeper\n", encoding="utf-8")
+            self.assertIsNone(module.opencode_count("opencode", "b", "2026-12-31"))
+            self.assertIn("$6.00 of today's $6.00", module.opencode_count("opencode", "c", "2026-12-31"))
+            host.unlink()  # a computer nobody set up has no limit of its own to spend
+            self.assertIn("does not say which computer", module.opencode_count("opencode", "d", "2026-12-31"))
+            for name, why in (("elsewhere", "cannot be kept"), ("-oProxyCommand=x", "does not say which computer"), ("", "does not say which computer")):
+                host.write_text(name, encoding="utf-8")
+                self.assertIn(why, module.opencode_count("opencode", "d", "2026-12-31"))
+        self.assertEqual([p.name for p in (here / ".conclave").iterdir()], ["opencode-count-host"])
 
     def test_a_review_that_was_cut_off_counts_one_step_more_than_it_said(self):
         _, summary = self.ask("--timeout", "2", codex="fail", opencode="hang")
         self.assertEqual((summary["cli"], summary["failover"][1]["reason"]), ("agy", "openai/gpt-6.3-astra via opencode: timed out"))
         self.assertEqual(self.cost(), 1.25)
+
+    def test_a_review_stopped_for_its_price_counts_all_it_said_it_cost(self):
+        self.ask(codex="fail", opencode="dear")
+        self.assertEqual(self.cost(), 3.15)
+
+    def test_a_review_over_midnight_is_counted_in_the_month_it_began_in(self):
+        module = self.module()
+        self.keeps_the_count(Path(self._tmp.name))
+        with unittest.mock.patch.dict(os.environ, {"HOME": self._tmp.name}):
+            self.assertIsNone(module.opencode_count("opencode", "a", "2026-12-31"))
+            self.assertIsNone(module.opencode_count("opencode", "a", "2026-12-31", 0.7))
+        self.assertEqual([p.name for p in Path(self._tmp.name, ".conclave").glob("*.jsonl")], ["opencode-reviews-2026-12.jsonl"])
 
     def test_the_scheduled_effort_goes_with_the_model(self):
         (self.repo / ".conclave/reviewers.toml").write_text(self.PIN + Fallback.SCHEDULE, encoding="utf-8")
