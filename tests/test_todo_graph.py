@@ -5384,6 +5384,11 @@ class ThreePassStamp(Stamp):
         report.write_text(report.read_text(encoding="utf-8").replace(fixed, "0" * 40), encoding="utf-8", newline="")
         with self.assertRaisesRegex(tg.Refused, "is not a commit after the last reviewed one"):
             tg.graph(self.root)  # the frozen digest holds the receipt alone: a line changed since is judged as new
+        frozen = self.root / "docs/reviews" / tg.LEGACY_RECEIPTS
+        frozen.write_text(frozen.read_text(encoding="utf-8").replace(
+            json.loads(frozen.read_text(encoding="utf-8"))["before_writer_model_rev"], self.commit("a commit nobody has")), encoding="utf-8")
+        with self.assertRaisesRegex(tg.Refused, "is not a commit after the last reviewed one"):
+            tg.graph(self.root)  # frozen with a commit that does not exist: no fix is shown
 
     def test_a_capped_section_keeps_its_promise_even_with_no_reconciliation(self):
         _, fixed = self.capped_case('pass_cap = 3\nat_cap = "ship"', reconciled=False)

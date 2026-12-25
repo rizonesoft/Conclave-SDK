@@ -1021,9 +1021,10 @@ def capped_lines(dispatch, found, final):
     return out
 
 
-def _capped_implemented_shas(dispatch, item_body, ref_defs, root):
+def _capped_implemented_shas(dispatch, item_body, ref_defs, root, several=False):
     """Extract the single resolving commit SHA cited by an assembled `- Implemented:` item body, using the same
-    visibility, cardinality, and exact-commit rules as `review-dispatch.py`'s `validate_implemented_item`."""
+    visibility, cardinality, and exact-commit rules as `review-dispatch.py`'s `validate_implemented_item`. With
+    `several`, every commit it cites, all of them resolving: an older line could name the commit it replaced as well."""
     masked = dispatch._mask_filed_hidden_spans(item_body, ref_defs=ref_defs, mask_parens=True)
     semi = masked.find(";")
     if semi != -1:
@@ -1034,7 +1035,7 @@ def _capped_implemented_shas(dispatch, item_body, ref_defs, root):
     shas, _commit_toks, bad_shas, _visible_outer = dispatch._extract_implemented_shas(
         pre_raw, ref_defs=ref_defs, seen={}, repo_root=root
     )
-    if bad_shas or len(shas) != 1:
+    if bad_shas or (len(shas) != 1 and not several):
         return []
     return shas
 
@@ -2144,7 +2145,9 @@ def three_pass_ok(root, data, ref, found, stamping=False):
             for _first, body in dispatch._iter_implemented_items(lines):
                 shas = _capped_implemented_shas(dispatch, body, doc_ref_defs, root)
                 if not shas and from_before and _report_as_frozen(root, data["completion"]["report"], raw_text):
-                    continue  # stamped before a fix line had to name exactly one commit, and unchanged since
+                    # Stamped before a fix line had to name exactly one commit, and unchanged since: its fix is among them.
+                    shas = [full for full in _capped_implemented_shas(dispatch, body, doc_ref_defs, root, several=True)
+                            if full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)]
                 require(bool(shas) and all(
                     full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)
                     for full in shas
