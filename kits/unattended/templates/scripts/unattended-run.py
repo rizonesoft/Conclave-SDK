@@ -141,7 +141,8 @@ TAG = "CONCLAVE_UNATTENDED_TAG"
 WRITER_MODEL_ENV = "CONCLAVE_WRITER_MODEL"
 # The preflight's own checks (git, the guard self-test, Codex trust), on top of the profile's checks' own timeouts.
 PREFLIGHT_SLACK_SECONDS = 900
-STOP_GRACE_SECONDS = 10
+# How long a stop waits for the run's processes to go by themselves before it kills them (the tests set less).
+STOP_GRACE_SECONDS = float(os.environ.get("CONCLAVE_STOP_GRACE") or 10)
 # How long a process or group sent SIGKILL is waited for: a process dies only once it leaves uninterruptible I/O, and
 # a killed group leader stays in its group until tmux reaps it. (The resume refused on 2026-11-12 was the second: the
 # group was not waited for at all; see end_run_processes.)

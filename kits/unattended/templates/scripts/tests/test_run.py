@@ -302,6 +302,8 @@ class RunTest(unittest.TestCase):
         self.env = {**host_env(),
                     "PATH": f"{self.bin}{os.pathsep}{host_path_without_runners()}", "TMUX_TMPDIR": str(tmux_dir),
                     "STUB_LOG": str(self.log), "STUB_CHILD": str(self.child_file), "CONCLAVE_STARTUP_GRACE": "2",
+                    # The stub ignores the hangup, so a stop sits out its whole grace: 9 minutes in all at the usual 10 s.
+                    "CONCLAVE_STOP_GRACE": "1",
                     # Never this machine's real SDK: the kit update at start has tests of its own below.
                     "CONCLAVE_KITS_CHECKED": "1", "CONCLAVE_SDK_POINTER": str(base / "no-sdk.json")}
         patch = unittest.mock.patch.dict(os.environ, self.env, clear=True)
