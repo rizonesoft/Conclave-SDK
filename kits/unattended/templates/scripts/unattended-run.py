@@ -288,9 +288,9 @@ def agent_command(root: Path, profile: dict, tag: str, resume_id: str | None) ->
         argv = ["claude", "--model", model, "--effort", effort]
         argv += ["--resume", resume_id] if resume_id else ["--session-id", tag]
         argv += ["--disallowedTools", CLAUDE_DISALLOWED]
-        if profile.get("own_servers_only"):
-            # Without the operator's own connectors (mail, invoices, hosting) a run starts at 35,000 tokens instead of
-            # 78,000, which every later call reads again (measured 2026-12-25), and it cannot reach them by mistake.
+        if not profile.get("operator_servers"):
+            # The operator's own connectors (mail, invoices, hosting) are no business of an unattended run. Without them
+            # it also starts at 35,000 tokens instead of 78,000, which every later call reads again (2026-12-25).
             own = root / ".mcp.json"
             argv += ["--settings", '{"disableClaudeAiConnectors":true}', "--strict-mcp-config"]
             argv += ["--mcp-config", str(own)] if own.is_file() else []

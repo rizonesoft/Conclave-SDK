@@ -169,6 +169,7 @@ class CommandTest(unittest.TestCase):
                 argv = run.agent_command(self.root, {**PROFILE, "skip_permissions": skip}, "sid-1", None)
                 expected = ["claude", "--model", "claude-opus-5-5", "--effort", "high", "--session-id", "sid-1",
                             "--disallowedTools", "AskUserQuestion,EnterPlanMode,ExitPlanMode",
+                            "--settings", '{"disableClaudeAiConnectors":true}', "--strict-mcp-config",
                             *(["--dangerously-skip-permissions"] if skip else []), "--", PROMPT]
                 self.assertEqual(argv, expected)
         resumed = run.agent_command(self.root, PROFILE, "sid-1", "sid-1")
@@ -177,18 +178,18 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(resumed[-2:], ["--", run.RESUME_PROMPT])
         self.assertNotIn("--session-id", resumed)
 
-    def test_a_run_with_its_own_servers_only(self):
+    def test_a_run_reaches_the_operators_servers_only_when_its_profile_says_so(self):
         run = load_run_module()
-        lean = {**PROFILE, "own_servers_only": True}
-        wanted = ["--settings", '{"disableClaudeAiConnectors":true}', "--strict-mcp-config"]
+        own = ["--settings", '{"disableClaudeAiConnectors":true}', "--strict-mcp-config"]
         for resume in (None, "sid-1"):
-            argv = run.agent_command(self.root, lean, "sid-1", resume)
+            argv = run.agent_command(self.root, PROFILE, "sid-1", resume)
             at = argv.index("--settings")
-            self.assertEqual(argv[at:at + 4], [*wanted, "--dangerously-skip-permissions"])
+            self.assertEqual(argv[at:at + 4], [*own, "--dangerously-skip-permissions"])
         (self.root / ".mcp.json").write_text("{}", encoding="utf-8")
-        argv = run.agent_command(self.root, lean, "sid-1", None)
-        self.assertEqual(argv[at:at + 6], [*wanted, "--mcp-config", str(self.root / ".mcp.json"), "--dangerously-skip-permissions"])
-        self.assertNotIn("--settings", run.agent_command(self.root, {**PROFILE, "own_servers_only": False}, "sid-1", None))
+        argv = run.agent_command(self.root, PROFILE, "sid-1", None)
+        self.assertEqual(argv[at:at + 6], [*own, "--mcp-config", str(self.root / ".mcp.json"), "--dangerously-skip-permissions"])
+        argv = run.agent_command(self.root, {**PROFILE, "operator_servers": True}, "sid-1", None)
+        self.assertFalse({"--settings", "--strict-mcp-config", "--mcp-config"} & set(argv))
 
     CLAUDE_ONLY = ("--session-id", "--resume", "--disallowedTools", "--effort", "--dangerously-skip-permissions")
 

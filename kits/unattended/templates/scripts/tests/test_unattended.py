@@ -133,6 +133,7 @@ class LoadProfileTest(unittest.TestCase):
                 with self.subTest(key=key, bad=bad):
                     self.refused(key, self.with_(**{key: bad}))
         self.refused("skip_permissions", self.with_(skip_permissions="yes"))
+        self.refused("operator_servers", self.with_(operator_servers="yes"))
 
     def test_numbers_must_be_whole_and_positive(self):
         for key in unattended.WHOLE:

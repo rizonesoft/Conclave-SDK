@@ -31,7 +31,7 @@ KEYS = {"schema_version", "name", "agent", "model", "effort", "prompt_file", "br
 MUST_SET = ("name", "model", "effort")
 # Optional: the other agents this profile can start the run on (`start --agent`), each with its own model and effort,
 # and `stall_minutes` (default 8) for a live `agy` dirty-tree stall nudge.
-OPTIONAL = ("runners", "stall_minutes", "own_servers_only")
+OPTIONAL = ("runners", "stall_minutes", "operator_servers")
 DEFAULT_STALL_MINUTES = 8
 RUNNER_KEYS = {"model", "effort"}
 
@@ -194,8 +194,8 @@ def load_profile(root, *, strict_model: bool = True) -> dict:
         stall_val = data["stall_minutes"]
         if isinstance(stall_val, bool) or not isinstance(stall_val, int) or stall_val <= 0:
             raise fault("stall_minutes", "must be a whole number above 0")
-    if not isinstance(data.get("own_servers_only", False), bool):
-        raise fault("own_servers_only", "must be true or false")
+    if not isinstance(data.get("operator_servers", False), bool):
+        raise fault("operator_servers", "must be true or false")
     tools = data["tools"]
     if not isinstance(tools, list) or not all(isinstance(t, str) and t and "\0" not in t for t in tools):
         raise fault("tools", "must be a list of command names")

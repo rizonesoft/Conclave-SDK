@@ -36,7 +36,7 @@ A preflight check that queues itself through `bosun` waits a minute at most for 
 
 The launcher builds each agent's command only from flags the installed CLI's own help states. They were read on 2026-11-12 from Claude Code 2.1.322, `codex-cli 0.166.0` and `agy 1.5.5`, and the preflight fails a CLI older than that (`version` line). With `skip_permissions` false, no permission flag is passed to any of them.
 
-`own_servers_only` (optional, false when absent) starts Claude with the MCP servers of the project's own `.mcp.json` alone: no claude.ai connectors, no user or plugin servers; artifacts and Claude's own memory stay. Measured on 2026-12-25: a run then starts at 35,000 tokens instead of 78,000. Leave it out where the run uses such a server, as website projects use their hosting's.
+Claude starts with the MCP servers of the project's own `.mcp.json` alone: none of the operator's claude.ai connectors, user servers or plugin servers, which an unattended run has no business with (mail, invoices, hosting). Artifacts and Claude's own memory stay. Measured on 2026-12-25: a run then starts at 35,000 tokens instead of 78,000. A project whose run does need one of them, such as a website's hosting, sets `"operator_servers": true` in its profile.
 
 Codex, a fresh start (`codex [OPTIONS] [PROMPT]`) and a resume (`codex resume [OPTIONS] [SESSION_ID] [PROMPT]`):
 
