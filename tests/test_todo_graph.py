@@ -2820,7 +2820,7 @@ class ThreePassStamp(Stamp):
         return self.commit("pin")
 
     def passed(self, kind, candidate, top="none", gaps=False, lenses=None, reviewer="astra", review=None, notes="",
-               effort="medium", writer_model="claude-opus-4-6", writer="claude"):
+               effort="medium", writer_model="claude-opus-4-6", writer="claude", skipped=()):
         """One returned pass as the dispatcher records it."""
         dispatch = tg.review_dispatch()
         self.clock += 1
@@ -2830,9 +2830,11 @@ class ThreePassStamp(Stamp):
             lines += ["PLAN: gaps" if gaps else "PLAN: complete"]
         lines += [f"OVERALL: {'needs-attention' if gaps else 'approve'}"] if kind in ("plan", "round") else \
             [f"{kind.upper()}: {'gaps' if gaps else 'complete'}"]
-        result = {"writer": writer, "writer_model": writer_model, "reviewer": reviewer, "model": self.MODEL,
-                  "cli": self.CLI, "effort": effort,
-                  "lenses": names, "failover": [], "review": review or "\n".join(["1. text.", *lines])}
+        stand_in = reviewer == "fallback"
+        result = {"writer": writer, "writer_model": writer_model, "reviewer": reviewer,
+                  "model": "gemini-4-neon-high" if stand_in else self.MODEL, "cli": "agy" if stand_in else self.CLI,
+                  "effort": effort, "lenses": names,
+                  "failover": [{"reviewer": name, "reason": "returned no review"} for name in skipped], "review": review or "\n".join(["1. text.", *lines])}
         when = f"2026-10-23T00:00:{self.clock:02d}Z"
         path = self.root / self.FILE
         if kind == "round":
@@ -2933,6 +2935,38 @@ class ThreePassStamp(Stamp):
             self.passed("round", sha, reviewer="sol")
             self.passed("completion", sha)
             self.stamp3_refuses(sha, "not the reviewer astra")
+
+    def fallback_round(self, skipped):
+        """A chain whose round the pin's [fallback] reviewed; the pin gained it after the section's plan review."""
+        self.passed("plan", self.start)
+        self.pin(self.PIN_TEXT + '\n[fallback]\ncli = "agy"\nmodel = "gemini-4-neon-high"\n')
+        self.tick_work()
+        sha = self.build()
+        self.passed("round", sha, reviewer="fallback", skipped=skipped)
+        self.passed("completion", sha)
+        return sha
+
+    def test_a_pass_the_fallback_reviewed_stamps_when_it_names_the_skipped_reviewer(self):
+        self.stamp3(self.fallback_round(("astra",)))
+
+    def test_a_fallback_pass_without_the_skipped_line_does_not_stamp(self):
+        self.stamp3_refuses(self.fallback_round(()), "not the reviewer astra")
+
+    def test_a_fallback_the_section_s_own_pin_names_is_not_replaced_by_a_later_one(self):
+        class Dispatch:
+            class review_pin:
+                FALLBACK = "fallback"
+
+                @staticmethod
+                def fallback_for(pin, writer):
+                    return pin["fallback"] if pin["fallback"]["cli"] != writer else None
+        entry = {"reviewer": "fallback", "cli": "agy", "model": "neon", "skipped": [{"reviewer": "astra"}]}
+        later = {"cli": "agy", "model": "neon"}
+        with mock.patch.object(tg, "review_dispatch", return_value=Dispatch), \
+                mock.patch.object(tg, "committed_pin", return_value={"fallback": later}):
+            asked = lambda pin: tg.stood_in(entry, "astra", "codex", pin, self.root, "sha", "ref")
+            self.assertTrue(asked({}))
+            self.assertFalse(asked({"fallback": {"cli": "codex", "model": "astra"}}))
 
     def replan_now(self, now="2026-10-25T00:00Z"):
         return tg.replan(self.root, "D00 T01 §1", "2026-10-25", now)

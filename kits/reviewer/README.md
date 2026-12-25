@@ -15,7 +15,7 @@ Claude Code and Antigravity (Gemini 4 Neon, `gemini-4-neon-medium`) are the two 
 | --- | --- | --- | --- |
 | `astra` | `codex exec`, read-only sandbox | `gpt-6.3-astra` | `medium`, then `low` |
 
-A route names exactly one reviewer, never of the writer's own model family: the pin refuses anything else, except that a pin with `same_family = ["codex"]` at its top may route the Codex writer to a Codex reviewer, so a Codex runner's campaign is reviewed by Codex. Only Codex may be named there, and a Codex review of Codex work counts only while the pin keeps the opt-in. A reviewer that cannot review is no review, and no other reviewer runs in its place.
+A route names exactly one reviewer, never of the writer's own model family: the pin refuses anything else, except that a pin with `same_family = ["codex"]` at its top may route the Codex writer to a Codex reviewer, so a Codex runner's campaign is reviewed by Codex. Only Codex may be named there, and a Codex review of Codex work counts only while the pin keeps the opt-in. A reviewer that cannot review is no review, and no other reviewer runs in its place unless the pin has a [fallback] (`cli`, `model`, optional `effort`), which reviews a pass whose own reviewer returned none, never an incomplete reply and never work of its own model family.
 
 ## Updating existing projects
 

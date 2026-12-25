@@ -6,7 +6,8 @@
 # Google, claude is Anthropic). The writers are claude, codex and agy; gemini
 # is another name for agy. A reviewer that is not installed, fails, times out,
 # returns nothing or replies OVERALL: blocked is skipped and the reason
-# recorded: there is no review, never an approval, and no other reviewer runs.
+# recorded: there is no review, never an approval, and no other reviewer runs
+# unless the pin has a [fallback].
 #
 # Loaded strictly: an unknown key, an unknown CLI, a malformed model, a route
 # naming an undefined reviewer, a second reviewer in a route, a reviewer of

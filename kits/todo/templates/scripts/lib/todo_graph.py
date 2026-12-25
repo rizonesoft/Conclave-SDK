@@ -1240,6 +1240,20 @@ def committed_pin(root, sha, ref):
     return pin
 
 
+def stood_in(entry, routed, writer, pin, root, sha, ref):
+    """Whether the pin's [fallback] reviewed this pass because the routed reviewer returned none: the findings name both.
+    A section that began before its pin had one is held to the pin at the stamped commit."""
+    dispatch = review_dispatch()
+    fallback_for = getattr(dispatch.review_pin, "fallback_for", None)
+    if fallback_for is None or routed not in [s["reviewer"] for s in entry["skipped"]]:
+        return False
+    if "fallback" not in pin:
+        pin = {**pin, "fallback": committed_pin(root, sha, ref).get("fallback")}
+    stand_in = fallback_for(pin, writer)
+    return stand_in is not None and (entry["reviewer"], entry["cli"], entry["model"]) == \
+        (dispatch.review_pin.FALLBACK, stand_in["cli"], stand_in["model"])
+
+
 def pin_schedule(root, sha, ref):
     """The [schedule] of the reviewer pin committed at `sha`."""
     return committed_pin(root, sha, ref)["schedule"]
@@ -2060,7 +2074,7 @@ def three_pass_ok(root, data, ref, found, stamping=False):
         require(routed is not None, f"the {name} names writer {writer!r}, which the section's pin does not route: {ref}")
         want = (routed, pin["reviewers"][routed]["cli"], pin["reviewers"][routed]["model"])
         got = (entry["reviewer"], entry["cli"], entry["model"])
-        require(got == want, f"the {name} was reviewed by {got[0]} ({got[2]} via {got[1]}), not the reviewer "
+        require(got == want or stood_in(entry, routed, writer, pin, root, sha, ref), f"the {name} was reviewed by {got[0]} ({got[2]} via {got[1]}), not the reviewer "
                              f"{want[0]} ({want[2]} via {want[1]}) the section's pin routes {writer!r} to: {ref}")
     worst = dispatch.review_pin.declared_highest(chain[-1][1]["review"])
     below = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst)
