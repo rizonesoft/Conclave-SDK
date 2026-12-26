@@ -330,6 +330,21 @@ class ProjectShortcutsTest(unittest.TestCase):
             found.extend([*icons.glob("*.tmp.*"), *icons.glob("*.old")])
         return [p.name for p in found]
 
+    def test_links_the_operator_moved_into_a_folder_on_the_desktop_are_renewed_there(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        names, tidy = self.links(), self.desk / "My Projects"
+        self.assertTrue(names)
+        tidy.mkdir()
+        for name in names:
+            (self.desk / name).rename(tidy / name)
+        for args in ((), ("-Inspect",)):
+            done = self.run_script(*args)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual((self.links(), sorted(p.name for p in tidy.glob("*.lnk"))), ([], names), args)
+        self.assertIn(names[0], done.stdout)
+        done = self.run_script("-Remove")
+        self.assertEqual((done.returncode, list(tidy.glob("*.lnk"))), (0, []), done.stdout + done.stderr)
+
     # --- refusals ---------------------------------------------------------------------------------------------------
 
     def test_a_project_folder_that_does_not_exist_is_refused(self):

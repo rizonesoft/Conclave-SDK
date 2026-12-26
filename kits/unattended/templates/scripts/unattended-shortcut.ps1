@@ -235,6 +235,44 @@ function Test-Owned([IO.FileSystemInfo]$file) {
   (Get-Link $file).Arguments.IndexOf($words, [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
+# The operator may tidy the desktop by dragging this project's links into a folder on it. The set then lives there: when
+# the shortcut folder itself holds none of them and one folder directly in it does, that folder is the shortcut folder,
+# so a later run renews the links where they are and never puts a second set on the desktop.
+function Test-HoldsOwned([string]$dir) {
+  foreach ($file in @(Get-ChildItem -LiteralPath $dir -Filter '*.lnk' -File -Force -ErrorAction Ignore)) {
+    if (Test-Owned $file) { return $true }
+  }
+  $false
+}
+$movedFrom = ''
+if ((Test-Path -LiteralPath $ShortcutDir -PathType Container) -and -not (Test-HoldsOwned $ShortcutDir)) {
+  $homes = @(Get-ChildItem -LiteralPath $ShortcutDir -Directory -Force -ErrorAction Ignore |
+    Where-Object { Test-HoldsOwned $_.FullName } | ForEach-Object { $_.FullName })
+  if ($homes.Count -gt 1) {
+    Refuse "this project's links are in $($homes.Count) folders ('$($homes -join "', '")'): name one with -ShortcutDir"
+  }
+  if ($homes) { $movedFrom = $ShortcutDir; $ShortcutDir = $homes[0] }
+}
+# Named outright, the folder they are in now is just as much moved from the one above it, once that holds none.
+$above = Split-Path $ShortcutDir
+if (-not $movedFrom -and $above -and (Test-HoldsOwned $ShortcutDir) -and -not (Test-HoldsOwned $above)) {
+  $movedFrom = $above
+}
+# Whether a recorded set is another folder's: neither this one's nor the one its links were moved from.
+function Test-Elsewhere($entry) {
+  $desk = Get-DeskKey $entry.args.ShortcutDir
+  $desk -ne (Get-DeskKey $ShortcutDir) -and -not ($movedFrom -and $desk -eq (Get-DeskKey $movedFrom))
+}
+# The record may name either folder: the one they were written to, or the one they are in since.
+if (($Refresh -or $Check) -and -not $set) {
+  $set = $sets | Where-Object { -not (Test-Elsewhere $_) } | Select-Object -First 1
+  foreach ($arg in 'Distro', 'Icon', 'IconDir') {
+    if ($set -and -not $PSBoundParameters.ContainsKey($arg) -and $set.args.$arg) {
+      Set-Variable -Name $arg -Value $set.args.$arg
+    }
+  }
+}
+
 # This project's links: every .lnk in the desktop folder, hidden ones too, whose mark is its, whatever its name. A link
 # that cannot be read (held open by another program) may be this project's: it is listed in $unreadableLinks, and a
 # run that would change links stops on it.
@@ -592,7 +630,7 @@ function Save-Sets($entry) {
       "record: $($read.Advice)"
     return
   }
-  $others = @($read.Sets | Where-Object { $_ -and (Get-DeskKey $_.args.ShortcutDir) -ne (Get-DeskKey $ShortcutDir) })
+  $others = @($read.Sets | Where-Object { $_ -and (Test-Elsewhere $_) })
   $all = @($others) + @($entry | Where-Object { $_ })
   $temp = "$recordPath.$PID.tmp"
   try {
@@ -615,7 +653,7 @@ if ($Remove) {
   # do they while the record cannot be read, since it may name such a folder.
   $read = Read-Record
   $sharing = @($read.Sets | Where-Object {
-      (Get-DeskKey $_.args.ShortcutDir) -ne (Get-DeskKey $ShortcutDir) -and $_.args.IconDir -and
+      (Test-Elsewhere $_) -and $_.args.IconDir -and
       (Get-DeskKey $_.args.IconDir) -eq (Get-DeskKey $IconDir) })
   if (-not $read.Ok) {
     "unattended-shortcut: the record $recordPath cannot be read ($($read.Why)), so the badges in '$IconDir' stay " +

@@ -150,6 +150,24 @@ function Test-OwnedMark([string]$desc) {
   return $false
 }
 
+# The operator may tidy the desktop by dragging this project's links into a folder on it. The set then lives there: when
+# the shortcut folder itself holds none of them and one folder directly in it does, that folder is the shortcut folder,
+# so a later run renews the links where they are and never puts a second set on the desktop.
+function Test-HoldsOwned([string]$dir) {
+  foreach ($file in @(Get-ChildItem -LiteralPath $dir -Filter '*.lnk' -File -Force -ErrorAction Ignore)) {
+    try { if (Test-OwnedMark ([Conclave.ShellLink]::Read($file.FullName).Description)) { return $true } } catch { }
+  }
+  $false
+}
+if ((Test-Path -LiteralPath $ShortcutDir -PathType Container) -and -not (Test-HoldsOwned $ShortcutDir)) {
+  $homes = @(Get-ChildItem -LiteralPath $ShortcutDir -Directory -Force -ErrorAction Ignore |
+    Where-Object { Test-HoldsOwned $_.FullName } | ForEach-Object { $_.FullName })
+  if ($homes.Count -gt 1) {
+    Refuse "this project's links are in $($homes.Count) folders ('$($homes -join "', '")'): name one with -ShortcutDir"
+  }
+  if ($homes) { $ShortcutDir = $homes[0] }
+}
+
 # Legacy 8.3 / mixed-spelling icons: deduplicate directories and files by canonical long path so an 8.3 alias of
 # $IconDir never enumerates, deletes, or moves the same file twice. Fail closed if an existing icon folder cannot
 # be enumerated so -Remove never deletes an ownership link before its icons can be inventoried.

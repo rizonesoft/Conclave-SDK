@@ -631,6 +631,35 @@ class ShortcutTest(ShortcutFixture):
         self.assertFalse(record.exists(), "-Remove left the record of links it removed")
         self.assertEqual(self.run.shortcut_state(self.project), "none recorded")
 
+    def test_links_the_operator_moved_into_a_folder_on_the_desktop_are_renewed_there(self):
+        """He tidied his desktop by dragging every link of a run into one folder on it (26 December 2026); the next kit
+        update would have put a second set beside it."""
+        self.install()
+        names = sorted(p.name for p in self.desk.glob("*.lnk"))
+        tidy = self.desk / "My Runners"
+        tidy.mkdir()
+        for name in names:
+            (self.desk / name).rename(tidy / name)
+        self.assertEqual(self.shortcut("-Check", desk=tidy).returncode, 0, "named outright, the record still fits")
+        subprocess.run(["attrib", "+h", str(tidy)], check=True, creationflags=windowless())  # a hidden folder too
+        for args in (("-Refresh",), ("-Check",), ("-Distro", "Ubuntu", "-Icon", str(self.icon)), ("-Check",)):
+            done = self.shortcut(*args)
+            self.assertEqual(done.returncode, 0, f"{args}: {done.stdout}{done.stderr}")
+            self.assertEqual(list(self.desk.glob("*.lnk")), [], args)
+            self.assertEqual(sorted(p.name for p in tidy.glob("*.lnk")), names, args)
+        sets = json.loads((self.project / "build/unattended-shortcuts.json").read_text(encoding="utf-8"))["sets"]
+        self.assertEqual([Path(entry["args"]["ShortcutDir"]).name for entry in sets], ["My Runners"])
+        other = self.desk / "Other"
+        other.mkdir()
+        shutil.copyfile(tidy / names[0], other / names[0])
+        done = self.shortcut("-Distro", "Ubuntu", "-Icon", str(self.icon))
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("name one with -ShortcutDir", done.stdout)
+        (other / names[0]).unlink()
+        done = self.shortcut("-Remove")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual((list(tidy.glob("*.lnk")), list(self.icons.glob("*.ico"))), ([], []))
+
     def test_links_from_before_the_record_are_named_with_the_command_that_writes_them_again(self):
         # D02 T02 §12, the plan review: an install made before the record has links and no record. The folder has an
         # apostrophe, so the command must quote it as PowerShell does (the completion review).
