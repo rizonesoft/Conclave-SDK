@@ -3462,6 +3462,80 @@ class ThreePassStamp(Stamp):
             tg.plan_record(self.root, self.FILE, "D00 T01 §1", start=self.start)
         self.assertIn("is not the commit the build began at", str(ctx.exception))
 
+    def test_a_plan_review_may_cover_a_merge_that_brings_only_plan_changes(self):
+        # Another session re-planned its own section on a side branch: merging it built nothing, yet the merge differs
+        # from its second parent by all the code the first one had built since they parted (D05 T01 §10 of ImpossibleSDK).
+        self.chain(completion=("P2", True))
+        self.replan_now()
+        self.commit("replan")
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+        def judged(base, side, change=None, wanted=False):
+            """Merge a side branch that wrote `side`, changed by `change` before the merge is committed."""
+            git("checkout", "-q", "-B", "side", base)
+            for name in side:
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{name}\n", encoding="utf-8")
+                git("add", name)
+            git("commit", "-q", "-m", "the other section's plan")
+            git("checkout", "-q", "-B", "work", self.start)
+            git("merge", "-q", "--no-ff", "--no-commit", "side")
+            if change:
+                change()
+                git("add", "-A")
+            git("commit", "-q", "-m", "merge the side branch")
+            (self.root / self.FILE).write_text("# Review findings\n", encoding="utf-8")
+            candidate = self.head()
+            self.passed("plan", candidate)
+            try:
+                if wanted:
+                    return tg.plan_record(self.root, self.FILE, "D00 T01 §1", start=self.start)["candidate"] == candidate
+                with self.assertRaises(tg.Refused) as ctx:
+                    tg.plan_record(self.root, self.FILE, "D00 T01 §1", start=self.start)
+                self.assertIn("is not the commit the build began at", str(ctx.exception))
+            finally:
+                (self.root / self.FILE).unlink()
+                git("reset", "-q", "--hard")
+
+        base = self.head()
+        code = self.root / "src/built.txt"
+        code.parent.mkdir(exist_ok=True)
+        code.write_text("built after the side branch left\n", encoding="utf-8")
+        self.start = self.commit("code of another section, then the correction")
+        self.assertTrue(judged(base, ["todo/00-workspace/note.md"], wanted=True))
+        # Code that the merge itself adds, code that it takes away, and a side branch with code are all a build.
+        judged(base, ["todo/00-workspace/note.md"], lambda: (self.root / "src/slipped.txt").write_text("x\n", encoding="utf-8"))
+        judged(base, ["todo/00-workspace/note.md"], code.unlink)
+        judged(base, ["todo/00-workspace/note.md", "src/side.txt"])
+        # A folder called " todo" is not the plan (Codex).
+        judged(base, ["todo/00-workspace/note.md", " todo/payload.py"])
+
+    def test_a_plan_review_refuses_a_merge_of_more_than_two_branches(self):
+        # git cannot say what such a merge changed by itself, so it is never taken for a plan-only one.
+        self.chain(completion=("P2", True))
+        self.replan_now()
+        self.start = self.commit("replan")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True).stdout.strip()
+        sides = []
+        for name in ("one", "two"):
+            git("checkout", "-q", "-B", name, self.start)
+            (self.root / f"todo/00-workspace/{name}.md").write_text(f"{name}\n", encoding="utf-8")
+            sides.append(self.commit(f"plan {name}"))
+        (self.root / "slipped.txt").write_text("x\n", encoding="utf-8")
+        git("add", "slipped.txt")
+        merge = git("commit-tree", git("write-tree"), "-p", self.start, "-p", sides[0], "-p", sides[1], "-m", "three at once")
+        git("checkout", "-q", "-B", "work", merge)
+        (self.root / self.FILE).write_text("# Review findings\n", encoding="utf-8")
+        self.passed("plan", merge)
+        with self.assertRaises(tg.Refused) as ctx:
+            tg.plan_record(self.root, self.FILE, "D00 T01 §1", start=self.start)
+        self.assertIn("is not the commit the build began at", str(ctx.exception))
+
     def test_replan_serializes_updates_to_shared_todo_file(self):
         # Round 1 finding 1: a held TODO lock blocks concurrent replan from clobbering the shared TODO file.
         self.assertGreaterEqual(tg.TODO_LOCK_WAIT_SECONDS, 30.0)
