@@ -3434,6 +3434,34 @@ class ThreePassStamp(Stamp):
         self.passed("completion", sha)
         self.stamp3_refuses(sha, f"must review the correction commit ({self.start})")
 
+    def test_replanned_plan_review_may_cover_a_plan_only_commit_after_the_correction(self):
+        # The dispatcher refused the correction commit's wording, a one-line todo/ commit mended it, and the plan review
+        # of that commit could never be stamped.
+        self.chain(completion=("P2", True))
+        self.replan_now()
+        self.start = self.commit("replan")
+        todo = self.root / "todo/00-workspace/TODO-01-a.md"
+        todo.write_text(todo.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        refined = self.commit("mend the plan's wording")
+        (self.root / self.FILE).write_text("# Review findings\n", encoding="utf-8")
+        self.passed("plan", refined)
+        self.assertEqual(tg.plan_record(self.root, self.FILE, "D00 T01 §1", start=self.start)["candidate"], refined)
+        # One commit further, with code in it, is a review after the build began.
+        later = self.build("rebuild")
+        (self.root / self.FILE).write_text("# Review findings\n", encoding="utf-8")
+        self.passed("plan", later)
+        with self.assertRaises(tg.Refused) as ctx:
+            tg.plan_record(self.root, self.FILE, "D00 T01 §1", start=self.start)
+        self.assertIn("is not the commit the build began at", str(ctx.exception))
+        # Nor does it help to take that code out again before the review.
+        for step in (["checkout", "--", self.FILE], ["revert", "--no-edit", later]):
+            subprocess.run(["git", "-C", str(self.root), *step], check=True, capture_output=True)
+        (self.root / self.FILE).write_text("# Review findings\n", encoding="utf-8")
+        self.passed("plan", self.head())
+        with self.assertRaises(tg.Refused) as ctx:
+            tg.plan_record(self.root, self.FILE, "D00 T01 §1", start=self.start)
+        self.assertIn("is not the commit the build began at", str(ctx.exception))
+
     def test_replan_serializes_updates_to_shared_todo_file(self):
         # Round 1 finding 1: a held TODO lock blocks concurrent replan from clobbering the shared TODO file.
         self.assertGreaterEqual(tg.TODO_LOCK_WAIT_SECONDS, 30.0)
@@ -4798,12 +4826,10 @@ class ThreePassStamp(Stamp):
         self.passed("round", sha)
         self.passed("completion", sha)
         self.stamp3_refuses(sha, f"must review the correction commit ({c2})")
-        # Plan review on c3 (later checklist commit after c2) is refused.
+        # Plan review on c3 (a checklist commit after c2, before the build) counts: it read the plan that was built.
         own.write_text("# Review findings\n", encoding="utf-8")
         self.passed("plan", c3)
-        self.passed("round", sha)
-        self.passed("completion", sha)
-        self.stamp3_refuses(sha, "is not the commit the build began at")
+        self.assertEqual(tg.plan_record(self.root, self.FILE, "D00 T01 §1", start=c2)["candidate"], c3)
         # Plan review on c2 (exact second correction commit) succeeds.
         own.write_text("# Review findings\n", encoding="utf-8")
         self.passed("plan", c2)
