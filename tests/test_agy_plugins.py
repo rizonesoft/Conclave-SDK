@@ -333,7 +333,7 @@ class PowertoolsHookBehaviorTests(unittest.TestCase):
             re.sub(r"^DEPLOYED_FROM = .*$", f"DEPLOYED_FROM = {json.dumps(src_root.as_posix())}", hook_text, count=1, flags=re.M),
             encoding="utf-8",
         )
-        for helper in ("article_check.py", "launcher_tests.py", "design_watch.py", "mail_watch.py"):
+        for helper in ("article_check.py", "launcher_tests.py", "design_watch.py", "mail_watch.py", "gh_rules.py"):
             content = (POWERTOOLS_DIR / "hooks" / helper).read_bytes()
             (src_plugin / "hooks" / helper).write_bytes(content)
             (inst_plugin / "hooks" / helper).write_bytes(content)
