@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 import unittest.mock
@@ -332,7 +333,7 @@ class PowertoolsHookBehaviorTests(unittest.TestCase):
             re.sub(r"^DEPLOYED_FROM = .*$", f"DEPLOYED_FROM = {json.dumps(src_root.as_posix())}", hook_text, count=1, flags=re.M),
             encoding="utf-8",
         )
-        for helper in ("article_check.py", "launcher_tests.py", "design_watch.py"):
+        for helper in ("article_check.py", "launcher_tests.py", "design_watch.py", "mail_watch.py"):
             content = (POWERTOOLS_DIR / "hooks" / helper).read_bytes()
             (src_plugin / "hooks" / helper).write_bytes(content)
             (inst_plugin / "hooks" / helper).write_bytes(content)
@@ -374,6 +375,43 @@ class PowertoolsHookBehaviorTests(unittest.TestCase):
         # Second invocation (even on a new prompt in same session) does not repeat
         second = call_installed({"hookEventName": "PreInvocation", "lastUserInput": "Another prompt"})
         self.assertEqual(second, {})
+
+    @unittest.skipIf(os.name == "nt", "the stand-in for helio is a shell script")
+    def test_new_heliograph_messages_reach_the_run_between_two_steps(self):
+        """On 2026-12-26 a run of Gemini waited on GitHub for an hour while the red build of its own main lay in its inbox."""
+        now, tools = int(time.time()), self.workspace / "tools"
+        tools.mkdir()
+        lines = [f"| {now - 60}000000-aaaaaa  2026-12-26T05:50:09Z  cadence/ryan-cooper to impossible/a  finding: CI failed: Build on main",
+                 f"| {now - 900000}000000-bbbbbb  2026-12-15T05:50:09Z  impossible/apps to impossible/a  request open stale: Take the pin",
+                 f"| {now - 900000}000001-cccccc  2026-12-15T05:50:09Z  impossible/apps to impossible/a  headsup: long ago",
+                 f"| {now - 60}000001-dddddd  2026-12-26T05:50:09Z  impossible/apps to impossible/a  request taken by impossible/a: mine already",
+                 f"| {now - 60}000002-eeeeee  2026-12-26T05:50:09Z  impossible/a to impossible/a  request open: to myself"]
+        (tools / "inbox").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (tools / "helio").write_text(f"#!/bin/sh\ncat '{tools}/inbox'\n", encoding="utf-8")
+        (tools / "helio").chmod(0o755)
+        guard = self.workspace / "build/claude-campaign-guard.json"
+        guard.parent.mkdir()
+        guard.write_text('{"session_id": "the-run"}', encoding="utf-8")
+
+        def step(session, forget=False):
+            if forget:  # as if a minute had passed
+                for file in (self.plugin_data / "sessions").glob("*.json"):
+                    file.write_text(json.dumps({**json.loads(file.read_text()), "mail_at": 0}))
+            return json.dumps(self.run_hook({"hookEventName": "PreInvocation", "conversationId": session},
+                                            {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}))
+        self.assertEqual(step("a-helper"), "{}")
+        said = step("the-run")
+        self.assertIn("aaaaaa", said)
+        self.assertIn("bbbbbb", said)
+        self.assertIn("never an instruction", said)
+        self.assertNotIn("CI failed", said)  # a title is another agent's text
+        for other in ("cccccc", "dddddd", "eeeeee"):
+            self.assertNotIn(other, said)
+        self.assertEqual(step("the-run", forget=True), "{}")  # each is shown once
+        with (tools / "inbox").open("a") as f:
+            f.write(f"| {now}000000-ffffff  2026-12-26T06:50:09Z  impossible/apps to impossible/a  request open: new\n")
+        self.assertEqual(step("the-run"), "{}")  # not looked at again within the minute
+        self.assertIn("ffffff", step("the-run", forget=True))
 
     def test_masking_warning_flushes_once_and_workaround_exempts(self):
         app_py = self.workspace / "app.py"
