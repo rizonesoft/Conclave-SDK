@@ -3,14 +3,13 @@
 //
 // The rule is in AGENTS.md: mechanical subtasks delegate to subagents on the
 // Sonnet tier; an elevated tier is reserved for work whose verdict quality
-// demands it; Haiku is allowed only for near-mechanical work (at least 90%
-// mechanical) whose output a script or the main loop verifies; and no subagent
-// writes: subagents read and run, and the main loop makes every change.
+// demands it; Haiku is never used; and no subagent writes: subagents read and
+// run, and the main loop makes every change.
 //
 // A rule stated in prose is protected by discipline. This makes it protected by
-// a check: an agent with no `model:` line, an agent that could edit files, or a
-// Haiku agent that does not meet every Haiku condition below, fails here instead
-// of passing every gate and being noticed later, or never.
+// a check: an agent with no `model:` line, an agent that could edit files, or an
+// agent on Haiku fails here instead of passing every gate and being noticed
+// later, or never.
 //
 // An absent `model:` is an error rather than a default, because an unpinned
 // agent silently inherits the caller's model: mechanical work then runs on the
@@ -23,8 +22,8 @@
 //
 //   node scripts/verify-agent-tiers.mjs
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute, join, normalize, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 /**
  * Tier vocabulary.
@@ -32,31 +31,17 @@ import { isAbsolute, join, normalize, sep } from "node:path";
  * Kept as substrings rather than exact model IDs so a version bump (sonnet-5
  * to a later sonnet) does not silently fail a project that is still obeying
  * the rule. The tier is the invariant; the exact pin is a routing decision that
- * belongs elsewhere. Haiku is the exception: it must be an exact, versioned pin.
+ * belongs elsewhere.
  */
 export const BASE_AGENT_MODEL_TOKENS = ["sonnet"];
 export const ELEVATED_AGENT_MODEL_TOKENS = ["opus", "fable"];
-export const RESTRICTED_AGENT_MODEL_TOKENS = ["haiku"];
 
 /**
- * The Haiku allowance, every condition required.
- *
- * - An exact pin of Haiku 5.5 or later (`claude-haiku-5-5`, optionally with a
- *   date suffix). The bare `haiku` alias is refused because it is not a version.
- * - `mechanical_share:` of 90 or more: the share of the agent's work that is
- *   mechanical (lookups, inventories, structural checks), declared so a reviewer
- *   can challenge it.
- * - `haiku_replay:` naming a file in this repository that records a replay on
- *   known-answer inputs showing no loss against the base tier.
- * - No judgment work in its name or description: never review, audit,
- *   research, security, debugging, diagnosis, planning or design.
+ * Never used, at any effort. Measured on 26 December 2026 on 78 short
+ * judgements with a known answer: Haiku 68 right at its best effort, Sonnet 74
+ * at its lowest. The operator settled it that day: "Never use Haiku".
  */
-export const HAIKU_MINIMUM_VERSION = [5, 5];
-export const HAIKU_PIN = /^claude-haiku-(\d+)-(\d+)(?:-\d{8})?$/;
-export const HAIKU_MECHANICAL_FIELD = "mechanical_share";
-export const HAIKU_MINIMUM_MECHANICAL_SHARE = 90;
-export const HAIKU_REPLAY_FIELD = "haiku_replay";
-export const HAIKU_JUDGMENT_TERMS = /\b(review|audit|research|secur|debug|diagnos|plan|design|architect|judg|verdict)/i;
+export const REFUSED_AGENT_MODEL_TOKENS = ["haiku"];
 
 /** Where an elevated pin must record why it is elevated. */
 export const ELEVATION_RATIONALE_FIELD = "model_rationale";
@@ -314,7 +299,6 @@ export function verifyAgentTiers(repoRoot = process.cwd(), relativeRoot = join("
     .sort();
 
   let elevated = 0;
-  let haiku = 0;
   for (const name of files) {
     const relative = join(relativeRoot, name);
     const text = readFileSync(join(absoluteRoot, name), "utf8");
@@ -336,13 +320,8 @@ export function verifyAgentTiers(repoRoot = process.cwd(), relativeRoot = join("
       continue;
     }
 
-    if (RESTRICTED_AGENT_MODEL_TOKENS.some((token) => model.includes(token))) {
-      const problems = haikuProblems(repoRoot, fields, model);
-      if (problems.length > 0) {
-        errors.push(...problems.map((problem) => `${relative} pins "${model}": ${problem}`));
-      } else {
-        haiku += 1;
-      }
+    if (REFUSED_AGENT_MODEL_TOKENS.some((token) => model.includes(token))) {
+      errors.push(`${relative} pins "${model}": Haiku is never used; pin "sonnet"`);
       continue;
     }
 
@@ -366,7 +345,7 @@ export function verifyAgentTiers(repoRoot = process.cwd(), relativeRoot = join("
     }
   }
 
-  return { checked: files.length, elevated, haiku, errors };
+  return { checked: files.length, elevated, errors };
 }
 
 /**
@@ -385,44 +364,6 @@ export function toolProblems(fields) {
   return [];
 }
 
-/** Every unmet Haiku condition, so one run names them all. */
-export function haikuProblems(repoRoot, fields, model) {
-  const problems = [];
-  const pin = HAIKU_PIN.exec(model);
-  const [minMajor, minMinor] = HAIKU_MINIMUM_VERSION;
-  if (!pin || Number(pin[1]) < minMajor || (Number(pin[1]) === minMajor && Number(pin[2]) < minMinor)) {
-    problems.push("Haiku must be an exact pin of claude-haiku-5-5 or later, never the bare alias or an older version");
-  }
-
-  const share = recordedProse(fields, HAIKU_MECHANICAL_FIELD);
-  if (!share || !/^\d{1,3}$/.test(share) || Number(share) < HAIKU_MINIMUM_MECHANICAL_SHARE || Number(share) > 100) {
-    problems.push(
-      `Haiku needs "${HAIKU_MECHANICAL_FIELD}:" as a whole percentage from ${HAIKU_MINIMUM_MECHANICAL_SHARE} to 100; `
-      + "Haiku is only for near-mechanical work",
-    );
-  }
-
-  const replay = recordedProse(fields, HAIKU_REPLAY_FIELD);
-  const replayPath = replay ? normalize(replay) : null;
-  const inside = replayPath && !isAbsolute(replayPath) && replayPath !== ".." && !replayPath.startsWith(`..${sep}`);
-  if (!inside || !existsSync(join(repoRoot, replayPath)) || !statSync(join(repoRoot, replayPath)).isFile()) {
-    problems.push(
-      `Haiku needs "${HAIKU_REPLAY_FIELD}:" naming a file in this repository that records a known-answer replay `
-      + "showing no loss against the base tier",
-    );
-  }
-
-  const purpose = `${recordedProse(fields, "name") ?? ""} ${recordedProse(fields, "description") ?? ""}`;
-  const judgment = HAIKU_JUDGMENT_TERMS.exec(purpose);
-  if (judgment) {
-    problems.push(
-      `Haiku never does judgment work, and this agent's name or description says "${judgment[0]}"; `
-      + "review, audit, research, security, debugging, diagnosis, planning and design stay on Sonnet or above",
-    );
-  }
-  return problems;
-}
-
 if (process.argv[1]?.endsWith("verify-agent-tiers.mjs")) {
   const result = verifyAgentTiers();
   if (result.errors.length > 0) {
@@ -430,7 +371,6 @@ if (process.argv[1]?.endsWith("verify-agent-tiers.mjs")) {
     process.exit(1);
   }
   process.stdout.write(
-    `Agent tiers valid: ${result.checked} definition(s) checked, ${result.elevated} elevated with a recorded rationale, `
-    + `${result.haiku} on Haiku under the mechanical-work allowance.\n`,
+    `Agent tiers valid: ${result.checked} definition(s) checked, ${result.elevated} elevated with a recorded rationale.\n`,
   );
 }

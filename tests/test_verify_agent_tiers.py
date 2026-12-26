@@ -1,4 +1,4 @@
-"""Tests for the base kit's scripts/verify-agent-tiers.mjs: the Claude subagent tier rule, including the narrow Haiku allowance."""
+"""Tests for the base kit's scripts/verify-agent-tiers.mjs: the Claude subagent tier rule, and that no agent runs on Haiku."""
 import pathlib
 import subprocess
 import tempfile
@@ -6,16 +6,6 @@ import unittest
 
 FORGE_ROOT = pathlib.Path(__file__).resolve().parents[1]
 VERIFIER = FORGE_ROOT / "kits/base/templates/scripts/verify-agent-tiers.mjs"
-
-HAIKU_OK = {
-    "name": "dependency-mapper",
-    "description": "List each package's declared dependencies from the manifests and report them as a table.",
-    "model": "claude-haiku-5-5",
-    "tools": "Read, Glob, Grep",
-    "mechanical_share": "95",
-    "haiku_replay": "docs/agents/dependency-mapper-replay.md",
-}
-
 
 # Copied byte for byte from a production project's reviewer agent, the shape Claude Code's per-agent hooks take.
 ISOTONE_HOOKS = r'''hooks:
@@ -93,7 +83,6 @@ class VerifyAgentTiers(AgentTierCase):
         tiers = {
             "sonnet": {"name": "implementer", "description": "build it", "model": "sonnet"},
             "opus": {"name": "implementer", "description": "build it", "model": "opus", "model_rationale": "hard code"},
-            "haiku": HAIKU_OK,
         }
         for tier, fields in tiers.items():
             for tools in ("Read, Edit", "Write", "Read, MultiEdit", "NotebookEdit, Read", "Read, Edit(src/**)", '"*"'):
@@ -104,35 +93,12 @@ class VerifyAgentTiers(AgentTierCase):
         self.assert_refused('explicit "tools:"', name="git-runner", description="git status", model="sonnet")
         self.assert_refused('explicit "tools:"', name="git-runner", description="git status", model="sonnet", tools='""')
 
-    def test_a_qualifying_haiku_agent_passes(self):
-        result = self.run_verifier(**HAIKU_OK)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("1 on Haiku", result.stdout)
-
-    def test_haiku_must_be_a_pinned_version_of_5_5_or_later(self):
-        for model in ("haiku", "claude-haiku-4-5", "claude-haiku-5-4", "claude-haiku-latest"):
+    def test_haiku_is_refused_in_every_form(self):
+        # Until 26 December 2026 a pinned version with a 90 percent mechanical share and a replay record passed.
+        for model in ("haiku", "claude-haiku-4-5", "claude-haiku-5-5", "claude-haiku-6-0", "claude-haiku-5-5-20261001"):
             with self.subTest(model=model):
-                self.assert_refused("claude-haiku-5-5 or later", **{**HAIKU_OK, "model": model})
-        for model in ("claude-haiku-5-5", "claude-haiku-5-10", "claude-haiku-6-0", "claude-haiku-5-5-20261001"):
-            with self.subTest(model=model):
-                self.assertEqual(self.run_verifier(**{**HAIKU_OK, "model": model}).returncode, 0)
-
-    def test_haiku_work_must_be_at_least_90_percent_mechanical(self):
-        for share in ("89", "50", "ninety", "", "100.5"):
-            with self.subTest(share=share):
-                fields = {**HAIKU_OK, "mechanical_share": share} if share else {k: v for k, v in HAIKU_OK.items() if k != "mechanical_share"}
-                self.assert_refused("mechanical_share", **fields)
-
-    def test_haiku_needs_a_replay_record_on_disk(self):
-        self.assert_refused("haiku_replay", **{k: v for k, v in HAIKU_OK.items() if k != "haiku_replay"})
-        self.assert_refused("haiku_replay", **{**HAIKU_OK, "haiku_replay": "docs/agents/missing.md"})
-        self.assert_refused("haiku_replay", **{**HAIKU_OK, "haiku_replay": "../outside.md"})
-
-    def test_haiku_never_does_judgment_work(self):
-        for word in ("Review", "audit", "security", "research", "design", "debug", "diagnose", "architecture", "plan", "verdict"):
-            with self.subTest(word=word):
-                self.assert_refused("judgment", **{**HAIKU_OK, "description": f"Mostly lookups, then {word} the result."})
-        self.assert_refused("judgment", **{**HAIKU_OK, "name": "security-scanner"})
+                self.assert_refused("Haiku is never used", name="dependency-mapper", description="List the declared dependencies.", model=model,
+                                    tools="Read, Glob, Grep", mechanical_share="95", haiku_replay="docs/agents/replay.md")
 
 
 class HooksBlock(AgentTierCase):

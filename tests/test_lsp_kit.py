@@ -609,7 +609,7 @@ class ClaudePluginTests(unittest.TestCase):
                 folder = project / self.plugin.FOLDER
                 # The whole event stream, not the model's summary of it: what the session was given is in there,
                 # whatever the model then chooses to say.
-                argv = ["claude", "-p", prompt, "--model", "haiku", "--permission-mode", "acceptEdits",
+                argv = ["claude", "-p", prompt, "--model", "sonnet", "--permission-mode", "acceptEdits",
                         "--allowedTools", "Edit,Read", "--output-format", "stream-json", "--verbose"]
                 env = {key: value for key, value in os.environ.items()
                        if key not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
@@ -762,7 +762,7 @@ class McpBridgeTests(unittest.TestCase):
                     config.write_text(json.dumps({"mcpServers": {name: {"command": python, "args": [self.BRIDGE]}}}),
                                       encoding="utf-8")
                     how = "--mcp-config (the document's .mcp.json entry), for this run"
-                    argv = ["claude", "-p", "PROMPT", "--model", "haiku", "--mcp-config", str(config),
+                    argv = ["claude", "-p", "PROMPT", "--model", "sonnet", "--mcp-config", str(config),
                             "--strict-mcp-config", "--allowedTools", f"mcp__{name}__diagnostics",
                             "--output-format", "stream-json", "--verbose"]
                 elif agent == "codex":
