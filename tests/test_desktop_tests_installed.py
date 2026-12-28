@@ -1,6 +1,7 @@
 """Installed desktop-tests kit integration tests (runs in Windows CI under tests/, D04 T04 s1)."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import uuid
 
 FORGE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(FORGE_ROOT))
@@ -37,7 +40,78 @@ def _run_tree(argv, *, cwd=None, timeout=180):
         raise
 
 
+def _pwsh(command):
+    return _run_tree([PWSH, "-NoProfile", "-NonInteractive", "-Command", command])
+
+
+def _sweep_ps(prefix):
+    """PowerShell that removes the tasks of a test's own scheduler folder, its sweeper last, and the folder; an error ends it with 1."""
+    return (
+        "$ErrorActionPreference = 'Stop'; $s = New-Object -ComObject Schedule.Service; $s.Connect(); $root = $s.GetFolder('\\'); "
+        f"$mine = $root.GetFolders(0) | Where-Object Name -eq '{prefix}'; if ($mine) {{ "
+        f"$mine.GetTasks(1) | Sort-Object {{ $_.Name -eq '{prefix}-sweeper' }} | ForEach-Object {{ $mine.DeleteTask($_.Name, 0) }}; "
+        f"$root.DeleteFolder('{prefix}', 0) }}"
+    )
+
+
+def _register_sweeper(prefix):
+    """Let Windows itself remove the test's tasks when the test is killed: then no `finally` runs, and on 2026-11-25 four runs
+    left five nightly tasks that failed every night for a month. It runs after an hour, and each hour until it succeeds, needs no
+    file of the test and shows no window."""
+    encoded = base64.b64encode(_sweep_ps(prefix).encode("utf-16-le")).decode("ascii")
+    return _pwsh(
+        "$ErrorActionPreference = 'Stop'; "
+        f"$a = New-ScheduledTaskAction -Execute conhost.exe -Argument '--headless \"{PWSH}\" -NoProfile -NonInteractive -EncodedCommand {encoded}'; "
+        "$t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours(1) -RepetitionInterval (New-TimeSpan -Hours 1); "
+        "$o = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
+        f"Register-ScheduledTask -TaskPath '\\{prefix}\\' -TaskName '{prefix}-sweeper' -Action $a -Trigger $t -Settings $o | Out-Null"
+    )
+
+
+def _scheduler_folders(prefix):
+    rc, out, err = _pwsh(
+        "$ErrorActionPreference = 'Stop'; $s = New-Object -ComObject Schedule.Service; $s.Connect(); "
+        f"@($s.GetFolder('\\').GetFolders(0) | Where-Object Name -eq '{prefix}').Count"
+    )
+    return int(out) if rc == 0 else f"{out}{err}"
+
+
 class DesktopTestsInstalledTest(unittest.TestCase):
+    def _scheduler_folder(self, name):
+        """A folder in the Task Scheduler for this run alone. Whatever happens it goes, and a test that leaves it behind fails."""
+        prefix = f"{name}-{uuid.uuid4().hex[:12]}"
+
+        def gone():
+            rc, out, err = _pwsh(_sweep_ps(prefix))
+            self.assertEqual((rc, _scheduler_folders(prefix)), (0, 0), out + err)
+
+        self.addCleanup(gone)
+        return prefix
+
+    @unittest.skipUnless(os.name == "nt", "Windows Task Scheduler sweeper runs on Windows")
+    def test_windows_removes_the_tasks_of_a_killed_test(self):
+        self.assertTrue(bool(PWSH), "pwsh is required on Windows")
+        prefix = self._scheduler_folder("conclave-dt-kill")
+        # A test that registers its sweeper and a nightly task, and is then killed: nothing of its own cleans up.
+        script = (
+            f"import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); import test_desktop_tests_installed as t, time\n"
+            f"sweeper = t._register_sweeper({prefix!r})\n"
+            f"nightly = t._pwsh(\"Register-ScheduledTask -TaskPath '\\\\{prefix}\\\\' -TaskName nightly -Trigger (New-ScheduledTaskTrigger -Daily -At '04:00') "
+            "-Action (New-ScheduledTaskAction -Execute cmd.exe -Argument '/c exit') | Out-Null\")\n"
+            "print('ready' if sweeper[0] == nightly[0] == 0 else (sweeper, nightly), flush=True); time.sleep(600)\n"
+        )
+        with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True, creationflags=NO_WINDOW) as killed:
+            try:
+                self.assertEqual(killed.stdout.readline().strip(), "ready")
+            finally:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(killed.pid)], capture_output=True, creationflags=NO_WINDOW)
+        rc, out, err = _pwsh(f"(Get-ScheduledTask -TaskPath '\\{prefix}\\').TaskName; Start-ScheduledTask -TaskPath '\\{prefix}\\' -TaskName '{prefix}-sweeper'")
+        self.assertEqual((rc, sorted(out.split())), (0, [f"{prefix}-sweeper", "nightly"]), err)
+        deadline = time.time() + 60
+        while (left := _scheduler_folders(prefix)) and time.time() < deadline:
+            time.sleep(1)
+        self.assertEqual(left, 0)
+
     def test_kit_install_detection_and_doctor_including_invalid_config_strict(self):
         self.assertIn("desktop-tests", forge.list_kits())
         self.assertIn("desktop-tests", forge.KIT_ORDER)
@@ -97,16 +171,12 @@ class DesktopTestsInstalledTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows Task Scheduler combined install test runs on Windows")
     def test_combined_automations_and_desktop_tests_real_scheduler_registration_and_manual_task_preservation(self):
         self.assertTrue(bool(PWSH), "pwsh is required on Windows")
-        prefix = f"conclave-dt-comb-{os.getpid()}"
+        prefix = self._scheduler_folder("conclave-dt-comb")
         folder = f"\\{prefix}\\"
         smoke_task = f"{prefix}-real-input-smoke"
         manual_task = f"{prefix}-manual-backup"
-        cleanup_ps = (
-            f"foreach ($n in @('{smoke_task}', '{manual_task}')) {{ "
-            f"Unregister-ScheduledTask -TaskPath '{folder}' -TaskName $n -Confirm:$false -ErrorAction Ignore }}; "
-            f"$s = New-Object -ComObject Schedule.Service; $s.Connect(); "
-            f"try {{ $s.GetFolder('\\').DeleteFolder('{prefix}', 0) }} catch {{ }}"
-        )
+        rc_s, out_s, err_s = _register_sweeper(prefix)
+        self.assertEqual(rc_s, 0, out_s + err_s)
         with tempfile.TemporaryDirectory() as tmp:
             # Resolve 8.3 short paths (e.g. RUNNER~1 -> runneradmin on Windows CI) so WorkingDirectory matches install.ps1.
             base = Path(tmp).resolve()
@@ -129,124 +199,121 @@ class DesktopTestsInstalledTest(unittest.TestCase):
             manifest = {"schema_version": 1, "folder": folder, "tasks": []}
             manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             runner_py = str((target / ".conclave/automations/run.py").resolve())
-            try:
-                # Register a manual task in the same folder using pythonw.exe with the exact runner/cwd args
-                # but WITHOUT the conclave-automations ownership tag (must be preserved, not deleted!), AND
-                # pre-register a legacy pre-tag task matching the manifest description (must upgrade cleanly!).
-                rc_m, out_m, err_m = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-Command",
-                    f"$pw = (Get-Command pythonw.exe).Source; "
-                    f"$a1 = New-ScheduledTaskAction -Execute $pw -Argument '\"{runner_py}\" {manual_task}' -WorkingDirectory '{target}'; "
-                    f"$t = New-ScheduledTaskTrigger -Daily -At '04:00'; "
-                    f"Register-ScheduledTask -TaskPath '{folder}' -TaskName '{manual_task}' -Description 'User manual task' -Action $a1 -Trigger $t -Force | Out-Null; "
-                    f"$a2 = New-ScheduledTaskAction -Execute $pw -Argument '\"{runner_py}\" {smoke_task}' -WorkingDirectory '{target}'; "
-                    f"Register-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -Description 'Nightly real-input desktop UI tests for {prefix}' -Action $a2 -Trigger $t -Force | Out-Null",
-                ])
-                self.assertEqual(rc_m, 0, out_m + err_m)
-                # Real combined install WITHOUT -NoRegister (executes .conclave/automations/install.ps1).
-                rc_i, out_i, err_i = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/smoke-input.ps1"),
-                    "-ProjectRoot", str(target), "-StateFolder", str(state), "-Python", sys.executable,
-                    "-Install", "-NowOverride", "2026-11-25T10:00:00",
-                ], cwd=target)
-                self.assertEqual(rc_i, 0, out_i + err_i)
-                # Inspect registered combined task AND confirm manual task survived.
-                rc_chk, out_chk, err_chk = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-Command",
-                    f"$s = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}'; "
-                    f"$m = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{manual_task}' -ErrorAction SilentlyContinue; "
-                    f"[ordered]@{{ manualExists=[bool]$m; logon=[string]$s.Principal.LogonType; "
-                    f"swa=$s.Settings.StartWhenAvailable; wake=$s.Settings.WakeToRun; "
-                    f"lim=[string]$s.Settings.ExecutionTimeLimit; exe=[IO.Path]::GetFileName([string]$s.Actions[0].Execute); "
-                    f"args=[string]$s.Actions[0].Arguments; trigClass=[string]$s.Triggers[0].CimClass.CimClassName; "
-                    f"trigStart=[string]$s.Triggers[0].StartBoundary }} | ConvertTo-Json",
-                ])
-                self.assertEqual(rc_chk, 0, out_chk + err_chk)
-                info = json.loads(out_chk)
-                self.assertTrue(info["manualExists"], "manual task in same folder must be preserved")
-                self.assertEqual(info["logon"], "Interactive")
-                self.assertIs(info["swa"], False)
-                self.assertIs(info["wake"], False)
-                self.assertEqual(info["lim"], "PT3H")
-                self.assertEqual(info["exe"].lower(), "pythonw.exe")
-                self.assertEqual(info["args"], f'"{runner_py}" {smoke_task}')
-                self.assertEqual(info["trigClass"], "MSFT_TaskDailyTrigger")
-                self.assertIn("T03:00:00", info["trigStart"])
-                # Real combined uninstall removes smoke task and STILL preserves manual task.
-                rc_u, out_u, err_u = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/smoke-input.ps1"),
-                    "-ProjectRoot", str(target), "-StateFolder", str(state), "-Python", sys.executable,
-                    "-Uninstall",
-                ], cwd=target)
-                self.assertEqual(rc_u, 0, out_u + err_u)
-                rc_after, out_after, err_after = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-Command",
-                    f"$s = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -ErrorAction SilentlyContinue; "
-                    f"$m = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{manual_task}' -ErrorAction SilentlyContinue; "
-                    f"if ($s -or -not $m) {{ exit 1 }}",
-                ])
-                self.assertEqual(rc_after, 0, out_after + err_after)
-                # Direct uninstall of a legacy pre-tag task (WITHOUT reinstalling first!) must also remove it
-                # while still preserving the manual task alongside it.
-                legacy_manifest = {
-                    "schema_version": 1, "folder": folder,
-                    "tasks": [{
-                        "name": smoke_task,
-                        "description": f"Nightly real-input desktop UI tests for {prefix}",
-                        "command": ["pwsh", "-NoProfile", "-NonInteractive", "-File", "scripts/smoke-input.ps1", "-Scheduled"],
-                        "trigger": {"daily": True, "at": "03:00", "random_delay_minutes": 0},
-                        "timeout_minutes": 180, "start_when_available": False, "wake_to_run": False, "exact_timeout": True,
-                    }],
-                }
-                manifest_path.write_text(json.dumps(legacy_manifest, indent=2), encoding="utf-8")
-                rc_leg, out_leg, err_leg = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-Command",
-                    f"$pw = (Get-Command pythonw.exe).Source; "
-                    f"$a2 = New-ScheduledTaskAction -Execute $pw -Argument '\"{runner_py}\" {smoke_task}' -WorkingDirectory '{target}'; "
-                    f"$t = New-ScheduledTaskTrigger -Daily -At '03:00'; "
-                    f"Register-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -Description 'Nightly real-input desktop UI tests for {prefix}' -Action $a2 -Trigger $t -Force | Out-Null",
-                ])
-                self.assertEqual(rc_leg, 0, out_leg + err_leg)
-                rc_du, out_du, err_du = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/smoke-input.ps1"),
-                    "-ProjectRoot", str(target), "-StateFolder", str(state), "-Python", sys.executable,
-                    "-Uninstall",
-                ], cwd=target)
-                self.assertEqual(rc_du, 0, out_du + err_du)
-                rc_after2, out_after2, err_after2 = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-Command",
-                    f"$s = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -ErrorAction SilentlyContinue; "
-                    f"$m = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{manual_task}' -ErrorAction SilentlyContinue; "
-                    f"if ($s -or -not $m) {{ exit 1 }}",
-                ])
-                self.assertEqual(rc_after2, 0, out_after2 + err_after2)
-                # Ambiguous ownership (legacy untagged task registered under a different pythonw.exe path):
-                # direct uninstall MUST refuse (exit 2), keep the task untouched, and retain the manifest entry!
-                manifest_path.write_text(json.dumps(legacy_manifest, indent=2), encoding="utf-8")
-                rc_amb, out_amb, err_amb = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-Command",
-                    f"$a3 = New-ScheduledTaskAction -Execute 'C:\\OtherPython\\pythonw.exe' -Argument '\"{runner_py}\" {smoke_task}' -WorkingDirectory '{target}'; "
-                    f"$t = New-ScheduledTaskTrigger -Daily -At '03:00'; "
-                    f"Register-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -Description 'Nightly real-input desktop UI tests for {prefix}' -Action $a3 -Trigger $t -Force | Out-Null",
-                ])
-                self.assertEqual(rc_amb, 0, out_amb + err_amb)
-                rc_ref, out_ref, err_ref = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/smoke-input.ps1"),
-                    "-ProjectRoot", str(target), "-StateFolder", str(state), "-Python", sys.executable,
-                    "-Uninstall",
-                ], cwd=target)
-                self.assertEqual(rc_ref, 2, out_ref + err_ref)
-                self.assertIn("manifest retained", err_ref)
-                retained = json.loads(manifest_path.read_text(encoding="utf-8"))
-                self.assertEqual([t["name"] for t in retained["tasks"]], [smoke_task])
-                rc_kept, out_kept, err_kept = _run_tree([
-                    PWSH, "-NoProfile", "-NonInteractive", "-Command",
-                    f"$t = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -ErrorAction Stop; "
-                    f"if ([string]$t.Actions[0].Execute -ne 'C:\\OtherPython\\pythonw.exe') {{ exit 1 }}",
-                ])
-                self.assertEqual(rc_kept, 0, out_kept + err_kept)
-            finally:
-                _run_tree([PWSH, "-NoProfile", "-NonInteractive", "-Command", cleanup_ps])
+            # Register a manual task in the same folder using pythonw.exe with the exact runner/cwd args
+            # but WITHOUT the conclave-automations ownership tag (must be preserved, not deleted!), AND
+            # pre-register a legacy pre-tag task matching the manifest description (must upgrade cleanly!).
+            rc_m, out_m, err_m = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-Command",
+                f"$pw = (Get-Command pythonw.exe).Source; "
+                f"$a1 = New-ScheduledTaskAction -Execute $pw -Argument '\"{runner_py}\" {manual_task}' -WorkingDirectory '{target}'; "
+                f"$t = New-ScheduledTaskTrigger -Daily -At '04:00'; "
+                f"Register-ScheduledTask -TaskPath '{folder}' -TaskName '{manual_task}' -Description 'User manual task' -Action $a1 -Trigger $t -Force | Out-Null; "
+                f"$a2 = New-ScheduledTaskAction -Execute $pw -Argument '\"{runner_py}\" {smoke_task}' -WorkingDirectory '{target}'; "
+                f"Register-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -Description 'Nightly real-input desktop UI tests for {prefix}' -Action $a2 -Trigger $t -Force | Out-Null",
+            ])
+            self.assertEqual(rc_m, 0, out_m + err_m)
+            # Real combined install WITHOUT -NoRegister (executes .conclave/automations/install.ps1).
+            rc_i, out_i, err_i = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/smoke-input.ps1"),
+                "-ProjectRoot", str(target), "-StateFolder", str(state), "-Python", sys.executable,
+                "-Install", "-NowOverride", "2026-11-25T10:00:00",
+            ], cwd=target)
+            self.assertEqual(rc_i, 0, out_i + err_i)
+            # Inspect registered combined task AND confirm manual task survived.
+            rc_chk, out_chk, err_chk = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-Command",
+                f"$s = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}'; "
+                f"$m = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{manual_task}' -ErrorAction SilentlyContinue; "
+                f"[ordered]@{{ manualExists=[bool]$m; logon=[string]$s.Principal.LogonType; "
+                f"swa=$s.Settings.StartWhenAvailable; wake=$s.Settings.WakeToRun; "
+                f"lim=[string]$s.Settings.ExecutionTimeLimit; exe=[IO.Path]::GetFileName([string]$s.Actions[0].Execute); "
+                f"args=[string]$s.Actions[0].Arguments; trigClass=[string]$s.Triggers[0].CimClass.CimClassName; "
+                f"trigStart=[string]$s.Triggers[0].StartBoundary }} | ConvertTo-Json",
+            ])
+            self.assertEqual(rc_chk, 0, out_chk + err_chk)
+            info = json.loads(out_chk)
+            self.assertTrue(info["manualExists"], "manual task in same folder must be preserved")
+            self.assertEqual(info["logon"], "Interactive")
+            self.assertIs(info["swa"], False)
+            self.assertIs(info["wake"], False)
+            self.assertEqual(info["lim"], "PT3H")
+            self.assertEqual(info["exe"].lower(), "pythonw.exe")
+            self.assertEqual(info["args"], f'"{runner_py}" {smoke_task}')
+            self.assertEqual(info["trigClass"], "MSFT_TaskDailyTrigger")
+            self.assertIn("T03:00:00", info["trigStart"])
+            # Real combined uninstall removes smoke task and STILL preserves manual task.
+            rc_u, out_u, err_u = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/smoke-input.ps1"),
+                "-ProjectRoot", str(target), "-StateFolder", str(state), "-Python", sys.executable,
+                "-Uninstall",
+            ], cwd=target)
+            self.assertEqual(rc_u, 0, out_u + err_u)
+            rc_after, out_after, err_after = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-Command",
+                f"$s = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -ErrorAction SilentlyContinue; "
+                f"$m = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{manual_task}' -ErrorAction SilentlyContinue; "
+                f"if ($s -or -not $m) {{ exit 1 }}",
+            ])
+            self.assertEqual(rc_after, 0, out_after + err_after)
+            # Direct uninstall of a legacy pre-tag task (WITHOUT reinstalling first!) must also remove it
+            # while still preserving the manual task alongside it.
+            legacy_manifest = {
+                "schema_version": 1, "folder": folder,
+                "tasks": [{
+                    "name": smoke_task,
+                    "description": f"Nightly real-input desktop UI tests for {prefix}",
+                    "command": ["pwsh", "-NoProfile", "-NonInteractive", "-File", "scripts/smoke-input.ps1", "-Scheduled"],
+                    "trigger": {"daily": True, "at": "03:00", "random_delay_minutes": 0},
+                    "timeout_minutes": 180, "start_when_available": False, "wake_to_run": False, "exact_timeout": True,
+                }],
+            }
+            manifest_path.write_text(json.dumps(legacy_manifest, indent=2), encoding="utf-8")
+            rc_leg, out_leg, err_leg = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-Command",
+                f"$pw = (Get-Command pythonw.exe).Source; "
+                f"$a2 = New-ScheduledTaskAction -Execute $pw -Argument '\"{runner_py}\" {smoke_task}' -WorkingDirectory '{target}'; "
+                f"$t = New-ScheduledTaskTrigger -Daily -At '03:00'; "
+                f"Register-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -Description 'Nightly real-input desktop UI tests for {prefix}' -Action $a2 -Trigger $t -Force | Out-Null",
+            ])
+            self.assertEqual(rc_leg, 0, out_leg + err_leg)
+            rc_du, out_du, err_du = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/smoke-input.ps1"),
+                "-ProjectRoot", str(target), "-StateFolder", str(state), "-Python", sys.executable,
+                "-Uninstall",
+            ], cwd=target)
+            self.assertEqual(rc_du, 0, out_du + err_du)
+            rc_after2, out_after2, err_after2 = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-Command",
+                f"$s = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -ErrorAction SilentlyContinue; "
+                f"$m = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{manual_task}' -ErrorAction SilentlyContinue; "
+                f"if ($s -or -not $m) {{ exit 1 }}",
+            ])
+            self.assertEqual(rc_after2, 0, out_after2 + err_after2)
+            # Ambiguous ownership (legacy untagged task registered under a different pythonw.exe path):
+            # direct uninstall MUST refuse (exit 2), keep the task untouched, and retain the manifest entry!
+            manifest_path.write_text(json.dumps(legacy_manifest, indent=2), encoding="utf-8")
+            rc_amb, out_amb, err_amb = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-Command",
+                f"$a3 = New-ScheduledTaskAction -Execute 'C:\\OtherPython\\pythonw.exe' -Argument '\"{runner_py}\" {smoke_task}' -WorkingDirectory '{target}'; "
+                f"$t = New-ScheduledTaskTrigger -Daily -At '03:00'; "
+                f"Register-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -Description 'Nightly real-input desktop UI tests for {prefix}' -Action $a3 -Trigger $t -Force | Out-Null",
+            ])
+            self.assertEqual(rc_amb, 0, out_amb + err_amb)
+            rc_ref, out_ref, err_ref = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-File", str(target / "scripts/smoke-input.ps1"),
+                "-ProjectRoot", str(target), "-StateFolder", str(state), "-Python", sys.executable,
+                "-Uninstall",
+            ], cwd=target)
+            self.assertEqual(rc_ref, 2, out_ref + err_ref)
+            self.assertIn("manifest retained", err_ref)
+            retained = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual([t["name"] for t in retained["tasks"]], [smoke_task])
+            rc_kept, out_kept, err_kept = _run_tree([
+                PWSH, "-NoProfile", "-NonInteractive", "-Command",
+                f"$t = Get-ScheduledTask -TaskPath '{folder}' -TaskName '{smoke_task}' -ErrorAction Stop; "
+                f"if ([string]$t.Actions[0].Execute -ne 'C:\\OtherPython\\pythonw.exe') {{ exit 1 }}",
+            ])
+            self.assertEqual(rc_kept, 0, out_kept + err_kept)
 
     @unittest.skipUnless(os.name == "nt", "Windows desktop lock cross-project test runs on Windows")
     def test_two_installed_projects_different_prefixes_contend_on_default_global_lock(self):
@@ -286,7 +353,6 @@ class DesktopTestsInstalledTest(unittest.TestCase):
                 creationflags=NO_WINDOW,
             )
             try:
-                import time
                 dl = time.time() + 20
                 while not ready_file.exists() and time.time() < dl:
                     if proc_a.poll() is not None:
